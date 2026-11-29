@@ -2048,6 +2048,48 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                 }),
             ];
         }
+
+        let enigma_meta_target = if let Some(entry) = entry_profile {
+            if entry.protocol == "enigma" {
+                Some((entry, "bridge-entry"))
+            } else {
+                None
+            }
+        } else if profile.protocol == "enigma" {
+            Some((profile, "proxy"))
+        } else {
+            None
+        };
+
+        if let Some((e_prof, target_tag)) = enigma_meta_target {
+            let keybook_b64 = e_prof
+                .enigma_keybook
+                .as_deref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    crate::enigma::ensure_profile_keybook(
+                        &get_app_data_dir(),
+                        &e_prof.id,
+                        e_prof.enigma_keybook.as_deref(),
+                        e_prof.enigma_key_path.as_deref(),
+                    )
+                    .ok()
+                    .map(|(kb, _)| kb.to_base64())
+                });
+            if let Some(kb_b64) = keybook_b64 {
+                obj.insert(
+                    "_neuroveil_enigma".to_string(),
+                    json!({
+                        "target_tag": target_tag,
+                        "server": e_prof.server.trim(),
+                        "port": e_prof.port,
+                        "mimic": e_prof.enigma_mimic.as_deref().unwrap_or("auto"),
+                        "keybook": kb_b64
+                    }),
+                );
+            }
+        }
     }
     cfg
 }

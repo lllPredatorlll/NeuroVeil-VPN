@@ -1122,4 +1122,61 @@ mod tests {
         assert_eq!(dec_dsid, sid);
         assert_eq!(dec_dseq, 778);
     }
+
+    #[test]
+    fn test_deterministic_wire_vector_for_android_cross_check() {
+        let mut raw = vec![0u8; ENIGMA_KEYBOOK_LEN];
+        raw[0..16].copy_from_slice(ENIGMA_KEYBOOK_MAGIC);
+        for i in 16..ENIGMA_KEYBOOK_LEN {
+            raw[i] = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+        }
+        let kb = EnigmaKeybook::from_bytes(&raw).unwrap();
+        let mut wg_init = vec![0u8; 148];
+        wg_init[0] = 1;
+        for i in 4..148 {
+            wg_init[i] = ((i * 13 + 7) & 0xFF) as u8;
+        }
+        let mut wg_data = vec![0u8; 96];
+        wg_data[0] = 4;
+        for i in 4..96 {
+            wg_data[i] = ((i * 19 + 3) & 0xFF) as u8;
+        }
+        let sid: u32 = 0xCAFEBABE;
+        let rand8: [u8; 8] = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18];
+        let now: u64 = 1795600020;
+
+        let (hs_wire, dk, meta) =
+            seal_handshake_with_salt(&kb, &wg_init, sid, &rand8, now, MimicMode::Auto).unwrap();
+        let dt_wire = seal_data_packet(&kb, &dk, sid, 4242, &wg_data, MimicMode::Auto).unwrap();
+
+        let to_hex = |b: &[u8]| -> String {
+            b.iter().map(|x| format!("{:02x}", x)).collect()
+        };
+        let hs_sha = to_hex(digest(&SHA256, &hs_wire).as_ref());
+        let dk_hex = to_hex(&dk);
+        let dt_sha = to_hex(digest(&SHA256, &dt_wire).as_ref());
+        println!(
+            "VECTOR hs_len={} r=({},{},{}) mimic={} swap={} hs_sha={} dk={} dt_len={} dt_sha={}",
+            hs_wire.len(),
+            meta.r1,
+            meta.r2,
+            meta.r3,
+            meta.mimic_mode,
+            meta.swapped,
+            hs_sha,
+            dk_hex,
+            dt_wire.len(),
+            dt_sha
+        );
+
+        let (dec_init, dec_sid, _, dec_dk) = open_handshake(&kb, &hs_wire, now).unwrap();
+        assert_eq!(dec_init, wg_init);
+        assert_eq!(dec_sid, sid);
+        assert_eq!(dec_dk, dk);
+
+        let (dec_data, dec_dsid, dec_seq) = open_data_packet(&kb, &dk, &dt_wire).unwrap();
+        assert_eq!(dec_data, wg_data);
+        assert_eq!(dec_dsid, sid);
+        assert_eq!(dec_seq, 4242);
+    }
 }

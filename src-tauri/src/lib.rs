@@ -1800,6 +1800,8 @@ fn spawn_and_monitor_singbox(
                 rt.is_handshaking = true;
                 rt.handshake_status = Some(if bridge_entry.is_some() {
                     "Мост 2-Hop: установка рукопожатия цепочки...".to_string()
+                } else if profile.protocol == "enigma" {
+                    "Enigma: установка роторного рукопожатия...".to_string()
                 } else {
                     "Установка соединения (рукопожатие WireGuard)...".to_string()
                 });
@@ -4769,8 +4771,44 @@ async fn pick_and_import_enigma_keybook(
 
     #[cfg(target_os = "android")]
     {
-        let _ = (app, profile_id, state);
-        return Err("Импорт отдельного .nvkey поддерживается в ПК-версии (2.2.3).".to_string());
+        let picked = tauri::async_runtime::spawn_blocking({
+            let app_c = app.clone();
+            move || crate::android_vpn::pick_file_bytes(&app_c, vec!["*/*".to_string()])
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let Some((file_name, bytes)) = picked else {
+            return Ok(None);
+        };
+
+        let kb = crate::enigma::EnigmaKeybook::from_bytes(&bytes)?;
+        let internal_path = get_app_data_dir()
+            .join("enigma_keys")
+            .join(format!("{}.nvkey", profile_id));
+        let _ = kb.save_to_file(&internal_path);
+
+        let updated = {
+            let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+            let prof = rt
+                .persistent
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| "Профиль не найден".to_string())?;
+            prof.enigma_keybook = Some(kb.to_base64());
+            prof.enigma_key_path = Some(if file_name.trim().is_empty() {
+                internal_path.to_string_lossy().to_string()
+            } else {
+                file_name
+            });
+            prof.uri = build_profile_uri(prof);
+            let cloned = prof.clone();
+            save_persistent_state(&rt.persistent);
+            cloned
+        };
+        let _ = app.emit("state-updated", ());
+        return Ok(Some(updated));
     }
 
     #[cfg(not(target_os = "android"))]

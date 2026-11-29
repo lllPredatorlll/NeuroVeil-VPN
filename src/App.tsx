@@ -104,7 +104,7 @@ import {
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2230";
+const APP_BUILD = "2240";
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 Б";
