@@ -642,6 +642,10 @@ fn default_awg2_port() -> u16 {
     51821
 }
 
+fn default_wg_port() -> u16 {
+    51820
+}
+
 pub fn is_awg_protocol(proto: &str) -> bool {
     let p = proto.trim().to_lowercase();
     p == "amneziawg"
@@ -729,6 +733,10 @@ pub struct VpsCredentials {
     pub deploy_awg2: bool,
     #[serde(default = "default_awg2_port")]
     pub awg2_port: u16,
+    #[serde(default)]
+    pub deploy_wg: bool,
+    #[serde(default = "default_wg_port")]
+    pub wg_port: u16,
     #[serde(default = "default_awg_hop_ports")]
     pub awg2_hop_ports: String,
     #[serde(default)]

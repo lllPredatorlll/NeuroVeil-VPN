@@ -103,6 +103,62 @@ fi
     )
 }
 
+fn build_iptables_persist_cmd() -> &'static str {
+    r#"if command -v firewall-cmd >/dev/null 2>&1; then
+    firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+mkdir -p /etc/iptables
+iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+elif command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    cat << 'EOF_NV_IPT_SVC' > /etc/systemd/system/neuroveil-iptables.service
+[Unit]
+Description=NeuroVeil Restore iptables Rules
+After=network-pre.target
+Before=network.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'IPT_RESTORE=$(command -v iptables-restore || echo /sbin/iptables-restore); [ -s /etc/iptables/rules.v4 ] && [ -x "$IPT_RESTORE" ] && "$IPT_RESTORE" < /etc/iptables/rules.v4 || true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF_NV_IPT_SVC
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable neuroveil-iptables.service >/dev/null 2>&1 || true
+fi"#
+}
+
+fn collect_cfg_udp_ports(cfg: &serde_json::Value) -> Vec<u16> {
+    let mut ports = Vec::new();
+    if let Some(inbounds) = cfg["inbounds"].as_array() {
+        for ib in inbounds {
+            let t = ib["type"].as_str().unwrap_or("");
+            if matches!(t, "hysteria2" | "tuic" | "shadowsocks") {
+                if let Some(p) = ib["listen_port"].as_u64().map(|v| v as u16) {
+                    if p > 0 && !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(endpoints) = cfg["endpoints"].as_array() {
+        for ep in endpoints {
+            if ep["type"].as_str() == Some("wireguard") {
+                if let Some(p) = ep["listen_port"].as_u64().map(|v| v as u16) {
+                    if p > 0 && !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
 fn allocate_free_port(preferred: u16, used: &mut HashSet<u16>, is_high_udp: bool) -> u16 {
     if !is_high_udp && preferred > 0 && !used.contains(&preferred) {
         used.insert(preferred);
@@ -677,6 +733,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_awg_quic
         || creds.deploy_awg_vless
         || creds.deploy_awg2
+        || creds.deploy_wg
         || creds.deploy_enigma
         || creds.deploy_ssh
         || creds.deploy_shadowtls
@@ -684,7 +741,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_webrtc;
 
     if !any_proto {
-        return Err("Выберите хотя бы один протокол для развертывания (VLESS Reality, Hysteria 2, TUIC v5, Shadowsocks, Enigma v1, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, ShadowTLS, Cloudflare WS, WebRTC или SSH Tunnel)".to_string());
+        return Err("Выберите хотя бы один протокол для развертывания (VLESS Reality, Hysteria 2, TUIC v5, Shadowsocks, Enigma v1, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH Tunnel)".to_string());
     }
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;
@@ -695,6 +752,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_tuic
         || creds.deploy_ss
         || creds.deploy_awg2
+        || creds.deploy_wg
         || creds.deploy_enigma
         || creds.deploy_shadowtls
         || creds.deploy_vless_ws
@@ -708,6 +766,9 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
     if creds.deploy_awg2 && (creds.awg2_port == 0 || creds.awg2_port == 51821 || creds.awg2_port == 51820) {
         creds.awg2_port = random_u32_in_range(20000, 55000) as u16;
         emit_log(app, &format!("Авто-рандомизация: выбран порт AmneziaWG 2.0 UDP {}", creds.awg2_port));
+    }
+    if creds.deploy_wg && creds.wg_port == 0 {
+        creds.wg_port = 51820;
     }
     if creds.deploy_enigma && (creds.enigma_port == 0 || creds.enigma_port == 51820 || creds.enigma_port == 51821) {
         creds.enigma_port = random_u32_in_range(20000, 55000) as u16;
@@ -1028,6 +1089,12 @@ ls -1d /opt/neuroveil/containers/*/meta.json /etc/sing-box/config.json 2>/dev/nu
         awg2_octet = allocate_free_subnet_octet(&mut used_octets);
         emit_log(app, &format!("AmneziaWG 2.0 в контейнере {}: UDP {} | подсеть 10.8.{}.0/24", container_id, creds.awg2_port, awg2_octet));
     }
+    let mut wg_octet = 2u8;
+    if creds.deploy_wg {
+        creds.wg_port = allocate_free_port(creds.wg_port, &mut used_ports, true);
+        wg_octet = allocate_free_subnet_octet(&mut used_octets);
+        emit_log(app, &format!("WireGuard в контейнере {}: UDP {} | подсеть 10.8.{}.0/24", container_id, creds.wg_port, wg_octet));
+    }
     let mut enigma_octet = 7u8;
     let mut enigma_wg_port = 0u16;
     if creds.deploy_enigma {
@@ -1186,6 +1253,16 @@ chmod 600 "{cdir}/reality.json"
 
         let disable_cookies = creds.awg_disable_cookies.unwrap_or(true);
         let random_trailers = creds.awg_random_trailers.unwrap_or(true);
+        let awg_owns_hop = creds.enable_port_hopping
+            && !is_additional_container
+            && !creds.deploy_hy2
+            && !creds.deploy_enigma
+            && !creds.awg_hop_ports.trim().is_empty();
+        let awg_hop_effective = if awg_owns_hop {
+            creds.awg_hop_ports.trim()
+        } else {
+            ""
+        };
 
         let awg_save_cmd = format!(
             r#"cat << 'EOF_AWG' > "{cdir}/awg.json"
@@ -1238,7 +1315,7 @@ chmod 600 "{cdir}/awg.json"
             hpk = hpk,
             psk = psk,
             p = creds.awg_port,
-            hop = creds.awg_hop_ports,
+            hop = awg_hop_effective,
             jc = jc,
             jmin = jmin,
             jmax = jmax,
@@ -1355,6 +1432,88 @@ chmod 600 "{cdir}/awg2.json"
             client_ip = awg2_client_ip_32
         );
         let _ = run_remote_cmd(&sess, &awg2_save_cmd).await?;
+        (s_priv, s_pub, c_priv, c_pub, psk)
+    } else {
+        (String::new(), String::new(), String::new(), String::new(), String::new())
+    };
+
+    let wg_client_ip_32 = format!("10.8.{}.2/32", wg_octet);
+    let wg_server_ip = format!("10.8.{}.1/24", wg_octet);
+    let wg_cidr = format!("10.8.{}.0/24", wg_octet);
+
+    let (
+        wg_server_priv,
+        wg_server_pub,
+        wg_client_priv,
+        wg_client_pub,
+        wg_psk,
+    ) = if creds.deploy_wg {
+        emit_log(app, "Шаг 3/6: Генерация ключей для классического WireGuard...");
+        let (k1_code, k1_out) = run_remote_cmd(&sess, "/usr/local/bin/sing-box generate wg-keypair").await?;
+        if k1_code != 0 {
+            return Err(format!("Ошибка генерации ключей WireGuard (сервер): {}", k1_out));
+        }
+        let mut s_priv = String::new();
+        let mut s_pub = String::new();
+        for line in k1_out.lines() {
+            let l = line.trim();
+            if l.starts_with("PrivateKey:") {
+                s_priv = l.trim_start_matches("PrivateKey:").trim().to_string();
+            } else if l.starts_with("PublicKey:") {
+                s_pub = l.trim_start_matches("PublicKey:").trim().to_string();
+            }
+        }
+
+        let (k2_code, k2_out) = run_remote_cmd(&sess, "/usr/local/bin/sing-box generate wg-keypair").await?;
+        if k2_code != 0 {
+            return Err(format!("Ошибка генерации ключей WireGuard (клиент): {}", k2_out));
+        }
+        let mut c_priv = String::new();
+        let mut c_pub = String::new();
+        for line in k2_out.lines() {
+            let l = line.trim();
+            if l.starts_with("PrivateKey:") {
+                c_priv = l.trim_start_matches("PrivateKey:").trim().to_string();
+            } else if l.starts_with("PublicKey:") {
+                c_pub = l.trim_start_matches("PublicKey:").trim().to_string();
+            }
+        }
+
+        let psk = generate_random_base64_32();
+
+        let wg_save_cmd = format!(
+            r#"cat << 'EOF_WG' > "{cdir}/wg.json"
+{{
+  "server_private_key": "{s_priv}",
+  "server_public_key": "{s_pub}",
+  "client_private_key": "{c_priv}",
+  "client_public_key": "{c_pub}",
+  "preshared_key": "{psk}",
+  "port": {p},
+  "devices": [
+    {{
+      "name": "default",
+      "protocol": "wireguard",
+      "client_private_key": "{c_priv}",
+      "client_public_key": "{c_pub}",
+      "preshared_key": "{psk}",
+      "ip": "{client_ip}"
+    }}
+  ]
+}}
+EOF_WG
+chmod 600 "{cdir}/wg.json"
+"#,
+            cdir = container_dir,
+            s_priv = s_priv,
+            s_pub = s_pub,
+            c_priv = c_priv,
+            c_pub = c_pub,
+            psk = psk,
+            p = creds.wg_port,
+            client_ip = wg_client_ip_32
+        );
+        let _ = run_remote_cmd(&sess, &wg_save_cmd).await?;
         (s_priv, s_pub, c_priv, c_pub, psk)
     } else {
         (String::new(), String::new(), String::new(), String::new(), String::new())
@@ -1877,6 +2036,20 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             p = creds.awg_port,
             cidr = awg1_cidr
         ));
+        if creds.enable_port_hopping
+            && !is_additional_container
+            && !creds.deploy_hy2
+            && !creds.deploy_enigma
+            && !creds.awg_hop_ports.trim().is_empty()
+        {
+            fw_rules.push_str(&format!(
+                "if command -v ufw >/dev/null 2>&1; then ufw allow 20000:65000/udp >/dev/null 2>&1 || true; fi\n\
+                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=20000-65000/udp >/dev/null 2>&1 || true; fi\n\
+                 iptables -t nat -C PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {p} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {p} >/dev/null 2>&1 || true\n\
+                 iptables -C INPUT -p udp --dport 20000:65000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport 20000:65000 -j ACCEPT >/dev/null 2>&1 || true\n",
+                p = creds.awg_port
+            ));
+        }
     }
 
     if creds.deploy_awg2 {
@@ -1918,6 +2091,48 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
              iptables -t nat -C POSTROUTING -s {cidr} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {cidr} -j MASQUERADE >/dev/null 2>&1 || true\n",
             p = creds.awg2_port,
             cidr = awg2_cidr
+        ));
+    }
+
+    if creds.deploy_wg {
+        proto_labels.push("WireGuard".to_string());
+        proto_ports.push(creds.wg_port);
+        let wg_ep = json!({
+            "type": "wireguard",
+            "tag": "wg-in",
+            "listen_port": creds.wg_port,
+            "address": [wg_server_ip],
+            "private_key": wg_server_priv,
+            "mtu": 1420,
+            "peers": [
+                {
+                    "public_key": wg_client_pub,
+                    "pre_shared_key": wg_psk,
+                    "allowed_ips": [wg_client_ip_32]
+                }
+            ]
+        });
+        endpoints.push(wg_ep);
+
+        route_rules.push(json!({
+            "inbound": ["wg-in"],
+            "outbound": "direct"
+        }));
+        route_rules.push(json!({
+            "source_ip_cidr": [wg_cidr],
+            "outbound": "direct"
+        }));
+
+        fw_rules.push_str(&format!(
+            "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/udp >/dev/null 2>&1 || true; ufw default allow routed >/dev/null 2>&1 || true; fi\n\
+             if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-masquerade >/dev/null 2>&1 || true; fi\n\
+             iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C FORWARD -s {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C FORWARD -d {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -t nat -C POSTROUTING -s {cidr} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {cidr} -j MASQUERADE >/dev/null 2>&1 || true\n",
+            p = creds.wg_port,
+            cidr = wg_cidr
         ));
     }
 
@@ -1969,7 +2184,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
                 "if command -v ufw >/dev/null 2>&1; then ufw allow 20000:65000/udp >/dev/null 2>&1 || true; fi\n\
                  if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=20000-65000/udp >/dev/null 2>&1 || true; fi\n\
                  iptables -t nat -C PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {ext_p} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {ext_p} >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p udp --dport 20000:65000 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 20000:65000 -j ACCEPT >/dev/null 2>&1 || true\n",
+                 iptables -C INPUT -p udp --dport 20000:65000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport 20000:65000 -j ACCEPT >/dev/null 2>&1 || true\n",
                 ext_p = creds.enigma_port
             ));
         }
@@ -1982,6 +2197,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
     if creds.deploy_ss && creds.ss_port > 0 { active_udp_ports.push(creds.ss_port); }
     if need_awg_server && creds.awg_port > 0 { active_udp_ports.push(creds.awg_port); }
     if creds.deploy_awg2 && creds.awg2_port > 0 { active_udp_ports.push(creds.awg2_port); }
+    if creds.deploy_wg && creds.wg_port > 0 { active_udp_ports.push(creds.wg_port); }
     if creds.deploy_enigma && creds.enigma_port > 0 { active_udp_ports.push(creds.enigma_port); }
     for udp_p in active_udp_ports {
         fw_rules.push_str(&format!(
@@ -2110,14 +2326,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
 
 {fw_rules}
 
-if command -v firewall-cmd >/dev/null 2>&1; then
-    firewall-cmd --reload >/dev/null 2>&1 || true
-fi
-if command -v netfilter-persistent >/dev/null 2>&1; then
-    netfilter-persistent save >/dev/null 2>&1 || true
-fi
-mkdir -p /etc/iptables
-iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+{ipt_persist}
 
 {start_container_block}
 "#,
@@ -2126,6 +2335,7 @@ iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
         meta_str = meta_str,
         port = ssh_port,
         fw_rules = fw_rules,
+        ipt_persist = build_iptables_persist_cmd(),
         start_container_block = start_container_block
     );
 
@@ -2334,7 +2544,16 @@ iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
             awg_random_trailers: Some(awg_random_trailers),
             awg_disable_cookies: Some(awg_disable_cookies),
             awg_persistent_keepalive: Some(awg_persistent_keepalive),
-            awg_hop_ports: Some(creds.awg_hop_ports.clone()),
+            awg_hop_ports: if creds.enable_port_hopping
+                && !is_additional_container
+                && !creds.deploy_hy2
+                && !creds.deploy_enigma
+                && !creds.awg_hop_ports.trim().is_empty()
+            {
+                Some(creds.awg_hop_ports.clone())
+            } else {
+                None
+            },
             awg_port_probing: Some(creds.awg_port_probing.unwrap_or(true)),
             up_mbps: 100,
             down_mbps: 100,
@@ -2400,6 +2619,30 @@ iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
         };
         awg2_profile.uri = build_profile_uri(&awg2_profile);
         created_profiles.push(awg2_profile);
+    }
+
+    if creds.deploy_wg {
+        let mut wg_profile = VpnProfile {
+            id: Uuid::new_v4().to_string(),
+            name: format_prof_name("WireGuard", creds.wg_port),
+            protocol: "wireguard".to_string(),
+            server: connect_host.clone(),
+            port: creds.wg_port,
+            password: wg_client_priv.clone(),
+            awg_private_key: Some(wg_client_priv),
+            awg_public_key: Some(wg_server_pub),
+            awg_preshared_key: Some(wg_psk),
+            awg_local_address: Some(wg_client_ip_32),
+            awg_persistent_keepalive: Some("25".to_string()),
+            awg_port_probing: Some(false),
+            up_mbps: 100,
+            down_mbps: 100,
+            pinned_on_pc: Some(true),
+            container_id: Some(container_id.clone()),
+            ..Default::default()
+        };
+        wg_profile.uri = build_profile_uri(&wg_profile);
+        created_profiles.push(wg_profile);
     }
 
     if creds.deploy_ssh {
@@ -2754,6 +2997,7 @@ systemctl stop sing-box >/dev/null 2>&1 || true
 systemctl disable sing-box >/dev/null 2>&1 || true
 systemctl stop fail2ban >/dev/null 2>&1 || true
 systemctl disable fail2ban >/dev/null 2>&1 || true
+systemctl disable neuroveil-iptables >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/sing-box.service
 rm -f /etc/systemd/system/neuroveil-iptables.service
 rm -f /etc/iptables/rules.v4
@@ -3209,7 +3453,14 @@ fn append_udp_fw_rule(fw: &mut String, port: u16, wg_cidr: Option<&str>) {
     }
 }
 
-fn find_wg_endpoint_idx(cfg: &serde_json::Value, is_awg2: bool, target_tag: &str, default_port: u16) -> Option<usize> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WgVariant {
+    Awg31,
+    Awg2,
+    WireGuard,
+}
+
+fn find_wg_endpoint_idx(cfg: &serde_json::Value, variant: WgVariant, target_tag: &str, default_port: u16) -> Option<usize> {
     let endpoints = cfg["endpoints"].as_array()?;
     for (idx, ep) in endpoints.iter().enumerate() {
         if ep["type"].as_str() == Some("wireguard") && ep["tag"].as_str() == Some(target_tag) {
@@ -3221,17 +3472,26 @@ fn find_wg_endpoint_idx(cfg: &serde_json::Value, is_awg2: bool, target_tag: &str
     }
     for (idx, ep) in endpoints.iter().enumerate() {
         let tag = ep["tag"].as_str().unwrap_or("");
+        let tag_excluded = match variant {
+            WgVariant::Awg31 => tag == "enigma-in" || tag == "awg2-in" || tag == "wg-in",
+            WgVariant::Awg2 => tag == "enigma-in" || tag == "awg-in" || tag == "wg-in",
+            WgVariant::WireGuard => tag == "enigma-in" || tag == "awg-in" || tag == "awg2-in",
+        };
         if ep["type"].as_str() == Some("wireguard")
-            && tag != "enigma-in"
+            && !tag_excluded
             && ep["listen_port"].as_u64() == Some(default_port as u64)
         {
             return Some(idx);
         }
     }
-    if !is_awg2 {
+    if variant == WgVariant::Awg31 {
         for (idx, ep) in endpoints.iter().enumerate() {
             let tag = ep["tag"].as_str().unwrap_or("");
-            if ep["type"].as_str() == Some("wireguard") && tag != "awg2-in" && tag != "enigma-in" {
+            if ep["type"].as_str() == Some("wireguard")
+                && tag != "awg2-in"
+                && tag != "wg-in"
+                && tag != "enigma-in"
+            {
                 return Some(idx);
             }
         }
@@ -3368,7 +3628,7 @@ async fn ensure_awg_ready(
     sess: &Handle<SshClientHandler>,
     target: &ResolvedContainer,
     creds: &VpsCredentials,
-    is_awg2: bool,
+    variant: WgVariant,
     cfg: &mut serde_json::Value,
     awg_json_opt: &mut Option<serde_json::Value>,
     awg_loaded: &mut bool,
@@ -3377,10 +3637,28 @@ async fn ensure_awg_ready(
     host_probe: &mut Option<(HashSet<u16>, HashSet<u8>)>,
     fw_rules: &mut String,
 ) -> Result<(), String> {
-    let file_name = if is_awg2 { "awg2.json" } else { "awg.json" };
+    let is_clean_wg = matches!(variant, WgVariant::Awg2 | WgVariant::WireGuard);
+    let file_name = match variant {
+        WgVariant::Awg2 => "awg2.json",
+        WgVariant::WireGuard => "wg.json",
+        WgVariant::Awg31 => "awg.json",
+    };
     let file_path = format!("{}/{}", target.cdir, file_name);
-    let target_tag = if is_awg2 { "awg2-in" } else { "awg-in" };
-    let default_port = if is_awg2 { creds.awg2_port } else { creds.awg_port };
+    let target_tag = match variant {
+        WgVariant::Awg2 => "awg2-in",
+        WgVariant::WireGuard => "wg-in",
+        WgVariant::Awg31 => "awg-in",
+    };
+    let default_port = match variant {
+        WgVariant::Awg2 => creds.awg2_port,
+        WgVariant::WireGuard => creds.wg_port,
+        WgVariant::Awg31 => creds.awg_port,
+    };
+    let display_name = match variant {
+        WgVariant::Awg2 => "AmneziaWG 2.0",
+        WgVariant::WireGuard => "WireGuard",
+        WgVariant::Awg31 => "Amnezia 3.1",
+    };
 
     if !*awg_loaded {
         let (_, raw) = run_remote_cmd(sess, &format!("cat \"{}\" 2>/dev/null", file_path)).await?;
@@ -3388,7 +3666,7 @@ async fn ensure_awg_ready(
         *awg_loaded = true;
     }
 
-    let ep_idx = find_wg_endpoint_idx(cfg, is_awg2, target_tag, default_port);
+    let ep_idx = find_wg_endpoint_idx(cfg, variant, target_tag, default_port);
     let json_valid = awg_json_opt
         .as_ref()
         .map(|j| !j["server_public_key"].as_str().unwrap_or("").trim().is_empty())
@@ -3432,16 +3710,28 @@ async fn ensure_awg_ready(
         used_ports.insert(jp);
         jp
     } else {
-        let preferred = if is_awg2 {
-            if creds.awg2_port == 0 || creds.awg2_port == 51821 || creds.awg2_port == 51820 {
-                random_u32_in_range(20000, 55000) as u16
-            } else {
-                creds.awg2_port
+        let preferred = match variant {
+            WgVariant::Awg2 => {
+                if creds.awg2_port == 0 || creds.awg2_port == 51821 || creds.awg2_port == 51820 {
+                    random_u32_in_range(20000, 55000) as u16
+                } else {
+                    creds.awg2_port
+                }
             }
-        } else if creds.awg_port == 0 || creds.awg_port == 51820 {
-            random_u32_in_range(20000, 55000) as u16
-        } else {
-            creds.awg_port
+            WgVariant::WireGuard => {
+                if creds.wg_port == 0 {
+                    51820
+                } else {
+                    creds.wg_port
+                }
+            }
+            WgVariant::Awg31 => {
+                if creds.awg_port == 0 || creds.awg_port == 51820 {
+                    random_u32_in_range(20000, 55000) as u16
+                } else {
+                    creds.awg_port
+                }
+            }
         };
         allocate_free_port(preferred, used_ports, true)
     };
@@ -3450,7 +3740,7 @@ async fn ensure_awg_ready(
         let (s_priv, s_pub) = generate_wg_keypair_remote(sess).await?;
         let psk = generate_random_base64_32();
 
-        if is_awg2 {
+        if is_clean_wg {
             *awg_json_opt = Some(json!({
                 "server_private_key": s_priv,
                 "server_public_key": s_pub,
@@ -3490,10 +3780,22 @@ async fn ensure_awg_ready(
                 .unwrap_or_else(|| format!("{}-{}", random_u32_in_range(20, 25), random_u32_in_range(30, 40)));
             let disable_cookies = creds.awg_disable_cookies.unwrap_or(true);
             let random_trailers = creds.awg_random_trailers.unwrap_or(true);
-            let hop_ports = if creds.awg_hop_ports.trim().is_empty() {
-                "20000:65000".to_string()
+            let has_hy2 = cfg["inbounds"]
+                .as_array()
+                .map(|a| a.iter().any(|ib| ib["type"].as_str() == Some("hysteria2")))
+                .unwrap_or(false);
+            let has_enigma = cfg["endpoints"]
+                .as_array()
+                .map(|a| a.iter().any(|ep| ep["tag"].as_str() == Some("enigma-in")))
+                .unwrap_or(false);
+            let hop_ports = if target.enable_port_hopping && !has_hy2 && !has_enigma {
+                if creds.awg_hop_ports.trim().is_empty() {
+                    "20000:65000".to_string()
+                } else {
+                    creds.awg_hop_ports.trim().to_string()
+                }
             } else {
-                creds.awg_hop_ports.trim().to_string()
+                String::new()
             };
 
             *awg_json_opt = Some(json!({
@@ -3543,7 +3845,7 @@ async fn ensure_awg_ready(
                 "В контейнере {} отсутствовал {} — параметры {} созданы автоматически.",
                 target.id,
                 file_name,
-                if is_awg2 { "AmneziaWG 2.0" } else { "Amnezia 3.1" }
+                display_name
             ),
         );
     }
@@ -3558,10 +3860,10 @@ async fn ensure_awg_ready(
         let server_ip = format!("10.8.{}.1/24", subnet_octet);
         let cidr = format!("10.8.{}.0/24", subnet_octet);
 
-        let ep_json = if is_awg2 {
+        let ep_json = if is_clean_wg {
             json!({
                 "type": "wireguard",
-                "tag": "awg2-in",
+                "tag": target_tag,
                 "listen_port": port,
                 "address": [server_ip],
                 "private_key": server_priv,
@@ -3575,6 +3877,7 @@ async fn ensure_awg_ready(
                 "listen_port": port,
                 "address": [server_ip],
                 "private_key": server_priv,
+                "mtu": 1280,
                 "header_protection_key": aj["header_protection_key"].as_str().unwrap_or(""),
                 "random_trailers": aj["random_trailers"].as_bool().unwrap_or(true),
                 "disable_cookies": aj["disable_cookies"].as_bool().unwrap_or(true),
@@ -3614,6 +3917,21 @@ async fn ensure_awg_ready(
         }
         ensure_route_direct_for_wg(cfg, target_tag, &cidr);
         append_udp_fw_rule(fw_rules, port, Some(&cidr));
+        if variant == WgVariant::Awg31 && !aj["hop_ports"].as_str().unwrap_or("").trim().is_empty() {
+            for udp_p in collect_cfg_udp_ports(cfg) {
+                fw_rules.push_str(&format!(
+                    "iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n",
+                    p = udp_p
+                ));
+            }
+            fw_rules.push_str(&format!(
+                "if command -v ufw >/dev/null 2>&1; then ufw allow 20000:65000/udp >/dev/null 2>&1 || true; fi\n\
+                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=20000-65000/udp >/dev/null 2>&1 || true; fi\n\
+                 iptables -t nat -C PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {p} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {p} >/dev/null 2>&1 || true\n\
+                 iptables -C INPUT -p udp --dport 20000:65000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport 20000:65000 -j ACCEPT >/dev/null 2>&1 || true\n",
+                p = port
+            ));
+        }
         *cfg_dirty = true;
         emit_log(
             app,
@@ -3901,7 +4219,7 @@ async fn ensure_enigma_ready(
         *enigma_loaded = true;
     }
 
-    let ep_idx = find_wg_endpoint_idx(cfg, false, "enigma-in", 0);
+    let ep_idx = find_wg_endpoint_idx(cfg, WgVariant::WireGuard, "enigma-in", 0);
     let json_valid = enigma_json_opt
         .as_ref()
         .map(|j| {
@@ -3977,7 +4295,11 @@ async fn ensure_enigma_ready(
             .as_array()
             .map(|a| a.iter().any(|ib| ib["type"].as_str() == Some("hysteria2")))
             .unwrap_or(false);
-        let hop_ports = if target.enable_port_hopping && !has_hy2 {
+        let has_awg = cfg["endpoints"]
+            .as_array()
+            .map(|a| a.iter().any(|ep| ep["tag"].as_str() == Some("awg-in")))
+            .unwrap_or(false);
+        let hop_ports = if target.enable_port_hopping && !has_hy2 && !has_awg {
             "20000:65000"
         } else {
             ""
@@ -4001,6 +4323,7 @@ async fn ensure_enigma_ready(
 
     let ej = enigma_json_opt.as_ref().unwrap();
     let server_priv = ej["server_private_key"].as_str().unwrap_or("").to_string();
+    let enigma_owns_hop = !ej["hop_ports"].as_str().unwrap_or("").trim().is_empty();
     let server_ip = format!("10.8.{}.1/24", subnet_octet);
     let cidr = format!("10.8.{}.0/24", subnet_octet);
 
@@ -4035,6 +4358,21 @@ async fn ensure_enigma_ready(
             wg_p = wg_port,
             cidr = cidr
         ));
+        if enigma_owns_hop {
+            for udp_p in collect_cfg_udp_ports(cfg) {
+                fw_rules.push_str(&format!(
+                    "iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n",
+                    p = udp_p
+                ));
+            }
+            fw_rules.push_str(&format!(
+                "if command -v ufw >/dev/null 2>&1; then ufw allow 20000:65000/udp >/dev/null 2>&1 || true; fi\n\
+                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=20000-65000/udp >/dev/null 2>&1 || true; fi\n\
+                 iptables -C INPUT -p udp --dport 20000:65000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport 20000:65000 -j ACCEPT >/dev/null 2>&1 || true\n\
+                 iptables -t nat -C PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {ext_p} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {ext_p} >/dev/null 2>&1 || true\n",
+                ext_p = ext_port
+            ));
+        }
         *cfg_dirty = true;
         *enigma_need_daemon = true;
     }
@@ -4112,6 +4450,7 @@ pub async fn create_vps_device_keys(
     let connect_host = creds.host.trim().to_string();
     let awg_file = format!("{}/awg.json", target.cdir);
     let awg2_file = format!("{}/awg2.json", target.cdir);
+    let wg_file = format!("{}/wg.json", target.cdir);
     let enigma_file = format!("{}/enigma.json", target.cdir);
     let reality_file = format!("{}/reality.json", target.cdir);
 
@@ -4119,6 +4458,8 @@ pub async fn create_vps_device_keys(
     let mut awg_loaded = false;
     let mut awg2_json_opt: Option<serde_json::Value> = None;
     let mut awg2_loaded = false;
+    let mut wg_json_opt: Option<serde_json::Value> = None;
+    let mut wg_loaded = false;
     let mut enigma_json_opt: Option<serde_json::Value> = None;
     let mut enigma_loaded = false;
     let mut reality_json_opt: Option<serde_json::Value> = None;
@@ -4127,6 +4468,7 @@ pub async fn create_vps_device_keys(
     let mut cfg_dirty = false;
     let mut awg_dirty = false;
     let mut awg2_dirty = false;
+    let mut wg_dirty = false;
     let mut enigma_dirty = false;
     let mut enigma_need_daemon = false;
     let mut reality_dirty = false;
@@ -4163,7 +4505,7 @@ pub async fn create_vps_device_keys(
                 skipped_reasons.push(format!("Не удалось инициализировать enigma.json в {}.", target.id));
                 continue;
             };
-            let Some(wg_idx) = find_wg_endpoint_idx(&cfg, false, "enigma-in", 0) else {
+            let Some(wg_idx) = find_wg_endpoint_idx(&cfg, WgVariant::WireGuard, "enigma-in", 0) else {
                 skipped_reasons.push(format!("В контейнере {} не найден endpoint enigma-in.", target.id));
                 continue;
             };
@@ -4302,43 +4644,77 @@ pub async fn create_vps_device_keys(
             continue;
         }
 
-        if proto == "amneziawg" || proto == "awg_quic" || proto == "awg_vless" || proto == "awg2" {
-            let is_awg2 = proto == "awg2";
-            let target_tag = if is_awg2 { "awg2-in" } else { "awg-in" };
-            let default_port = if is_awg2 { creds.awg2_port } else { creds.awg_port };
-
-            let ensure_res = if is_awg2 {
-                ensure_awg_ready(
-                    app,
-                    &sess,
-                    &target,
-                    creds,
-                    true,
-                    &mut cfg,
-                    &mut awg2_json_opt,
-                    &mut awg2_loaded,
-                    &mut awg2_dirty,
-                    &mut cfg_dirty,
-                    &mut host_probe,
-                    &mut extra_fw_rules,
-                )
-                .await
+        if proto == "amneziawg" || proto == "awg_quic" || proto == "awg_vless" || proto == "awg2" || proto == "wireguard" {
+            let wg_variant = if proto == "awg2" {
+                WgVariant::Awg2
+            } else if proto == "wireguard" {
+                WgVariant::WireGuard
             } else {
-                ensure_awg_ready(
-                    app,
-                    &sess,
-                    &target,
-                    creds,
-                    false,
-                    &mut cfg,
-                    &mut awg_json_opt,
-                    &mut awg_loaded,
-                    &mut awg_dirty,
-                    &mut cfg_dirty,
-                    &mut host_probe,
-                    &mut extra_fw_rules,
-                )
-                .await
+                WgVariant::Awg31
+            };
+            let target_tag = match wg_variant {
+                WgVariant::Awg2 => "awg2-in",
+                WgVariant::WireGuard => "wg-in",
+                WgVariant::Awg31 => "awg-in",
+            };
+            let default_port = match wg_variant {
+                WgVariant::Awg2 => creds.awg2_port,
+                WgVariant::WireGuard => creds.wg_port,
+                WgVariant::Awg31 => creds.awg_port,
+            };
+
+            let ensure_res = match wg_variant {
+                WgVariant::Awg2 => {
+                    ensure_awg_ready(
+                        app,
+                        &sess,
+                        &target,
+                        creds,
+                        WgVariant::Awg2,
+                        &mut cfg,
+                        &mut awg2_json_opt,
+                        &mut awg2_loaded,
+                        &mut awg2_dirty,
+                        &mut cfg_dirty,
+                        &mut host_probe,
+                        &mut extra_fw_rules,
+                    )
+                    .await
+                }
+                WgVariant::WireGuard => {
+                    ensure_awg_ready(
+                        app,
+                        &sess,
+                        &target,
+                        creds,
+                        WgVariant::WireGuard,
+                        &mut cfg,
+                        &mut wg_json_opt,
+                        &mut wg_loaded,
+                        &mut wg_dirty,
+                        &mut cfg_dirty,
+                        &mut host_probe,
+                        &mut extra_fw_rules,
+                    )
+                    .await
+                }
+                WgVariant::Awg31 => {
+                    ensure_awg_ready(
+                        app,
+                        &sess,
+                        &target,
+                        creds,
+                        WgVariant::Awg31,
+                        &mut cfg,
+                        &mut awg_json_opt,
+                        &mut awg_loaded,
+                        &mut awg_dirty,
+                        &mut cfg_dirty,
+                        &mut host_probe,
+                        &mut extra_fw_rules,
+                    )
+                    .await
+                }
             };
             if let Err(err) = ensure_res {
                 skipped_reasons.push(err);
@@ -4420,18 +4796,26 @@ pub async fn create_vps_device_keys(
                 }
             }
 
-            let awg_json_ref = if is_awg2 { &mut awg2_json_opt } else { &mut awg_json_opt };
+            let awg_json_ref = match wg_variant {
+                WgVariant::Awg2 => &mut awg2_json_opt,
+                WgVariant::WireGuard => &mut wg_json_opt,
+                WgVariant::Awg31 => &mut awg_json_opt,
+            };
             let Some(awg_json) = awg_json_ref.as_mut() else {
                 skipped_reasons.push(format!(
                     "В контейнере {} не удалось инициализировать {} для {}.",
                     target.id,
-                    if is_awg2 { "awg2.json" } else { "awg.json" },
+                    match wg_variant {
+                        WgVariant::Awg2 => "awg2.json",
+                        WgVariant::WireGuard => "wg.json",
+                        WgVariant::Awg31 => "awg.json",
+                    },
                     proto
                 ));
                 continue;
             };
 
-            let wg_idx = find_wg_endpoint_idx(&cfg, is_awg2, target_tag, default_port);
+            let wg_idx = find_wg_endpoint_idx(&cfg, wg_variant, target_tag, default_port);
             let Some(wg_idx) = wg_idx else {
                 skipped_reasons.push(format!(
                     "В контейнере {} не найден WireGuard endpoint для {}.",
@@ -4475,7 +4859,11 @@ pub async fn create_vps_device_keys(
                         None
                     }
                 })
-                .unwrap_or_else(|| if is_awg2 { "10.8.1.".to_string() } else { "10.8.0.".to_string() });
+                .unwrap_or_else(|| match wg_variant {
+                    WgVariant::Awg2 => "10.8.1.".to_string(),
+                    WgVariant::WireGuard => "10.8.2.".to_string(),
+                    WgVariant::Awg31 => "10.8.0.".to_string(),
+                });
 
             let port = wg_ep["listen_port"].as_u64().unwrap_or(default_port as u64) as u16;
             let psk = awg_json["preshared_key"].as_str().map(|s| s.to_string());
@@ -4533,6 +4921,7 @@ pub async fn create_vps_device_keys(
                     "awg_quic" => format!("{} (AWG+QUIC)", clean_name),
                     "awg_vless" => format!("{} (AWG+Reality)", clean_name),
                     "awg2" => format!("{} (AWG 2.0)", clean_name),
+                    "wireguard" => format!("{} (WireGuard)", clean_name),
                     _ => format!("{} (AWG 3.1)", clean_name),
                 }
             } else {
@@ -4564,20 +4953,19 @@ pub async fn create_vps_device_keys(
             if awg_json["client_public_key"].as_str().unwrap_or("").trim().is_empty() {
                 awg_json["client_public_key"] = json!(dev_pub);
             }
-            if is_awg2 {
-                awg2_dirty = true;
-            } else {
-                awg_dirty = true;
+            match wg_variant {
+                WgVariant::Awg2 => awg2_dirty = true,
+                WgVariant::WireGuard => wg_dirty = true,
+                WgVariant::Awg31 => awg_dirty = true,
             }
 
             let server_pub = awg_json["server_public_key"].as_str().unwrap_or("").to_string();
-            let client_addr = if is_awg2 {
-                peer_ip.replace("/32", "/24")
-            } else {
-                peer_ip.clone()
+            let client_addr = match wg_variant {
+                WgVariant::Awg2 => peer_ip.replace("/32", "/24"),
+                WgVariant::WireGuard | WgVariant::Awg31 => peer_ip.clone(),
             };
 
-            let mut awg_profile = if is_awg2 {
+            let mut awg_profile = if wg_variant == WgVariant::Awg2 {
                 VpnProfile {
                     id: Uuid::new_v4().to_string(),
                     name: dev_label,
@@ -4597,8 +4985,31 @@ pub async fn create_vps_device_keys(
                     container_id: Some(target.id.clone()),
                     ..Default::default()
                 }
+            } else if wg_variant == WgVariant::WireGuard {
+                VpnProfile {
+                    id: Uuid::new_v4().to_string(),
+                    name: dev_label,
+                    protocol: "wireguard".to_string(),
+                    server: connect_host.clone(),
+                    port,
+                    password: dev_priv.clone(),
+                    awg_private_key: Some(dev_priv),
+                    awg_public_key: Some(server_pub),
+                    awg_preshared_key: psk,
+                    awg_local_address: Some(client_addr),
+                    awg_persistent_keepalive: Some("25".to_string()),
+                    awg_port_probing: Some(false),
+                    up_mbps: 100,
+                    down_mbps: 100,
+                    pinned_on_pc: Some(false),
+                    container_id: Some(target.id.clone()),
+                    ..Default::default()
+                }
             } else {
-                let hop_ports = awg_json["hop_ports"].as_str().unwrap_or("20000:65000").to_string();
+                let hop_ports_opt = awg_json["hop_ports"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let hpk = awg_json["header_protection_key"].as_str().map(|s| s.to_string());
                 let jc = awg_json["jc"].as_u64().map(|v| v as u16).or(Some(4));
                 let jmin = awg_json["jmin"].as_u64().map(|v| v as u16).or(Some(40));
@@ -4644,8 +5055,8 @@ pub async fn create_vps_device_keys(
                     awg_random_trailers: awg_json["random_trailers"].as_bool(),
                     awg_disable_cookies: awg_json["disable_cookies"].as_bool(),
                     awg_persistent_keepalive: awg_json["persistent_keepalive"].as_str().map(|s| s.to_string()),
-                    awg_hop_ports: Some(hop_ports),
-                    awg_port_probing: Some(true),
+                    awg_hop_ports: hop_ports_opt.clone(),
+                    awg_port_probing: Some(hop_ports_opt.is_some()),
                     up_mbps: 100,
                     down_mbps: 100,
                     pinned_on_pc: Some(false),
@@ -5069,7 +5480,7 @@ pub async fn create_vps_device_keys(
         multi_dirty = true;
     }
 
-    if cfg_dirty || awg_dirty || awg2_dirty || enigma_dirty || enigma_need_daemon || reality_dirty || multi_dirty || !extra_fw_rules.is_empty() {
+    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || enigma_need_daemon || reality_dirty || multi_dirty || !extra_fw_rules.is_empty() {
         let mut cmd_parts = Vec::new();
         if cfg_dirty {
             let new_cfg_str = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -5093,6 +5504,15 @@ pub async fn create_vps_device_keys(
                 cmd_parts.push(format!(
                     "cat << 'EOF_AWG2' > \"{}\"\n{}\nEOF_AWG2\nchmod 600 \"{}\"",
                     awg2_file, new_awg2_str, awg2_file
+                ));
+            }
+        }
+        if wg_dirty {
+            if let Some(ref wg_json) = wg_json_opt {
+                let new_wg_str = serde_json::to_string_pretty(wg_json).unwrap_or_default();
+                cmd_parts.push(format!(
+                    "cat << 'EOF_WG' > \"{}\"\n{}\nEOF_WG\nchmod 600 \"{}\"",
+                    wg_file, new_wg_str, wg_file
                 ));
             }
         }
@@ -5130,8 +5550,9 @@ pub async fn create_vps_device_keys(
         }
         if !extra_fw_rules.trim().is_empty() {
             cmd_parts.push(format!(
-                "{}\nif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --reload >/dev/null 2>&1 || true; fi\nif command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1 || true; fi\nif [ -d /etc/iptables ]; then iptables-save > /etc/iptables/rules.v4 2>/dev/null || true; fi",
-                extra_fw_rules.trim()
+                "{}\nif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --reload >/dev/null 2>&1 || true; fi\n{}",
+                extra_fw_rules.trim(),
+                build_iptables_persist_cmd()
             ));
         }
         let needs_restart = cfg_dirty || awg_dirty || awg2_dirty || reality_dirty;
@@ -5225,6 +5646,7 @@ fn parse_container_profiles(
     real_raw: &str,
     awg_raw: &str,
     awg2_raw: &str,
+    wg_raw: &str,
     enigma_raw: &str,
     enable_port_hopping: bool,
     multi_container_host: bool,
@@ -5474,6 +5896,7 @@ fn parse_container_profiles(
     if let Some(endpoints) = cfg["endpoints"].as_array() {
         let awg_json = serde_json::from_str::<serde_json::Value>(awg_raw).ok();
         let awg2_json = serde_json::from_str::<serde_json::Value>(awg2_raw).ok();
+        let wg_json = serde_json::from_str::<serde_json::Value>(wg_raw).ok();
         let enigma_json = serde_json::from_str::<serde_json::Value>(enigma_raw).ok();
 
         for ep in endpoints {
@@ -5606,29 +6029,69 @@ fn parse_container_profiles(
                 }
 
                 let is_awg2 = tag == "awg2-in" || (awg2_json.is_some() && tag.contains("awg2"));
-                let active_json = if is_awg2 { awg2_json.as_ref() } else { awg_json.as_ref() };
-                let proto_str = if is_awg2 { "awg2" } else { "amneziawg" };
-                let proto_ver = if is_awg2 { "2.0" } else { "3.1" };
-                let proto_name = if is_awg2 { "AmneziaWG 2.0" } else { "Amnezia 3.1" };
-                push_label_port(&mut proto_labels, &mut ports, if is_awg2 { "AWG 2.0" } else { "Amnezia 3.1" }, ep_port);
+                let is_plain_wg = !is_awg2 && (tag == "wg-in" || (wg_json.is_some() && tag.contains("wg") && !tag.contains("awg")));
+                let is_clean_wg = is_awg2 || is_plain_wg;
+                let active_json = if is_awg2 {
+                    awg2_json.as_ref()
+                } else if is_plain_wg {
+                    wg_json.as_ref()
+                } else {
+                    awg_json.as_ref()
+                };
+                let proto_str = if is_awg2 {
+                    "awg2"
+                } else if is_plain_wg {
+                    "wireguard"
+                } else {
+                    "amneziawg"
+                };
+                let proto_ver: Option<String> = if is_awg2 {
+                    Some("2.0".to_string())
+                } else if is_plain_wg {
+                    None
+                } else {
+                    Some("3.1".to_string())
+                };
+                let proto_name = if is_awg2 {
+                    "AmneziaWG 2.0"
+                } else if is_plain_wg {
+                    "WireGuard"
+                } else {
+                    "Amnezia 3.1"
+                };
+                let proto_label = if is_awg2 {
+                    "AWG 2.0"
+                } else if is_plain_wg {
+                    "WireGuard"
+                } else {
+                    "Amnezia 3.1"
+                };
+                push_label_port(&mut proto_labels, &mut ports, proto_label, ep_port);
 
                 let port = ep_port;
                 let server_pub = active_json.and_then(|j| j["server_public_key"].as_str()).unwrap_or("").to_string();
                 let client_priv = active_json.and_then(|j| j["client_private_key"].as_str()).unwrap_or("").to_string();
                 let psk = active_json.and_then(|j| j["preshared_key"].as_str()).map(|s| s.to_string());
-                let hpk = if is_awg2 { None } else { active_json.and_then(|j| j["header_protection_key"].as_str()).map(|s| s.to_string()) };
-                let hop_ports = if is_awg2 { None } else { Some(active_json.and_then(|j| j["hop_ports"].as_str()).unwrap_or("20000:65000").to_string()) };
-                let jc = if is_awg2 { None } else { ep["jc"].as_u64().map(|v| v as u16).or(Some(4)) };
-                let jmin = if is_awg2 { None } else { ep["jmin"].as_u64().map(|v| v as u16).or(Some(40)) };
-                let jmax = if is_awg2 { None } else { ep["jmax"].as_u64().map(|v| v as u16).or(Some(70)) };
-                let s1 = if is_awg2 { None } else { ep["s1"].as_u64().map(|v| v as u16).or(Some(15)) };
-                let s2 = if is_awg2 { None } else { ep["s2"].as_u64().map(|v| v as u16).or(Some(25)) };
-                let s3 = if is_awg2 { None } else { ep["s3"].as_u64().map(|v| v as u16) };
-                let s4 = if is_awg2 { None } else { ep["s4"].as_u64().map(|v| v as u16) };
-                let h1 = if is_awg2 { None } else { ep["h1"].as_str().map(|s| s.to_string()).or_else(|| ep["h1"].as_u64().map(|u| u.to_string())) };
-                let h2 = if is_awg2 { None } else { ep["h2"].as_str().map(|s| s.to_string()).or_else(|| ep["h2"].as_u64().map(|u| u.to_string())) };
-                let h3 = if is_awg2 { None } else { ep["h3"].as_str().map(|s| s.to_string()).or_else(|| ep["h3"].as_u64().map(|u| u.to_string())) };
-                let h4 = if is_awg2 { None } else { ep["h4"].as_str().map(|s| s.to_string()).or_else(|| ep["h4"].as_u64().map(|u| u.to_string())) };
+                let hpk = if is_clean_wg { None } else { active_json.and_then(|j| j["header_protection_key"].as_str()).map(|s| s.to_string()) };
+                let hop_ports = if is_clean_wg {
+                    None
+                } else {
+                    active_json
+                        .and_then(|j| j["hop_ports"].as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+                let jc = if is_clean_wg { None } else { ep["jc"].as_u64().map(|v| v as u16).or(Some(4)) };
+                let jmin = if is_clean_wg { None } else { ep["jmin"].as_u64().map(|v| v as u16).or(Some(40)) };
+                let jmax = if is_clean_wg { None } else { ep["jmax"].as_u64().map(|v| v as u16).or(Some(70)) };
+                let s1 = if is_clean_wg { None } else { ep["s1"].as_u64().map(|v| v as u16).or(Some(15)) };
+                let s2 = if is_clean_wg { None } else { ep["s2"].as_u64().map(|v| v as u16).or(Some(25)) };
+                let s3 = if is_clean_wg { None } else { ep["s3"].as_u64().map(|v| v as u16) };
+                let s4 = if is_clean_wg { None } else { ep["s4"].as_u64().map(|v| v as u16) };
+                let h1 = if is_clean_wg { None } else { ep["h1"].as_str().map(|s| s.to_string()).or_else(|| ep["h1"].as_u64().map(|u| u.to_string())) };
+                let h2 = if is_clean_wg { None } else { ep["h2"].as_str().map(|s| s.to_string()).or_else(|| ep["h2"].as_u64().map(|u| u.to_string())) };
+                let h3 = if is_clean_wg { None } else { ep["h3"].as_str().map(|s| s.to_string()).or_else(|| ep["h3"].as_u64().map(|u| u.to_string())) };
+                let h4 = if is_clean_wg { None } else { ep["h4"].as_str().map(|s| s.to_string()).or_else(|| ep["h4"].as_u64().map(|u| u.to_string())) };
 
                 if let Some(devices) = active_json.and_then(|j| j["devices"].as_array()) {
                     for d in devices {
@@ -5644,12 +6107,18 @@ fn parse_container_profiles(
                             continue;
                         }
                         let raw_proto = d["protocol"].as_str().unwrap_or(proto_str);
-                        let restored_proto = if !is_awg2 && (raw_proto == "awg_quic" || raw_proto == "awg_vless" || raw_proto == "amneziawg") {
+                        let restored_proto = if !is_clean_wg && (raw_proto == "awg_quic" || raw_proto == "awg_vless" || raw_proto == "amneziawg") {
                             raw_proto
                         } else {
                             proto_str
                         };
-                        let raw_addr = d["ip"].as_str().unwrap_or(if is_awg2 { "10.8.1.2/24" } else { "10.8.0.2/32" });
+                        let raw_addr = d["ip"].as_str().unwrap_or(if is_awg2 {
+                            "10.8.1.2/24"
+                        } else if is_plain_wg {
+                            "10.8.2.2/32"
+                        } else {
+                            "10.8.0.2/32"
+                        });
                         let peer_addr = if is_awg2 { raw_addr.replace("/32", "/24") } else { raw_addr.to_string() };
                         let peer_psk = d["preshared_key"].as_str().map(|s| s.to_string()).or_else(|| psk.clone());
                         let mut prof = VpnProfile {
@@ -5663,7 +6132,7 @@ fn parse_container_profiles(
                             awg_public_key: Some(server_pub.clone()),
                             awg_preshared_key: peer_psk,
                             awg_local_address: Some(peer_addr),
-                            awg_version: Some(proto_ver.to_string()),
+                            awg_version: proto_ver.clone(),
                             awg_header_protection_key: hpk.clone(),
                             awg_jc: jc,
                             awg_jmin: jmin,
@@ -5676,16 +6145,22 @@ fn parse_container_profiles(
                             awg_h2: h2.clone(),
                             awg_h3: h3.clone(),
                             awg_h4: h4.clone(),
-                            awg_rekey_after_time: if is_awg2 { None } else { active_json.and_then(|j| j["rekey_after_time"].as_str()).map(|s| s.to_string()) },
-                            awg_rekey_timeout: if is_awg2 { None } else { active_json.and_then(|j| j["rekey_timeout"].as_str()).map(|s| s.to_string()) },
-                            awg_reject_after_time: if is_awg2 { None } else { active_json.and_then(|j| j["reject_after_time"].as_str()).map(|s| s.to_string()) },
-                            awg_keepalive_timeout: if is_awg2 { None } else { active_json.and_then(|j| j["keepalive_timeout"].as_str()).map(|s| s.to_string()) },
-                            awg_max_handshake_attempts: if is_awg2 { None } else { active_json.and_then(|j| j["max_handshake_attempts"].as_str()).map(|s| s.to_string()) },
-                            awg_random_trailers: if is_awg2 { None } else { active_json.and_then(|j| j["random_trailers"].as_bool()) },
-                            awg_disable_cookies: if is_awg2 { None } else { active_json.and_then(|j| j["disable_cookies"].as_bool()) },
-                            awg_persistent_keepalive: if is_awg2 { None } else { active_json.and_then(|j| j["persistent_keepalive"].as_str()).map(|s| s.to_string()) },
+                            awg_rekey_after_time: if is_clean_wg { None } else { active_json.and_then(|j| j["rekey_after_time"].as_str()).map(|s| s.to_string()) },
+                            awg_rekey_timeout: if is_clean_wg { None } else { active_json.and_then(|j| j["rekey_timeout"].as_str()).map(|s| s.to_string()) },
+                            awg_reject_after_time: if is_clean_wg { None } else { active_json.and_then(|j| j["reject_after_time"].as_str()).map(|s| s.to_string()) },
+                            awg_keepalive_timeout: if is_clean_wg { None } else { active_json.and_then(|j| j["keepalive_timeout"].as_str()).map(|s| s.to_string()) },
+                            awg_max_handshake_attempts: if is_clean_wg { None } else { active_json.and_then(|j| j["max_handshake_attempts"].as_str()).map(|s| s.to_string()) },
+                            awg_random_trailers: if is_clean_wg { None } else { active_json.and_then(|j| j["random_trailers"].as_bool()) },
+                            awg_disable_cookies: if is_clean_wg { None } else { active_json.and_then(|j| j["disable_cookies"].as_bool()) },
+                            awg_persistent_keepalive: if is_awg2 {
+                                None
+                            } else if is_plain_wg {
+                                Some("25".to_string())
+                            } else {
+                                active_json.and_then(|j| j["persistent_keepalive"].as_str()).map(|s| s.to_string())
+                            },
                             awg_hop_ports: hop_ports.clone(),
-                            awg_port_probing: Some(!is_awg2),
+                            awg_port_probing: Some(!is_clean_wg && hop_ports.is_some()),
                             pinned_on_pc: if is_base { Some(true) } else { Some(false) },
                             container_id: Some(cid.to_string()),
                             ..Default::default()
@@ -5717,7 +6192,13 @@ fn parse_container_profiles(
                             } else {
                                 peer_name
                             };
-                            let default_ip = if is_awg2 { "10.8.1.2/24" } else { "10.8.0.2/32" };
+                            let default_ip = if is_awg2 {
+                                "10.8.1.2/24"
+                            } else if is_plain_wg {
+                                "10.8.2.2/32"
+                            } else {
+                                "10.8.0.2/32"
+                            };
                             let raw_addr = p["allowed_ips"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or(default_ip);
                             let peer_addr = if is_awg2 { raw_addr.replace("/32", "/24") } else { raw_addr.to_string() };
                             let peer_psk = p["pre_shared_key"].as_str().map(|s| s.to_string()).or_else(|| psk.clone());
@@ -5732,7 +6213,7 @@ fn parse_container_profiles(
                                 awg_public_key: Some(server_pub.clone()),
                                 awg_preshared_key: peer_psk,
                                 awg_local_address: Some(peer_addr),
-                                awg_version: Some(proto_ver.to_string()),
+                                awg_version: proto_ver.clone(),
                                 awg_header_protection_key: hpk.clone(),
                                 awg_jc: jc,
                                 awg_jmin: jmin,
@@ -5745,16 +6226,22 @@ fn parse_container_profiles(
                                 awg_h2: h2.clone(),
                                 awg_h3: h3.clone(),
                                 awg_h4: h4.clone(),
-                                awg_rekey_after_time: if is_awg2 { None } else { active_json.and_then(|j| j["rekey_after_time"].as_str()).map(|s| s.to_string()) },
-                                awg_rekey_timeout: if is_awg2 { None } else { active_json.and_then(|j| j["rekey_timeout"].as_str()).map(|s| s.to_string()) },
-                                awg_reject_after_time: if is_awg2 { None } else { active_json.and_then(|j| j["reject_after_time"].as_str()).map(|s| s.to_string()) },
-                                awg_keepalive_timeout: if is_awg2 { None } else { active_json.and_then(|j| j["keepalive_timeout"].as_str()).map(|s| s.to_string()) },
-                                awg_max_handshake_attempts: if is_awg2 { None } else { active_json.and_then(|j| j["max_handshake_attempts"].as_str()).map(|s| s.to_string()) },
-                                awg_random_trailers: if is_awg2 { None } else { active_json.and_then(|j| j["random_trailers"].as_bool()) },
-                                awg_disable_cookies: if is_awg2 { None } else { active_json.and_then(|j| j["disable_cookies"].as_bool()) },
-                                awg_persistent_keepalive: if is_awg2 { None } else { active_json.and_then(|j| j["persistent_keepalive"].as_str()).map(|s| s.to_string()) },
+                                awg_rekey_after_time: if is_clean_wg { None } else { active_json.and_then(|j| j["rekey_after_time"].as_str()).map(|s| s.to_string()) },
+                                awg_rekey_timeout: if is_clean_wg { None } else { active_json.and_then(|j| j["rekey_timeout"].as_str()).map(|s| s.to_string()) },
+                                awg_reject_after_time: if is_clean_wg { None } else { active_json.and_then(|j| j["reject_after_time"].as_str()).map(|s| s.to_string()) },
+                                awg_keepalive_timeout: if is_clean_wg { None } else { active_json.and_then(|j| j["keepalive_timeout"].as_str()).map(|s| s.to_string()) },
+                                awg_max_handshake_attempts: if is_clean_wg { None } else { active_json.and_then(|j| j["max_handshake_attempts"].as_str()).map(|s| s.to_string()) },
+                                awg_random_trailers: if is_clean_wg { None } else { active_json.and_then(|j| j["random_trailers"].as_bool()) },
+                                awg_disable_cookies: if is_clean_wg { None } else { active_json.and_then(|j| j["disable_cookies"].as_bool()) },
+                                awg_persistent_keepalive: if is_awg2 {
+                                    None
+                                } else if is_plain_wg {
+                                    Some("25".to_string())
+                                } else {
+                                    active_json.and_then(|j| j["persistent_keepalive"].as_str()).map(|s| s.to_string())
+                                },
                                 awg_hop_ports: hop_ports.clone(),
-                                awg_port_probing: Some(!is_awg2),
+                                awg_port_probing: Some(!is_clean_wg && hop_ports.is_some()),
                                 pinned_on_pc: if is_base { Some(true) } else { Some(false) },
                                 container_id: Some(cid.to_string()),
                                 ..Default::default()
@@ -5963,6 +6450,7 @@ pub async fn fetch_vps_admin_state(
         let (_, real_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/reality.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, awg_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/awg.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, awg2_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/awg2.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
+        let (_, wg_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/wg.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, enigma_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/enigma.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, multi_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/multi_protocols.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
 
@@ -5975,6 +6463,7 @@ pub async fn fetch_vps_admin_state(
                 &real_raw,
                 &awg_raw,
                 &awg2_raw,
+                &wg_raw,
                 &enigma_raw,
                 creds.enable_port_hopping,
                 multi_container_host,
@@ -6015,6 +6504,9 @@ pub async fn fetch_vps_admin_state(
             .await
             .unwrap_or((1, String::new()));
         let (_, awg2_raw) = run_remote_cmd(&sess, &format!("cat \"{}/awg2.json\" 2>/dev/null || true", cdir))
+            .await
+            .unwrap_or((1, String::new()));
+        let (_, wg_raw) = run_remote_cmd(&sess, &format!("cat \"{}/wg.json\" 2>/dev/null || true", cdir))
             .await
             .unwrap_or((1, String::new()));
         let (_, enigma_raw) = run_remote_cmd(&sess, &format!("cat \"{}/enigma.json\" 2>/dev/null || true", cdir))
@@ -6079,6 +6571,7 @@ pub async fn fetch_vps_admin_state(
             &real_raw,
             &awg_raw,
             &awg2_raw,
+            &wg_raw,
             &enigma_raw,
             enable_port_hopping,
             multi_container_host,
@@ -6330,6 +6823,9 @@ struct RemovalState {
     awg2_json: Option<serde_json::Value>,
     awg2_dirty: bool,
     awg2_empty: bool,
+    wg_json: Option<serde_json::Value>,
+    wg_dirty: bool,
+    wg_empty: bool,
     enigma_json: Option<serde_json::Value>,
     enigma_dirty: bool,
     enigma_empty: bool,
@@ -6341,9 +6837,18 @@ fn remove_profile_in_memory(
     profile: &VpnProfile,
 ) {
     let proto = profile.protocol.as_str();
-    if proto == "amneziawg" || proto == "awg_quic" || proto == "awg_vless" || proto == "awg2" || proto == "enigma" {
+    if proto == "amneziawg"
+        || proto == "awg_quic"
+        || proto == "awg_vless"
+        || proto == "awg2"
+        || proto == "wireguard"
+        || proto == "enigma"
+    {
         let is_enigma = proto == "enigma";
-        let is_awg2 = !is_enigma && (proto == "awg2" || profile.awg_version.as_deref() == Some("2.0"));
+        let is_wg = proto == "wireguard";
+        let is_awg2 = !is_enigma
+            && !is_wg
+            && (proto == "awg2" || profile.awg_version.as_deref() == Some("2.0"));
         let prof_priv = profile
             .awg_private_key
             .as_deref()
@@ -6366,6 +6871,8 @@ fn remove_profile_in_memory(
 
         let target_awg_opt = if is_enigma {
             &mut state.enigma_json
+        } else if is_wg {
+            &mut state.wg_json
         } else if is_awg2 {
             &mut state.awg2_json
         } else {
@@ -6428,6 +6935,9 @@ fn remove_profile_in_memory(
             if is_enigma {
                 state.enigma_dirty = true;
                 state.enigma_empty = remaining_devices_count == 0;
+            } else if is_wg {
+                state.wg_dirty = true;
+                state.wg_empty = remaining_devices_count == 0;
             } else if is_awg2 {
                 state.awg2_dirty = true;
                 state.awg2_empty = remaining_devices_count == 0;
@@ -6464,10 +6974,26 @@ fn remove_profile_in_memory(
                 let tag = ep["tag"].as_str().unwrap_or("").to_string();
                 let matches_ep = if is_enigma {
                     tag == "enigma-in"
+                } else if is_wg {
+                    tag == "wg-in"
+                        || (profile.port > 0
+                            && ep_port == profile.port
+                            && tag != "enigma-in"
+                            && tag != "awg2-in"
+                            && tag != "awg-in")
                 } else if is_awg2 {
-                    tag == "awg2-in" || (profile.port > 0 && ep_port == profile.port && tag != "enigma-in")
+                    tag == "awg2-in"
+                        || (profile.port > 0
+                            && ep_port == profile.port
+                            && tag != "enigma-in"
+                            && tag != "wg-in")
                 } else {
-                    tag == "awg-in" || (profile.port > 0 && ep_port == profile.port && tag != "enigma-in" && tag != "awg2-in")
+                    tag == "awg-in"
+                        || (profile.port > 0
+                            && ep_port == profile.port
+                            && tag != "enigma-in"
+                            && tag != "awg2-in"
+                            && tag != "wg-in")
                 };
                 if !matches_ep {
                     return true;
@@ -6697,12 +7223,14 @@ pub async fn delete_vps_device(
 
     let awg_file = format!("{}/awg.json", target.cdir);
     let awg2_file = format!("{}/awg2.json", target.cdir);
+    let wg_file = format!("{}/wg.json", target.cdir);
     let enigma_file = format!("{}/enigma.json", target.cdir);
     let multi_file = format!("{}/multi_protocols.json", target.cdir);
 
     let proto = profile.protocol.as_str();
     let needs_awg = proto == "amneziawg" || proto == "awg_quic" || proto == "awg_vless";
     let needs_awg2 = proto == "awg2";
+    let needs_wg = proto == "wireguard";
     let needs_enigma = proto == "enigma";
 
     let awg_json = if needs_awg {
@@ -6715,6 +7243,14 @@ pub async fn delete_vps_device(
     };
     let awg2_json = if needs_awg2 {
         let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", awg2_file))
+            .await
+            .unwrap_or((1, String::new()));
+        serde_json::from_str::<serde_json::Value>(&r).ok()
+    } else {
+        None
+    };
+    let wg_json = if needs_wg {
+        let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", wg_file))
             .await
             .unwrap_or((1, String::new()));
         serde_json::from_str::<serde_json::Value>(&r).ok()
@@ -6740,6 +7276,9 @@ pub async fn delete_vps_device(
         awg2_json,
         awg2_dirty: false,
         awg2_empty: false,
+        wg_json,
+        wg_dirty: false,
+        wg_empty: false,
         enigma_json,
         enigma_dirty: false,
         enigma_empty: false,
@@ -6764,6 +7303,16 @@ pub async fn delete_vps_device(
             let s = serde_json::to_string_pretty(j).unwrap_or_default();
             awg_update_script.push_str(&format!(
                 "cat << 'EOF_AWG2' > \"{awg2_file}\"\n{s}\nEOF_AWG2\nchmod 600 \"{awg2_file}\"\n"
+            ));
+        }
+    }
+    if rem_state.wg_dirty {
+        if rem_state.wg_empty {
+            awg_update_script.push_str(&format!("rm -f \"{}\"\n", wg_file));
+        } else if let Some(ref j) = rem_state.wg_json {
+            let s = serde_json::to_string_pretty(j).unwrap_or_default();
+            awg_update_script.push_str(&format!(
+                "cat << 'EOF_WG' > \"{wg_file}\"\n{s}\nEOF_WG\nchmod 600 \"{wg_file}\"\n"
             ));
         }
     }
@@ -6885,6 +7434,7 @@ pub async fn delete_vps_multi_group(
 
     let awg_file = format!("{}/awg.json", target.cdir);
     let awg2_file = format!("{}/awg2.json", target.cdir);
+    let wg_file = format!("{}/wg.json", target.cdir);
     let enigma_file = format!("{}/enigma.json", target.cdir);
     let multi_file = format!("{}/multi_protocols.json", target.cdir);
 
@@ -6892,6 +7442,7 @@ pub async fn delete_vps_multi_group(
         p.protocol == "amneziawg" || p.protocol == "awg_quic" || p.protocol == "awg_vless"
     });
     let needs_awg2 = profiles.iter().any(|p| p.protocol == "awg2");
+    let needs_wg = profiles.iter().any(|p| p.protocol == "wireguard");
     let needs_enigma = profiles.iter().any(|p| p.protocol == "enigma");
 
     let awg_json = if needs_awg {
@@ -6904,6 +7455,14 @@ pub async fn delete_vps_multi_group(
     };
     let awg2_json = if needs_awg2 {
         let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", awg2_file))
+            .await
+            .unwrap_or((1, String::new()));
+        serde_json::from_str::<serde_json::Value>(&r).ok()
+    } else {
+        None
+    };
+    let wg_json = if needs_wg {
+        let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", wg_file))
             .await
             .unwrap_or((1, String::new()));
         serde_json::from_str::<serde_json::Value>(&r).ok()
@@ -6929,6 +7488,9 @@ pub async fn delete_vps_multi_group(
         awg2_json,
         awg2_dirty: false,
         awg2_empty: false,
+        wg_json,
+        wg_dirty: false,
+        wg_empty: false,
         enigma_json,
         enigma_dirty: false,
         enigma_empty: false,
@@ -6956,6 +7518,16 @@ pub async fn delete_vps_multi_group(
             let s = serde_json::to_string_pretty(j).unwrap_or_default();
             extra_script.push_str(&format!(
                 "cat << 'EOF_AWG2' > \"{awg2_file}\"\n{s}\nEOF_AWG2\nchmod 600 \"{awg2_file}\"\n"
+            ));
+        }
+    }
+    if rem_state.wg_dirty {
+        if rem_state.wg_empty {
+            extra_script.push_str(&format!("rm -f \"{}\"\n", wg_file));
+        } else if let Some(ref j) = rem_state.wg_json {
+            let s = serde_json::to_string_pretty(j).unwrap_or_default();
+            extra_script.push_str(&format!(
+                "cat << 'EOF_WG' > \"{wg_file}\"\n{s}\nEOF_WG\nchmod 600 \"{wg_file}\"\n"
             ));
         }
     }

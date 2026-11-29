@@ -160,6 +160,8 @@ export interface VpsCredentials {
   awg2_h2?: string;
   awg2_h3?: string;
   awg2_h4?: string;
+  deploy_wg?: boolean;
+  wg_port?: number;
   sni: string;
   reality_sni: string;
   deploy_vless: boolean;

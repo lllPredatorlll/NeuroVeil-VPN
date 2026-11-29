@@ -104,7 +104,7 @@ import {
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2220";
+const APP_BUILD = "2230";
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 Б";
@@ -610,6 +610,7 @@ type VpsDeviceProtocolId =
   | "awg_quic"
   | "awg_vless"
   | "awg2"
+  | "wireguard"
   | "hysteria2"
   | "tuic"
   | "shadowtls"
@@ -624,6 +625,7 @@ const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
   "awg_quic",
   "awg_vless",
   "awg2",
+  "wireguard",
   "hysteria2",
   "tuic",
   "shadowtls",
@@ -652,6 +654,8 @@ function isProtocolAvailableInContainer(
       return hasAwg31 && hasVless;
     case "awg2":
       return labels.includes("AWG 2.0");
+    case "wireguard":
+      return labels.includes("WireGuard");
     case "hysteria2":
       return labels.includes("Hysteria 2");
     case "tuic":
@@ -783,6 +787,9 @@ export default function App() {
       submode: sp.get("submode"),
     };
   });
+  const initialDesktopPopupModeRef = useRef<string | null>(
+    new URLSearchParams(window.location.search).get("popup")
+  );
   const popupMode = popupParams.mode;
   const popupParamsRef = useRef(popupParams);
   useEffect(() => {
@@ -1121,6 +1128,8 @@ export default function App() {
       deploy_awg_quic: true,
       deploy_awg_vless: true,
       deploy_awg2: false,
+      deploy_wg: false,
+      wg_port: 51820,
       deploy_enigma: true,
       deploy_ssh: true,
       deploy_shadowtls: true,
@@ -1951,6 +1960,7 @@ export default function App() {
             deploy_awg_quic: appState.saved_vps!.deploy_awg_quic !== undefined ? appState.saved_vps!.deploy_awg_quic : true,
             deploy_awg_vless: appState.saved_vps!.deploy_awg_vless !== undefined ? appState.saved_vps!.deploy_awg_vless : true,
             deploy_awg2: appState.saved_vps!.deploy_awg2 !== undefined ? appState.saved_vps!.deploy_awg2 : false,
+            deploy_wg: appState.saved_vps!.deploy_wg !== undefined ? appState.saved_vps!.deploy_wg : false,
             deploy_ssh: appState.saved_vps!.deploy_ssh !== undefined ? appState.saved_vps!.deploy_ssh : true,
             deploy_shadowtls: appState.saved_vps!.deploy_shadowtls !== undefined ? appState.saved_vps!.deploy_shadowtls : true,
             shadowtls_port: appState.saved_vps!.shadowtls_port || 8443,
@@ -1974,6 +1984,7 @@ export default function App() {
             awg_h3: savedH3 && savedH3 !== "3" ? savedH3 : String(getRandomInt(1000000000, 1499999999)),
             awg_h4: savedH4 && savedH4 !== "4" ? savedH4 : String(getRandomInt(1500000000, 2140000000)),
             awg2_port: (appState.saved_vps!.awg2_port && appState.saved_vps!.awg2_port !== 51821) ? appState.saved_vps!.awg2_port : getRandomInt(21000, 55000),
+            wg_port: appState.saved_vps!.wg_port || 51820,
             vless_port: appState.saved_vps!.vless_port || 443,
             hy2_port: appState.saved_vps!.hy2_port || 8443,
             tuic_port: appState.saved_vps!.tuic_port || 9443,
@@ -2116,6 +2127,11 @@ export default function App() {
       profileId?: string | null;
       submode?: string | null;
     }>("popup-params", (event) => {
+      if (!isMobilePlatformRef.current) {
+        const ownMode = initialDesktopPopupModeRef.current;
+        if (!ownMode) return;
+        if (event.payload.mode && event.payload.mode !== ownMode) return;
+      }
       loadedQrKeyRef.current = null;
       loadedEditKeyRef.current = null;
       setPopupParams((prev) => ({
@@ -2919,6 +2935,7 @@ export default function App() {
         selectedProfile.protocol === "awg_quic" ||
         selectedProfile.protocol === "awg_vless" ||
         selectedProfile.protocol === "awg2" ||
+        selectedProfile.protocol === "wireguard" ||
         selectedProfile.protocol === "enigma"
       ) {
         const privKey = (selectedProfile.awg_private_key || selectedProfile.password || "").trim();
@@ -2927,6 +2944,8 @@ export default function App() {
             "error",
             selectedProfile.protocol === "enigma"
               ? "В профиле Enigma отсутствует приватный ключ (Private Key). Откройте настройки (✏️)."
+              : selectedProfile.protocol === "wireguard"
+              ? "В профиле WireGuard отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
               : "В профиле Amnezia отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
           );
           handleOpenEditModal(selectedProfile);
@@ -3752,6 +3771,7 @@ export default function App() {
       vpsCreds.deploy_awg_quic ||
       vpsCreds.deploy_awg_vless ||
       vpsCreds.deploy_awg2 ||
+      vpsCreds.deploy_wg ||
       vpsCreds.deploy_enigma ||
       vpsCreds.deploy_ssh ||
       vpsCreds.deploy_shadowtls ||
@@ -3761,7 +3781,7 @@ export default function App() {
     if (!hasAnyProtocol) {
       showNotice(
         "error",
-        "Выберите хотя бы один протокол для развертывания (VLESS, Enigma v1, Hysteria 2, TUIC, Shadowsocks, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, ShadowTLS, Cloudflare WS, WebRTC или SSH)"
+        "Выберите хотя бы один протокол для развертывания (VLESS, Enigma v1, Hysteria 2, TUIC, Shadowsocks, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH)"
       );
       return;
     }
@@ -3771,6 +3791,8 @@ export default function App() {
     const r31 = generateRandomAwg31Params();
 
     const autoAwg2Port = (vpsCreds.awg2_port && vpsCreds.awg2_port !== 51821 && vpsCreds.awg2_port !== 51820) ? vpsCreds.awg2_port : getRandomInt(21000, 55000);
+    const autoWgPort =
+      vpsCreds.wg_port && vpsCreds.wg_port > 0 ? vpsCreds.wg_port : 51820;
     const autoEnigmaPort =
       vpsCreds.enigma_port && vpsCreds.enigma_port > 0
         ? vpsCreds.enigma_port
@@ -3781,8 +3803,10 @@ export default function App() {
       deploy_awg_quic: vpsCreds.deploy_awg_quic ?? true,
       deploy_awg_vless: vpsCreds.deploy_awg_vless ?? true,
       deploy_awg2: vpsCreds.deploy_awg2 ?? false,
+      deploy_wg: vpsCreds.deploy_wg ?? false,
       deploy_enigma: vpsCreds.deploy_enigma ?? true,
       awg2_port: autoAwg2Port,
+      wg_port: autoWgPort,
       enigma_port: autoEnigmaPort,
       enigma_hop_ports: vpsCreds.enigma_hop_ports || vpsCreds.awg_hop_ports || "20000:65000",
       ...r31,
@@ -3799,6 +3823,9 @@ export default function App() {
     ];
     if (vpsCreds.deploy_awg2) {
       logMessages.push(`[Авто-рандомизация] Сгенерирован порт AmneziaWG 2.0 (UDP ${autoAwg2Port}).`);
+    }
+    if (deployedCreds.deploy_wg) {
+      logMessages.push(`[WireGuard] Выбран стандартный UDP порт ${autoWgPort} (чистый WireGuard, MTU 1420, PersistentKeepalive 25).`);
     }
     if (deployedCreds.deploy_enigma) {
       logMessages.push(`[Enigma v1] Выбран внешний шлюз-порт UDP ${autoEnigmaPort} + роторная книга .nvkey (16 384 Б).`);
@@ -3936,8 +3963,9 @@ export default function App() {
         newProfile.protocol === "awg_quic" ||
         newProfile.protocol === "awg_vless";
       const isAwg20 = newProfile.protocol === "awg2";
+      const isWg = newProfile.protocol === "wireguard";
       const isEnigma = newProfile.protocol === "enigma";
-      const isProfileAwg = isAwg31 || isAwg20 || isEnigma || newProfile.protocol === "wireguard";
+      const isProfileAwg = isAwg31 || isAwg20 || isWg || isEnigma;
       const isUuidProto =
         newProfile.protocol === "vless" ||
         newProfile.protocol === "vless_ws" ||
@@ -3946,29 +3974,31 @@ export default function App() {
         ...newProfile,
         pinned_on_pc: true,
         uuid: isUuidProto ? newProfile.uuid || newProfile.password : newProfile.uuid,
-        awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : newProfile.awg_version,
+        awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : isWg ? undefined : newProfile.awg_version,
         awg_private_key: isProfileAwg ? (newProfile.awg_private_key || newProfile.password) : newProfile.awg_private_key,
         awg_local_address: isEnigma
           ? (newProfile.awg_local_address || "10.8.7.2/24")
           : isAwg20
           ? (newProfile.awg_local_address || "10.8.1.2/24")
+          : isWg
+          ? (newProfile.awg_local_address || "10.8.2.2/32")
           : newProfile.awg_local_address,
         awg_hop_ports: isAwg31 || isEnigma ? newProfile.awg_hop_ports : undefined,
-        hop_ports: isAwg31 || isEnigma ? (newProfile.hop_ports || newProfile.awg_hop_ports) : isAwg20 ? undefined : newProfile.hop_ports,
+        hop_ports: isAwg31 || isEnigma ? (newProfile.hop_ports || newProfile.awg_hop_ports) : isAwg20 || isWg ? undefined : newProfile.hop_ports,
         enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
-        awg_jc: isAwg20 || isEnigma ? undefined : newProfile.awg_jc,
-        awg_jmin: isAwg20 || isEnigma ? undefined : newProfile.awg_jmin,
-        awg_jmax: isAwg20 || isEnigma ? undefined : newProfile.awg_jmax,
-        awg_s1: isAwg20 || isEnigma ? undefined : newProfile.awg_s1,
-        awg_s2: isAwg20 || isEnigma ? undefined : newProfile.awg_s2,
-        awg_s3: isAwg20 || isEnigma ? undefined : newProfile.awg_s3,
-        awg_s4: isAwg20 || isEnigma ? undefined : newProfile.awg_s4,
-        awg_h1: isAwg20 || isEnigma ? undefined : newProfile.awg_h1,
-        awg_h2: isAwg20 || isEnigma ? undefined : newProfile.awg_h2,
-        awg_h3: isAwg20 || isEnigma ? undefined : newProfile.awg_h3,
-        awg_h4: isAwg20 || isEnigma ? undefined : newProfile.awg_h4,
-        awg_persistent_keepalive: isAwg20 || isEnigma ? undefined : newProfile.awg_persistent_keepalive,
-        awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isEnigma ? false : newProfile.awg_port_probing,
+        awg_jc: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_jc,
+        awg_jmin: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_jmin,
+        awg_jmax: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_jmax,
+        awg_s1: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s1,
+        awg_s2: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s2,
+        awg_s3: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s3,
+        awg_s4: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s4,
+        awg_h1: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h1,
+        awg_h2: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h2,
+        awg_h3: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h3,
+        awg_h4: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h4,
+        awg_persistent_keepalive: isWg ? (newProfile.awg_persistent_keepalive || "25") : isAwg20 || isEnigma ? undefined : newProfile.awg_persistent_keepalive,
+        awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma ? false : newProfile.awg_port_probing,
         name:
           newProfile.name.trim() ||
           `${defaultLabel} (${newProfile.server.trim()})`,
@@ -7028,6 +7058,7 @@ export default function App() {
                               "awg_quic",
                               "awg_vless",
                               "awg2",
+                              "wireguard",
                               "hysteria2",
                               "tuic",
                               "shadowtls",
@@ -7049,6 +7080,7 @@ export default function App() {
                                     protoKey === "awg_quic" ||
                                     protoKey === "awg_vless";
                                   const isAwg20 = protoKey === "awg2";
+                                  const isWg = protoKey === "wireguard";
                                   const isEnigma = protoKey === "enigma";
                                   setNewProfile({
                                     ...newProfile,
@@ -7056,6 +7088,8 @@ export default function App() {
                                     enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
                                     awg_local_address: isEnigma
                                       ? (newProfile.awg_local_address || "10.8.7.2/24")
+                                      : isWg
+                                      ? (newProfile.awg_local_address || "10.8.2.2/32")
                                       : newProfile.awg_local_address,
                                     port:
                                       protoKey === "ssh"
@@ -7070,6 +7104,8 @@ export default function App() {
                                         ? 2096
                                         : protoKey === "webrtc"
                                         ? 3478
+                                        : isWg
+                                        ? 51820
                                         : isAwg31 || isAwg20 || isEnigma
                                         ? getRandomInt(21000, 55000)
                                         : 8443,
@@ -7346,6 +7382,7 @@ export default function App() {
                       { key: "awg_quic", field: "deploy_awg_quic", defaultChecked: true },
                       { key: "awg_vless", field: "deploy_awg_vless", defaultChecked: true },
                       { key: "awg2", field: "deploy_awg2", defaultChecked: false },
+                      { key: "wireguard", field: "deploy_wg", defaultChecked: false },
                       { key: "hysteria2", field: "deploy_hy2", defaultChecked: true },
                       { key: "tuic", field: "deploy_tuic", defaultChecked: false },
                       { key: "shadowtls", field: "deploy_shadowtls", defaultChecked: true },
@@ -7443,6 +7480,47 @@ export default function App() {
                         }
                         className="mt-4 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-amber-300 cursor-pointer"
                         title="Сгенерировать случайный UDP порт Enigma"
+                      >
+                        🎲
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {Boolean(vpsCreds.deploy_wg) && (
+                  <div className="p-2.5 rounded-xl bg-rose-950/20 border border-rose-500/30 grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+                    <div>
+                      <div className="text-[11px] font-bold text-rose-300">
+                        Параметры WireGuard (Чистый WG)
+                      </div>
+                      <div className="text-[10px] text-slate-400 leading-snug">
+                        Стандартный WireGuard без обфускации AWG (MTU 1420, PersistentKeepalive 25) — совместим с Keenetic, роутерами и официальным клиентом WireGuard.
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1">
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Порт WireGuard (UDP)
+                        </label>
+                        <input
+                          type="number"
+                          value={vpsCreds.wg_port ?? 51820}
+                          placeholder="51820"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              wg_port: e.target.value ? Number(e.target.value) || 51820 : 51820,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-rose-500 focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVpsCreds({ ...vpsCreds, wg_port: getRandomInt(21000, 55000) })
+                        }
+                        className="mt-4 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-rose-300 cursor-pointer"
+                        title="Сгенерировать случайный UDP порт WireGuard"
                       >
                         🎲
                       </button>
@@ -8713,8 +8791,9 @@ export default function App() {
                         ? "ss://"
                         : qrModalProfile.protocol === "awg2"
                         ? "awg2://"
-                        : qrModalProfile.protocol === "amneziawg" ||
-                          qrModalProfile.protocol === "wireguard"
+                        : qrModalProfile.protocol === "wireguard"
+                        ? "wireguard://"
+                        : qrModalProfile.protocol === "amneziawg"
                         ? "awg://"
                         : "hysteria2://"}
                     </span>
@@ -8728,7 +8807,9 @@ export default function App() {
                       className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white"
                     >
                       <FileDown className="w-4 h-4 shrink-0" />
-                      <span className="truncate">.conf (Amnezia)</span>
+                      <span className="truncate">
+                        {qrModalProfile.protocol === "wireguard" ? ".conf (WireGuard)" : ".conf (Amnezia)"}
+                      </span>
                     </button>
                   )}
                   {qrModalProfile.protocol === "enigma" && (
@@ -8952,7 +9033,7 @@ export default function App() {
                               onClick={() =>
                                 setEditForm({
                                   ...editForm,
-                                  listen_port: getRandomInt(10000, 64999),
+                                  listen_port: getRandomInt(10000, 47999),
                                 })
                               }
                               className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-cyan-300 shrink-0 transition cursor-pointer"
@@ -13295,9 +13376,10 @@ export default function App() {
                     <select
                       value={newProfile.protocol}
                       onChange={(e) => {
-                        const proto = e.target.value as "vless" | "hysteria2" | "tuic" | "shadowsocks" | "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "enigma" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
+                        const proto = e.target.value as "vless" | "hysteria2" | "tuic" | "shadowsocks" | "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "wireguard" | "enigma" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
                         const isAwg31 = proto === "amneziawg" || proto === "awg_quic" || proto === "awg_vless";
                         const isAwg20 = proto === "awg2";
+                        const isWg = proto === "wireguard";
                         const isEnigma = proto === "enigma";
                         const existingAwg = profiles.find((p) => p.protocol === "amneziawg");
                         const existingVless = profiles.find((p) => p.protocol === "vless" && p.reality_public_key);
@@ -13305,7 +13387,7 @@ export default function App() {
                           ...newProfile,
                           protocol: proto,
                           server: newProfile.server || existingAwg?.server || existingVless?.server || "",
-                          port: proto === "ssh" ? 22 : proto === "shadowsocks" ? 8388 : proto === "vless" ? 443 : proto === "tuic" ? 9443 : proto === "vless_ws" ? 8080 : proto === "webrtc" ? 2053 : proto === "shadowtls" ? 8443 : isAwg31 ? (existingAwg?.port || getRandomInt(21000, 55000)) : isAwg20 || isEnigma ? getRandomInt(21000, 55000) : 8443,
+                          port: proto === "ssh" ? 22 : proto === "shadowsocks" ? 8388 : proto === "vless" ? 443 : proto === "tuic" ? 9443 : proto === "vless_ws" ? 8080 : proto === "webrtc" ? 2053 : proto === "shadowtls" ? 8443 : isWg ? 51820 : isAwg31 ? (existingAwg?.port || getRandomInt(21000, 55000)) : isAwg20 || isEnigma ? getRandomInt(21000, 55000) : 8443,
                           vless_port: proto === "awg_vless" ? (newProfile.vless_port || existingVless?.port || 443) : newProfile.vless_port,
                           uuid: proto === "awg_vless" ? (newProfile.uuid || existingVless?.uuid || existingVless?.password || "") : newProfile.uuid,
                           reality_public_key: proto === "awg_vless" ? (newProfile.reality_public_key || existingVless?.reality_public_key || "") : newProfile.reality_public_key,
@@ -13323,10 +13405,10 @@ export default function App() {
                           awg_h2: isAwg31 ? (newProfile.awg_h2 || existingAwg?.awg_h2 || String(getRandomInt(500000000, 999999999))) : newProfile.awg_h2,
                           awg_h3: isAwg31 ? (newProfile.awg_h3 || existingAwg?.awg_h3 || String(getRandomInt(1000000000, 1499999999))) : newProfile.awg_h3,
                           awg_h4: isAwg31 ? (newProfile.awg_h4 || existingAwg?.awg_h4 || String(getRandomInt(1500000000, 2140000000))) : newProfile.awg_h4,
-                          awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : newProfile.awg_version,
-                          awg_local_address: isEnigma ? (newProfile.awg_local_address || "10.8.7.2/24") : isAwg20 ? (newProfile.awg_local_address || "10.8.1.2/24") : isAwg31 ? (newProfile.awg_local_address || existingAwg?.awg_local_address || "10.8.0.2/32") : newProfile.awg_local_address,
-                          awg_hop_ports: isAwg31 || isEnigma ? (newProfile.awg_hop_ports || existingAwg?.awg_hop_ports || "20000:65000") : isAwg20 ? undefined : newProfile.awg_hop_ports,
-                          awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isEnigma ? false : newProfile.awg_port_probing,
+                          awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : isWg ? undefined : newProfile.awg_version,
+                          awg_local_address: isEnigma ? (newProfile.awg_local_address || "10.8.7.2/24") : isAwg20 ? (newProfile.awg_local_address || "10.8.1.2/24") : isWg ? (newProfile.awg_local_address || "10.8.2.2/32") : isAwg31 ? (newProfile.awg_local_address || existingAwg?.awg_local_address || "10.8.0.2/32") : newProfile.awg_local_address,
+                          awg_hop_ports: isAwg31 || isEnigma ? (newProfile.awg_hop_ports || existingAwg?.awg_hop_ports || "20000:65000") : isAwg20 || isWg ? undefined : newProfile.awg_hop_ports,
+                          awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma ? false : newProfile.awg_port_probing,
                           enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
                         });
                       }}
@@ -13342,6 +13424,7 @@ export default function App() {
                       <option value="awg_quic">Спецпротокол: AWG + QUIC Pre-Warm (Прогрев STUN / QUIC)</option>
                       <option value="awg_vless">Спецпротокол: Гибрид AWG + VLESS Reality (Капсула TCP 443)</option>
                       <option value="awg2">AmneziaWG 2.0 (AWG 2.0 • Чистый конфиг)</option>
+                      <option value="wireguard">WireGuard (Чистый WG • порт 51820)</option>
                       <option value="hysteria2">Hysteria 2 (QUIC + Salamander)</option>
                       <option value="tuic">TUIC v5 (QUIC BBR)</option>
                       <option value="shadowsocks">Shadowsocks 2022</option>
@@ -13835,11 +13918,13 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                ) : newProfile.protocol === "awg2" ? (
+                ) : newProfile.protocol === "awg2" || newProfile.protocol === "wireguard" ? (
                   <div className="space-y-3 pt-1">
                     <div className="p-3 rounded-xl bg-teal-950/25 border border-teal-500/30">
                       <div className="text-xs font-bold text-teal-300">
-                        Параметры протокола AmneziaWG 2.0
+                        {newProfile.protocol === "wireguard"
+                          ? "Параметры протокола WireGuard"
+                          : "Параметры протокола AmneziaWG 2.0"}
                       </div>
                       <div className="text-[11px] text-slate-400">
                         Чистая WireGuard-совместимая конфигурация (MTU 1420, DNS 1.1.1.1, без лишних параметров)

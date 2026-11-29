@@ -77,6 +77,7 @@ struct RuntimeState {
     bridge_entry_protocol: Option<String>,
     bridge_exit_protocol: Option<String>,
     failed_handshake_profiles: HashSet<String>,
+    tunnel_gen: u64,
 }
 
 fn is_vpn_running(rt: &RuntimeState) -> bool {
@@ -492,15 +493,22 @@ fn append_telemetry_speedtest(rec: SpeedTestHistoryRecord) {
     save_telemetry_store(&store);
 }
 
-fn finalize_active_telemetry(rt: &mut RuntimeState, reason: &str) {
+fn take_finalized_telemetry(rt: &mut RuntimeState, reason: &str) -> Option<TelemetrySessionRecord> {
     if let Some(mut collector) = rt.active_telemetry.take() {
         collector.update_enigma(rt.enigma_tunnel.as_ref());
         let ended = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let rec = collector.to_record(Some(ended), reason);
         // Save on any session lasting >= 2s or having any data/handshake activity
         if rec.duration_secs >= 2 || rec.handshake_ok || rec.up_bytes > 0 || rec.down_bytes > 0 {
-            upsert_telemetry_session(rec);
+            return Some(rec);
         }
+    }
+    None
+}
+
+fn finalize_active_telemetry(rt: &mut RuntimeState, reason: &str) {
+    if let Some(rec) = take_finalized_telemetry(rt, reason) {
+        upsert_telemetry_session(rec);
     }
 }
 
@@ -799,6 +807,20 @@ fn is_udp_port_free(port: u16) -> bool {
     port > 0 && std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
 }
 
+fn wait_for_udp_port_free(port: u16, max_wait_ms: u64) -> bool {
+    if is_udp_port_free(port) {
+        return true;
+    }
+    let steps = (max_wait_ms / 40).max(1);
+    for _ in 0..steps {
+        thread::sleep(Duration::from_millis(40));
+        if is_udp_port_free(port) {
+            return true;
+        }
+    }
+    false
+}
+
 fn pick_random_free_udp_port(exclude: &[u16]) -> u16 {
     // Keep WireGuard/AWG listen_port inside 10000..47999 so it never collides with
     // Windows dynamic ephemeral ports (49152..65535) grabbed by background services.
@@ -875,9 +897,101 @@ fn mark_active_handshake_failed_if_pending(rt: &mut RuntimeState) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+struct DetachedDesktopTunnel {
+    child: Option<Child>,
+    enigma: Option<enigma::EnigmaTunnelHandle>,
+    local_mixed_port: u16,
+    telemetry_rec: Option<TelemetrySessionRecord>,
+    persistent_to_save: Option<AppPersistentState>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
+    rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
+    mark_active_handshake_failed_if_pending(rt);
+    let telemetry_rec = take_finalized_telemetry(rt, "user");
+    let enigma = rt.enigma_tunnel.take();
+    if enigma.is_some() {
+        push_log(&mut rt.logs, "[Enigma] Локальный роторный шлюз остановлен.".to_string());
+    }
+    let child = rt.child.take();
+    let persistent_to_save = if child.is_some() {
+        push_log(&mut rt.logs, "Процесс sing-box остановлен.".to_string());
+        Some(rt.persistent.clone())
+    } else {
+        None
+    };
+    let local_mixed_port = rt.persistent.routing.local_mixed_port;
+
+    rt.active_profile_id = None;
+    rt.active_profile_name = None;
+    rt.active_protocol = None;
+    rt.active_port = None;
+    rt.active_listen_port = None;
+    rt.port_hunting_status = None;
+    rt.is_handshaking = false;
+    rt.handshake_status = None;
+    rt.up_speed = 0;
+    rt.down_speed = 0;
+    rt.bridge_active = false;
+    rt.bridge_entry_profile_id = None;
+    rt.bridge_entry_name = None;
+    rt.bridge_exit_name = None;
+    rt.bridge_entry_protocol = None;
+    rt.bridge_exit_protocol = None;
+
+    DetachedDesktopTunnel {
+        child,
+        enigma,
+        local_mixed_port,
+        telemetry_rec,
+        persistent_to_save,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn cleanup_detached_desktop_tunnel(detached: DetachedDesktopTunnel, async_post_cleanup: bool) {
+    if let Some(et) = detached.enigma {
+        et.stop();
+    }
+    if let Some(mut child) = detached.child {
+        let _ = set_windows_system_proxy(false, detached.local_mixed_port);
+        let _ = child.kill();
+        let _ = child.wait();
+        #[cfg(target_os = "windows")]
+        {
+            if async_post_cleanup {
+                thread::spawn(|| {
+                    let mut flush_cmd = Command::new("ipconfig");
+                    flush_cmd.arg("/flushdns").creation_flags(CREATE_NO_WINDOW);
+                    let _ = flush_cmd.output();
+                });
+            } else {
+                let mut flush_cmd = Command::new("ipconfig");
+                flush_cmd.arg("/flushdns").creation_flags(CREATE_NO_WINDOW);
+                let _ = flush_cmd.output();
+            }
+        }
+    }
+    if let Some(rec) = detached.telemetry_rec {
+        if async_post_cleanup {
+            thread::spawn(move || {
+                upsert_telemetry_session(rec);
+            });
+        } else {
+            upsert_telemetry_session(rec);
+        }
+    }
+    if let Some(pers) = detached.persistent_to_save {
+        save_persistent_state(&pers);
+    }
+}
+
 fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
     #[cfg(target_os = "android")]
     {
+        rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
         mark_active_handshake_failed_if_pending(rt);
         finalize_active_telemetry(rt, "user");
         if let Some(et) = rt.enigma_tunnel.take() {
@@ -913,41 +1027,8 @@ fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        mark_active_handshake_failed_if_pending(rt);
-        finalize_active_telemetry(rt, "user");
-        if let Some(et) = rt.enigma_tunnel.take() {
-            et.stop();
-            push_log(&mut rt.logs, "[Enigma] Локальный роторный шлюз остановлен.".to_string());
-        }
-        if let Some(mut child) = rt.child.take() {
-            let _ = set_windows_system_proxy(false, rt.persistent.routing.local_mixed_port);
-            let _ = child.kill();
-            let _ = child.wait();
-            #[cfg(target_os = "windows")]
-            {
-                let mut flush_cmd = Command::new("ipconfig");
-                flush_cmd.arg("/flushdns").creation_flags(CREATE_NO_WINDOW);
-                let _ = flush_cmd.output();
-            }
-            save_persistent_state(&rt.persistent);
-            push_log(&mut rt.logs, "Процесс sing-box остановлен.".to_string());
-        }
-        rt.active_profile_id = None;
-        rt.active_profile_name = None;
-        rt.active_protocol = None;
-        rt.active_port = None;
-        rt.active_listen_port = None;
-        rt.port_hunting_status = None;
-        rt.is_handshaking = false;
-        rt.handshake_status = None;
-        rt.up_speed = 0;
-        rt.down_speed = 0;
-        rt.bridge_active = false;
-        rt.bridge_entry_profile_id = None;
-        rt.bridge_entry_name = None;
-        rt.bridge_exit_name = None;
-        rt.bridge_entry_protocol = None;
-        rt.bridge_exit_protocol = None;
+        let detached = detach_desktop_tunnel(rt);
+        cleanup_detached_desktop_tunnel(detached, false);
         None
     }
 }
@@ -1201,6 +1282,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                     format!("Процесс sing-box завершился (код: {}).", code),
                 );
                 let _ = set_windows_system_proxy(false, rt.persistent.routing.local_mixed_port);
+                rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
                 mark_active_handshake_failed_if_pending(rt);
                 finalize_active_telemetry(rt, &format!("unexpected_exit_{}", code));
                 if let Some(et) = rt.enigma_tunnel.take() {
@@ -1820,81 +1902,8 @@ fn spawn_and_monitor_singbox(
         let _ = set_windows_system_proxy(true, port);
     }
 
-    // Pre-warm tunnel, flush DNS, and reset stale pre-VPN sockets of Telegram/Discord
-    let state_for_warmup = state_clone.clone();
-    let warmup_clash_port = routing_snapshot.clash_api_port;
-    let warmup_procs = routing_snapshot.proxy_processes.clone();
-    let warmup_is_bridge = bridge_entry.is_some();
-    let warmup_is_awg = is_awg_protocol(&profile.protocol)
-        || bridge_entry.map(|e| is_awg_protocol(&e.protocol)).unwrap_or(false);
-    let warmup_is_enigma = profile.protocol == "enigma"
-        || bridge_entry.map(|e| e.protocol == "enigma").unwrap_or(false);
-    thread::spawn(move || {
-        let check_url = format!("http://127.0.0.1:{}/proxies", warmup_clash_port);
-        for _ in 0..35 {
-            if ureq::get(&check_url)
-                .timeout(Duration::from_millis(80))
-                .call()
-                .is_ok()
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        let delay_url = format!(
-            "http://127.0.0.1:{}/proxies/proxy/delay?url=http://cp.cloudflare.com/generate_204&timeout=2500",
-            warmup_clash_port
-        );
-        for _ in 0..2 {
-            if let Ok(resp) = ureq::get(&delay_url)
-                .timeout(Duration::from_millis(2800))
-                .call()
-            {
-                if let Ok(val) = resp.into_json::<serde_json::Value>() {
-                    if val.get("delay").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
-                        if let Ok(mut g) = state_for_warmup.lock() {
-                            if let Some(ref mut tel) = g.active_telemetry {
-                                tel.mark_handshake_ok();
-                            }
-                            mark_active_handshake_succeeded(&mut g);
-                            if g.is_handshaking {
-                                g.is_handshaking = false;
-                                g.handshake_status = None;
-                                if warmup_is_bridge {
-                                    push_log(
-                                        &mut g.logs,
-                                        "[Мост 2-Hop] Цепочка успешно установлена, защищенный каскадный туннель активен!".to_string(),
-                                    );
-                                } else if warmup_is_awg {
-                                    push_log(
-                                        &mut g.logs,
-                                        if warmup_is_enigma {
-                                            "[Enigma] Роторное рукопожатие успешно установлено, защищенный туннель активен!".to_string()
-                                        } else {
-                                            "[WireGuard] Рукопожатие успешно установлено, защищенный туннель активен!".to_string()
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(300));
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            let mut flush_cmd = Command::new("ipconfig");
-            flush_cmd.arg("/flushdns").creation_flags(CREATE_NO_WINDOW);
-            let _ = flush_cmd.output();
-        }
-        reset_stale_app_sockets(&warmup_procs);
-    });
-
     // Update runtime state and return status
-    let (status, telemetry_session_id) = {
+    let (status, telemetry_session_id, session_gen) = {
         let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
         if let Ok(mut elogs) = enigma_logs_buf.lock() {
             for line in elogs.drain(..) {
@@ -1946,6 +1955,8 @@ fn spawn_and_monitor_singbox(
                 ),
             );
         }
+        rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
+        let gen = rt.tunnel_gen;
         rt.child = Some(child);
         rt.enigma_tunnel = enigma_handle;
         rt.active_profile_id = Some(profile.id.clone());
@@ -2011,8 +2022,101 @@ fn spawn_and_monitor_singbox(
             rt.handshake_status = None;
         }
 
-        (build_vpn_status(&mut rt), sid)
+        (build_vpn_status(&mut rt), sid, gen)
     };
+
+    // Pre-warm tunnel, flush DNS, and reset stale pre-VPN sockets of Telegram/Discord (guarded by session_gen)
+    let state_for_warmup = state_clone.clone();
+    let warmup_clash_port = routing_snapshot.clash_api_port;
+    let warmup_procs = routing_snapshot.proxy_processes.clone();
+    let warmup_is_bridge = bridge_entry.is_some();
+    let warmup_is_awg = is_awg_protocol(&profile.protocol)
+        || bridge_entry.map(|e| is_awg_protocol(&e.protocol)).unwrap_or(false);
+    let warmup_is_enigma = profile.protocol == "enigma"
+        || bridge_entry.map(|e| e.protocol == "enigma").unwrap_or(false);
+    let warmup_gen = session_gen;
+    thread::spawn(move || {
+        let is_current_gen = |st: &Arc<Mutex<RuntimeState>>| -> bool {
+            st.lock()
+                .map(|g| g.child.is_some() && g.tunnel_gen == warmup_gen)
+                .unwrap_or(false)
+        };
+        let check_url = format!("http://127.0.0.1:{}/proxies", warmup_clash_port);
+        for _ in 0..35 {
+            if !is_current_gen(&state_for_warmup) {
+                return;
+            }
+            if ureq::get(&check_url)
+                .timeout(Duration::from_millis(80))
+                .call()
+                .is_ok()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let delay_url = format!(
+            "http://127.0.0.1:{}/proxies/proxy/delay?url=http://cp.cloudflare.com/generate_204&timeout=2500",
+            warmup_clash_port
+        );
+        for _ in 0..2 {
+            if !is_current_gen(&state_for_warmup) {
+                return;
+            }
+            if let Ok(resp) = ureq::get(&delay_url)
+                .timeout(Duration::from_millis(2800))
+                .call()
+            {
+                if let Ok(val) = resp.into_json::<serde_json::Value>() {
+                    if val.get("delay").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+                        if let Ok(mut g) = state_for_warmup.lock() {
+                            if g.child.is_none() || g.tunnel_gen != warmup_gen {
+                                return;
+                            }
+                            if let Some(ref mut tel) = g.active_telemetry {
+                                tel.mark_handshake_ok();
+                            }
+                            mark_active_handshake_succeeded(&mut g);
+                            if g.is_handshaking {
+                                g.is_handshaking = false;
+                                g.handshake_status = None;
+                                if warmup_is_bridge {
+                                    push_log(
+                                        &mut g.logs,
+                                        "[Мост 2-Hop] Цепочка успешно установлена, защищенный каскадный туннель активен!".to_string(),
+                                    );
+                                } else if warmup_is_awg {
+                                    push_log(
+                                        &mut g.logs,
+                                        if warmup_is_enigma {
+                                            "[Enigma] Роторное рукопожатие успешно установлено, защищенный туннель активен!".to_string()
+                                        } else {
+                                            "[WireGuard] Рукопожатие успешно установлено, защищенный туннель активен!".to_string()
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+
+        if !is_current_gen(&state_for_warmup) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut flush_cmd = Command::new("ipconfig");
+            flush_cmd.arg("/flushdns").creation_flags(CREATE_NO_WINDOW);
+            let _ = flush_cmd.output();
+        }
+        if is_current_gen(&state_for_warmup) {
+            reset_stale_app_sockets(&warmup_procs);
+        }
+    });
 
     let state_for_traffic = state_clone.clone();
     let clash_port = routing_snapshot.clash_api_port;
@@ -2028,8 +2132,17 @@ fn spawn_and_monitor_singbox(
     // Active handshake probe for WireGuard / AmneziaWG / Enigma:
     // Proactively triggers WireGuard Handshake Initiation via local proxy (127.0.0.1:2081)
     if is_awg {
+        let state_for_active_probe = state_clone.clone();
+        let probe_gen = session_gen;
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(500));
+            let still_active = state_for_active_probe
+                .lock()
+                .map(|g| g.child.is_some() && g.tunnel_gen == probe_gen)
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
             if let Ok(proxy) = ureq::Proxy::new("http://127.0.0.1:2081") {
                 let client = ureq::AgentBuilder::new()
                     .timeout(Duration::from_millis(3000))
@@ -2065,7 +2178,7 @@ fn spawn_and_monitor_singbox(
         loop {
             {
                 if let Ok(mut guard) = state_for_traffic.lock() {
-                    if guard.child.is_none() {
+                    if guard.child.is_none() || guard.tunnel_gen != session_gen {
                         break;
                     }
                     if let Some(ref elogs_arc) = enigma_logs_for_loop {
@@ -2091,7 +2204,6 @@ fn spawn_and_monitor_singbox(
                     let delta_down = snap.delta_down;
                     tunnel_total_up = tunnel_total_up.saturating_add(delta_up);
                     tunnel_total_down = tunnel_total_down.saturating_add(delta_down);
-                    let has_tunnel_rx = tunnel_total_down > 0 || proxy_down > 0;
 
                     let now = Instant::now();
                     let dt_secs = last_tick_at.elapsed().as_secs_f64().clamp(0.1, 5.0);
@@ -2117,8 +2229,18 @@ fn spawn_and_monitor_singbox(
 
                     let mut checkpoint_rec: Option<TelemetrySessionRecord> = None;
                     let mut should_spawn_probe = false;
+                    let mut persistent_to_save: Option<AppPersistentState> = None;
 
                     if let Ok(mut guard) = state_for_traffic.lock() {
+                        if guard.child.is_none() || guard.tunnel_gen != session_gen {
+                            break;
+                        }
+                        let enigma_snap = guard.enigma_tunnel.as_ref().and_then(|h| h.snapshot());
+                        let enigma_rx_confirmed = is_enigma_proto
+                            && enigma_snap.as_ref().map(|s| s.packets_rx >= 2).unwrap_or(false);
+                        let has_tunnel_rx =
+                            tunnel_total_down > 0 || proxy_down > 0 || enigma_rx_confirmed;
+
                         if delta_up > 0 || delta_down > 0 {
                             if let Some(active_id) = guard.active_profile_id.clone() {
                                 if let Some(prof) = guard
@@ -2136,7 +2258,7 @@ fn spawn_and_monitor_singbox(
                             save_tick_counter += 1;
                             if save_tick_counter >= 16 {
                                 save_tick_counter = 0;
-                                save_persistent_state(&guard.persistent);
+                                persistent_to_save = Some(guard.persistent.clone());
                             }
                         }
 
@@ -2218,7 +2340,6 @@ fn spawn_and_monitor_singbox(
                                 }
                             }
 
-                            let enigma_snap = guard.enigma_tunnel.as_ref().and_then(|h| h.snapshot());
                             let tel_enabled = guard.persistent.passive_telemetry_enabled;
                             if let Some(ref mut tel) = guard.active_telemetry {
                                 if telemetry_session_id.as_deref() == Some(tel.id.as_str()) {
@@ -2281,6 +2402,10 @@ fn spawn_and_monitor_singbox(
                         guard.down_bytes = tunnel_total_down;
                     }
 
+                    if let Some(pers) = persistent_to_save {
+                        save_persistent_state(&pers);
+                    }
+
                     if should_spawn_probe {
                         if let Some(ref sid) = telemetry_session_id {
                             last_probe_at = Instant::now();
@@ -2304,7 +2429,7 @@ fn spawn_and_monitor_singbox(
                                     }
                                 }
                                 if let Ok(mut g) = st_probe.lock() {
-                                    if g.child.is_some() {
+                                    if g.child.is_some() && g.tunnel_gen == session_gen {
                                         if let Some(ref mut tel) = g.active_telemetry {
                                             if tel.id == sid_probe {
                                                 if let Some(ms) = measured_ms {
@@ -2742,13 +2867,14 @@ async fn connect_vpn_internal(
         }
 
         // 1. Stop existing process (or reset Android state for in-place reload) and snapshot profile & routing
-        let (mut profile, routing_snapshot, _had_tracked_child) = {
+        let (mut profile, routing_snapshot, _had_tracked_child, persistent_snapshot, detached_tunnel) = {
             let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
             let had_child = is_vpn_running(&rt);
             #[cfg(target_os = "android")]
-            {
+            let detached: Option<()> = {
                 // On Android, reload NeuroVeilVpnService in-place via start_vpn instead of
                 // calling stop_vpn/stopSelf() first, avoiding stopSelf()/coreLock races.
+                rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
                 rt.android_connected = false;
                 rt.android_connecting = true;
                 rt.android_socks_port = None;
@@ -2759,11 +2885,10 @@ async fn connect_vpn_internal(
                 rt.down_speed = 0;
                 rt.up_bytes = 0;
                 rt.down_bytes = 0;
-            }
+                None
+            };
             #[cfg(not(target_os = "android"))]
-            {
-                stop_singbox_internal(&mut rt);
-            }
+            let detached = Some(detach_desktop_tunnel(&mut rt));
 
             rt.persistent.selected_profile_id = Some(profile_id.clone());
 
@@ -2780,10 +2905,20 @@ async fn connect_vpn_internal(
 
             rt.persistent.routing.mode = mode.clone();
             rt.persistent.routing.split_tunneling = split_tunneling;
-            save_persistent_state(&rt.persistent);
+            let pers_snap = rt.persistent.clone();
 
-            (prof, prof_routing, had_child)
+            (prof, prof_routing, had_child, pers_snap, detached)
         };
+
+        #[cfg(not(target_os = "android"))]
+        if let Some(mut dt) = detached_tunnel {
+            // Avoid double-saving persistent state; we save persistent_snapshot right below
+            dt.persistent_to_save = None;
+            cleanup_detached_desktop_tunnel(dt, true);
+        }
+        #[cfg(target_os = "android")]
+        let _ = detached_tunnel;
+        save_persistent_state(&persistent_snapshot);
 
         // Ensure any previous sing-box process is terminated and allow socket/TUN release
         #[cfg(target_os = "windows")]
@@ -2830,23 +2965,23 @@ async fn connect_vpn_internal(
             .map(|rt| rt.failed_handshake_profiles.contains(&profile.id))
             .unwrap_or(false);
 
-        // 1.5. Amnezia-style automatic UDP listen_port rotation on connect/reconnect,
-        // busy socket conflict (prevents sing-box IPC error -98), Windows ephemeral range collision,
-        // or previous handshake failure (defeats TSPU 5-tuple blackholes).
+        // 1.5. UDP listen_port handling:
+        // - Main "Connect" button (preserve_listen_port == true) MUST preserve any configured ListenPort!
+        //   It will NOT rotate due to >= 49152 or previous failed handshake.
+        // - Explicit "Reconnect" (preserve_listen_port == false) rotates ListenPort when auto_rotate is enabled.
+        // - If the configured port is genuinely occupied by another process even after waiting briefly for old
+        //   sockets to close, pick a temporary free port without overwriting the saved ListenPort in config.
         if is_awg_protocol(&profile.protocol)
             && profile.protocol != "awg_vless"
             && profile.protocol != "enigma"
         {
             let auto_rotate = profile.auto_rotate_listen_port.unwrap_or(true);
             let current_lp = profile.listen_port.unwrap_or(0);
-            let lp_busy = current_lp > 0 && !is_udp_port_free(current_lp);
-            let lp_ephemeral = auto_rotate && current_lp >= 49152;
-            let lp_failed_prev = auto_rotate && prev_handshake_failed;
-            let should_rotate_lp = !preserve_listen_port
-                || (auto_rotate && current_lp == 0)
-                || lp_busy
-                || lp_ephemeral
-                || lp_failed_prev;
+            let lp_busy = current_lp > 0 && !wait_for_udp_port_free(current_lp, 500);
+            let explicit_rotate = !preserve_listen_port && auto_rotate;
+            let assign_missing = current_lp == 0 && auto_rotate;
+            let should_rotate_lp = explicit_rotate || assign_missing || lp_busy;
+            let persist_new_lp = explicit_rotate || assign_missing;
 
             if should_rotate_lp {
                 let old_listen_port = profile.listen_port;
@@ -2863,14 +2998,18 @@ async fn connect_vpn_internal(
                 }
                 let new_lp = pick_random_free_udp_port(&exclude);
                 profile.listen_port = Some(new_lp);
-                profile.uri = build_profile_uri(&profile);
+                if persist_new_lp {
+                    profile.uri = build_profile_uri(&profile);
+                }
 
                 if let Ok(mut rt) = state_clone.lock() {
-                    if let Some(p) = rt.persistent.profiles.iter_mut().find(|p| p.id == profile.id) {
-                        p.listen_port = Some(new_lp);
-                        p.uri = profile.uri.clone();
+                    if persist_new_lp {
+                        if let Some(p) = rt.persistent.profiles.iter_mut().find(|p| p.id == profile.id) {
+                            p.listen_port = Some(new_lp);
+                            p.uri = profile.uri.clone();
+                        }
+                        save_persistent_state(&rt.persistent);
                     }
-                    save_persistent_state(&rt.persistent);
 
                     let proto_tag = if profile.protocol == "wireguard" || profile.protocol == "wg" {
                         "WireGuard"
@@ -2880,19 +3019,14 @@ async fn connect_vpn_internal(
                         "AmneziaWG"
                     };
                     if let Some(old_lp) = old_listen_port.filter(|&p| p > 0) {
-                        let reason_msg = if lp_busy {
+                        let reason_msg = if lp_busy && !persist_new_lp {
+                            format!(
+                                "[{}] Порт прослушивания (ListenPort) {} занят другим приложением — временно использован свободный порт {} (в конфиге сохранён {})",
+                                proto_tag, old_lp, new_lp, old_lp
+                            )
+                        } else if lp_busy {
                             format!(
                                 "[{}] Порт прослушивания (ListenPort) {} занят другим приложением — выбран свободный порт: {}",
-                                proto_tag, old_lp, new_lp
-                            )
-                        } else if lp_failed_prev {
-                            format!(
-                                "[{}] Автосмена ListenPort после неудачного рукопожатия (обход блокировки 5-tuple): {} → {}",
-                                proto_tag, old_lp, new_lp
-                            )
-                        } else if lp_ephemeral && preserve_listen_port {
-                            format!(
-                                "[{}] ListenPort перенесен из динамического диапазона Windows (49152-65535): {} → {}",
                                 proto_tag, old_lp, new_lp
                             )
                         } else {
@@ -2935,7 +3069,10 @@ async fn connect_vpn_internal(
             }
         }
 
-        // 1.9. Hysteria2 / Enigma automatic UDP server port rotation across hop_ports on reconnect or failed handshake
+        // 1.9. Hysteria2 / Enigma automatic UDP server port rotation across hop_ports on reconnect or failed handshake.
+        // CRITICAL: If the profile is currently on a rotated port (profile.port != original_port) and handshake failed,
+        // ALWAYS return to original_port first instead of picking a random port from 24 candidates (prevents stranding
+        // when server-side PREROUTING REDIRECT isn't configured or was lost).
         let has_enigma_hops = profile.protocol == "enigma"
             && profile
                 .hop_ports
@@ -2943,13 +3080,28 @@ async fn connect_vpn_internal(
                 .or(profile.awg_hop_ports.as_deref())
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
-        if (!preserve_listen_port || prev_handshake_failed)
-            && (profile.protocol == "hysteria2" || has_enigma_hops)
+        let original_port_opt = profile.original_port.filter(|&p| p > 0);
+        let needs_original_restore = prev_handshake_failed
+            && original_port_opt.is_some_and(|orig| orig != profile.port)
+            && (profile.protocol == "enigma" || profile.protocol == "hysteria2");
+        if needs_original_restore
+            || ((!preserve_listen_port || prev_handshake_failed)
+                && (profile.protocol == "hysteria2" || has_enigma_hops))
         {
-            let candidates = get_profile_candidate_ports(&profile, None, Some(vec![profile.port]), 24);
-            if !candidates.is_empty() {
-                let idx = (Uuid::new_v4().as_u128() as usize) % candidates.len();
-                let new_port = candidates[idx];
+            let restored_original = needs_original_restore;
+            let picked_port = if let Some(orig) = original_port_opt.filter(|_| needs_original_restore) {
+                Some(orig)
+            } else {
+                let candidates =
+                    get_profile_candidate_ports(&profile, None, Some(vec![profile.port]), 24);
+                if candidates.is_empty() {
+                    None
+                } else {
+                    let idx = (Uuid::new_v4().as_u128() as usize) % candidates.len();
+                    Some(candidates[idx])
+                }
+            };
+            if let Some(new_port) = picked_port {
                 if new_port > 0 && new_port != profile.port {
                     let old_port = profile.port;
                     if profile.original_port.is_none() || profile.original_port == Some(0) {
@@ -2958,6 +3110,7 @@ async fn connect_vpn_internal(
                     profile.port = new_port;
                     profile.uri = build_profile_uri(&profile);
                     let proto_label = if profile.protocol == "enigma" { "Enigma" } else { "Hysteria2" };
+                    let mut pers_to_save: Option<AppPersistentState> = None;
                     if let Ok(mut rt) = state_clone.lock() {
                         if let Some(p) = rt.persistent.profiles.iter_mut().find(|p| p.id == profile.id) {
                             if p.original_port.is_none() || p.original_port == Some(0) {
@@ -2966,19 +3119,27 @@ async fn connect_vpn_internal(
                             p.port = new_port;
                             p.uri = profile.uri.clone();
                         }
-                        save_persistent_state(&rt.persistent);
-                        let reason_label = if prev_handshake_failed && preserve_listen_port {
-                            "после неудачного рукопожатия"
+                        pers_to_save = Some(rt.persistent.clone());
+                        let log_msg = if restored_original {
+                            format!(
+                                "[{}] Возврат на исходный порт сервера после неудачного рукопожатия: {} → {}",
+                                proto_label, old_port, new_port
+                            )
                         } else {
-                            "при переподключении"
-                        };
-                        push_log(
-                            &mut rt.logs,
+                            let reason_label = if prev_handshake_failed && preserve_listen_port {
+                                "после неудачного рукопожатия"
+                            } else {
+                                "при переподключении"
+                            };
                             format!(
                                 "[{}] Порт подключения изменен {}: {} → {}",
                                 proto_label, reason_label, old_port, new_port
-                            ),
-                        );
+                            )
+                        };
+                        push_log(&mut rt.logs, log_msg);
+                    }
+                    if let Some(pers) = pers_to_save {
+                        save_persistent_state(&pers);
                     }
                 }
             }
@@ -3088,11 +3249,12 @@ async fn connect_bridge_internal(
         }
 
         // 1. Stop existing tunnel and snapshot entry, exit & routing
-        let (mut entry_profile, mut exit_profile, routing_snapshot, _had_tracked_child) = {
+        let (mut entry_profile, mut exit_profile, routing_snapshot, _had_tracked_child, persistent_snapshot, detached_tunnel) = {
             let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
             let had_child = is_vpn_running(&rt);
             #[cfg(target_os = "android")]
-            {
+            let detached: Option<()> = {
+                rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
                 rt.android_connected = false;
                 rt.android_connecting = true;
                 rt.android_socks_port = None;
@@ -3103,11 +3265,10 @@ async fn connect_bridge_internal(
                 rt.down_speed = 0;
                 rt.up_bytes = 0;
                 rt.down_bytes = 0;
-            }
+                None
+            };
             #[cfg(not(target_os = "android"))]
-            {
-                stop_singbox_internal(&mut rt);
-            }
+            let detached = Some(detach_desktop_tunnel(&mut rt));
 
             rt.persistent.selected_profile_id = Some(exit_profile_id.clone());
             rt.persistent.bridge.enabled = true;
@@ -3140,10 +3301,19 @@ async fn connect_bridge_internal(
 
             rt.persistent.routing.mode = mode.clone();
             rt.persistent.routing.split_tunneling = split_tunneling;
-            save_persistent_state(&rt.persistent);
+            let pers_snap = rt.persistent.clone();
 
-            (entry_prof, exit_prof, prof_routing, had_child)
+            (entry_prof, exit_prof, prof_routing, had_child, pers_snap, detached)
         };
+
+        #[cfg(not(target_os = "android"))]
+        if let Some(mut dt) = detached_tunnel {
+            dt.persistent_to_save = None;
+            cleanup_detached_desktop_tunnel(dt, true);
+        }
+        #[cfg(target_os = "android")]
+        let _ = detached_tunnel;
+        save_persistent_state(&persistent_snapshot);
 
         // Ensure any previous sing-box process is terminated
         #[cfg(target_os = "windows")]
@@ -3183,16 +3353,6 @@ async fn connect_bridge_internal(
             }
         }
 
-        let (entry_prev_failed, exit_prev_failed) = state_clone
-            .lock()
-            .map(|rt| {
-                (
-                    rt.failed_handshake_profiles.contains(&entry_profile.id),
-                    rt.failed_handshake_profiles.contains(&exit_profile.id),
-                )
-            })
-            .unwrap_or((false, false));
-
         // 1.5. Rotate / assign free UDP listen_port for Entry WG/AWG if needed
         if is_awg_protocol(&entry_profile.protocol)
             && entry_profile.protocol != "awg_vless"
@@ -3200,15 +3360,11 @@ async fn connect_bridge_internal(
         {
             let auto_rotate = entry_profile.auto_rotate_listen_port.unwrap_or(true);
             let current_lp = entry_profile.listen_port.unwrap_or(0);
-            let lp_busy = current_lp > 0 && !is_udp_port_free(current_lp);
-            let lp_ephemeral = auto_rotate && current_lp >= 49152;
-            let lp_failed_prev = auto_rotate && entry_prev_failed;
-            if !preserve_listen_port
-                || (auto_rotate && current_lp == 0)
-                || lp_busy
-                || lp_ephemeral
-                || lp_failed_prev
-            {
+            let lp_busy = current_lp > 0 && !wait_for_udp_port_free(current_lp, 500);
+            let explicit_rotate = !preserve_listen_port && auto_rotate;
+            let assign_missing = current_lp == 0 && auto_rotate;
+            let persist_new_lp = explicit_rotate || assign_missing;
+            if explicit_rotate || assign_missing || lp_busy {
                 let mut exclude = vec![
                     entry_profile.port,
                     exit_profile.port,
@@ -3224,23 +3380,27 @@ async fn connect_bridge_internal(
                 }
                 let new_lp = pick_random_free_udp_port(&exclude);
                 entry_profile.listen_port = Some(new_lp);
-                entry_profile.uri = build_profile_uri(&entry_profile);
+                if persist_new_lp {
+                    entry_profile.uri = build_profile_uri(&entry_profile);
+                }
                 if let Ok(mut rt) = state_clone.lock() {
-                    if let Some(p) = rt
-                        .persistent
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.id == entry_profile.id)
-                    {
-                        p.listen_port = Some(new_lp);
-                        p.uri = entry_profile.uri.clone();
+                    if persist_new_lp {
+                        if let Some(p) = rt
+                            .persistent
+                            .profiles
+                            .iter_mut()
+                            .find(|p| p.id == entry_profile.id)
+                        {
+                            p.listen_port = Some(new_lp);
+                            p.uri = entry_profile.uri.clone();
+                        }
+                        save_persistent_state(&rt.persistent);
                     }
-                    save_persistent_state(&rt.persistent);
                     if lp_busy {
                         push_log(
                             &mut rt.logs,
                             format!(
-                                "[Мост 2-Hop / Вход] ListenPort {} занят — выбран свободный порт: {}",
+                                "[Мост 2-Hop / Вход] ListenPort {} занят — временно выбран свободный порт: {}",
                                 current_lp, new_lp
                             ),
                         );
@@ -3257,15 +3417,11 @@ async fn connect_bridge_internal(
             let entry_lp = entry_profile.listen_port.unwrap_or(0);
             let exit_lp = exit_profile.listen_port.unwrap_or(0);
             let exit_auto = exit_profile.auto_rotate_listen_port.unwrap_or(true);
-            let exit_busy = exit_lp > 0 && !is_udp_port_free(exit_lp);
-            let exit_ephemeral = exit_auto && exit_lp >= 49152;
-            let exit_failed = exit_auto && exit_prev_failed;
-            if (entry_lp > 0 && exit_lp == entry_lp)
-                || (!preserve_listen_port && exit_lp > 0)
-                || exit_busy
-                || exit_ephemeral
-                || exit_failed
-            {
+            let exit_busy = exit_lp > 0 && !wait_for_udp_port_free(exit_lp, 500);
+            let exit_collision = entry_lp > 0 && exit_lp == entry_lp;
+            let explicit_rotate = !preserve_listen_port && exit_auto && exit_lp > 0;
+            let persist_new_lp = explicit_rotate;
+            if exit_collision || explicit_rotate || exit_busy {
                 let mut exclude = vec![
                     entry_profile.port,
                     exit_profile.port,
@@ -3281,23 +3437,27 @@ async fn connect_bridge_internal(
                 }
                 let new_exit_lp = pick_random_free_udp_port(&exclude);
                 exit_profile.listen_port = Some(new_exit_lp);
-                exit_profile.uri = build_profile_uri(&exit_profile);
+                if persist_new_lp {
+                    exit_profile.uri = build_profile_uri(&exit_profile);
+                }
                 if let Ok(mut rt) = state_clone.lock() {
-                    if let Some(p) = rt
-                        .persistent
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.id == exit_profile.id)
-                    {
-                        p.listen_port = Some(new_exit_lp);
-                        p.uri = exit_profile.uri.clone();
+                    if persist_new_lp {
+                        if let Some(p) = rt
+                            .persistent
+                            .profiles
+                            .iter_mut()
+                            .find(|p| p.id == exit_profile.id)
+                        {
+                            p.listen_port = Some(new_exit_lp);
+                            p.uri = exit_profile.uri.clone();
+                        }
+                        save_persistent_state(&rt.persistent);
                     }
-                    save_persistent_state(&rt.persistent);
-                    if exit_busy {
+                    if exit_busy || exit_collision {
                         push_log(
                             &mut rt.logs,
                             format!(
-                                "[Мост 2-Hop / Выход] ListenPort {} занят — выбран свободный порт: {}",
+                                "[Мост 2-Hop / Выход] ListenPort {} занят/совпадает — временно выбран свободный порт: {}",
                                 exit_lp, new_exit_lp
                             ),
                         );
@@ -3591,19 +3751,30 @@ async fn reconnect_vpn(
 async fn disconnect_vpn(state: State<'_, SharedState>) -> Result<VpnStatus, String> {
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (stop_app, snapshot) = {
-            let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
-            let app_opt = stop_singbox_in_memory(&mut rt);
-            let snap = build_vpn_status_snapshot(&mut rt);
-            (app_opt, snap)
-        };
         #[cfg(target_os = "android")]
-        if let Some(app) = stop_app {
-            let _ = crate::android_vpn::stop_vpn(&app);
+        {
+            let (stop_app, snapshot) = {
+                let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+                let app_opt = stop_singbox_in_memory(&mut rt);
+                let snap = build_vpn_status_snapshot(&mut rt);
+                (app_opt, snap)
+            };
+            if let Some(app) = stop_app {
+                let _ = crate::android_vpn::stop_vpn(&app);
+            }
+            Ok(snapshot)
         }
         #[cfg(not(target_os = "android"))]
-        let _ = stop_app;
-        Ok(snapshot)
+        {
+            let (detached, snapshot) = {
+                let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+                let dt = detach_desktop_tunnel(&mut rt);
+                let snap = build_vpn_status_snapshot(&mut rt);
+                (dt, snap)
+            };
+            cleanup_detached_desktop_tunnel(detached, true);
+            Ok(snapshot)
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4599,7 +4770,7 @@ async fn pick_and_import_enigma_keybook(
     #[cfg(target_os = "android")]
     {
         let _ = (app, profile_id, state);
-        return Err("Импорт отдельного .nvkey поддерживается в ПК-версии (2.2.2).".to_string());
+        return Err("Импорт отдельного .nvkey поддерживается в ПК-версии (2.2.3).".to_string());
     }
 
     #[cfg(not(target_os = "android"))]
@@ -5170,6 +5341,8 @@ fn build_single_protocol_vps_creds(
         awg_port_probing: None,
         deploy_awg2: proto == "awg2",
         awg2_port: 0,
+        deploy_wg: proto == "wireguard",
+        wg_port: 51820,
         awg2_hop_ports: "20000:65000".to_string(),
         awg2_jc: None,
         awg2_jmin: None,
@@ -6908,7 +7081,8 @@ async fn open_popup_window(
         use tauri::Emitter;
         let label = format!("popup_{}", mode);
         if let Some(existing) = app.get_webview_window(&label) {
-            let _ = existing.emit(
+            let _ = app.emit_to(
+                &label,
                 "popup-params",
                 serde_json::json!({
                     "mode": mode,
@@ -9459,6 +9633,7 @@ pub fn run() {
             bridge_entry_protocol: None,
             bridge_exit_protocol: None,
             failed_handshake_profiles: HashSet::new(),
+            tunnel_gen: 0,
         }));
         app.manage(shared_state.clone());
 
@@ -9489,7 +9664,7 @@ pub fn run() {
             let tray_cleanup = shared_state.clone();
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("NeuroVeil VPN v2.2.2")
+                .tooltip("NeuroVeil VPN v2.2.3")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| {
@@ -9551,7 +9726,7 @@ pub fn run() {
 
                 if should_start_minimized {
                     let _ = window.hide();
-                    println!("[NeuroVeil VPN 2.2.2] Window started minimized to system tray.");
+                    println!("[NeuroVeil VPN 2.2.3] Window started minimized to system tray.");
                 } else {
                     let _ = window.show();
                     apply_frameless_dark_border(&window);
@@ -9559,7 +9734,7 @@ pub fn run() {
                         let _ = window.unminimize();
                     }
                     let _ = window.set_focus();
-                    println!("[NeuroVeil VPN 2.2.2] Main window shown and focused.");
+                    println!("[NeuroVeil VPN 2.2.3] Main window shown and focused.");
                 }
             }
         }
