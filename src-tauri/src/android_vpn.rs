@@ -31,6 +31,8 @@ pub struct MobileVpnStatus {
     #[serde(default)]
     pub socks_port: u16,
     #[serde(default)]
+    pub local_gw_port: u16,
+    #[serde(default)]
     pub up_bytes: u64,
     #[serde(default)]
     pub down_bytes: u64,
@@ -65,6 +67,8 @@ pub struct StartVpnResult {
     pub tunnel_rx_confirmed: bool,
     #[serde(default)]
     pub socks_port: u16,
+    #[serde(default)]
+    pub local_gw_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

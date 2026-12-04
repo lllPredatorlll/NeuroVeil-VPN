@@ -1111,11 +1111,9 @@ fn apply_mobile_vpn_status_in_memory(
                 rt.active_profile_name = Some(p.name.clone());
                 rt.active_protocol = Some(p.protocol.clone());
                 rt.active_port = Some(p.port);
-                rt.active_listen_port = if is_awg_protocol(&p.protocol)
-                    && p.protocol != "awg_vless"
-                    && p.protocol != "enigma"
-                    && !is_hydra_protocol(&p.protocol)
-                {
+                rt.active_listen_port = if p.protocol == "enigma" || is_hydra_protocol(&p.protocol) {
+                    (mob.local_gw_port > 0).then_some(mob.local_gw_port)
+                } else if is_awg_protocol(&p.protocol) && p.protocol != "awg_vless" {
                     p.listen_port
                 } else {
                     None
@@ -1131,6 +1129,9 @@ fn apply_mobile_vpn_status_in_memory(
                     rt.active_protocol = Some(proto);
                 }
             }
+        }
+        if mob.local_gw_port > 0 {
+            rt.active_listen_port = Some(mob.local_gw_port);
         }
         let delta_up = mob.up_bytes.saturating_sub(rt.up_bytes);
         let delta_down = mob.down_bytes.saturating_sub(rt.down_bytes);
@@ -1200,11 +1201,9 @@ fn apply_mobile_vpn_status_in_memory(
                 rt.active_profile_name = Some(p.name.clone());
                 rt.active_protocol = Some(p.protocol.clone());
                 rt.active_port = Some(p.port);
-                rt.active_listen_port = if is_awg_protocol(&p.protocol)
-                    && p.protocol != "awg_vless"
-                    && p.protocol != "enigma"
-                    && !is_hydra_protocol(&p.protocol)
-                {
+                rt.active_listen_port = if p.protocol == "enigma" || is_hydra_protocol(&p.protocol) {
+                    (mob.local_gw_port > 0).then_some(mob.local_gw_port)
+                } else if is_awg_protocol(&p.protocol) && p.protocol != "awg_vless" {
                     p.listen_port
                 } else {
                     None
@@ -1220,6 +1219,9 @@ fn apply_mobile_vpn_status_in_memory(
                     rt.active_protocol = Some(proto);
                 }
             }
+        }
+        if mob.local_gw_port > 0 {
+            rt.active_listen_port = Some(mob.local_gw_port);
         }
     } else {
         if rt.android_connected || rt.android_connecting || rt.active_profile_id.is_some() {
@@ -1725,6 +1727,12 @@ fn spawn_and_monitor_singbox(
             .filter(|&p| p > 0)
             .or_else(|| (start_res.socks_port > 0).then_some(start_res.socks_port));
 
+        let resolved_local_gw_port = mob_opt
+            .as_ref()
+            .map(|m| m.local_gw_port)
+            .filter(|&p| p > 0)
+            .or_else(|| (start_res.local_gw_port > 0).then_some(start_res.local_gw_port));
+
         let is_awg = is_awg_protocol(&profile.protocol)
             || bridge_entry.map(|e| is_awg_protocol(&e.protocol)).unwrap_or(false);
 
@@ -1785,7 +1793,17 @@ fn spawn_and_monitor_singbox(
                 rt.active_protocol = Some(profile.protocol.clone());
                 rt.active_port = Some(active_port);
                 rt.port_hunting_status = None;
-                rt.active_listen_port = if bridge_entry.is_none() && is_awg && profile.protocol != "awg_vless" {
+                rt.active_listen_port = if let Some(entry) = bridge_entry {
+                    if entry.protocol == "enigma" || is_hydra_protocol(&entry.protocol) {
+                        resolved_local_gw_port
+                    } else if is_awg_protocol(&entry.protocol) && entry.protocol != "awg_vless" {
+                        entry.listen_port
+                    } else {
+                        None
+                    }
+                } else if profile.protocol == "enigma" || is_hydra_protocol(&profile.protocol) {
+                    resolved_local_gw_port
+                } else if is_awg && profile.protocol != "awg_vless" {
                     profile.listen_port
                 } else {
                     None
@@ -10202,6 +10220,9 @@ pub fn run() {
                         } else {
                             None
                         };
+                        if mob.local_gw_port > 0 {
+                            rt.active_listen_port = Some(mob.local_gw_port);
+                        }
                         if rt.active_profile_id.is_none() {
                             if let Some(pid) = mob.profile_id.clone().filter(|s| !s.is_empty()) {
                                 rt.active_profile_id = Some(pid);

@@ -31,16 +31,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2270)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2280)"
           body: |
-            ### NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2270)
-            - **Снижение пинга и задержек Enigma v2 «Hydra» в 2–4 раза (Windows, Android и сервер `hydra_srv.c`)**:
-              - **Двухуровневый пул TLS 1.3 + безопасный HTTP/1.1 Keep-Alive (`< 10.5 КБ` на сокет)**: короткие интерактивные пакеты и пинги переиспользуют уже открытый TLS-канал (0 мс на рукопожатие) при строгом лимите ниже отсечки 16 КБ ТСПУ/DPI.
-              - **Параллельный адаптивный предпрогрев сокетов**: фоновый прогрев до 5 одновременных TLS 1.3 соединений (ёмкость до 8 активных сокетов), LIFO-выбор самого свежего сокета и превентивная очистка устаревших потоков — без «голодания» пула при всплесках трафика.
-              - **Непрерывный опрос без искусственных пауз и увеличенное окно ожидания TX (`120 мс`)**: ответы до 120 мс возвращаются за один RTT вместо двойного, а активный опрос на клиенте работает с нулевым интервалом.
-              - **Исправление сервера `hydra_srv.c`**: замена `pthread_cond_broadcast` на `pthread_cond_signal` + цикл ожидания до дедлайна в `handle_client_thread` (устраняет вытеснение фонового поллера ACK-пакетом), отключение 2 мс паузы коалесцирования для малых пакетов (`< 240 Б`) и автоматическое обновление бинарника при управлении VPS.
-            - **Включает все возможности v2.2.6**:
-              - Автообход SNI-блокировки DPI (Happy-Eyeballs TLS 1.3 без SNI), нативный `HydraClientTunnel` на Android, защита от отсечки 16 КБ ТСПУ, `hydra_relay_url`, IPv6, массовая замена IP VPS и QR-сканер CameraX + ZXing на Android.
+            ### NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2280)
+            - **Android — исправление порта переключения для Enigma v2 «Hydra» и Enigma v1**:
+              - **Динамический локальный порт (`active_listen_port`) вместо статического `:2053`**: на Android нативный шлюз `HydraClientTunnel` / `EnigmaClientTunnel` (как и на ПК) выбирает случайный локальный UDP-порт `127.0.0.1:0` и пробрасывает его в UI (`NeuroVeilVpnService` -> `VpnStateProvider` -> `VpnBridgePlugin` -> `lib.rs`).
+              - **Реальная смена порта по кнопке «Переподкл.» / «Автоподбор»**: при переподключении предыдущий порт локального шлюза передаётся в `excludePort` (никогда не повторяется подряд), а `NeuroVeilVpnService` принудительно перезапускает микро-потоковый шлюз без пропуска по совпадению `configJson`.
+            - **Включает все возможности v2.2.7**:
+              - Сверхнизкий пинг Hydra v2 (HTTP/1.1 Keep-Alive `< 10.5 КБ`, 2-уровневый пул TLS 1.3 до 5 параллельных прогревов, фикс `pthread_cond_signal` в `hydra_srv.c`), автообход SNI-блокировки DPI (Happy-Eyeballs TLS 1.3 без SNI), `hydra_relay_url`, IPv6, массовая замена IP VPS и QR-сканер CameraX + ZXing на Android.
           draft: false
           prerelease: false
           fail_on_unmatched_files: false
