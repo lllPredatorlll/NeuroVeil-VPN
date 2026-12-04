@@ -301,6 +301,8 @@ struct ResolvedTarget {
     http_host: String,
     path_prefix: String,
     use_tls: bool,
+    /// True when connecting through an HTTPS domain relay (Cloudflare/CDN/nginx) that requires SNI routing.
+    force_sni: bool,
 }
 
 fn resolve_hydra_target(cfg: &HydraConfig) -> Result<ResolvedTarget, String> {
@@ -324,12 +326,14 @@ fn resolve_hydra_target(cfg: &HydraConfig) -> Result<ResolvedTarget, String> {
                 format!("{}:{}", raw_host, port)
             };
             let prefix = parsed.path().trim_end_matches('/').to_string();
+            let is_domain_relay = clean_host.parse::<IpAddr>().is_err();
             return Ok(ResolvedTarget {
                 sock_addr,
                 tls_sni: clean_host.to_string(),
                 http_host,
                 path_prefix: prefix,
                 use_tls,
+                force_sni: use_tls && is_domain_relay,
             });
         }
     }
@@ -358,6 +362,7 @@ fn resolve_hydra_target(cfg: &HydraConfig) -> Result<ResolvedTarget, String> {
         http_host,
         path_prefix: String::new(),
         use_tls: true,
+        force_sni: false,
     })
 }
 
@@ -378,7 +383,7 @@ pub fn resolve_dual_stack_addr(host: &str, port: u16) -> Result<SocketAddr, Stri
         .ok_or_else(|| format!("Не найден IPv4/IPv6-адрес для {}", clean))
 }
 
-fn build_tls_connector() -> TlsConnector {
+fn build_tls_connector(enable_sni: bool) -> TlsConnector {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -386,9 +391,168 @@ fn build_tls_connector() -> TlsConnector {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier))
         .with_no_client_auth();
+    cfg.enable_sni = enable_sni;
     cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     TlsConnector::from(Arc::new(cfg))
+}
+
+const TLS_MODE_AUTO: u8 = 0;
+const TLS_MODE_NO_SNI: u8 = 1;
+const TLS_MODE_WITH_SNI: u8 = 2;
+
+#[derive(Clone)]
+struct HydraTlsDialer {
+    conn_sni: TlsConnector,
+    conn_no_sni: TlsConnector,
+    mode: Arc<std::sync::atomic::AtomicU8>,
+    consec_fails: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl HydraTlsDialer {
+    fn new(force_sni: bool) -> Self {
+        Self {
+            conn_sni: build_tls_connector(true),
+            conn_no_sni: build_tls_connector(false),
+            mode: Arc::new(std::sync::atomic::AtomicU8::new(if force_sni {
+                TLS_MODE_WITH_SNI
+            } else {
+                TLS_MODE_AUTO
+            })),
+            consec_fails: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        }
+    }
+
+    async fn dial_tls_mode(
+        &self,
+        target: &ResolvedTarget,
+        use_sni: bool,
+    ) -> Result<HydraStream, String> {
+        let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target.sock_addr))
+            .await
+            .map_err(|_| "Hydra TCP connect timeout".to_string())?
+            .map_err(|e| format!("Hydra TCP connect failed: {}", e))?;
+        let _ = tcp.set_nodelay(true);
+
+        let (connector, server_name) = if use_sni {
+            let sn = ServerName::try_from(target.tls_sni.clone())
+                .or_else(|_| ServerName::try_from("www.microsoft.com".to_string()))
+                .map_err(|_| "Invalid TLS SNI".to_string())?;
+            (&self.conn_sni, sn)
+        } else {
+            let sn = ServerName::IpAddress(target.sock_addr.ip().into());
+            (&self.conn_no_sni, sn)
+        };
+
+        let tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| {
+                if use_sni {
+                    format!("Hydra TLS handshake timeout (SNI={})", target.tls_sni)
+                } else {
+                    "Hydra TLS handshake timeout (no-SNI)".to_string()
+                }
+            })?
+            .map_err(|e| {
+                if use_sni {
+                    format!("Hydra TLS handshake failed (SNI={}): {}", target.tls_sni, e)
+                } else {
+                    format!("Hydra TLS handshake failed (no-SNI): {}", e)
+                }
+            })?;
+
+        Ok(HydraStream::Tls(tls))
+    }
+
+    async fn open<F: Fn(String)>(
+        &self,
+        target: &ResolvedTarget,
+        log_fn: &F,
+    ) -> Result<HydraStream, String> {
+        if !target.use_tls {
+            let tcp =
+                tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target.sock_addr))
+                    .await
+                    .map_err(|_| "Hydra TCP connect timeout".to_string())?
+                    .map_err(|e| format!("Hydra TCP connect failed: {}", e))?;
+            let _ = tcp.set_nodelay(true);
+            return Ok(HydraStream::Plain(tcp));
+        }
+
+        if target.force_sni {
+            return self.dial_tls_mode(target, true).await;
+        }
+
+        let cur = self.mode.load(Ordering::Relaxed);
+        if cur == TLS_MODE_AUTO {
+            // Happy-Eyeballs race: try SNI-less IP-literal TLS 1.3 and domain-SNI TLS 1.3 concurrently.
+            // Many DPI/TSPU rules reset/drop foreign VPS TLS ClientHello carrying a domain SNI,
+            // while SNI-less TLS 1.3 passes cleanly (and vice versa on SNI-whitelisting networks).
+            let fut_no_sni = self.dial_tls_mode(target, false);
+            let fut_with_sni = self.dial_tls_mode(target, true);
+            tokio::pin!(fut_no_sni);
+            tokio::pin!(fut_with_sni);
+
+            let res: Result<(HydraStream, u8), String> = tokio::select! {
+                r_no = &mut fut_no_sni => {
+                    match r_no {
+                        Ok(s) => Ok((s, TLS_MODE_NO_SNI)),
+                        Err(e_no) => match fut_with_sni.await {
+                            Ok(s) => Ok((s, TLS_MODE_WITH_SNI)),
+                            Err(e_sni) => Err(format!("{} | {}", e_no, e_sni)),
+                        },
+                    }
+                }
+                r_sni = &mut fut_with_sni => {
+                    match r_sni {
+                        Ok(s) => Ok((s, TLS_MODE_WITH_SNI)),
+                        Err(e_sni) => match fut_no_sni.await {
+                            Ok(s) => Ok((s, TLS_MODE_NO_SNI)),
+                            Err(e_no) => Err(format!("{} | {}", e_sni, e_no)),
+                        },
+                    }
+                }
+            };
+
+            return match res {
+                Ok((stream, chosen)) => {
+                    let prev = self.mode.swap(chosen, Ordering::SeqCst);
+                    self.consec_fails.store(0, Ordering::Relaxed);
+                    if prev != chosen {
+                        if chosen == TLS_MODE_NO_SNI {
+                            log_fn(
+                                "[Hydra v2] Автовыбор TLS 1.3: без SNI (IP-literal, обход SNI-блокировки DPI)".to_string(),
+                            );
+                        } else {
+                            log_fn(format!(
+                                "[Hydra v2] Автовыбор TLS 1.3: SNI={}",
+                                target.tls_sni
+                            ));
+                        }
+                    }
+                    Ok(stream)
+                }
+                Err(e) => Err(e),
+            };
+        }
+
+        let use_sni = cur == TLS_MODE_WITH_SNI;
+        match self.dial_tls_mode(target, use_sni).await {
+            Ok(s) => {
+                self.consec_fails.store(0, Ordering::Relaxed);
+                Ok(s)
+            }
+            Err(e) => {
+                let fails = self.consec_fails.fetch_add(1, Ordering::Relaxed) + 1;
+                if fails >= 2 {
+                    // Network or DPI behavior changed — re-race both TLS modes on next dial
+                    self.mode.store(TLS_MODE_AUTO, Ordering::SeqCst);
+                    self.consec_fails.store(0, Ordering::Relaxed);
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 enum HydraStream {
@@ -418,32 +582,6 @@ impl HydraStream {
     }
 }
 
-async fn open_single_stream(
-    target: &ResolvedTarget,
-    connector: &TlsConnector,
-) -> Result<HydraStream, String> {
-    let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target.sock_addr))
-        .await
-        .map_err(|_| "Hydra TCP connect timeout".to_string())?
-        .map_err(|e| format!("Hydra TCP connect failed: {}", e))?;
-    let _ = tcp.set_nodelay(true);
-
-    if !target.use_tls {
-        return Ok(HydraStream::Plain(tcp));
-    }
-
-    let server_name = ServerName::try_from(target.tls_sni.clone())
-        .or_else(|_| ServerName::try_from("www.microsoft.com".to_string()))
-        .map_err(|_| "Invalid TLS SNI".to_string())?;
-
-    let tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| "Hydra TLS handshake timeout".to_string())?
-        .map_err(|e| format!("Hydra TLS handshake failed: {}", e))?;
-
-    Ok(HydraStream::Tls(tls))
-}
-
 async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, String> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -456,10 +594,19 @@ async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, St
         if rem.is_zero() {
             return Err("Hydra HTTP response timeout".to_string());
         }
-        let n = tokio::time::timeout(rem, stream.read(&mut tmp))
-            .await
-            .map_err(|_| "Hydra HTTP read timeout".to_string())?
-            .map_err(|e| format!("Hydra HTTP read error: {}", e))?;
+        let n = match tokio::time::timeout(rem, stream.read(&mut tmp)).await {
+            Err(_) => return Err("Hydra HTTP read timeout".to_string()),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                if let Some(hend) = header_end {
+                    let body_len = raw.len().saturating_sub(hend);
+                    if content_length.map(|cl| body_len >= cl).unwrap_or(body_len > 0) {
+                        break;
+                    }
+                }
+                return Err(format!("Hydra HTTP read error: {}", e));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -508,7 +655,7 @@ async fn execute_microflow(
     target: &ResolvedTarget,
     keybook: &EnigmaKeybook,
     session_id: u64,
-    tx_packets: Vec<Vec<u8>>,
+    tx_packets: &[Vec<u8>],
     rx_budget: usize,
     wait_ms: u16,
     rng: &SystemRandom,
@@ -523,7 +670,7 @@ async fn execute_microflow(
     let body = if tx_packets.is_empty() {
         Vec::new()
     } else {
-        hydra_seal_batch(keybook, &c2s_key, &c2s_nonce, &token, &tx_packets)?
+        hydra_seal_batch(keybook, &c2s_key, &c2s_nonce, &token, tx_packets)?
     };
 
     let path_base = DECOY_PATHS[(req_nonce[0] as usize) % DECOY_PATHS.len()];
@@ -612,7 +759,11 @@ pub fn start_hydra_client_tunnel(
         "[Hydra v2] Микро-потоковый TLS 1.3 шлюз 127.0.0.1:{} -> {} (SNI={}, chunk<={}B, pool={}, sid={:016X}{})",
         local_wg_port,
         target.sock_addr,
-        target.tls_sni,
+        if target.force_sni {
+            target.tls_sni.as_str()
+        } else {
+            "auto"
+        },
         max_chunk_bytes,
         pool_size,
         session_id,
@@ -649,33 +800,51 @@ pub fn start_hydra_client_tunnel(
                     Arc::new(Mutex::new(VecDeque::with_capacity(512)));
                 let tx_notify = Arc::new(Notify::new());
                 let burst_notify = Arc::new(Notify::new());
-                let connector = build_tls_connector();
+                let dialer = HydraTlsDialer::new(target.force_sni);
                 let keybook = Arc::new(keybook);
+                let start_instant = Instant::now();
+                let last_traffic_ms = Arc::new(AtomicU64::new(0));
 
                 // Pre-warmed TLS 1.3 connection pool
                 let (prewarm_tx, prewarm_rx) = mpsc::channel::<(HydraStream, Instant)>(pool_size);
                 let prewarm_rx = Arc::new(tokio::sync::Mutex::new(prewarm_rx));
 
-                // Pre-warmer background task
+                // Adaptive pre-warmer background task:
+                // Keeps 1 warm stream ready on startup / idle, ramps up to pool_size under active traffic,
+                // and keeps streams fresh well under server's 5s SO_RCVTIMEO.
                 {
                     let stop = stop_clone.clone();
                     let target = target.clone();
-                    let connector = connector.clone();
+                    let dialer = dialer.clone();
+                    let log_fn = push_log.clone();
+                    let last_act = last_traffic_ms.clone();
                     tokio::spawn(async move {
+                        let mut initial_done = false;
                         while !stop.load(Ordering::Relaxed) {
+                            let now_ms = start_instant.elapsed().as_millis() as u64;
+                            let act_ms = last_act.load(Ordering::Relaxed);
+                            let is_active = act_ms > 0 && now_ms.saturating_sub(act_ms) < 5000;
+                            let desired_cap = if is_active { pool_size } else { 1 };
+                            let current_queued = pool_size.saturating_sub(prewarm_tx.capacity());
+                            if initial_done && current_queued >= desired_cap {
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                continue;
+                            }
+
                             let Ok(permit) = prewarm_tx.reserve().await else {
                                 break;
                             };
                             if stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            match open_single_stream(&target, &connector).await {
+                            match dialer.open(&target, &log_fn).await {
                                 Ok(stream) => {
+                                    initial_done = true;
                                     permit.send((stream, Instant::now()));
                                 }
                                 Err(_) => {
                                     drop(permit);
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
                                 }
                             }
                         }
@@ -689,6 +858,7 @@ pub fn start_hydra_client_tunnel(
                     let peer_ref = last_local_peer.clone();
                     let q = tx_queue.clone();
                     let notify = tx_notify.clone();
+                    let last_act = last_traffic_ms.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 4096];
                         while !stop.load(Ordering::Relaxed) {
@@ -699,6 +869,10 @@ pub fn start_hydra_client_tunnel(
                             .await
                             {
                                 Ok(Ok((n, peer))) if n > 0 => {
+                                    last_act.store(
+                                        start_instant.elapsed().as_millis() as u64,
+                                        Ordering::Relaxed,
+                                    );
                                     if let Ok(mut p) = peer_ref.lock() {
                                         *p = Some(peer);
                                     }
@@ -721,7 +895,7 @@ pub fn start_hydra_client_tunnel(
                 for worker_idx in 0..pool_size {
                     let stop = stop_clone.clone();
                     let target = target.clone();
-                    let connector = connector.clone();
+                    let dialer = dialer.clone();
                     let kb = keybook.clone();
                     let q = tx_queue.clone();
                     let tx_n = tx_notify.clone();
@@ -733,6 +907,7 @@ pub fn start_hydra_client_tunnel(
                     let mf_ok = mf_ok_clone.clone();
                     let mf_err = mf_err_clone.clone();
                     let log_fn = push_log.clone();
+                    let last_act = last_traffic_ms.clone();
 
                     let h = tokio::spawn(async move {
                         let rng = SystemRandom::new();
@@ -806,32 +981,33 @@ pub fn start_hydra_client_tunnel(
                                 max_chunk_bytes
                             };
                             let wait_ms: u16 = if !batch.is_empty() {
-                                15
+                                35
                             } else if worker_idx == 0 {
                                 90
                             } else {
                                 10
                             };
 
-                            // Acquire pre-warmed stream (discard if older than 12s) or dial directly
+                            // Acquire fresh pre-warmed stream (strictly <3.2s old so it never hits server's 5s SO_RCVTIMEO)
                             let mut stream_opt: Option<HydraStream> = None;
                             {
                                 let mut rx_guard = prewarm.lock().await;
                                 while let Ok((s, created)) = rx_guard.try_recv() {
-                                    if created.elapsed() < Duration::from_secs(12) {
+                                    if created.elapsed() < Duration::from_millis(3200) {
                                         stream_opt = Some(s);
                                         break;
                                     }
                                 }
                             }
+                            let mut used_prewarm = stream_opt.is_some();
                             let mut stream = match stream_opt {
                                 Some(s) => s,
-                                None => match open_single_stream(&target, &connector).await {
+                                None => match dialer.open(&target, &log_fn).await {
                                     Ok(s) => s,
                                     Err(e) => {
                                         consecutive_errs = consecutive_errs.saturating_add(1);
                                         let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
-                                        if errs == 1 || errs % 20 == 0 {
+                                        if errs == 1 || errs % 15 == 0 {
                                             log_fn(format!("[Hydra v2] Ошибка подключения микро-потока: {}", e));
                                         }
                                         // Re-queue unsent TX packets if any
@@ -852,18 +1028,38 @@ pub fn start_hydra_client_tunnel(
                             };
 
                             let tx_count = batch.len() as u64;
-                            match execute_microflow(
+                            let mut flow_res = execute_microflow(
                                 &mut stream,
                                 &target,
                                 &kb,
                                 session_id,
-                                batch,
+                                &batch,
                                 rx_budget,
                                 wait_ms,
                                 &rng,
                             )
-                            .await
-                            {
+                            .await;
+
+                            // If a pre-warmed stream went stale right as we wrote, retry once on a fresh stream with zero packet loss!
+                            if flow_res.is_err() && used_prewarm && !stop.load(Ordering::Relaxed) {
+                                used_prewarm = false;
+                                if let Ok(mut fresh_stream) = dialer.open(&target, &log_fn).await {
+                                    flow_res = execute_microflow(
+                                        &mut fresh_stream,
+                                        &target,
+                                        &kb,
+                                        session_id,
+                                        &batch,
+                                        rx_budget,
+                                        wait_ms,
+                                        &rng,
+                                    )
+                                    .await;
+                                }
+                            }
+                            let _ = used_prewarm;
+
+                            match flow_res {
                                 Ok((rx_pkts, has_more, (r1, r2, r3))) => {
                                     consecutive_errs = 0;
                                     let flows = mf_ok.fetch_add(1, Ordering::Relaxed) + 1;
@@ -871,6 +1067,10 @@ pub fn start_hydra_client_tunnel(
 
                                     if tx_count > 0 || rx_count > 0 {
                                         last_activity = Instant::now();
+                                        last_act.store(
+                                            start_instant.elapsed().as_millis() as u64,
+                                            Ordering::Relaxed,
+                                        );
                                     }
 
                                     if !rx_pkts.is_empty() {
@@ -913,6 +1113,16 @@ pub fn start_hydra_client_tunnel(
                                     let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
                                     if errs == 1 || errs % 15 == 0 {
                                         log_fn(format!("[Hydra v2] Ошибка обмена микро-потока: {}", e));
+                                    }
+                                    // Re-queue unsent TX packets if any so WireGuard handshakes aren't dropped
+                                    if !batch.is_empty() {
+                                        if let Ok(mut guard) = q.lock() {
+                                            for pkt in batch.into_iter().rev() {
+                                                if guard.len() < 512 {
+                                                    guard.push_front(pkt);
+                                                }
+                                            }
+                                        }
                                     }
                                     let backoff = (100 * consecutive_errs.min(6)) as u64;
                                     tokio::time::sleep(Duration::from_millis(backoff)).await;

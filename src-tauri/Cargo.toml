@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.2.5"
-description = "NeuroVeil VPN Client 2.2.5 (Enigma v2 Hydra, IPv6, Bulk VPS IP Replace, Android QR Scanner, Enigma v1, AmneziaWG 3.1, WireGuard, VLESS Reality, 2-Hop Cascade & QUIC over sing-box)"
+version = "2.2.6"
+description = "NeuroVeil VPN Client 2.2.6 (Enigma v2 Hydra Fix: Anti-SNI DPI + Native Android Hydra, IPv6, Bulk VPS IP Replace, Android QR Scanner)"
 authors = ["vlad"]
 edition = "2021"
 
