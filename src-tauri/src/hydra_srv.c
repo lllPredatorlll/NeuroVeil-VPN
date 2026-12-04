@@ -651,7 +651,7 @@ static void *wg_reader_thread(void *arg) {
                     memcpy(dst->data, buf, (size_t)n);
                     s->q_tail = (s->q_tail + 1) % RX_QUEUE_CAP;
                     s->q_count++;
-                    pthread_cond_broadcast(&s->q_cond);
+                    pthread_cond_signal(&s->q_cond);
                 }
                 pthread_mutex_unlock(&s->q_lock);
             }
@@ -746,6 +746,25 @@ static long parse_content_length(const char *headers) {
     return 0;
 }
 
+#define HYDRA_KA_MAX_BYTES 10500
+#define HYDRA_KA_MAX_REQS  16
+
+static int parse_want_keep_alive(const char *headers) {
+    const char *p = headers;
+    while (*p) {
+        if (strncasecmp(p, "Connection:", 11) == 0) {
+            const char *v = p + 11;
+            while (*v == ' ' || *v == '\t') v++;
+            if (strncasecmp(v, "keep-alive", 10) == 0) return 1;
+            if (strncasecmp(v, "close", 5) == 0) return 0;
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
 typedef struct {
     int fd;
 } client_arg_t;
@@ -758,7 +777,7 @@ static void *handle_client_thread(void *arg) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     struct timeval tv;
-    tv.tv_sec = 12;
+    tv.tv_sec = 8;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -775,252 +794,263 @@ static void *handle_client_thread(void *arg) {
         goto done;
     }
 
-    /* Read HTTP request headers up to \r\n\r\n */
     char hdr_buf[MAX_HTTP_HDR + 1];
     size_t hdr_len = 0;
-    char *hdr_end = NULL;
-    while (hdr_len < MAX_HTTP_HDR) {
-        int r = SSL_read(ssl, hdr_buf + hdr_len, (int)(MAX_HTTP_HDR - hdr_len));
-        if (r <= 0) break;
-        hdr_len += (size_t)r;
+    size_t conn_wire_bytes = 0;
+    int conn_reqs = 0;
+
+    while (g_running) {
         hdr_buf[hdr_len] = '\0';
-        hdr_end = strstr(hdr_buf, "\r\n\r\n");
-        if (hdr_end) break;
-    }
-    if (!hdr_end) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(fd);
-        goto done;
-    }
-
-    size_t hdr_total = (size_t)(hdr_end - hdr_buf) + 4;
-    char req_path[128] = "/";
-    {
-        const char *sp1 = strchr(hdr_buf, ' ');
-        if (sp1) {
-            sp1++;
-            const char *sp2 = strchr(sp1, ' ');
-            if (sp2 && sp2 > sp1) {
-                size_t plen = (size_t)(sp2 - sp1);
-                if (plen >= sizeof(req_path)) plen = sizeof(req_path) - 1;
-                memcpy(req_path, sp1, plen);
-                req_path[plen] = '\0';
-            }
-        }
-    }
-
-    long content_len = parse_content_length(hdr_buf);
-    if (content_len < 0 || content_len > MAX_HTTP_BODY) {
-        send_decoy_response(ssl, req_path);
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(fd);
-        goto done;
-    }
-
-    /* Extract and validate _nv_sid cookie */
-    char sid_hex[80];
-    int sid_hex_len = extract_cookie_param(hdr_buf, "_nv_sid", sid_hex, sizeof(sid_hex));
-    uint8_t token[32];
-    uint64_t session_id = 0, matched_slot = 0;
-    if (sid_hex_len != 64 ||
-        parse_hex_bytes(sid_hex, token, 32) != 0 ||
-        hydra_verify_token(token, (uint64_t)time(NULL), &session_id, &matched_slot) != 0) {
-        send_decoy_response(ssl, req_path);
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(fd);
-        goto done;
-    }
-
-    /* Parse optional rx budget (_nv_b) and poll wait ms (_nv_w) */
-    size_t rx_budget = 10240;
-    char b_str[16];
-    if (extract_cookie_param(hdr_buf, "_nv_b", b_str, sizeof(b_str)) > 0) {
-        long bv = strtol(b_str, NULL, 10);
-        if (bv >= 1500 && bv <= 58000) rx_budget = (size_t)bv;
-    }
-    int wait_ms = 45;
-    char w_str[16];
-    if (extract_cookie_param(hdr_buf, "_nv_w", w_str, sizeof(w_str)) > 0) {
-        long wv = strtol(w_str, NULL, 10);
-        if (wv >= 0 && wv <= 300) wait_ms = (int)wv;
-    }
-
-    /* Read remaining HTTP body */
-    uint8_t *body = NULL;
-    if (content_len > 0) {
-        body = (uint8_t *)malloc((size_t)content_len);
-        if (!body) {
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-            close(fd);
-            goto done;
-        }
-        size_t already = hdr_len - hdr_total;
-        if (already > (size_t)content_len) already = (size_t)content_len;
-        if (already > 0) memcpy(body, hdr_buf + hdr_total, already);
-        size_t got = already;
-        while (got < (size_t)content_len) {
-            int r = SSL_read(ssl, body + got, (int)((size_t)content_len - got));
+        char *hdr_end = (hdr_len > 0) ? strstr(hdr_buf, "\r\n\r\n") : NULL;
+        while (!hdr_end && hdr_len < MAX_HTTP_HDR) {
+            int r = SSL_read(ssl, hdr_buf + hdr_len, (int)(MAX_HTTP_HDR - hdr_len));
             if (r <= 0) break;
-            got += (size_t)r;
+            hdr_len += (size_t)r;
+            hdr_buf[hdr_len] = '\0';
+            hdr_end = strstr(hdr_buf, "\r\n\r\n");
         }
-        if (got < (size_t)content_len) {
-            free(body);
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-            close(fd);
-            goto done;
+        if (!hdr_end) {
+            break;
         }
-    }
 
-    uint8_t c2s_key[32], s2c_key[32], c2s_nonce[12], s2c_nonce[12];
-    hydra_derive_keys(matched_slot, token, c2s_key, s2c_key, c2s_nonce, s2c_nonce);
+        size_t hdr_total = (size_t)(hdr_end - hdr_buf) + 4;
+        /* Null-terminate headers temporarily while parsing header fields */
+        char saved_ch = hdr_buf[hdr_total];
+        hdr_buf[hdr_total] = '\0';
 
-    hydra_session_t *sess = get_or_create_session(session_id);
-    if (!sess) {
-        free(body);
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(fd);
-        goto done;
-    }
-
-    /* Decrypt & inject uplink WireGuard packets */
-    if (content_len > 0) {
-        uint8_t *pt = (uint8_t *)malloc((size_t)content_len);
-        if (pt) {
-            int pt_len = aead_decrypt(c2s_key, c2s_nonce, token, 16, body, (size_t)content_len, pt);
-            if (pt_len >= 4) {
-                uint16_t pkt_count = load16_be(pt + 2);
-                size_t pos = 4;
-                for (uint16_t i = 0; i < pkt_count && pos + 2 <= (size_t)pt_len; i++) {
-                    uint16_t plen = load16_be(pt + pos);
-                    pos += 2;
-                    if (plen == 0 || plen > MAX_WG_PKT || pos + plen > (size_t)pt_len) break;
-                    int wg_fd = sess->wg_fd;
-                    if (wg_fd >= 0) {
-                        (void)send(wg_fd, pt + pos, plen, MSG_DONTWAIT);
-                    }
-                    pos += plen;
+        char req_path[128] = "/";
+        {
+            const char *sp1 = strchr(hdr_buf, ' ');
+            if (sp1) {
+                sp1++;
+                const char *sp2 = strchr(sp1, ' ');
+                if (sp2 && sp2 > sp1) {
+                    size_t plen = (size_t)(sp2 - sp1);
+                    if (plen >= sizeof(req_path)) plen = sizeof(req_path) - 1;
+                    memcpy(req_path, sp1, plen);
+                    req_path[plen] = '\0';
                 }
-            } else {
-                /* AEAD tampering: answer with decoy and abort */
-                free(pt);
-                free(body);
-                send_decoy_response(ssl, req_path);
-                SSL_shutdown(ssl);
-                SSL_free(ssl);
-                close(fd);
-                goto done;
             }
-            free(pt);
         }
-        free(body);
-        body = NULL;
-    }
 
-    /* Collect downlink WG packets from session queue up to rx_budget */
-    size_t max_plain = (rx_budget > HYDRA_TAG_LEN + 64) ? (rx_budget - HYDRA_TAG_LEN) : 1500;
-    if (max_plain > 60000) max_plain = 60000;
+        long content_len = parse_content_length(hdr_buf);
+        if (content_len < 0 || content_len > MAX_HTTP_BODY) {
+            send_decoy_response(ssl, req_path);
+            break;
+        }
 
-    uint8_t *resp_pt = (uint8_t *)malloc(max_plain + 128);
-    uint8_t *resp_ct = (uint8_t *)malloc(max_plain + 128 + HYDRA_TAG_LEN);
-    if (!resp_pt || !resp_ct) {
+        /* Extract and validate _nv_sid cookie */
+        char sid_hex[80];
+        int sid_hex_len = extract_cookie_param(hdr_buf, "_nv_sid", sid_hex, sizeof(sid_hex));
+        uint8_t token[32];
+        uint64_t session_id = 0, matched_slot = 0;
+        if (sid_hex_len != 64 ||
+            parse_hex_bytes(sid_hex, token, 32) != 0 ||
+            hydra_verify_token(token, (uint64_t)time(NULL), &session_id, &matched_slot) != 0) {
+            send_decoy_response(ssl, req_path);
+            break;
+        }
+
+        /* Parse optional rx budget (_nv_b), poll wait ms (_nv_w), and Keep-Alive intent */
+        size_t rx_budget = 10240;
+        char b_str[16];
+        if (extract_cookie_param(hdr_buf, "_nv_b", b_str, sizeof(b_str)) > 0) {
+            long bv = strtol(b_str, NULL, 10);
+            if (bv >= 1500 && bv <= 58000) rx_budget = (size_t)bv;
+        }
+        int wait_ms = 45;
+        char w_str[16];
+        if (extract_cookie_param(hdr_buf, "_nv_w", w_str, sizeof(w_str)) > 0) {
+            long wv = strtol(w_str, NULL, 10);
+            if (wv >= 0 && wv <= 300) wait_ms = (int)wv;
+        }
+        int client_ka = parse_want_keep_alive(hdr_buf);
+        hdr_buf[hdr_total] = saved_ch;
+
+        /* Read remaining HTTP body */
+        uint8_t *body = NULL;
+        size_t already = hdr_len - hdr_total;
+        if (content_len > 0) {
+            body = (uint8_t *)malloc((size_t)content_len);
+            if (!body) break;
+            size_t copy_n = (already > (size_t)content_len) ? (size_t)content_len : already;
+            if (copy_n > 0) memcpy(body, hdr_buf + hdr_total, copy_n);
+            size_t got = copy_n;
+            while (got < (size_t)content_len) {
+                int r = SSL_read(ssl, body + got, (int)((size_t)content_len - got));
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+            if (got < (size_t)content_len) {
+                free(body);
+                break;
+            }
+        }
+        if (already > (size_t)content_len) {
+            size_t leftover = already - (size_t)content_len;
+            memmove(hdr_buf, hdr_buf + hdr_total + (size_t)content_len, leftover);
+            hdr_len = leftover;
+        } else {
+            hdr_len = 0;
+        }
+
+        uint8_t c2s_key[32], s2c_key[32], c2s_nonce[12], s2c_nonce[12];
+        hydra_derive_keys(matched_slot, token, c2s_key, s2c_key, c2s_nonce, s2c_nonce);
+
+        hydra_session_t *sess = get_or_create_session(session_id);
+        if (!sess) {
+            free(body);
+            break;
+        }
+
+        /* Decrypt & inject uplink WireGuard packets */
+        if (content_len > 0) {
+            int auth_ok = 0;
+            uint8_t *pt = (uint8_t *)malloc((size_t)content_len);
+            if (pt) {
+                int pt_len = aead_decrypt(c2s_key, c2s_nonce, token, 16, body, (size_t)content_len, pt);
+                if (pt_len >= 4) {
+                    auth_ok = 1;
+                    uint16_t pkt_count = load16_be(pt + 2);
+                    size_t pos = 4;
+                    for (uint16_t i = 0; i < pkt_count && pos + 2 <= (size_t)pt_len; i++) {
+                        uint16_t plen = load16_be(pt + pos);
+                        pos += 2;
+                        if (plen == 0 || plen > MAX_WG_PKT || pos + plen > (size_t)pt_len) break;
+                        int wg_fd = sess->wg_fd;
+                        if (wg_fd >= 0) {
+                            (void)send(wg_fd, pt + pos, plen, MSG_DONTWAIT);
+                        }
+                        pos += plen;
+                    }
+                }
+                free(pt);
+            }
+            free(body);
+            body = NULL;
+            if (!auth_ok) {
+                /* AEAD tampering: answer with decoy and abort */
+                send_decoy_response(ssl, req_path);
+                break;
+            }
+        }
+
+        /* Collect downlink WG packets from session queue up to rx_budget */
+        size_t max_plain = (rx_budget > HYDRA_TAG_LEN + 64) ? (rx_budget - HYDRA_TAG_LEN) : 1500;
+        if (max_plain > 60000) max_plain = 60000;
+
+        uint8_t *resp_pt = (uint8_t *)malloc(max_plain + 128);
+        uint8_t *resp_ct = (uint8_t *)malloc(max_plain + 128 + HYDRA_TAG_LEN);
+        if (!resp_pt || !resp_ct) {
+            free(resp_pt);
+            free(resp_ct);
+            break;
+        }
+
+        size_t pos = 4;
+        uint16_t out_cnt = 0;
+        uint8_t has_more = 0;
+
+        pthread_mutex_lock(&sess->q_lock);
+        if (sess->q_count == 0 && wait_ms > 0 && g_running) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            long add_ns = (long)wait_ms * 1000000L;
+            ts.tv_sec += add_ns / 1000000000L;
+            ts.tv_nsec += add_ns % 1000000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000L;
+            }
+            while (sess->q_count == 0 && g_running) {
+                int rc = pthread_cond_timedwait(&sess->q_cond, &sess->q_lock, &ts);
+                if (rc == ETIMEDOUT) break;
+                if (rc != 0 && rc != EINTR) break;
+            }
+        }
+
+        /* Brief 2ms coalescing wait ONLY when single large packet (>240B) arrived; never delay pings/ACKs */
+        if (sess->q_count == 1 && wait_ms > 0 && sess->rx_q[sess->q_head].len >= 240) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 2000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&sess->q_cond, &sess->q_lock, &ts);
+        }
+
+        while (sess->q_count > 0 && out_cnt < 64) {
+            wg_pkt_slot_t *pkt = &sess->rx_q[sess->q_head];
+            size_t need = 2 + (size_t)pkt->len;
+            if (out_cnt > 0 && pos + need > max_plain) {
+                break;
+            }
+            if (pos + need > max_plain + 64) {
+                break;
+            }
+            store16_be(resp_pt + pos, pkt->len);
+            pos += 2;
+            memcpy(resp_pt + pos, pkt->data, pkt->len);
+            pos += pkt->len;
+            sess->q_head = (sess->q_head + 1) % RX_QUEUE_CAP;
+            sess->q_count--;
+            out_cnt++;
+        }
+        if (sess->q_count > 0) has_more = 1;
+        pthread_mutex_unlock(&sess->q_lock);
+
+        /* Random small padding from keybook corpus (8..40 bytes) to obscure frame sizes */
+        uint8_t pad_len = (uint8_t)(8 + (token[15] % 33));
+        if (pos + pad_len > max_plain) {
+            pad_len = (pos < max_plain) ? (uint8_t)(max_plain - pos) : 0;
+        }
+        resp_pt[0] = has_more ? 0x01 : 0x00;
+        resp_pt[1] = pad_len;
+        store16_be(resp_pt + 2, out_cnt);
+        if (pad_len > 0) {
+            size_t coff = ((size_t)token[12] << 8) | (size_t)token[13];
+            kb_copy_corpus(coff, resp_pt + pos, pad_len);
+            pos += pad_len;
+        }
+
+        aead_encrypt(s2c_key, s2c_nonce, token, 16, resp_pt, pos, resp_ct);
+        size_t ct_total = pos + HYDRA_TAG_LEN;
+
+        conn_reqs++;
+        size_t est_wire = conn_wire_bytes + hdr_total + (size_t)content_len + 220 + ct_total;
+        int can_ka = client_ka &&
+                     (conn_reqs < HYDRA_KA_MAX_REQS) &&
+                     (est_wire + 2600 <= HYDRA_KA_MAX_BYTES);
+
+        char resp_hdr[256];
+        int rh_len = snprintf(resp_hdr, sizeof(resp_hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Server: nginx/1.24.0\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Cache-Control: no-store\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: %s\r\n\r\n",
+            ct_total,
+            can_ka ? "keep-alive" : "close");
+
+        int write_ok = 0;
+        if (rh_len > 0) {
+            if (ssl_write_all(ssl, (const uint8_t *)resp_hdr, (size_t)rh_len) == 0 &&
+                ssl_write_all(ssl, resp_ct, ct_total) == 0) {
+                write_ok = 1;
+                conn_wire_bytes += hdr_total + (size_t)content_len + (size_t)rh_len + ct_total;
+            }
+        }
+
         free(resp_pt);
         free(resp_ct);
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(fd);
-        goto done;
-    }
-
-    size_t pos = 4;
-    uint16_t out_cnt = 0;
-    uint8_t has_more = 0;
-
-    pthread_mutex_lock(&sess->q_lock);
-    if (sess->q_count == 0 && wait_ms > 0) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        long add_ns = (long)wait_ms * 1000000L;
-        ts.tv_sec += add_ns / 1000000000L;
-        ts.tv_nsec += add_ns % 1000000000L;
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
-        pthread_cond_timedwait(&sess->q_cond, &sess->q_lock, &ts);
-    }
-
-    /* Brief 2ms coalescing wait if only 1 small packet arrived and room remains */
-    if (sess->q_count == 1 && wait_ms > 0) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 2000000L;
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
-        pthread_cond_timedwait(&sess->q_cond, &sess->q_lock, &ts);
-    }
-
-    while (sess->q_count > 0 && out_cnt < 64) {
-        wg_pkt_slot_t *pkt = &sess->rx_q[sess->q_head];
-        size_t need = 2 + (size_t)pkt->len;
-        if (out_cnt > 0 && pos + need > max_plain) {
+        if (!write_ok || !can_ka) {
             break;
         }
-        if (pos + need > max_plain + 64) {
-            break;
-        }
-        store16_be(resp_pt + pos, pkt->len);
-        pos += 2;
-        memcpy(resp_pt + pos, pkt->data, pkt->len);
-        pos += pkt->len;
-        sess->q_head = (sess->q_head + 1) % RX_QUEUE_CAP;
-        sess->q_count--;
-        out_cnt++;
-    }
-    if (sess->q_count > 0) has_more = 1;
-    pthread_mutex_unlock(&sess->q_lock);
-
-    /* Random small padding from keybook corpus (8..40 bytes) to obscure frame sizes */
-    uint8_t pad_len = (uint8_t)(8 + (token[15] % 33));
-    if (pos + pad_len > max_plain) {
-        pad_len = (pos < max_plain) ? (uint8_t)(max_plain - pos) : 0;
-    }
-    resp_pt[0] = has_more ? 0x01 : 0x00;
-    resp_pt[1] = pad_len;
-    store16_be(resp_pt + 2, out_cnt);
-    if (pad_len > 0) {
-        size_t coff = ((size_t)token[12] << 8) | (size_t)token[13];
-        kb_copy_corpus(coff, resp_pt + pos, pad_len);
-        pos += pad_len;
     }
 
-    aead_encrypt(s2c_key, s2c_nonce, token, 16, resp_pt, pos, resp_ct);
-    size_t ct_total = pos + HYDRA_TAG_LEN;
-
-    char resp_hdr[256];
-    int rh_len = snprintf(resp_hdr, sizeof(resp_hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Server: nginx/1.24.0\r\n"
-        "Content-Type: application/octet-stream\r\n"
-        "Cache-Control: no-store\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: close\r\n\r\n",
-        ct_total);
-    if (rh_len > 0) {
-        if (ssl_write_all(ssl, (const uint8_t *)resp_hdr, (size_t)rh_len) == 0) {
-            (void)ssl_write_all(ssl, resp_ct, ct_total);
-        }
-    }
-
-    free(resp_pt);
-    free(resp_ct);
     SSL_shutdown(ssl);
     SSL_free(ssl);
     close(fd);

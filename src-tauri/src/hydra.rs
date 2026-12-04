@@ -14,7 +14,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -582,11 +582,35 @@ impl HydraStream {
     }
 }
 
-async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, String> {
+struct HydraConn {
+    stream: HydraStream,
+    created_at: Instant,
+    last_used_at: Instant,
+    bytes_used: usize,
+    req_count: u32,
+}
+
+impl HydraConn {
+    fn from_fresh(stream: HydraStream) -> Self {
+        let now = Instant::now();
+        Self {
+            stream,
+            created_at: now,
+            last_used_at: now,
+            bytes_used: 0,
+            req_count: 0,
+        }
+    }
+}
+
+async fn read_http_response_body(
+    stream: &mut HydraStream,
+) -> Result<(Vec<u8>, bool, usize), String> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_length: Option<usize> = None;
+    let mut server_keep_alive = false;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -601,7 +625,7 @@ async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, St
                 if let Some(hend) = header_end {
                     let body_len = raw.len().saturating_sub(hend);
                     if content_length.map(|cl| body_len >= cl).unwrap_or(body_len > 0) {
-                        break;
+                        return Ok((raw[hend..].to_vec(), false, raw.len()));
                     }
                 }
                 return Err(format!("Hydra HTTP read error: {}", e));
@@ -624,9 +648,17 @@ async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, St
                 }
                 for line in hdr_str.lines() {
                     if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            if let Ok(cl) = v.trim().parse::<usize>() {
+                        let kl = k.trim();
+                        let vl = v.trim();
+                        if kl.eq_ignore_ascii_case("content-length") {
+                            if let Ok(cl) = vl.parse::<usize>() {
                                 content_length = Some(cl);
+                            }
+                        } else if kl.eq_ignore_ascii_case("connection") {
+                            if vl.eq_ignore_ascii_case("keep-alive") {
+                                server_keep_alive = true;
+                            } else if vl.eq_ignore_ascii_case("close") {
+                                server_keep_alive = false;
                             }
                         }
                     }
@@ -635,7 +667,11 @@ async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, St
         }
         if let (Some(hend), Some(cl)) = (header_end, content_length) {
             if raw.len() >= hend + cl {
-                return Ok(raw[hend..hend + cl].to_vec());
+                return Ok((
+                    raw[hend..hend + cl].to_vec(),
+                    server_keep_alive,
+                    hend + cl,
+                ));
             }
         }
         if raw.len() > 131072 {
@@ -644,22 +680,24 @@ async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, St
     }
 
     if let Some(hend) = header_end {
-        Ok(raw[hend..].to_vec())
+        let len = raw.len();
+        Ok((raw[hend..].to_vec(), false, len))
     } else {
         Err("Hydra incomplete HTTP response".to_string())
     }
 }
 
 async fn execute_microflow(
-    stream: &mut HydraStream,
+    conn: &mut HydraConn,
     target: &ResolvedTarget,
     keybook: &EnigmaKeybook,
     session_id: u64,
     tx_packets: &[Vec<u8>],
     rx_budget: usize,
     wait_ms: u16,
+    request_keepalive: bool,
     rng: &SystemRandom,
-) -> Result<(Vec<Vec<u8>>, bool, (u8, u8, u8)), String> {
+) -> Result<(Vec<Vec<u8>>, bool, (u8, u8, u8), bool), String> {
     let mut req_nonce = [0u8; 8];
     rng.fill(&mut req_nonce)
         .map_err(|_| "CSPRNG failure".to_string())?;
@@ -680,6 +718,11 @@ async fn execute_microflow(
         format!("{}{}", target.path_prefix, path_base)
     };
     let sid_hex = to_hex_lower(&token);
+    let conn_hdr = if request_keepalive {
+        "keep-alive"
+    } else {
+        "close"
+    };
 
     let req_hdr = format!(
         "POST {} HTTP/1.1\r\n\
@@ -689,27 +732,33 @@ async fn execute_microflow(
          Content-Type: application/octet-stream\r\n\
          Cookie: _nv_sid={}; _nv_b={}; _nv_w={}\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: {}\r\n\r\n",
         full_path,
         target.http_host,
         sid_hex,
         rx_budget,
         wait_ms,
-        body.len()
+        body.len(),
+        conn_hdr
     );
 
     let mut req_buf = Vec::with_capacity(req_hdr.len() + body.len());
     req_buf.extend_from_slice(req_hdr.as_bytes());
     req_buf.extend_from_slice(&body);
 
-    stream
+    conn.stream
         .write_all(&req_buf)
         .await
         .map_err(|e| format!("Hydra write error: {}", e))?;
 
-    let resp_body = read_http_response_body(stream).await?;
+    let (resp_body, server_ka, resp_wire_bytes) = read_http_response_body(&mut conn.stream).await?;
+    conn.last_used_at = Instant::now();
+    conn.req_count = conn.req_count.saturating_add(1);
+    conn.bytes_used = conn.bytes_used.saturating_add(req_buf.len() + resp_wire_bytes);
+
     let (rx_pkts, has_more) = hydra_open_batch(&s2c_key, &s2c_nonce, &token, &resp_body)?;
-    Ok((rx_pkts, has_more, rotors))
+    let can_reuse = request_keepalive && server_ka;
+    Ok((rx_pkts, has_more, rotors, can_reuse))
 }
 
 pub fn start_hydra_client_tunnel(
@@ -800,52 +849,98 @@ pub fn start_hydra_client_tunnel(
                     Arc::new(Mutex::new(VecDeque::with_capacity(512)));
                 let tx_notify = Arc::new(Notify::new());
                 let burst_notify = Arc::new(Notify::new());
+                let prewarm_need = Arc::new(Notify::new());
                 let dialer = HydraTlsDialer::new(target.force_sni);
                 let keybook = Arc::new(keybook);
                 let start_instant = Instant::now();
                 let last_traffic_ms = Arc::new(AtomicU64::new(0));
 
-                // Pre-warmed TLS 1.3 connection pool
-                let (prewarm_tx, prewarm_rx) = mpsc::channel::<(HydraStream, Instant)>(pool_size);
-                let prewarm_rx = Arc::new(tokio::sync::Mutex::new(prewarm_rx));
+                // Tier 1: Keep-Alive reusable TLS 1.3 pool (0ms handshake when server supports it & <10KB/conn)
+                let reusable_pool: Arc<Mutex<VecDeque<HydraConn>>> =
+                    Arc::new(Mutex::new(VecDeque::with_capacity(pool_size)));
 
-                // Adaptive pre-warmer background task:
-                // Keeps 1 warm stream ready on startup / idle, ramps up to pool_size under active traffic,
-                // and keeps streams fresh well under server's 5s SO_RCVTIMEO.
+                // Tier 2: Pre-warmed fresh TLS 1.3 pool (filled concurrently so workers rarely ever dial synchronously)
+                let prewarm_pool: Arc<Mutex<VecDeque<HydraConn>>> =
+                    Arc::new(Mutex::new(VecDeque::with_capacity(pool_size.max(8) + 2)));
+                let prewarm_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+                // Concurrent adaptive pre-warmer supervisor + stale socket trimmer
                 {
                     let stop = stop_clone.clone();
                     let target = target.clone();
                     let dialer = dialer.clone();
                     let log_fn = push_log.clone();
                     let last_act = last_traffic_ms.clone();
+                    let pool = prewarm_pool.clone();
+                    let reusable = reusable_pool.clone();
+                    let in_flight = prewarm_in_flight.clone();
+                    let need_n = prewarm_need.clone();
                     tokio::spawn(async move {
-                        let mut initial_done = false;
+                        let max_parallel = 5usize;
+                        let max_pool_cap = pool_size.max(8);
                         while !stop.load(Ordering::Relaxed) {
-                            let now_ms = start_instant.elapsed().as_millis() as u64;
-                            let act_ms = last_act.load(Ordering::Relaxed);
-                            let is_active = act_ms > 0 && now_ms.saturating_sub(act_ms) < 5000;
-                            let desired_cap = if is_active { pool_size } else { 1 };
-                            let current_queued = pool_size.saturating_sub(prewarm_tx.capacity());
-                            if initial_done && current_queued >= desired_cap {
-                                tokio::time::sleep(Duration::from_millis(80)).await;
-                                continue;
+                            // Trim stale sockets proactively so workers always get a fresh socket
+                            if let Ok(mut guard) = pool.lock() {
+                                while let Some(front) = guard.front() {
+                                    if front.created_at.elapsed() >= Duration::from_millis(2700) {
+                                        guard.pop_front();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Ok(mut rguard) = reusable.lock() {
+                                while let Some(front) = rguard.front() {
+                                    if front.last_used_at.elapsed() >= Duration::from_millis(3200)
+                                        || front.created_at.elapsed() >= Duration::from_secs(9)
+                                    {
+                                        rguard.pop_front();
+                                    } else {
+                                        break;
+                                    }
+                                }
                             }
 
-                            let Ok(permit) = prewarm_tx.reserve().await else {
-                                break;
-                            };
-                            if stop.load(Ordering::Relaxed) {
-                                break;
+                            let now_ms = start_instant.elapsed().as_millis() as u64;
+                            let act_ms = last_act.load(Ordering::Relaxed);
+                            let is_active = act_ms > 0 && now_ms.saturating_sub(act_ms) < 8000;
+                            let desired_cap = if is_active { max_pool_cap } else { 3.min(max_pool_cap) };
+
+                            let cur_q = pool.lock().map(|g| g.len()).unwrap_or(0);
+                            let cur_fly = in_flight.load(Ordering::Relaxed);
+                            let deficit = desired_cap.saturating_sub(cur_q + cur_fly);
+                            let can_spawn = max_parallel.saturating_sub(cur_fly).min(deficit);
+
+                            for _ in 0..can_spawn {
+                                if stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                let d = dialer.clone();
+                                let t = target.clone();
+                                let lf = log_fn.clone();
+                                let p = pool.clone();
+                                let inf = in_flight.clone();
+                                let nn = need_n.clone();
+                                let st = stop.clone();
+                                tokio::spawn(async move {
+                                    if !st.load(Ordering::Relaxed) {
+                                        if let Ok(stream) = d.open(&t, &lf).await {
+                                            if let Ok(mut guard) = p.lock() {
+                                                if guard.len() < max_pool_cap + 2 {
+                                                    guard.push_back(HydraConn::from_fresh(stream));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    inf.fetch_sub(1, Ordering::Relaxed);
+                                    nn.notify_one();
+                                });
                             }
-                            match dialer.open(&target, &log_fn).await {
-                                Ok(stream) => {
-                                    initial_done = true;
-                                    permit.send((stream, Instant::now()));
-                                }
-                                Err(_) => {
-                                    drop(permit);
-                                    tokio::time::sleep(Duration::from_millis(300)).await;
-                                }
+
+                            tokio::select! {
+                                _ = need_n.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                             }
                         }
                     });
@@ -890,7 +985,7 @@ pub fn start_hydra_client_tunnel(
                     });
                 }
 
-                // Spawn worker micro-flow runners (worker 0 is primary poller; 1..pool_size wake on TX or has_more bursts)
+                // Spawn worker micro-flow runners (worker 0 is continuous poller; 1..pool_size handle TX & bursts)
                 let mut handles = Vec::with_capacity(pool_size);
                 for worker_idx in 0..pool_size {
                     let stop = stop_clone.clone();
@@ -900,7 +995,9 @@ pub fn start_hydra_client_tunnel(
                     let q = tx_queue.clone();
                     let tx_n = tx_notify.clone();
                     let burst_n = burst_notify.clone();
-                    let prewarm = prewarm_rx.clone();
+                    let prewarm = prewarm_pool.clone();
+                    let reusable = reusable_pool.clone();
+                    let need_n = prewarm_need.clone();
                     let sock = local_sock.clone();
                     let peer_ref = last_local_peer.clone();
                     let tel = tel_clone.clone();
@@ -915,23 +1012,18 @@ pub fn start_hydra_client_tunnel(
                         let mut last_activity = Instant::now();
 
                         while !stop.load(Ordering::Relaxed) {
-                            // Decide whether to wake immediately or wait for work
                             let has_tx = q.lock().map(|g| !g.is_empty()).unwrap_or(false);
                             if !has_tx {
                                 if worker_idx == 0 {
-                                    // Primary poller keeps downlink alive (fast when recently active, relaxed when idle)
-                                    let poll_interval = if last_activity.elapsed() < Duration::from_secs(3) {
-                                        Duration::from_millis(25)
-                                    } else {
-                                        Duration::from_millis(120)
-                                    };
-                                    tokio::select! {
-                                        _ = tx_n.notified() => {}
-                                        _ = burst_n.notified() => {}
-                                        _ = tokio::time::sleep(poll_interval) => {}
+                                    // Zero-gap continuous polling when active; gentle 25ms pause only when deeply idle
+                                    if last_activity.elapsed() >= Duration::from_secs(12) {
+                                        tokio::select! {
+                                            _ = tx_n.notified() => {}
+                                            _ = burst_n.notified() => {}
+                                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                                        }
                                     }
                                 } else {
-                                    // Burst workers sleep until TX arrives or server sets has_more
                                     tokio::select! {
                                         _ = tx_n.notified() => {}
                                         _ = burst_n.notified() => {}
@@ -968,49 +1060,63 @@ pub fn start_hydra_client_tunnel(
                                 }
                             }
 
-                            // If no WG peer has sent anything yet, don't burn microflows
                             let has_peer = peer_ref.lock().map(|p| p.is_some()).unwrap_or(false);
                             if batch.is_empty() && !has_peer {
+                                if worker_idx == 0 {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                }
                                 continue;
                             }
 
                             // Budget RX so TX + RX + HTTP/TLS overhead stays strictly under 16 KB cutoff
-                            let rx_budget = if tx_bytes > 0 {
-                                max_chunk_bytes.saturating_sub(tx_bytes).max(2800)
-                            } else {
-                                max_chunk_bytes
-                            };
-                            let wait_ms: u16 = if !batch.is_empty() {
-                                35
-                            } else if worker_idx == 0 {
-                                90
-                            } else {
-                                10
-                            };
+                            let safe_conn_budget = max_chunk_bytes.min(11 * 1024);
+                            let prefer_fresh_for_bulk = tx_bytes > 2400;
 
-                            // Acquire fresh pre-warmed stream (strictly <3.2s old so it never hits server's 5s SO_RCVTIMEO)
-                            let mut stream_opt: Option<HydraStream> = None;
-                            {
-                                let mut rx_guard = prewarm.lock().await;
-                                while let Ok((s, created)) = rx_guard.try_recv() {
-                                    if created.elapsed() < Duration::from_millis(3200) {
-                                        stream_opt = Some(s);
-                                        break;
+                            // 1. Try Keep-Alive reusable connection for interactive/small requests
+                            let mut conn_opt: Option<HydraConn> = None;
+                            let mut used_reused_or_prewarm = false;
+                            if !prefer_fresh_for_bulk {
+                                if let Ok(mut rguard) = reusable.lock() {
+                                    while let Some(c) = rguard.pop_back() {
+                                        let rem_budget = safe_conn_budget.saturating_sub(c.bytes_used);
+                                        if c.last_used_at.elapsed() < Duration::from_millis(3200)
+                                            && c.created_at.elapsed() < Duration::from_secs(9)
+                                            && c.req_count < 20
+                                            && rem_budget >= tx_bytes + 3000
+                                        {
+                                            conn_opt = Some(c);
+                                            used_reused_or_prewarm = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                            let mut used_prewarm = stream_opt.is_some();
-                            let mut stream = match stream_opt {
-                                Some(s) => s,
+
+                            // 2. Otherwise grab newest pre-warmed fresh TLS 1.3 socket
+                            if conn_opt.is_none() {
+                                if let Ok(mut pguard) = prewarm.lock() {
+                                    while let Some(c) = pguard.pop_back() {
+                                        if c.created_at.elapsed() < Duration::from_millis(2800) {
+                                            conn_opt = Some(c);
+                                            used_reused_or_prewarm = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                need_n.notify_one();
+                            }
+
+                            // 3. Fallback synchronous dial if both pools empty
+                            let mut conn = match conn_opt {
+                                Some(c) => c,
                                 None => match dialer.open(&target, &log_fn).await {
-                                    Ok(s) => s,
+                                    Ok(s) => HydraConn::from_fresh(s),
                                     Err(e) => {
                                         consecutive_errs = consecutive_errs.saturating_add(1);
                                         let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
                                         if errs == 1 || errs % 15 == 0 {
                                             log_fn(format!("[Hydra v2] Ошибка подключения микро-потока: {}", e));
                                         }
-                                        // Re-queue unsent TX packets if any
                                         if !batch.is_empty() {
                                             if let Ok(mut guard) = q.lock() {
                                                 for pkt in batch.into_iter().rev() {
@@ -1020,47 +1126,87 @@ pub fn start_hydra_client_tunnel(
                                                 }
                                             }
                                         }
-                                        let backoff = (150 * consecutive_errs.min(8)) as u64;
+                                        let backoff = (120 * consecutive_errs.min(8)) as u64;
                                         tokio::time::sleep(Duration::from_millis(backoff)).await;
                                         continue;
                                     }
                                 },
                             };
 
+                            let rem_conn = safe_conn_budget.saturating_sub(conn.bytes_used);
+                            let rx_budget = if tx_bytes > 0 {
+                                max_chunk_bytes.saturating_sub(tx_bytes).min(rem_conn.max(2800)).max(2400)
+                            } else {
+                                max_chunk_bytes.min(rem_conn.max(2800))
+                            };
+                            // Generous wait_ms on TX so target replies up to 120ms return inside the SAME RTT!
+                            // (Server wakes immediately on pthread_cond_broadcast when packet arrives.)
+                            let wait_ms: u16 = if !batch.is_empty() {
+                                120
+                            } else if worker_idx == 0 {
+                                220
+                            } else {
+                                20
+                            };
+                            let want_ka = !prefer_fresh_for_bulk
+                                && conn.req_count + 1 < 20
+                                && conn.bytes_used + tx_bytes + 3400 < safe_conn_budget
+                                && conn.created_at.elapsed() < Duration::from_secs(8);
+
                             let tx_count = batch.len() as u64;
                             let mut flow_res = execute_microflow(
-                                &mut stream,
+                                &mut conn,
                                 &target,
                                 &kb,
                                 session_id,
                                 &batch,
                                 rx_budget,
                                 wait_ms,
+                                want_ka,
                                 &rng,
                             )
                             .await;
 
-                            // If a pre-warmed stream went stale right as we wrote, retry once on a fresh stream with zero packet loss!
-                            if flow_res.is_err() && used_prewarm && !stop.load(Ordering::Relaxed) {
-                                used_prewarm = false;
-                                if let Ok(mut fresh_stream) = dialer.open(&target, &log_fn).await {
+                            // Zero-loss retry on a fresh stream if a pre-warmed or keep-alive stream went stale
+                            if flow_res.is_err() && used_reused_or_prewarm && !stop.load(Ordering::Relaxed) {
+                                // Try another pre-warmed socket first before paying a fresh dial
+                                let retry_stream = {
+                                    prewarm
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut pg| {
+                                            while let Some(c) = pg.pop_back() {
+                                                if c.created_at.elapsed() < Duration::from_millis(2800) {
+                                                    return Some(c);
+                                                }
+                                            }
+                                            None
+                                        })
+                                };
+                                need_n.notify_one();
+                                let fresh_conn_res = match retry_stream {
+                                    Some(c) => Ok(c),
+                                    None => dialer.open(&target, &log_fn).await.map(HydraConn::from_fresh),
+                                };
+                                if let Ok(fresh_conn) = fresh_conn_res {
+                                    conn = fresh_conn;
                                     flow_res = execute_microflow(
-                                        &mut fresh_stream,
+                                        &mut conn,
                                         &target,
                                         &kb,
                                         session_id,
                                         &batch,
                                         rx_budget,
                                         wait_ms,
+                                        !prefer_fresh_for_bulk,
                                         &rng,
                                     )
                                     .await;
                                 }
                             }
-                            let _ = used_prewarm;
 
                             match flow_res {
-                                Ok((rx_pkts, has_more, (r1, r2, r3))) => {
+                                Ok((rx_pkts, has_more, (r1, r2, r3), can_reuse)) => {
                                     consecutive_errs = 0;
                                     let flows = mf_ok.fetch_add(1, Ordering::Relaxed) + 1;
                                     let rx_count = rx_pkts.len() as u64;
@@ -1071,6 +1217,19 @@ pub fn start_hydra_client_tunnel(
                                             start_instant.elapsed().as_millis() as u64,
                                             Ordering::Relaxed,
                                         );
+                                    }
+
+                                    // Return still-fresh Keep-Alive TLS stream to Tier-1 pool for 0ms next RTT
+                                    if can_reuse
+                                        && conn.req_count < 20
+                                        && conn.bytes_used + 3200 < safe_conn_budget
+                                        && conn.created_at.elapsed() < Duration::from_secs(8)
+                                    {
+                                        if let Ok(mut rguard) = reusable.lock() {
+                                            if rguard.len() < pool_size {
+                                                rguard.push_back(conn);
+                                            }
+                                        }
                                     }
 
                                     if !rx_pkts.is_empty() {
@@ -1114,7 +1273,6 @@ pub fn start_hydra_client_tunnel(
                                     if errs == 1 || errs % 15 == 0 {
                                         log_fn(format!("[Hydra v2] Ошибка обмена микро-потока: {}", e));
                                     }
-                                    // Re-queue unsent TX packets if any so WireGuard handshakes aren't dropped
                                     if !batch.is_empty() {
                                         if let Ok(mut guard) = q.lock() {
                                             for pkt in batch.into_iter().rev() {
@@ -1139,6 +1297,7 @@ pub fn start_hydra_client_tunnel(
                 }
                 tx_notify.notify_waiters();
                 burst_notify.notify_waiters();
+                prewarm_need.notify_waiters();
                 for h in handles {
                     h.abort();
                 }
@@ -1467,6 +1626,233 @@ mod tests {
             assert_eq!(
                 received, total_pkts,
                 "All 120 packets (132 KB) must survive the 16 KB DPI cutoff!"
+            );
+        });
+    }
+
+    #[test]
+    fn test_hydra_keepalive_reuse_under_16kb_cutoff() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let kb = Arc::new(EnigmaKeybook::generate().unwrap());
+            let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let kb_srv = kb.clone();
+            let tcp_accepts = Arc::new(AtomicU64::new(0));
+            let http_reqs = Arc::new(AtomicU64::new(0));
+            let tcp_acc_c = tcp_accepts.clone();
+            let http_req_c = http_reqs.clone();
+
+            let srv_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = backend_listener.accept().await else {
+                        break;
+                    };
+                    tcp_acc_c.fetch_add(1, Ordering::Relaxed);
+                    let kb_c = kb_srv.clone();
+                    let req_c = http_req_c.clone();
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut wire_total = 0usize;
+                        let mut ka_cnt = 0u32;
+                        loop {
+                            let mut hend = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                            while hend.is_none() {
+                                let Ok(n) = sock.read(&mut tmp).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                raw.extend_from_slice(&tmp[..n]);
+                                hend = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                            }
+                            let h = hend.unwrap();
+                            let hs = String::from_utf8_lossy(&raw[..h]).to_string();
+                            let mut clen = 0usize;
+                            let mut want_ka = false;
+                            for l in hs.lines() {
+                                if let Some((k, v)) = l.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    } else if k.trim().eq_ignore_ascii_case("connection") {
+                                        want_ka = v.trim().eq_ignore_ascii_case("keep-alive");
+                                    }
+                                }
+                            }
+                            while raw.len() < h + clen {
+                                let Ok(n) = sock.read(&mut tmp).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                raw.extend_from_slice(&tmp[..n]);
+                            }
+
+                            req_c.fetch_add(1, Ordering::Relaxed);
+                            let sid_pos = hs.find("_nv_sid=").unwrap() + 8;
+                            let sid_hex = &hs[sid_pos..sid_pos + 64];
+                            let mut token = [0u8; 32];
+                            for i in 0..32 {
+                                token[i] = u8::from_str_radix(&sid_hex[i * 2..i * 2 + 2], 16).unwrap();
+                            }
+                            let base_slot = unix_now_secs() / HYDRA_TIME_SLOT_SECS;
+                            let body = raw[h..h + clen].to_vec();
+                            raw.drain(..h + clen);
+
+                            let mut matched_keys = None;
+                            for delta in [0i64, -1, 1] {
+                                let s = (base_slot as i64 + delta).max(0) as u64;
+                                let keys = hydra_derive_keys(&kb_c, s, &token);
+                                if body.is_empty() || hydra_open_batch(&keys.0, &keys.2, &token, &body).is_ok() {
+                                    matched_keys = Some(keys);
+                                    break;
+                                }
+                            }
+                            let (c2s_k, s2c_k, c2s_n, s2c_n, _) = matched_keys.unwrap();
+                            let pkts = if body.is_empty() {
+                                vec![]
+                            } else {
+                                hydra_open_batch(&c2s_k, &c2s_n, &token, &body).unwrap().0
+                            };
+                            let resp_ct = hydra_seal_batch(&kb_c, &s2c_k, &s2c_n, &token, &pkts).unwrap();
+                            ka_cnt += 1;
+                            let can_ka = want_ka
+                                && ka_cnt < 16
+                                && wire_total + h + clen + resp_ct.len() + 2600 < 10500;
+                            let resp_hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+                                resp_ct.len(),
+                                if can_ka { "keep-alive" } else { "close" }
+                            );
+                            wire_total += h + clen + resp_hdr.len() + resp_ct.len();
+                            if sock.write_all(resp_hdr.as_bytes()).await.is_err()
+                                || sock.write_all(&resp_ct).await.is_err()
+                                || !can_ka
+                            {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            // Hostile 16 KB TCP cutoff proxy
+            let dpi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dpi_addr = dpi_listener.local_addr().unwrap();
+            let dpi_kills = Arc::new(AtomicU64::new(0));
+            let dpi_kills_c = dpi_kills.clone();
+            let dpi_task = tokio::spawn(async move {
+                loop {
+                    let Ok((cli, _)) = dpi_listener.accept().await else {
+                        break;
+                    };
+                    let kills = dpi_kills_c.clone();
+                    tokio::spawn(async move {
+                        let Ok(srv) = TcpStream::connect(backend_addr).await else {
+                            return;
+                        };
+                        let (mut cr, mut cw) = cli.into_split();
+                        let (mut sr, mut sw) = srv.into_split();
+                        let total = Arc::new(AtomicU64::new(0));
+                        let t1 = total.clone();
+                        let k1 = kills.clone();
+                        let c2s = tokio::spawn(async move {
+                            let mut b = [0u8; 2048];
+                            loop {
+                                match cr.read(&mut b).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if t1.fetch_add(n as u64, Ordering::SeqCst) + (n as u64) > 16000 {
+                                            k1.fetch_add(1, Ordering::SeqCst);
+                                            break;
+                                        }
+                                        if sw.write_all(&b[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let t2 = total.clone();
+                        let k2 = kills.clone();
+                        let s2c = tokio::spawn(async move {
+                            let mut b = [0u8; 2048];
+                            loop {
+                                match sr.read(&mut b).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if t2.fetch_add(n as u64, Ordering::SeqCst) + (n as u64) > 16000 {
+                                            k2.fetch_add(1, Ordering::SeqCst);
+                                            break;
+                                        }
+                                        if cw.write_all(&b[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let _ = tokio::join!(c2s, s2c);
+                    });
+                }
+            });
+
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let handle = start_hydra_client_tunnel(
+                HydraConfig {
+                    server_host: "127.0.0.1".to_string(),
+                    server_port: dpi_addr.port(),
+                    sni: "localhost".to_string(),
+                    relay_url: Some(format!("http://127.0.0.1:{}", dpi_addr.port())),
+                    max_chunk_bytes: 10240,
+                    pool_size: 4,
+                },
+                (*kb).clone(),
+                logs,
+            )
+            .unwrap();
+
+            let wg_sim = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            wg_sim
+                .connect(format!("127.0.0.1:{}", handle.local_wg_port))
+                .await
+                .unwrap();
+
+            // Send 20 sequential interactive ping-like packets (96 bytes each) waiting for each echo
+            let mut rbuf = [0u8; 512];
+            let mut echoed = 0usize;
+            for i in 0u8..20 {
+                let mut pkt = vec![0x11u8; 96];
+                pkt[0] = i;
+                wg_sim.send(&pkt).await.unwrap();
+                if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(800), wg_sim.recv(&mut rbuf)).await {
+                    if n == 96 && rbuf[0] == i {
+                        echoed += 1;
+                    }
+                }
+            }
+
+            let accepts = tcp_accepts.load(Ordering::Relaxed);
+            let reqs = http_reqs.load(Ordering::Relaxed);
+            handle.stop();
+            srv_task.abort();
+            dpi_task.abort();
+
+            assert_eq!(echoed, 20, "All 20 interactive echo packets must succeed");
+            assert_eq!(dpi_kills.load(Ordering::SeqCst), 0, "Keep-Alive must NEVER trigger 16KB DPI cutoff");
+            assert!(
+                reqs > accepts,
+                "Expected Keep-Alive HTTP reuse (reqs={} > tcp_accepts={})",
+                reqs,
+                accepts
             );
         });
     }

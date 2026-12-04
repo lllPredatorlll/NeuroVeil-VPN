@@ -5118,7 +5118,7 @@ async fn ensure_hydra_ready(
     }
 
     if *hydra_need_daemon {
-        let (has_bin, _) = run_remote_cmd(sess, "test -x /usr/local/bin/neuroveil-hydra-srv").await?;
+        let (has_bin, _) = run_remote_cmd(sess, "test -x /usr/local/bin/neuroveil-hydra-srv && grep -q 'HYDRA_KA_MAX_BYTES' /usr/local/src/neuroveil-hydra-srv.c 2>/dev/null").await?;
         if has_bin != 0 {
             emit_log(app, "Компиляция шлюза Enigma v2 Hydra на VPS (C99 + OpenSSL TLS 1.3)...");
             let (hb_code, hb_out) = run_remote_cmd(sess, &build_hydra_binary_install_cmd()).await?;
