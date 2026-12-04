@@ -335,3 +335,27 @@ pub fn install_apk<R: Runtime>(app: &AppHandle<R>, apk_path: String) -> Result<Q
         .run_mobile_plugin::<QuickTileResult>("installApk", InstallApkPayload { apk_path })
         .map_err(|e| format!("Не удалось запустить установщик APK: {}", e))
 }
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ScanQrResp {
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(default)]
+    content: String,
+}
+
+pub fn scan_qr_code<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
+    let state = app.state::<AndroidVpnHandle<R>>();
+    let res: ScanQrResp = state
+        .0
+        .run_mobile_plugin("scanQrCode", serde_json::json!({}))
+        .map_err(|e| format!("Ошибка сканера QR-кода: {}", e))?;
+    let text = res.content.trim().to_string();
+    if res.cancelled || text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+

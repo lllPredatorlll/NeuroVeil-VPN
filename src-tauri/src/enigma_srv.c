@@ -668,7 +668,8 @@ static int replay_check_insert(const uint8_t salt[12], uint64_t now) {
 typedef struct {
     int active;
     uint32_t session_id;
-    struct sockaddr_in client_addr;
+    struct sockaddr_storage client_addr;
+    socklen_t client_addr_len;
     int upstream_fd;
     uint8_t cur_data_key[32];
     uint8_t prev_data_key[32];
@@ -705,7 +706,8 @@ static enigma_session_t *find_session(uint32_t sid) {
     return NULL;
 }
 
-static enigma_session_t *alloc_session(int epfd, uint32_t sid, const struct sockaddr_in *caddr,
+static enigma_session_t *alloc_session(int epfd, uint32_t sid,
+                                       const struct sockaddr_storage *caddr, socklen_t caddr_len,
                                        uint16_t wg_port, uint64_t now) {
     int slot = -1;
     uint64_t oldest = UINT64_MAX;
@@ -746,7 +748,8 @@ static enigma_session_t *alloc_session(int epfd, uint32_t sid, const struct sock
     memset(&g_sessions[slot], 0, sizeof(enigma_session_t));
     g_sessions[slot].active = 1;
     g_sessions[slot].session_id = sid;
-    g_sessions[slot].client_addr = *caddr;
+    memcpy(&g_sessions[slot].client_addr, caddr, caddr_len);
+    g_sessions[slot].client_addr_len = caddr_len;
     g_sessions[slot].upstream_fd = ufd;
     g_sessions[slot].tx_seq = 1;
     g_sessions[slot].last_seen = now;
@@ -770,22 +773,46 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     memset(g_sessions, 0, sizeof(g_sessions));
 
-    int ext_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (ext_fd < 0) { perror("socket"); return 1; }
+    int ext_fd = -1;
     int one = 1;
-    setsockopt(ext_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int zero = 0;
     int rbuf = 4 * 1024 * 1024;
-    setsockopt(ext_fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
-    setsockopt(ext_fd, SOL_SOCKET, SO_SNDBUF, &rbuf, sizeof(rbuf));
-    set_nonblock(ext_fd);
 
-    struct sockaddr_in bind_addr;
-    memset(&bind_addr, 0, sizeof(bind_addr));
-    bind_addr.sin_family = AF_INET;
-    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind_addr.sin_port = htons(listen_port);
-    if (bind(ext_fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-        perror("bind"); close(ext_fd); return 1;
+    /* Try dual-stack IPv6 + IPv4 first */
+    ext_fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (ext_fd >= 0) {
+        setsockopt(ext_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(ext_fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        setsockopt(ext_fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
+        setsockopt(ext_fd, SOL_SOCKET, SO_SNDBUF, &rbuf, sizeof(rbuf));
+        set_nonblock(ext_fd);
+
+        struct sockaddr_in6 bind6;
+        memset(&bind6, 0, sizeof(bind6));
+        bind6.sin6_family = AF_INET6;
+        bind6.sin6_addr = in6addr_any;
+        bind6.sin6_port = htons(listen_port);
+        if (bind(ext_fd, (struct sockaddr *)&bind6, sizeof(bind6)) < 0) {
+            close(ext_fd);
+            ext_fd = -1;
+        }
+    }
+    if (ext_fd < 0) {
+        ext_fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (ext_fd < 0) { perror("socket"); return 1; }
+        setsockopt(ext_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(ext_fd, SOL_SOCKET, SO_RCVBUF, &rbuf, sizeof(rbuf));
+        setsockopt(ext_fd, SOL_SOCKET, SO_SNDBUF, &rbuf, sizeof(rbuf));
+        set_nonblock(ext_fd);
+
+        struct sockaddr_in bind_addr;
+        memset(&bind_addr, 0, sizeof(bind_addr));
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_addr.sin_port = htons(listen_port);
+        if (bind(ext_fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+            perror("bind"); close(ext_fd); return 1;
+        }
     }
 
     int epfd = epoll_create1(0);
@@ -796,7 +823,7 @@ int main(int argc, char **argv) {
     ev.data.u32 = 0;
     epoll_ctl(epfd, EPOLL_CTL_ADD, ext_fd, &ev);
 
-    printf("neuroveil-enigma-srv listening UDP :%u -> 127.0.0.1:%u\n", listen_port, wg_port);
+    printf("neuroveil-enigma-srv listening UDP [::]:%u -> 127.0.0.1:%u\n", listen_port, wg_port);
     fflush(stdout);
 
     struct epoll_event events[64];
@@ -811,7 +838,7 @@ int main(int argc, char **argv) {
             uint32_t tag = events[i].data.u32;
             if (tag == 0) {
                 for (;;) {
-                    struct sockaddr_in cli;
+                    struct sockaddr_storage cli;
                     socklen_t clen = sizeof(cli);
                     ssize_t n = recvfrom(ext_fd, buf, sizeof(buf), 0, (struct sockaddr *)&cli, &clen);
                     if (n <= 0) break;
@@ -831,7 +858,8 @@ int main(int argc, char **argv) {
                             wg_len = enigma_open_data(&kb, sess->prev_data_key, buf, (size_t)n, wg_out, &dsid, &dseq);
                         }
                         if (wg_len > 0 && dsid == sid) {
-                            sess->client_addr = cli;
+                            memcpy(&sess->client_addr, &cli, clen);
+                            sess->client_addr_len = clen;
                             sess->last_seen = now;
                             ssize_t sr = send(sess->upstream_fd, wg_out, (size_t)wg_len, 0);
                             (void)sr;
@@ -844,9 +872,10 @@ int main(int argc, char **argv) {
                         int wg_len = enigma_open_handshake(&kb, buf, (size_t)n, now, wg_out, &hsid, hsalt, new_dk);
                         if (wg_len > 0 && replay_check_insert(hsalt, now)) {
                             enigma_session_t *s = find_session(hsid);
-                            if (!s) s = alloc_session(epfd, hsid, &cli, wg_port, now);
+                            if (!s) s = alloc_session(epfd, hsid, &cli, clen, wg_port, now);
                             if (s) {
-                                s->client_addr = cli;
+                                memcpy(&s->client_addr, &cli, clen);
+                                s->client_addr_len = clen;
                                 s->last_seen = now;
                                 if (wg_out[0] == 1 || !s->has_prev_key) {
                                     memcpy(s->prev_data_key, s->cur_data_key, 32);
@@ -879,7 +908,7 @@ int main(int argc, char **argv) {
                         }
                         if (wlen > 0) {
                             ssize_t sr = sendto(ext_fd, wire_out, (size_t)wlen, 0,
-                                                (struct sockaddr *)&s->client_addr, sizeof(s->client_addr));
+                                                (struct sockaddr *)&s->client_addr, s->client_addr_len);
                             (void)sr;
                         }
                     }

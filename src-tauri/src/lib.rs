@@ -1,4 +1,5 @@
 pub mod enigma;
+pub mod hydra;
 mod models;
 mod singbox;
 mod ssh_deployer;
@@ -6,13 +7,13 @@ mod ssh_deployer;
 mod android_vpn;
 
 use models::{
-    default_routing_presets, is_awg_protocol, AppPersistentState, AppUpdateInfo,
-    BridgeClientConfig, BridgeConfig, BridgePairDeployRequest, BridgePairDeployResult,
-    BridgePairPreset, CreateBridgeClientRequest, DeleteBridgeClientRequest, DeployResult,
-    PortProbeResult, RoutingConfig, RoutingPreset, RunningProcessInfo, SpeedTestHistoryRecord,
-    SpeedTestProgressEvent, SpeedTestServiceCheck, TelemetryProtocolSummary,
-    TelemetryReportResponse, TelemetrySessionRecord, TelemetryStore, VpnProfile, VpnStatus,
-    VpsAdminState, VpsCredentials,
+    default_routing_presets, is_awg_protocol, is_hydra_protocol, strip_ip_brackets,
+    AppPersistentState, AppUpdateInfo, BridgeClientConfig, BridgeConfig, BridgePairDeployRequest,
+    BridgePairDeployResult, BridgePairPreset, CreateBridgeClientRequest, DeleteBridgeClientRequest,
+    DeployResult, PortProbeResult, ReplaceVpsIpResult, RoutingConfig, RoutingPreset,
+    RunningProcessInfo, SpeedTestHistoryRecord, SpeedTestProgressEvent, SpeedTestServiceCheck,
+    TelemetryProtocolSummary, TelemetryReportResponse, TelemetrySessionRecord, TelemetryStore,
+    VpnProfile, VpnStatus, VpsAdminState, VpsCredentials,
 };
 #[allow(unused_imports)]
 use singbox::{
@@ -69,6 +70,7 @@ struct RuntimeState {
     up_speed: u64,
     down_speed: u64,
     enigma_tunnel: Option<enigma::EnigmaTunnelHandle>,
+    hydra_tunnel: Option<hydra::HydraTunnelHandle>,
     active_telemetry: Option<ActiveTelemetryCollector>,
     bridge_active: bool,
     bridge_entry_profile_id: Option<String>,
@@ -901,6 +903,7 @@ fn mark_active_handshake_failed_if_pending(rt: &mut RuntimeState) {
 struct DetachedDesktopTunnel {
     child: Option<Child>,
     enigma: Option<enigma::EnigmaTunnelHandle>,
+    hydra: Option<hydra::HydraTunnelHandle>,
     local_mixed_port: u16,
     telemetry_rec: Option<TelemetrySessionRecord>,
     persistent_to_save: Option<AppPersistentState>,
@@ -914,6 +917,10 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
     let enigma = rt.enigma_tunnel.take();
     if enigma.is_some() {
         push_log(&mut rt.logs, "[Enigma] Локальный роторный шлюз остановлен.".to_string());
+    }
+    let hydra = rt.hydra_tunnel.take();
+    if hydra.is_some() {
+        push_log(&mut rt.logs, "[Hydra v2] Локальный TLS микро-потоковый шлюз остановлен.".to_string());
     }
     let child = rt.child.take();
     let persistent_to_save = if child.is_some() {
@@ -944,6 +951,7 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
     DetachedDesktopTunnel {
         child,
         enigma,
+        hydra,
         local_mixed_port,
         telemetry_rec,
         persistent_to_save,
@@ -954,6 +962,9 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
 fn cleanup_detached_desktop_tunnel(detached: DetachedDesktopTunnel, async_post_cleanup: bool) {
     if let Some(et) = detached.enigma {
         et.stop();
+    }
+    if let Some(ht) = detached.hydra {
+        ht.stop();
     }
     if let Some(mut child) = detached.child {
         let _ = set_windows_system_proxy(false, detached.local_mixed_port);
@@ -996,6 +1007,9 @@ fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
         finalize_active_telemetry(rt, "user");
         if let Some(et) = rt.enigma_tunnel.take() {
             et.stop();
+        }
+        if let Some(ht) = rt.hydra_tunnel.take() {
+            ht.stop();
         }
         let was_connected = rt.android_connected || rt.android_connecting;
         let app_opt = rt.app_handle.clone();
@@ -1100,6 +1114,7 @@ fn apply_mobile_vpn_status_in_memory(
                 rt.active_listen_port = if is_awg_protocol(&p.protocol)
                     && p.protocol != "awg_vless"
                     && p.protocol != "enigma"
+                    && !is_hydra_protocol(&p.protocol)
                 {
                     p.listen_port
                 } else {
@@ -1188,6 +1203,7 @@ fn apply_mobile_vpn_status_in_memory(
                 rt.active_listen_port = if is_awg_protocol(&p.protocol)
                     && p.protocol != "awg_vless"
                     && p.protocol != "enigma"
+                    && !is_hydra_protocol(&p.protocol)
                 {
                     p.listen_port
                 } else {
@@ -1288,6 +1304,9 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                 if let Some(et) = rt.enigma_tunnel.take() {
                     et.stop();
                 }
+                if let Some(ht) = rt.hydra_tunnel.take() {
+                    ht.stop();
+                }
                 rt.child = None;
                 rt.active_profile_id = None;
                 rt.active_profile_name = None;
@@ -1320,7 +1339,11 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             }
         }
 
-        let enigma_rotor_info = rt.enigma_tunnel.as_ref().and_then(|h| h.summary());
+        let enigma_rotor_info = rt
+            .enigma_tunnel
+            .as_ref()
+            .and_then(|h| h.summary())
+            .or_else(|| rt.hydra_tunnel.as_ref().and_then(|h| h.summary()));
 
         VpnStatus {
             connected: rt.child.is_some(),
@@ -1800,6 +1823,8 @@ fn spawn_and_monitor_singbox(
                 rt.is_handshaking = true;
                 rt.handshake_status = Some(if bridge_entry.is_some() {
                     "Мост 2-Hop: установка рукопожатия цепочки...".to_string()
+                } else if is_hydra_protocol(&profile.protocol) {
+                    "Hydra v2: установка TLS 1.3 микро-потоков...".to_string()
                 } else if profile.protocol == "enigma" {
                     "Enigma: установка роторного рукопожатия...".to_string()
                 } else {
@@ -1818,8 +1843,8 @@ fn spawn_and_monitor_singbox(
         if is_connected && is_awg {
             if let Some(probe_port) = resolved_socks_port {
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(350));
-                    if let Ok(proxy) = ureq::Proxy::new(format!("http://127.0.0.1:{}", probe_port)) {
+                    thread::sleep(Duration::from_millis(600));
+                    if let Ok(proxy) = ureq::Proxy::new(&format!("socks5://127.0.0.1:{}", probe_port)) {
                         let client = ureq::AgentBuilder::new()
                             .timeout(Duration::from_millis(3000))
                             .proxy(proxy)
@@ -1848,6 +1873,18 @@ fn spawn_and_monitor_singbox(
         None
     };
 
+    let hydra_target = if let Some(entry) = bridge_entry {
+        if is_hydra_protocol(&entry.protocol) {
+            Some((entry, entry.port, true))
+        } else {
+            None
+        }
+    } else if is_hydra_protocol(&profile.protocol) {
+        Some((profile, active_port, false))
+    } else {
+        None
+    };
+
     let (enigma_handle, enigma_is_entry) = if let Some((ep_prof, ep_port, is_entry)) = enigma_target {
         let (kb, _kb_path) = crate::enigma::ensure_profile_keybook(
             &get_app_data_dir(),
@@ -1868,16 +1905,52 @@ fn spawn_and_monitor_singbox(
         (None, false)
     };
 
-    let sb_peer_port = if !enigma_is_entry {
-        enigma_handle
-            .as_ref()
-            .map(|h| h.local_wg_port)
-            .unwrap_or(active_port)
+    let (hydra_handle, hydra_is_entry) = if let Some((hp_prof, hp_port, is_entry)) = hydra_target {
+        let (kb, _kb_path) = crate::enigma::ensure_profile_keybook(
+            &get_app_data_dir(),
+            &hp_prof.id,
+            hp_prof.enigma_keybook.as_deref(),
+            hp_prof.enigma_key_path.as_deref(),
+        )?;
+        let sni = if hp_prof.sni.trim().is_empty() {
+            "www.microsoft.com".to_string()
+        } else {
+            hp_prof.sni.trim().to_string()
+        };
+        let chunk_kb = hp_prof.hydra_max_chunk_kb.unwrap_or(10).clamp(4, 14) as usize;
+        let pool_size = hp_prof.hydra_pool_size.unwrap_or(6).clamp(2, 16) as usize;
+        let relay_url = hp_prof
+            .hydra_relay_url
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cfg = crate::hydra::HydraConfig {
+            server_host: strip_ip_brackets(&hp_prof.server),
+            server_port: hp_port,
+            sni,
+            relay_url,
+            max_chunk_bytes: chunk_kb * 1024,
+            pool_size,
+        };
+        let h = crate::hydra::start_hydra_client_tunnel(cfg, kb, enigma_logs_buf.clone())?;
+        (Some(h), is_entry)
+    } else {
+        (None, false)
+    };
+
+    let local_gw_port = enigma_handle
+        .as_ref()
+        .map(|h| h.local_wg_port)
+        .or_else(|| hydra_handle.as_ref().map(|h| h.local_wg_port));
+    let local_gw_is_entry = enigma_is_entry || hydra_is_entry;
+
+    let sb_peer_port = if !local_gw_is_entry {
+        local_gw_port.unwrap_or(active_port)
     } else {
         active_port
     };
-    let sb_entry_port = if enigma_is_entry {
-        enigma_handle.as_ref().map(|h| h.local_wg_port)
+    let sb_entry_port = if local_gw_is_entry {
+        local_gw_port
     } else {
         bridge_entry.map(|e| e.port)
     };
@@ -1893,6 +1966,9 @@ fn spawn_and_monitor_singbox(
         Ok(c) => c,
         Err(e) => {
             if let Some(h) = enigma_handle {
+                h.stop();
+            }
+            if let Some(h) = hydra_handle {
                 h.stop();
             }
             return Err(e);
@@ -1961,6 +2037,7 @@ fn spawn_and_monitor_singbox(
         let gen = rt.tunnel_gen;
         rt.child = Some(child);
         rt.enigma_tunnel = enigma_handle;
+        rt.hydra_tunnel = hydra_handle;
         rt.active_profile_id = Some(profile.id.clone());
         rt.active_profile_name = Some(display_name);
         rt.active_protocol = Some(profile.protocol.clone());
@@ -1998,6 +2075,8 @@ fn spawn_and_monitor_singbox(
         rt.active_listen_port = if let Some(entry) = bridge_entry {
             if entry.protocol == "enigma" {
                 rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port)
+            } else if is_hydra_protocol(&entry.protocol) {
+                rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port)
             } else if is_awg_protocol(&entry.protocol) && entry.protocol != "awg_vless" {
                 entry.listen_port
             } else {
@@ -2005,6 +2084,8 @@ fn spawn_and_monitor_singbox(
             }
         } else if profile.protocol == "enigma" {
             rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port)
+        } else if is_hydra_protocol(&profile.protocol) {
+            rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port)
         } else if is_awg && profile.protocol != "awg_vless" {
             profile.listen_port
         } else {
@@ -2014,6 +2095,8 @@ fn spawn_and_monitor_singbox(
             rt.is_handshaking = true;
             rt.handshake_status = Some(if bridge_entry.is_some() {
                 "Мост 2-Hop: установка соединения по цепочке...".to_string()
+            } else if is_hydra_protocol(&profile.protocol) {
+                "Hydra v2: установка TLS 1.3 микро-потоков...".to_string()
             } else if profile.protocol == "enigma" {
                 "Enigma: установка роторного рукопожатия...".to_string()
             } else {
@@ -2036,6 +2119,10 @@ fn spawn_and_monitor_singbox(
         || bridge_entry.map(|e| is_awg_protocol(&e.protocol)).unwrap_or(false);
     let warmup_is_enigma = profile.protocol == "enigma"
         || bridge_entry.map(|e| e.protocol == "enigma").unwrap_or(false);
+    let warmup_is_hydra = is_hydra_protocol(&profile.protocol)
+        || bridge_entry
+            .map(|e| is_hydra_protocol(&e.protocol))
+            .unwrap_or(false);
     let warmup_gen = session_gen;
     thread::spawn(move || {
         let is_current_gen = |st: &Arc<Mutex<RuntimeState>>| -> bool {
@@ -2090,7 +2177,9 @@ fn spawn_and_monitor_singbox(
                                 } else if warmup_is_awg {
                                     push_log(
                                         &mut g.logs,
-                                        if warmup_is_enigma {
+                                        if warmup_is_hydra {
+                                            "[Hydra v2] TLS 1.3 микро-потоки установлены, защищенный туннель активен!".to_string()
+                                        } else if warmup_is_enigma {
                                             "[Enigma] Роторное рукопожатие успешно установлено, защищенный туннель активен!".to_string()
                                         } else {
                                             "[WireGuard] Рукопожатие успешно установлено, защищенный туннель активен!".to_string()
@@ -2125,13 +2214,20 @@ fn spawn_and_monitor_singbox(
     let is_awg = is_awg_protocol(&profile.protocol);
     let is_awg_vless = profile.protocol == "awg_vless";
     let is_enigma_proto = profile.protocol == "enigma";
-    let enigma_logs_for_loop = if is_enigma_proto {
+    let is_hydra_proto = is_hydra_protocol(&profile.protocol)
+        || bridge_entry
+            .map(|e| is_hydra_protocol(&e.protocol))
+            .unwrap_or(false);
+    let enigma_logs_for_loop = if is_enigma_proto
+        || is_hydra_proto
+        || bridge_entry.map(|e| e.protocol == "enigma").unwrap_or(false)
+    {
         Some(enigma_logs_buf)
     } else {
         None
     };
 
-    // Active handshake probe for WireGuard / AmneziaWG / Enigma:
+    // Active handshake probe for WireGuard / AmneziaWG / Enigma / Hydra:
     // Proactively triggers WireGuard Handshake Initiation via local proxy (127.0.0.1:2081)
     if is_awg {
         let state_for_active_probe = state_clone.clone();
@@ -2237,9 +2333,21 @@ fn spawn_and_monitor_singbox(
                         if guard.child.is_none() || guard.tunnel_gen != session_gen {
                             break;
                         }
-                        let enigma_snap = guard.enigma_tunnel.as_ref().and_then(|h| h.snapshot());
-                        let enigma_rx_confirmed = is_enigma_proto
-                            && enigma_snap.as_ref().map(|s| s.packets_rx >= 2).unwrap_or(false);
+                        let enigma_snap = guard
+                            .enigma_tunnel
+                            .as_ref()
+                            .and_then(|h| h.snapshot())
+                            .or_else(|| guard.hydra_tunnel.as_ref().and_then(|h| h.snapshot()));
+                        let hydra_flows_ok = guard
+                            .hydra_tunnel
+                            .as_ref()
+                            .map(|h| h.microflows_completed.load(Ordering::Relaxed))
+                            .unwrap_or(0);
+                        let enigma_rx_confirmed = (is_enigma_proto || is_hydra_proto)
+                            && enigma_snap
+                                .as_ref()
+                                .map(|s| s.packets_rx >= 2 || (is_hydra_proto && hydra_flows_ok >= 1 && s.packets_rx >= 1))
+                                .unwrap_or(false);
                         let has_tunnel_rx =
                             tunnel_total_down > 0 || proxy_down > 0 || enigma_rx_confirmed;
 
@@ -2285,7 +2393,9 @@ fn spawn_and_monitor_singbox(
                                         guard.handshake_status = None;
                                         push_log(
                                             &mut guard.logs,
-                                            if is_enigma_proto {
+                                            if is_hydra_proto {
+                                                "[Hydra v2] TLS 1.3 микро-потоки установлены, защищенный туннель активен!".to_string()
+                                            } else if is_enigma_proto {
                                                 "[Enigma] Роторное рукопожатие успешно установлено, защищенный туннель активен!".to_string()
                                             } else {
                                                 "[WireGuard] Рукопожатие успешно установлено, защищенный туннель активен!".to_string()
@@ -2304,7 +2414,7 @@ fn spawn_and_monitor_singbox(
                                                 warned_16kb_stall = true;
                                                 push_log(
                                                     &mut guard.logs,
-                                                    "[AWG+Reality] Внимание: рукопожатие прошло, но трафик остановился после ~16 КБ (вероятно 16KB-блокировка ТСПУ на TCP/443 этого сервера). Попробуйте Enigma v1, другой порт/SNI Reality или Мост 2-Hop через РФ VPS.".to_string(),
+                                                    "[AWG+Reality] Внимание: рукопожатие прошло, но трафик остановился после ~16 КБ (вероятно 16KB-блокировка ТСПУ на TCP/443 этого сервера). Попробуйте Enigma v2 Hydra, Enigma v1 или Мост 2-Hop через РФ VPS.".to_string(),
                                                 );
                                             }
                                         }
@@ -2313,10 +2423,18 @@ fn spawn_and_monitor_singbox(
                                     let elapsed = start_time.elapsed().as_secs();
                                     if (proxy_up > 0 || proxy_conn_count > 0) && elapsed >= 4 && !warned_handshake_cooldown {
                                         warned_handshake_cooldown = true;
-                                        guard.handshake_status = Some("Пакеты отправлены, ожидание ответа сервера по UDP...".to_string());
+                                        guard.handshake_status = Some(if is_hydra_proto {
+                                            "Hydra v2: пакеты отправлены, ожидание TLS 1.3 ответа сервера...".to_string()
+                                        } else {
+                                            "Пакеты отправлены, ожидание ответа сервера по UDP...".to_string()
+                                        });
                                         push_log(
                                             &mut guard.logs,
-                                            "[WireGuard] Пакеты отправлены через proxy, ожидание ответа сервера по UDP...".to_string(),
+                                            if is_hydra_proto {
+                                                "[Hydra v2] Микро-потоки отправлены, ожидание ответа сервера...".to_string()
+                                            } else {
+                                                "[WireGuard] Пакеты отправлены через proxy, ожидание ответа сервера по UDP...".to_string()
+                                            },
                                         );
                                     }
                                     if proxy_up > 0 || proxy_conn_count > 0 {
@@ -2324,10 +2442,18 @@ fn spawn_and_monitor_singbox(
                                         if consecutive_rx_zero >= 24 && !warned_no_udp_reply {
                                             warned_no_udp_reply = true;
                                             mark_active_handshake_failed_if_pending(&mut guard);
-                                            guard.handshake_status = Some("Нет ответа по UDP от сервера (проверьте доступность VPS, порт или блокировку WireGuard)".to_string());
+                                            guard.handshake_status = Some(if is_hydra_proto {
+                                                "Нет ответа от сервера Hydra v2 (проверьте порт, IP/Relay или .nvkey)".to_string()
+                                            } else {
+                                                "Нет ответа по UDP от сервера (проверьте доступность VPS, порт или блокировку WireGuard)".to_string()
+                                            });
                                             push_log(
                                                 &mut guard.logs,
-                                                "[AmneziaWG] Нет ответа от сервера по UDP: пакеты через proxy отправляются, но входящих данных нет (проверьте доступность VPS, фаервол или блокировку UDP/WireGuard провайдером).".to_string(),
+                                                if is_hydra_proto {
+                                                    "[Hydra v2] Нет ответа от сервера: проверьте доступность TCP-порта VPS (или укажите HTTPS Relay URL при блокировке IP) и ключевую книгу .nvkey.".to_string()
+                                                } else {
+                                                    "[AmneziaWG] Нет ответа от сервера по UDP: пакеты через proxy отправляются, но входящих данных нет (проверьте доступность VPS, фаервол или блокировку UDP/WireGuard провайдером).".to_string()
+                                                },
                                             );
                                         }
                                     }
@@ -2392,7 +2518,9 @@ fn spawn_and_monitor_singbox(
                                 guard.handshake_status = None;
                                 push_log(
                                     &mut guard.logs,
-                                    if is_enigma_proto {
+                                    if is_hydra_proto {
+                                        "[Hydra v2] TLS 1.3 микро-потоки установлены, защищенный туннель активен!".to_string()
+                                    } else if is_enigma_proto {
                                         "[Enigma] Роторное рукопожатие успешно установлено, защищенный туннель активен!".to_string()
                                     } else {
                                         "[WireGuard] Рукопожатие успешно установлено, защищенный туннель активен!".to_string()
@@ -2610,12 +2738,16 @@ fn hot_reload_or_restart_singbox(
     // and rules_direct.json via fsnotify and dynamically reloads routing table in memory.
     let _ = write_routing_rulesets(routing_snapshot);
 
-    // 2. Persist active_config.json (preserve Enigma local gateway port and Bridge Entry if active)
+    // 2. Persist active_config.json (preserve Enigma/Hydra local gateway port and Bridge Entry if active)
     let (active_enigma_port, bridge_entry) = state_clone
         .lock()
         .ok()
         .map(|rt| {
-            let e_port = rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port);
+            let e_port = rt
+                .enigma_tunnel
+                .as_ref()
+                .map(|h| h.local_wg_port)
+                .or_else(|| rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port));
             let entry = if rt.bridge_active {
                 rt.bridge_entry_profile_id
                     .as_deref()
@@ -2628,7 +2760,7 @@ fn hot_reload_or_restart_singbox(
         .unwrap_or((None, None));
     let enigma_is_entry = bridge_entry
         .as_ref()
-        .map(|e| e.protocol == "enigma")
+        .map(|e| e.protocol == "enigma" || is_hydra_protocol(&e.protocol))
         .unwrap_or(false);
     let config_json = generate_singbox_config_with_bridge(
         profile,
@@ -2801,7 +2933,7 @@ fn validate_profile_credentials(prof: &VpnProfile, label: &str) -> Result<(), St
                 ));
             }
         }
-        if prof.protocol == "enigma" {
+        if prof.protocol == "enigma" || is_hydra_protocol(&prof.protocol) {
             crate::enigma::ensure_profile_keybook(
                 &get_app_data_dir(),
                 &prof.id,
@@ -2976,6 +3108,7 @@ async fn connect_vpn_internal(
         if is_awg_protocol(&profile.protocol)
             && profile.protocol != "awg_vless"
             && profile.protocol != "enigma"
+            && !is_hydra_protocol(&profile.protocol)
         {
             let auto_rotate = profile.auto_rotate_listen_port.unwrap_or(true);
             let current_lp = profile.listen_port.unwrap_or(0);
@@ -3156,6 +3289,7 @@ async fn connect_vpn_internal(
                 g.active_listen_port = if is_awg_protocol(&profile.protocol)
                     && profile.protocol != "awg_vless"
                     && profile.protocol != "enigma"
+                    && !is_hydra_protocol(&profile.protocol)
                 {
                     profile.listen_port
                 } else {
@@ -3229,9 +3363,9 @@ async fn connect_bridge_internal(
                 .ok_or_else(|| "Профиль «Выходной сервер» не найден.".to_string())?
                 .clone();
 
-            if exit_prof.protocol == "enigma" {
+            if exit_prof.protocol == "enigma" || is_hydra_protocol(&exit_prof.protocol) {
                 return Err(
-                    "Протокол Enigma не может быть Выходным сервером в режиме моста (он использует локальный UDP-шлюз).\n\nПоставьте Enigma на «Входной мост», а на «Выходной сервер» выберите AWG 3.1, WireGuard, VLESS Reality или Hysteria 2."
+                    "Протокол Enigma / Hydra v2 не может быть Выходным сервером в режиме моста (он использует локальный шлюз).\n\nПоставьте Enigma / Hydra v2 на «Входной мост», а на «Выходной сервер» выберите AWG 3.1, WireGuard, VLESS Reality или Hysteria 2."
                         .to_string(),
                 );
             }
@@ -3359,6 +3493,7 @@ async fn connect_bridge_internal(
         if is_awg_protocol(&entry_profile.protocol)
             && entry_profile.protocol != "awg_vless"
             && entry_profile.protocol != "enigma"
+            && !is_hydra_protocol(&entry_profile.protocol)
         {
             let auto_rotate = entry_profile.auto_rotate_listen_port.unwrap_or(true);
             let current_lp = entry_profile.listen_port.unwrap_or(0);
@@ -3415,6 +3550,7 @@ async fn connect_bridge_internal(
         if is_awg_protocol(&exit_profile.protocol)
             && exit_profile.protocol != "awg_vless"
             && exit_profile.protocol != "enigma"
+            && !is_hydra_protocol(&exit_profile.protocol)
         {
             let entry_lp = entry_profile.listen_port.unwrap_or(0);
             let exit_lp = exit_profile.listen_port.unwrap_or(0);
@@ -3512,16 +3648,22 @@ async fn connect_bridge_internal(
 
 fn send_udp_quic_stun_prewarm(local_port: u16, server_host: &str, server_port: u16) -> bool {
     use std::net::{ToSocketAddrs, UdpSocket};
-    let target = match format!("{}:{}", server_host, server_port)
+    let clean_host = strip_ip_brackets(server_host);
+    let target = match (clean_host.as_str(), server_port)
         .to_socket_addrs()
         .ok()
-        .and_then(|mut it| it.find(|a| a.is_ipv4()))
+        .and_then(|mut it| it.next())
     {
         Some(addr) => addr,
         None => return false,
     };
 
-    let sock = match UdpSocket::bind(format!("0.0.0.0:{}", local_port)) {
+    let bind_addr = if target.is_ipv6() {
+        format!("[::]:{}", local_port)
+    } else {
+        format!("0.0.0.0:{}", local_port)
+    };
+    let sock = match UdpSocket::bind(&bind_addr) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -4174,14 +4316,13 @@ async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, 
 
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Test TCP reachability on SSH port 22 or 443 or target port to measure network RTT to host
+        // Test TCP reachability on SSH port 22 or target port to measure network RTT to host (IPv4 & IPv6)
         let start = Instant::now();
-        let target_str = format!("{}:22", server);
-        let fallback_str = format!("{}:{}", server, port);
+        let clean_server = strip_ip_brackets(&server);
 
-        let direct_res = target_str
+        let direct_res = (clean_server.as_str(), 22u16)
             .to_socket_addrs()
-            .or_else(|_| fallback_str.to_socket_addrs())
+            .or_else(|_| (clean_server.as_str(), port).to_socket_addrs())
             .ok()
             .and_then(|mut addrs| addrs.next())
             .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(2000)).ok());
@@ -4201,10 +4342,18 @@ async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, 
                     if sock.write_all(&[0x05, 0x01, 0x00]).is_ok() {
                         let mut rep = [0u8; 2];
                         if sock.read_exact(&mut rep).is_ok() && rep == [0x05, 0x00] {
-                            let hb = server.as_bytes();
-                            let mut req = Vec::with_capacity(7 + hb.len());
-                            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
-                            req.extend_from_slice(hb);
+                            let mut req = Vec::with_capacity(24 + clean_server.len());
+                            if let Ok(v4) = clean_server.parse::<std::net::Ipv4Addr>() {
+                                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+                                req.extend_from_slice(&v4.octets());
+                            } else if let Ok(v6) = clean_server.parse::<std::net::Ipv6Addr>() {
+                                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+                                req.extend_from_slice(&v6.octets());
+                            } else {
+                                let hb = clean_server.as_bytes();
+                                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+                                req.extend_from_slice(hb);
+                            }
                             req.extend_from_slice(&[0x00, 22]); // port 22
                             if sock.write_all(&req).is_ok() {
                                 let mut hdr = [0u8; 4];
@@ -4241,8 +4390,12 @@ async fn probe_single_port(
     baseline_latency: Option<u32>,
     primary_port: u16,
 ) -> PortProbeResult {
-    let target = format!("{}:{}", server, port);
-    let target_addr = match tokio::net::lookup_host(&target).await.ok().and_then(|mut it| it.next()) {
+    let clean_server = strip_ip_brackets(server);
+    let target_addr = match tokio::net::lookup_host((clean_server.as_str(), port))
+        .await
+        .ok()
+        .and_then(|mut it| it.next())
+    {
         Some(a) => a,
         None => {
             return PortProbeResult {
@@ -4259,7 +4412,8 @@ async fn probe_single_port(
         || protocol == "webrtc"
         || protocol == "shadowtls"
         || protocol == "shadowsocks"
-        || protocol == "ssh";
+        || protocol == "ssh"
+        || is_hydra_protocol(protocol);
     let is_quic = protocol == "hysteria2" || protocol == "tuic";
 
     if is_tcp {
@@ -4298,7 +4452,8 @@ async fn probe_single_port(
         }
     } else if is_quic {
         let t0 = Instant::now();
-        let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        let udp_bind = if target_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let sock = match tokio::net::UdpSocket::bind(udp_bind).await {
             Ok(s) => s,
             Err(e) => {
                 return PortProbeResult {
@@ -4372,7 +4527,8 @@ async fn probe_single_port(
     } else {
         // AmneziaWG / UDP
         let t0 = Instant::now();
-        let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+        let udp_bind = if target_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let sock = match tokio::net::UdpSocket::bind(udp_bind).await {
             Ok(s) => s,
             Err(e) => {
                 return PortProbeResult {
@@ -5068,6 +5224,54 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 }
 
 #[tauri::command]
+async fn scan_qr_code_and_import(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<Vec<VpnProfile>, String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Emitter;
+        let app_clone = app.clone();
+        let scanned = tauri::async_runtime::spawn_blocking(move || {
+            crate::android_vpn::scan_qr_code(&app_clone)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let Some(qr_text) = scanned else {
+            return Ok(Vec::new());
+        };
+
+        let mut imported = parse_multi_profiles_input(&qr_text).map_err(|err| {
+            let preview: String = qr_text.chars().take(60).collect();
+            format!("QR-код распознан («{}...»), но не является ключом VPN: {}", preview, err)
+        })?;
+        if imported.is_empty() {
+            return Err("Не удалось распознать ни одного профиля из QR-кода".to_string());
+        }
+
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        for profile in imported.iter_mut() {
+            profile.pinned_on_pc = Some(true);
+            rt.persistent.profiles.push(profile.clone());
+        }
+        if rt.persistent.selected_profile_id.is_none() {
+            rt.persistent.selected_profile_id = imported.first().map(|p| p.id.clone());
+        }
+        save_persistent_state(&rt.persistent);
+        sync_android_tile_from_state(&rt);
+        drop(rt);
+        let _ = app.emit("state-updated", ());
+        Ok(imported)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state);
+        Err("Сканер QR-кодов доступен в Android-приложении NeuroVeil VPN".to_string())
+    }
+}
+
+#[tauri::command]
 async fn pick_config_file_and_import(app: AppHandle, state: State<'_, SharedState>) -> Result<Vec<VpnProfile>, String> {
     use tauri::Emitter;
 
@@ -5412,6 +5616,13 @@ fn build_single_protocol_vps_creds(
         deploy_enigma: proto == "enigma",
         enigma_port: 0,
         enigma_hop_ports: "20000:65000".to_string(),
+        deploy_hydra: is_hydra_protocol(&proto),
+        hydra_port: 2053,
+        hydra_sni: "www.microsoft.com".to_string(),
+        hydra_relay_url: None,
+        use_ipv6: models::is_ipv6_host(host),
+        ipv6_host: None,
+        enable_ipv6_tunnel: true,
         enable_salamander: true,
         enable_port_hopping: true,
         ssh_proxy: ssh_proxy.trim().to_string(),
@@ -5456,8 +5667,8 @@ async fn deploy_bridge_pair(
     if entry_host == exit_host {
         return Err("IP-адреса Входного моста и Выходного сервера должны отличаться.".to_string());
     }
-    if exit_proto == "enigma" {
-        return Err("Протокол Enigma можно использовать только на Входном мосте (Сервер 1). Для Выходного сервера выберите AmneziaWG 3.1, VLESS Reality, Hysteria 2 или TUIC v5.".to_string());
+    if exit_proto == "enigma" || is_hydra_protocol(&exit_proto) {
+        return Err("Протокол Enigma / Hydra v2 можно использовать только на Входном мосте (Сервер 1). Для Выходного сервера выберите AmneziaWG 3.1, VLESS Reality, Hysteria 2 или TUIC v5.".to_string());
     }
     if is_tcp_only_bridge_protocol(&entry_proto) && is_udp_only_bridge_protocol(&exit_proto) {
         return Err(format!(
@@ -5923,8 +6134,12 @@ fn export_bridge_router_singbox_json(
         .iter()
         .find(|p| p.id == exit_profile_id)
         .ok_or_else(|| "Профиль Выходного сервера не найден.".to_string())?;
-    if entry.protocol == "enigma" || exit.protocol == "enigma" {
-        return Err("Протокол Enigma требует локальный бинарный клиент и не может быть экспортирован в чистый sing-box JSON.".to_string());
+    if entry.protocol == "enigma"
+        || exit.protocol == "enigma"
+        || is_hydra_protocol(&entry.protocol)
+        || is_hydra_protocol(&exit.protocol)
+    {
+        return Err("Протокол Enigma / Hydra v2 требует локальный бинарный клиент и не может быть экспортирован в чистый sing-box JSON.".to_string());
     }
     let cfg = generate_router_2hop_singbox_json(entry, exit, &rt.persistent.routing);
     serde_json::to_string_pretty(&cfg).map_err(|e| format!("Ошибка сериализации JSON: {}", e))
@@ -6295,6 +6510,141 @@ async fn delete_vps_multi_group_cmd(
         let _ = app.emit("state-updated", ());
     }
     Ok(res)
+}
+
+#[tauri::command]
+async fn replace_vps_ip_cmd(
+    app: AppHandle,
+    old_host: String,
+    new_host: String,
+    state: State<'_, SharedState>,
+) -> Result<ReplaceVpsIpResult, String> {
+    let clean_old = strip_ip_brackets(&old_host);
+    let clean_new = strip_ip_brackets(&new_host);
+
+    if clean_old.is_empty() {
+        return Err("Укажите старый IP-адрес или домен VPS.".to_string());
+    }
+    if clean_new.is_empty() {
+        return Err("Укажите новый IP-адрес или домен VPS.".to_string());
+    }
+    if clean_old.eq_ignore_ascii_case(&clean_new) {
+        return Err("Старый и новый IP-адреса совпадают.".to_string());
+    }
+
+    let old_url_host = models::format_url_host(&clean_old);
+    let new_url_host = models::format_url_host(&clean_new);
+
+    let replace_host_in_text = |text: &str| -> String {
+        let mut s = text.to_string();
+        if old_url_host != clean_old {
+            s = s.replace(&old_url_host, &new_url_host);
+        }
+        // In URIs / Endpoint lines, bracket IPv6 cleanly if followed by ':'
+        if models::is_ipv6_host(&clean_new) {
+            let old_with_colon = format!("{}:", clean_old);
+            let new_with_colon = format!("{}:", new_url_host);
+            s = s.replace(&old_with_colon, &new_with_colon);
+        }
+        s.replace(&clean_old, &clean_new)
+    };
+
+    let result = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        let mut updated_profiles: usize = 0;
+        let mut updated_bridge_configs: usize = 0;
+
+        for p in rt.persistent.profiles.iter_mut() {
+            let cur_srv = strip_ip_brackets(&p.server);
+            if cur_srv.eq_ignore_ascii_case(&clean_old) {
+                p.server = clean_new.clone();
+                if p.name.contains(&clean_old) {
+                    p.name = p.name.replace(&clean_old, &clean_new);
+                }
+                if let Some(ref mut cdn) = p.cdn_host {
+                    if strip_ip_brackets(cdn).eq_ignore_ascii_case(&clean_old) {
+                        *cdn = clean_new.clone();
+                    }
+                }
+                p.uri = build_profile_uri(p);
+                updated_profiles += 1;
+            }
+        }
+
+        let mut updated_saved_vps = false;
+        if let Some(ref mut saved) = rt.persistent.saved_vps {
+            if strip_ip_brackets(&saved.host).eq_ignore_ascii_case(&clean_old) {
+                saved.host = clean_new.clone();
+                if models::is_ipv6_host(&clean_new) {
+                    saved.use_ipv6 = true;
+                    saved.ipv6_host = Some(clean_new.clone());
+                }
+                updated_saved_vps = true;
+            }
+        }
+
+        if let Some(ref mut leh) = rt.persistent.bridge.last_entry_host {
+            if strip_ip_brackets(leh).eq_ignore_ascii_case(&clean_old) {
+                *leh = clean_new.clone();
+            }
+        }
+        if let Some(ref mut lxh) = rt.persistent.bridge.last_exit_host {
+            if strip_ip_brackets(lxh).eq_ignore_ascii_case(&clean_old) {
+                *lxh = clean_new.clone();
+            }
+        }
+        for pair in rt.persistent.bridge.saved_pairs.iter_mut() {
+            if pair.name.contains(&clean_old) {
+                pair.name = pair.name.replace(&clean_old, &clean_new);
+            }
+        }
+        for cfg in rt.persistent.bridge.client_configs.iter_mut() {
+            let mut touched = false;
+            if strip_ip_brackets(&cfg.entry_host).eq_ignore_ascii_case(&clean_old) {
+                cfg.entry_host = clean_new.clone();
+                touched = true;
+            }
+            if strip_ip_brackets(&cfg.exit_server).eq_ignore_ascii_case(&clean_old) {
+                cfg.exit_server = clean_new.clone();
+                touched = true;
+            }
+            if touched {
+                cfg.uri = replace_host_in_text(&cfg.uri);
+                cfg.config_text = replace_host_in_text(&cfg.config_text);
+                if cfg.name.contains(&clean_old) {
+                    cfg.name = cfg.name.replace(&clean_old, &clean_new);
+                }
+                updated_bridge_configs += 1;
+            }
+        }
+
+        save_persistent_state(&rt.persistent);
+        let msg = format!(
+            "IP заменён ({} → {}): обновлено профилей — {}, мостовых конфигов — {}{}",
+            clean_old,
+            clean_new,
+            updated_profiles,
+            updated_bridge_configs,
+            if updated_saved_vps { ", сохранённый VPS обновлён" } else { "" }
+        );
+        push_log(&mut rt.logs, format!("[VPS IP Replace] {}", msg));
+
+        ReplaceVpsIpResult {
+            success: true,
+            old_host: clean_old,
+            new_host: clean_new,
+            updated_profiles,
+            updated_bridge_configs,
+            updated_saved_vps,
+            message: msg,
+        }
+    };
+
+    {
+        use tauri::Emitter;
+        let _ = app.emit("state-updated", ());
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -8304,13 +8654,22 @@ fn open_stream_with_optional_socks(
             return Err("SOCKS auth rejected".to_string());
         }
 
-        let hb = host.as_bytes();
-        if hb.len() > 255 {
-            return Err("Hostname too long".to_string());
+        let clean_host = strip_ip_brackets(host);
+        let mut req = Vec::with_capacity(24 + clean_host.len());
+        if let Ok(v4) = clean_host.parse::<std::net::Ipv4Addr>() {
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+            req.extend_from_slice(&v4.octets());
+        } else if let Ok(v6) = clean_host.parse::<std::net::Ipv6Addr>() {
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+            req.extend_from_slice(&v6.octets());
+        } else {
+            let hb = clean_host.as_bytes();
+            if hb.len() > 255 {
+                return Err("Hostname too long".to_string());
+            }
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+            req.extend_from_slice(hb);
         }
-        let mut req = Vec::with_capacity(7 + hb.len());
-        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
-        req.extend_from_slice(hb);
         req.extend_from_slice(&port.to_be_bytes());
 
         let t_start = Instant::now();
@@ -8343,8 +8702,8 @@ fn open_stream_with_optional_socks(
         }
         Ok((sock, t_start))
     } else {
-        let target_str = format!("{}:{}", host, port);
-        let addrs: Vec<SocketAddr> = target_str
+        let clean_host = strip_ip_brackets(host);
+        let addrs: Vec<SocketAddr> = (clean_host.as_str(), port)
             .to_socket_addrs()
             .map_err(|e| format!("DNS error: {}", e))?
             .collect();
@@ -9663,6 +10022,7 @@ pub fn run() {
             up_speed: 0,
             down_speed: 0,
             enigma_tunnel: None,
+            hydra_tunnel: None,
             active_telemetry: None,
             bridge_active: false,
             bridge_entry_profile_id: None,
@@ -9967,6 +10327,7 @@ pub fn run() {
             export_core_logs_to_file,
             pick_exe_file,
             pick_folder,
+            scan_qr_code_and_import,
             pick_config_file_and_import,
             get_running_processes,
             test_single_vps_ssh,
@@ -9990,6 +10351,7 @@ pub fn run() {
             toggle_vps_antisleep_cmd,
             delete_vps_device_cmd,
             delete_vps_multi_group_cmd,
+            replace_vps_ip_cmd,
             app_start_dragging,
             app_minimize,
             app_toggle_maximize,

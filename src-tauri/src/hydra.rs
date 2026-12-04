@@ -1,0 +1,1263 @@
+use crate::enigma::{EnigmaKeybook, EnigmaTelemetry};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Notify};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+pub const HYDRA_TIME_SLOT_SECS: u64 = 30;
+pub const HYDRA_TAG_LEN: usize = 16;
+pub const HYDRA_DEFAULT_BUDGET_BYTES: usize = 10240; // ~10 KB per TCP/TLS micro-flow (well under 16 KB DPI cutoff)
+pub const HYDRA_DEFAULT_POOL_SIZE: usize = 6;
+
+const DECOY_PATHS: &[&str] = &[
+    "/api/v2/sync",
+    "/api/v2/telemetry",
+    "/cdn/v1/chunk",
+    "/static/metrics",
+    "/v1/events/batch",
+];
+
+#[derive(Clone, Debug)]
+pub struct HydraConfig {
+    pub server_host: String,
+    pub server_port: u16,
+    pub sni: String,
+    pub relay_url: Option<String>,
+    pub max_chunk_bytes: usize,
+    pub pool_size: usize,
+}
+
+#[derive(Clone)]
+pub struct HydraTunnelHandle {
+    pub local_wg_port: u16,
+    stop_flag: Arc<AtomicBool>,
+    pub telemetry: Arc<Mutex<EnigmaTelemetry>>,
+    pub microflows_completed: Arc<AtomicU64>,
+    pub microflows_errors: Arc<AtomicU64>,
+}
+
+impl HydraTunnelHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        self.telemetry
+            .lock()
+            .ok()
+            .and_then(|t| t.last_rotor_summary.clone())
+    }
+
+    pub fn snapshot(&self) -> Option<EnigmaTelemetry> {
+        self.telemetry.lock().ok().map(|t| t.clone())
+    }
+}
+
+#[derive(Debug)]
+struct PermissiveServerCertVerifier;
+
+impl ServerCertVerifier for PermissiveServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
+            SignatureScheme::RSA_PSS_SHA256,
+            SignatureScheme::RSA_PSS_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::RSA_PKCS1_SHA256,
+            SignatureScheme::RSA_PKCS1_SHA384,
+            SignatureScheme::RSA_PKCS1_SHA512,
+        ]
+    }
+}
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut ctx = hmac::Context::with_key(&k);
+    for p in parts {
+        ctx.update(p);
+    }
+    let tag = ctx.sign();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+#[inline]
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn hydra_build_token(
+    keybook: &EnigmaKeybook,
+    session_id: u64,
+    req_nonce: &[u8; 8],
+    now_secs: u64,
+) -> ([u8; 32], u64) {
+    let slot = now_secs / HYDRA_TIME_SLOT_SECS;
+    let sid_be = session_id.to_be_bytes();
+    let slot_be = slot.to_be_bytes();
+    let mac = hmac_sha256(
+        keybook.hint_key(),
+        &[b"HYDRA_V2_AUTH", &slot_be, &sid_be, req_nonce],
+    );
+    let mut token = [0u8; 32];
+    token[0..8].copy_from_slice(&sid_be);
+    token[8..16].copy_from_slice(req_nonce);
+    token[16..32].copy_from_slice(&mac[0..16]);
+    (token, slot)
+}
+
+pub fn hydra_derive_keys(
+    keybook: &EnigmaKeybook,
+    slot: u64,
+    token: &[u8; 32],
+) -> ([u8; 32], [u8; 32], [u8; 12], [u8; 12], (u8, u8, u8)) {
+    let slot_be = slot.to_be_bytes();
+    let sid_and_nonce = &token[0..16];
+    let req_nonce = &token[8..16];
+
+    let rot_hash = hmac_sha256(
+        keybook.master_key(),
+        &[b"HYDRA_V2_ROT", &slot_be, sid_and_nonce],
+    );
+    let r1 = rot_hash[0];
+    let r2 = rot_hash[1];
+    let r3 = rot_hash[2];
+
+    let c2s_key = hmac_sha256(
+        keybook.master_key(),
+        &[
+            b"HYDRA_V2_C2S",
+            keybook.rotor(r1),
+            keybook.rotor(r2),
+            keybook.rotor(r3),
+            req_nonce,
+        ],
+    );
+    let s2c_key = hmac_sha256(
+        keybook.master_key(),
+        &[
+            b"HYDRA_V2_S2C",
+            keybook.rotor(r1),
+            keybook.rotor(r2),
+            keybook.rotor(r3),
+            req_nonce,
+        ],
+    );
+
+    let mut c2s_nonce = [0u8; 12];
+    c2s_nonce[0..4].copy_from_slice(&[0x43, 0x32, 0x53, 0x02]);
+    c2s_nonce[4..12].copy_from_slice(req_nonce);
+
+    let mut s2c_nonce = [0u8; 12];
+    s2c_nonce[0..4].copy_from_slice(&[0x53, 0x32, 0x43, 0x02]);
+    s2c_nonce[4..12].copy_from_slice(req_nonce);
+
+    (c2s_key, s2c_key, c2s_nonce, s2c_nonce, (r1, r2, r3))
+}
+
+pub fn hydra_seal_batch(
+    keybook: &EnigmaKeybook,
+    c2s_key: &[u8; 32],
+    c2s_nonce: &[u8; 12],
+    token: &[u8; 32],
+    packets: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let mut pt = Vec::with_capacity(64 + packets.iter().map(|p| p.len() + 2).sum::<usize>());
+    let pad_len = 8 + ((token[14] as usize) % 25);
+    pt.push(0u8); // flags
+    pt.push(pad_len as u8);
+    pt.extend_from_slice(&(packets.len() as u16).to_be_bytes());
+    for pkt in packets {
+        pt.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+        pt.extend_from_slice(pkt);
+    }
+    let old_len = pt.len();
+    pt.resize(old_len + pad_len, 0);
+    let coff = u16::from_be_bytes([token[10], token[11]]) as usize;
+    keybook.copy_corpus(coff, &mut pt[old_len..]);
+
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, c2s_key)
+        .map_err(|_| "Hydra invalid AEAD key".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(*c2s_nonce),
+        Aad::from(&token[0..16]),
+        &mut pt,
+    )
+    .map_err(|_| "Hydra AEAD seal failed".to_string())?;
+    Ok(pt)
+}
+
+pub fn hydra_open_batch(
+    s2c_key: &[u8; 32],
+    s2c_nonce: &[u8; 12],
+    token: &[u8; 32],
+    ct_and_tag: &[u8],
+) -> Result<(Vec<Vec<u8>>, bool), String> {
+    if ct_and_tag.len() < HYDRA_TAG_LEN + 4 {
+        return Err("Hydra response too short".to_string());
+    }
+    let mut buf = ct_and_tag.to_vec();
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, s2c_key)
+        .map_err(|_| "Hydra invalid AEAD key".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let pt = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(*s2c_nonce),
+            Aad::from(&token[0..16]),
+            &mut buf,
+        )
+        .map_err(|_| "Hydra AEAD auth failed".to_string())?;
+
+    if pt.len() < 4 {
+        return Err("Hydra batch header truncated".to_string());
+    }
+    let has_more = (pt[0] & 0x01) != 0;
+    let pkt_count = u16::from_be_bytes([pt[2], pt[3]]) as usize;
+    let mut packets = Vec::with_capacity(pkt_count.min(64));
+    let mut pos = 4usize;
+    for _ in 0..pkt_count {
+        if pos + 2 > pt.len() {
+            break;
+        }
+        let plen = u16::from_be_bytes([pt[pos], pt[pos + 1]]) as usize;
+        pos += 2;
+        if plen == 0 || pos + plen > pt.len() {
+            break;
+        }
+        packets.push(pt[pos..pos + plen].to_vec());
+        pos += plen;
+    }
+    Ok((packets, has_more))
+}
+
+fn to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct ResolvedTarget {
+    sock_addr: SocketAddr,
+    tls_sni: String,
+    http_host: String,
+    path_prefix: String,
+    use_tls: bool,
+}
+
+fn resolve_hydra_target(cfg: &HydraConfig) -> Result<ResolvedTarget, String> {
+    if let Some(ref relay) = cfg.relay_url {
+        let trimmed = relay.trim();
+        if !trimmed.is_empty() {
+            let parsed = url::Url::parse(trimmed)
+                .map_err(|e| format!("Некорректный URL ретранслятора Hydra: {}", e))?;
+            let use_tls = parsed.scheme().eq_ignore_ascii_case("https");
+            let raw_host = parsed
+                .host_str()
+                .ok_or_else(|| "В URL ретранслятора не указан хост".to_string())?;
+            let clean_host = raw_host.trim_start_matches('[').trim_end_matches(']');
+            let port = parsed
+                .port_or_known_default()
+                .unwrap_or(if use_tls { 443 } else { 80 });
+            let sock_addr = resolve_dual_stack_addr(clean_host, port)?;
+            let http_host = if (use_tls && port == 443) || (!use_tls && port == 80) {
+                raw_host.to_string()
+            } else {
+                format!("{}:{}", raw_host, port)
+            };
+            let prefix = parsed.path().trim_end_matches('/').to_string();
+            return Ok(ResolvedTarget {
+                sock_addr,
+                tls_sni: clean_host.to_string(),
+                http_host,
+                path_prefix: prefix,
+                use_tls,
+            });
+        }
+    }
+
+    let clean_host = cfg
+        .server_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let sock_addr = resolve_dual_stack_addr(clean_host, cfg.server_port)?;
+    let sni = if !cfg.sni.trim().is_empty() {
+        cfg.sni.trim().to_string()
+    } else if clean_host.parse::<IpAddr>().is_ok() {
+        "www.microsoft.com".to_string()
+    } else {
+        clean_host.to_string()
+    };
+    let http_host = if cfg.server_port == 443 {
+        sni.clone()
+    } else {
+        format!("{}:{}", sni, cfg.server_port)
+    };
+    Ok(ResolvedTarget {
+        sock_addr,
+        tls_sni: sni,
+        http_host,
+        path_prefix: String::new(),
+        use_tls: true,
+    })
+}
+
+pub fn resolve_dual_stack_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let addrs: Vec<SocketAddr> = (clean, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS error for Hydra server {}: {}", clean, e))?
+        .collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first().copied())
+        .ok_or_else(|| format!("Не найден IPv4/IPv6-адрес для {}", clean))
+}
+
+fn build_tls_connector() -> TlsConnector {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier))
+        .with_no_client_auth();
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TlsConnector::from(Arc::new(cfg))
+}
+
+enum HydraStream {
+    Tls(TlsStream<TcpStream>),
+    Plain(TcpStream),
+}
+
+impl HydraStream {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            HydraStream::Tls(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
+            HydraStream::Plain(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HydraStream::Tls(s) => s.read(buf).await,
+            HydraStream::Plain(s) => s.read(buf).await,
+        }
+    }
+}
+
+async fn open_single_stream(
+    target: &ResolvedTarget,
+    connector: &TlsConnector,
+) -> Result<HydraStream, String> {
+    let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(target.sock_addr))
+        .await
+        .map_err(|_| "Hydra TCP connect timeout".to_string())?
+        .map_err(|e| format!("Hydra TCP connect failed: {}", e))?;
+    let _ = tcp.set_nodelay(true);
+
+    if !target.use_tls {
+        return Ok(HydraStream::Plain(tcp));
+    }
+
+    let server_name = ServerName::try_from(target.tls_sni.clone())
+        .or_else(|_| ServerName::try_from("www.microsoft.com".to_string()))
+        .map_err(|_| "Invalid TLS SNI".to_string())?;
+
+    let tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "Hydra TLS handshake timeout".to_string())?
+        .map_err(|e| format!("Hydra TLS handshake failed: {}", e))?;
+
+    Ok(HydraStream::Tls(tls))
+}
+
+async fn read_http_response_body(stream: &mut HydraStream) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("Hydra HTTP response timeout".to_string());
+        }
+        let n = tokio::time::timeout(rem, stream.read(&mut tmp))
+            .await
+            .map_err(|_| "Hydra HTTP read timeout".to_string())?
+            .map_err(|e| format!("Hydra HTTP read error: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hend = pos + 4;
+                header_end = Some(hend);
+                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                if !hdr_str.starts_with("HTTP/1.1 200") && !hdr_str.starts_with("HTTP/1.0 200") {
+                    return Err(format!(
+                        "Hydra non-200 HTTP status: {}",
+                        hdr_str.lines().next().unwrap_or("")
+                    ));
+                }
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            if let Ok(cl) = v.trim().parse::<usize>() {
+                                content_length = Some(cl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(hend), Some(cl)) = (header_end, content_length) {
+            if raw.len() >= hend + cl {
+                return Ok(raw[hend..hend + cl].to_vec());
+            }
+        }
+        if raw.len() > 131072 {
+            return Err("Hydra HTTP response too large".to_string());
+        }
+    }
+
+    if let Some(hend) = header_end {
+        Ok(raw[hend..].to_vec())
+    } else {
+        Err("Hydra incomplete HTTP response".to_string())
+    }
+}
+
+async fn execute_microflow(
+    stream: &mut HydraStream,
+    target: &ResolvedTarget,
+    keybook: &EnigmaKeybook,
+    session_id: u64,
+    tx_packets: Vec<Vec<u8>>,
+    rx_budget: usize,
+    wait_ms: u16,
+    rng: &SystemRandom,
+) -> Result<(Vec<Vec<u8>>, bool, (u8, u8, u8)), String> {
+    let mut req_nonce = [0u8; 8];
+    rng.fill(&mut req_nonce)
+        .map_err(|_| "CSPRNG failure".to_string())?;
+    let now = unix_now_secs();
+    let (token, slot) = hydra_build_token(keybook, session_id, &req_nonce, now);
+    let (c2s_key, s2c_key, c2s_nonce, s2c_nonce, rotors) = hydra_derive_keys(keybook, slot, &token);
+
+    let body = if tx_packets.is_empty() {
+        Vec::new()
+    } else {
+        hydra_seal_batch(keybook, &c2s_key, &c2s_nonce, &token, &tx_packets)?
+    };
+
+    let path_base = DECOY_PATHS[(req_nonce[0] as usize) % DECOY_PATHS.len()];
+    let full_path = if target.path_prefix.is_empty() {
+        path_base.to_string()
+    } else {
+        format!("{}{}", target.path_prefix, path_base)
+    };
+    let sid_hex = to_hex_lower(&token);
+
+    let req_hdr = format!(
+        "POST {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n\
+         Accept: application/octet-stream, */*\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Cookie: _nv_sid={}; _nv_b={}; _nv_w={}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        full_path,
+        target.http_host,
+        sid_hex,
+        rx_budget,
+        wait_ms,
+        body.len()
+    );
+
+    let mut req_buf = Vec::with_capacity(req_hdr.len() + body.len());
+    req_buf.extend_from_slice(req_hdr.as_bytes());
+    req_buf.extend_from_slice(&body);
+
+    stream
+        .write_all(&req_buf)
+        .await
+        .map_err(|e| format!("Hydra write error: {}", e))?;
+
+    let resp_body = read_http_response_body(stream).await?;
+    let (rx_pkts, has_more) = hydra_open_batch(&s2c_key, &s2c_nonce, &token, &resp_body)?;
+    Ok((rx_pkts, has_more, rotors))
+}
+
+pub fn start_hydra_client_tunnel(
+    cfg: HydraConfig,
+    keybook: EnigmaKeybook,
+    runtime_log: Arc<Mutex<Vec<String>>>,
+) -> Result<HydraTunnelHandle, String> {
+    let target = resolve_hydra_target(&cfg)?;
+    let max_chunk_bytes = cfg.max_chunk_bytes.clamp(2048, 50000);
+    let pool_size = cfg.pool_size.clamp(2, 16);
+
+    let std_local = std::net::UdpSocket::bind("127.0.0.1:0")
+        .map_err(|e| format!("Не удалось открыть локальный UDP-порт Hydra: {}", e))?;
+    std_local
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking local error: {}", e))?;
+    let local_wg_port = std_local
+        .local_addr()
+        .map_err(|e| format!("local_addr error: {}", e))?
+        .port();
+
+    let rng = SystemRandom::new();
+    let mut sid_bytes = [0u8; 8];
+    rng.fill(&mut sid_bytes)
+        .map_err(|_| "CSPRNG failure generating Hydra session_id".to_string())?;
+    let session_id = u64::from_be_bytes(sid_bytes);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let telemetry = Arc::new(Mutex::new(EnigmaTelemetry::default()));
+    let microflows_completed = Arc::new(AtomicU64::new(0));
+    let microflows_errors = Arc::new(AtomicU64::new(0));
+
+    let push_log = {
+        let runtime_log = runtime_log.clone();
+        move |msg: String| {
+            if let Ok(mut logs) = runtime_log.lock() {
+                logs.push(msg);
+                if logs.len() > 400 {
+                    let excess = logs.len() - 400;
+                    logs.drain(0..excess);
+                }
+            }
+        }
+    };
+
+    push_log(format!(
+        "[Hydra v2] Микро-потоковый TLS 1.3 шлюз 127.0.0.1:{} -> {} (SNI={}, chunk<={}B, pool={}, sid={:016X}{})",
+        local_wg_port,
+        target.sock_addr,
+        target.tls_sni,
+        max_chunk_bytes,
+        pool_size,
+        session_id,
+        if cfg.relay_url.as_deref().unwrap_or("").trim().is_empty() {
+            ""
+        } else {
+            ", via Relay"
+        }
+    ));
+
+    let stop_clone = stop_flag.clone();
+    let tel_clone = telemetry.clone();
+    let mf_ok_clone = microflows_completed.clone();
+    let mf_err_clone = microflows_errors.clone();
+
+    std::thread::Builder::new()
+        .name(format!("hydra-v2-{}", local_wg_port))
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+
+            rt.block_on(async move {
+                let Ok(local_sock) = UdpSocket::from_std(std_local) else {
+                    return;
+                };
+                let local_sock = Arc::new(local_sock);
+                let last_local_peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+                let tx_queue: Arc<Mutex<VecDeque<Vec<u8>>>> =
+                    Arc::new(Mutex::new(VecDeque::with_capacity(512)));
+                let tx_notify = Arc::new(Notify::new());
+                let burst_notify = Arc::new(Notify::new());
+                let connector = build_tls_connector();
+                let keybook = Arc::new(keybook);
+
+                // Pre-warmed TLS 1.3 connection pool
+                let (prewarm_tx, prewarm_rx) = mpsc::channel::<(HydraStream, Instant)>(pool_size);
+                let prewarm_rx = Arc::new(tokio::sync::Mutex::new(prewarm_rx));
+
+                // Pre-warmer background task
+                {
+                    let stop = stop_clone.clone();
+                    let target = target.clone();
+                    let connector = connector.clone();
+                    tokio::spawn(async move {
+                        while !stop.load(Ordering::Relaxed) {
+                            let Ok(permit) = prewarm_tx.reserve().await else {
+                                break;
+                            };
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match open_single_stream(&target, &connector).await {
+                                Ok(stream) => {
+                                    permit.send((stream, Instant::now()));
+                                }
+                                Err(_) => {
+                                    drop(permit);
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Local UDP reader (WireGuard -> Hydra TX queue)
+                {
+                    let stop = stop_clone.clone();
+                    let sock = local_sock.clone();
+                    let peer_ref = last_local_peer.clone();
+                    let q = tx_queue.clone();
+                    let notify = tx_notify.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        while !stop.load(Ordering::Relaxed) {
+                            match tokio::time::timeout(
+                                Duration::from_millis(250),
+                                sock.recv_from(&mut buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok((n, peer))) if n > 0 => {
+                                    if let Ok(mut p) = peer_ref.lock() {
+                                        *p = Some(peer);
+                                    }
+                                    if let Ok(mut guard) = q.lock() {
+                                        if guard.len() >= 512 {
+                                            guard.pop_front();
+                                        }
+                                        guard.push_back(buf[..n].to_vec());
+                                    }
+                                    notify.notify_one();
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+
+                // Spawn worker micro-flow runners (worker 0 is primary poller; 1..pool_size wake on TX or has_more bursts)
+                let mut handles = Vec::with_capacity(pool_size);
+                for worker_idx in 0..pool_size {
+                    let stop = stop_clone.clone();
+                    let target = target.clone();
+                    let connector = connector.clone();
+                    let kb = keybook.clone();
+                    let q = tx_queue.clone();
+                    let tx_n = tx_notify.clone();
+                    let burst_n = burst_notify.clone();
+                    let prewarm = prewarm_rx.clone();
+                    let sock = local_sock.clone();
+                    let peer_ref = last_local_peer.clone();
+                    let tel = tel_clone.clone();
+                    let mf_ok = mf_ok_clone.clone();
+                    let mf_err = mf_err_clone.clone();
+                    let log_fn = push_log.clone();
+
+                    let h = tokio::spawn(async move {
+                        let rng = SystemRandom::new();
+                        let mut consecutive_errs = 0u32;
+                        let mut last_activity = Instant::now();
+
+                        while !stop.load(Ordering::Relaxed) {
+                            // Decide whether to wake immediately or wait for work
+                            let has_tx = q.lock().map(|g| !g.is_empty()).unwrap_or(false);
+                            if !has_tx {
+                                if worker_idx == 0 {
+                                    // Primary poller keeps downlink alive (fast when recently active, relaxed when idle)
+                                    let poll_interval = if last_activity.elapsed() < Duration::from_secs(3) {
+                                        Duration::from_millis(25)
+                                    } else {
+                                        Duration::from_millis(120)
+                                    };
+                                    tokio::select! {
+                                        _ = tx_n.notified() => {}
+                                        _ = burst_n.notified() => {}
+                                        _ = tokio::time::sleep(poll_interval) => {}
+                                    }
+                                } else {
+                                    // Burst workers sleep until TX arrives or server sets has_more
+                                    tokio::select! {
+                                        _ = tx_n.notified() => {}
+                                        _ = burst_n.notified() => {}
+                                        _ = tokio::time::sleep(Duration::from_millis(400)) => {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+
+                            // Drain coalesced batch from TX queue (keeping total TX+RX strictly under 16 KB!)
+                            let tx_cap = (max_chunk_bytes * 7 / 10).max(2048);
+                            let mut batch: Vec<Vec<u8>> = Vec::new();
+                            let mut tx_bytes = 0usize;
+                            if let Ok(mut guard) = q.lock() {
+                                while let Some(front) = guard.front() {
+                                    let need = front.len() + 2;
+                                    if !batch.is_empty() && tx_bytes + need > tx_cap {
+                                        break;
+                                    }
+                                    if let Some(pkt) = guard.pop_front() {
+                                        tx_bytes += need;
+                                        batch.push(pkt);
+                                    }
+                                    if batch.len() >= 32 {
+                                        break;
+                                    }
+                                }
+                                if !guard.is_empty() {
+                                    tx_n.notify_one();
+                                }
+                            }
+
+                            // If no WG peer has sent anything yet, don't burn microflows
+                            let has_peer = peer_ref.lock().map(|p| p.is_some()).unwrap_or(false);
+                            if batch.is_empty() && !has_peer {
+                                continue;
+                            }
+
+                            // Budget RX so TX + RX + HTTP/TLS overhead stays strictly under 16 KB cutoff
+                            let rx_budget = if tx_bytes > 0 {
+                                max_chunk_bytes.saturating_sub(tx_bytes).max(2800)
+                            } else {
+                                max_chunk_bytes
+                            };
+                            let wait_ms: u16 = if !batch.is_empty() {
+                                15
+                            } else if worker_idx == 0 {
+                                90
+                            } else {
+                                10
+                            };
+
+                            // Acquire pre-warmed stream (discard if older than 12s) or dial directly
+                            let mut stream_opt: Option<HydraStream> = None;
+                            {
+                                let mut rx_guard = prewarm.lock().await;
+                                while let Ok((s, created)) = rx_guard.try_recv() {
+                                    if created.elapsed() < Duration::from_secs(12) {
+                                        stream_opt = Some(s);
+                                        break;
+                                    }
+                                }
+                            }
+                            let mut stream = match stream_opt {
+                                Some(s) => s,
+                                None => match open_single_stream(&target, &connector).await {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        consecutive_errs = consecutive_errs.saturating_add(1);
+                                        let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if errs == 1 || errs % 20 == 0 {
+                                            log_fn(format!("[Hydra v2] Ошибка подключения микро-потока: {}", e));
+                                        }
+                                        // Re-queue unsent TX packets if any
+                                        if !batch.is_empty() {
+                                            if let Ok(mut guard) = q.lock() {
+                                                for pkt in batch.into_iter().rev() {
+                                                    if guard.len() < 512 {
+                                                        guard.push_front(pkt);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let backoff = (150 * consecutive_errs.min(8)) as u64;
+                                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                                        continue;
+                                    }
+                                },
+                            };
+
+                            let tx_count = batch.len() as u64;
+                            match execute_microflow(
+                                &mut stream,
+                                &target,
+                                &kb,
+                                session_id,
+                                batch,
+                                rx_budget,
+                                wait_ms,
+                                &rng,
+                            )
+                            .await
+                            {
+                                Ok((rx_pkts, has_more, (r1, r2, r3))) => {
+                                    consecutive_errs = 0;
+                                    let flows = mf_ok.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let rx_count = rx_pkts.len() as u64;
+
+                                    if tx_count > 0 || rx_count > 0 {
+                                        last_activity = Instant::now();
+                                    }
+
+                                    if !rx_pkts.is_empty() {
+                                        let peer_opt = peer_ref.lock().ok().and_then(|p| *p);
+                                        if let Some(peer) = peer_opt {
+                                            for pkt in rx_pkts {
+                                                let _ = sock.send_to(&pkt, peer).await;
+                                            }
+                                        }
+                                    }
+
+                                    if has_more {
+                                        burst_n.notify_waiters();
+                                    }
+
+                                    if let Ok(mut t) = tel.lock() {
+                                        t.packets_tx += tx_count;
+                                        t.packets_rx += rx_count;
+                                        t.handshakes_sent = flows;
+                                        if flows == 1 || flows % 10 == 0 || rx_count > 0 {
+                                            t.last_rotor_summary = Some(format!(
+                                                "Hydra TLS 1.3 • [{:03}·{:03}·{:03}] • ≤{}KB • {} потоков",
+                                                r1,
+                                                r2,
+                                                r3,
+                                                max_chunk_bytes / 1024,
+                                                flows
+                                            ));
+                                        }
+                                    }
+                                    if flows == 1 {
+                                        log_fn(format!(
+                                            "[Hydra v2] Первый TLS 1.3 микро-поток успешно завершён (роторы [{:03}·{:03}·{:03}], RX={} пак.)",
+                                            r1, r2, r3, rx_count
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    consecutive_errs = consecutive_errs.saturating_add(1);
+                                    let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if errs == 1 || errs % 15 == 0 {
+                                        log_fn(format!("[Hydra v2] Ошибка обмена микро-потока: {}", e));
+                                    }
+                                    let backoff = (100 * consecutive_errs.min(6)) as u64;
+                                    tokio::time::sleep(Duration::from_millis(backoff)).await;
+                                }
+                            }
+                        }
+                    });
+                    handles.push(h);
+                }
+
+                // Wait until stop_flag is set
+                while !stop_clone.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                tx_notify.notify_waiters();
+                burst_notify.notify_waiters();
+                for h in handles {
+                    h.abort();
+                }
+            });
+        })
+        .map_err(|e| format!("Failed to spawn Hydra v2 thread: {}", e))?;
+
+    Ok(HydraTunnelHandle {
+        local_wg_port,
+        stop_flag,
+        telemetry,
+        microflows_completed,
+        microflows_errors,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_hydra_crypto_and_c_cross_verification() {
+        use std::process::Command;
+
+        let kb = EnigmaKeybook::generate().unwrap();
+        let sid: u64 = 0x1122334455667788;
+        let nonce: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x12, 0x34, 0x56, 0x78];
+        let now: u64 = 1795600123;
+
+        let (token, slot) = hydra_build_token(&kb, sid, &nonce, now);
+        let (c2s_k, s2c_k, c2s_n, s2c_n, _) = hydra_derive_keys(&kb, slot, &token);
+
+        let pkts = vec![vec![1u8, 0, 0, 0, 42, 43, 44], vec![4u8, 0, 0, 0, 99, 100]];
+        let ct = hydra_seal_batch(&kb, &c2s_k, &c2s_n, &token, &pkts).unwrap();
+
+        // Rust self-roundtrip using c2s key
+        let (dec_pkts, has_more) = hydra_open_batch(&c2s_k, &c2s_n, &token, &ct).unwrap();
+        assert_eq!(dec_pkts, pkts);
+        assert!(!has_more);
+
+        // Cross-check with hydra_srv.c compiled via gcc -DHYDRA_SELF_TEST
+        let c_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("hydra_srv.c");
+        assert!(c_src.exists(), "Missing hydra_srv.c");
+
+        let tmp_dir = std::env::temp_dir().join("neuroveil_hydra_cross_test");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let exe_path = tmp_dir.join(if cfg!(windows) {
+            "hydra_cross_test.exe"
+        } else {
+            "hydra_cross_test"
+        });
+
+        let compile = Command::new("gcc")
+            .args([
+                "-O2",
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-DHYDRA_SELF_TEST",
+                "-o",
+                exe_path.to_str().unwrap(),
+                c_src.to_str().unwrap(),
+            ])
+            .output();
+
+        let Ok(comp_out) = compile else {
+            eprintln!("Skipping Hydra C cross-test: gcc not in PATH");
+            return;
+        };
+        assert!(
+            comp_out.status.success(),
+            "gcc compile hydra_srv.c failed: {}",
+            String::from_utf8_lossy(&comp_out.stderr)
+        );
+
+        let kb_path = tmp_dir.join("hydra.nvkey");
+        let c2s_path = tmp_dir.join("c2s.bin");
+        let s2c_path = tmp_dir.join("s2c.bin");
+        kb.save_to_file(&kb_path).unwrap();
+        fs::write(&c2s_path, &ct).unwrap();
+
+        let run_out = Command::new(&exe_path)
+            .args([
+                kb_path.to_str().unwrap(),
+                &to_hex_lower(&token),
+                &now.to_string(),
+                c2s_path.to_str().unwrap(),
+                s2c_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run hydra_cross_test");
+
+        let stdout_s = String::from_utf8_lossy(&run_out.stdout);
+        let stderr_s = String::from_utf8_lossy(&run_out.stderr);
+        assert!(
+            run_out.status.success(),
+            "Hydra C self-test failed: stdout={}, stderr={}",
+            stdout_s,
+            stderr_s
+        );
+        assert!(stdout_s.contains("HYDRA_C_OK"), "stdout={}", stdout_s);
+
+        let s2c_ct = fs::read(&s2c_path).unwrap();
+        let (c_dec_pkts, _) = hydra_open_batch(&s2c_k, &s2c_n, &token, &s2c_ct).unwrap();
+        assert_eq!(c_dec_pkts, pkts);
+    }
+
+    /// Proves Hydra v2 transfers >120 KB cleanly across a hostile 16 KB TCP cutoff DPI simulator.
+    #[test]
+    fn test_hydra_survives_16kb_dpi_cutoff() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let kb = Arc::new(EnigmaKeybook::generate().unwrap());
+
+            // 1. Mock Hydra HTTP server (echoes received packets back)
+            let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend_addr = backend_listener.local_addr().unwrap();
+            let kb_srv = kb.clone();
+            let srv_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = backend_listener.accept().await else {
+                        break;
+                    };
+                    let kb_c = kb_srv.clone();
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut hend = None;
+                        let mut clen = 0usize;
+                        loop {
+                            let Ok(n) = sock.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&tmp[..n]);
+                            if hend.is_none() {
+                                if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    hend = Some(p + 4);
+                                    let hs = String::from_utf8_lossy(&raw[..p]);
+                                    for l in hs.lines() {
+                                        if let Some((k, v)) = l.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                clen = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(h) = hend {
+                                if raw.len() >= h + clen {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(h) = hend else { return };
+                        let hdr_s = String::from_utf8_lossy(&raw[..h]);
+                        let sid_pos = hdr_s.find("_nv_sid=").unwrap() + 8;
+                        let sid_hex = &hdr_s[sid_pos..sid_pos + 64];
+                        let mut token = [0u8; 32];
+                        for i in 0..32 {
+                            token[i] = u8::from_str_radix(&sid_hex[i * 2..i * 2 + 2], 16).unwrap();
+                        }
+                        let base_slot = unix_now_secs() / HYDRA_TIME_SLOT_SECS;
+                        let body = &raw[h..h + clen];
+                        let mut matched_keys = None;
+                        for delta in [0i64, -1, 1] {
+                            let s = (base_slot as i64 + delta).max(0) as u64;
+                            let keys = hydra_derive_keys(&kb_c, s, &token);
+                            if body.is_empty() || hydra_open_batch(&keys.0, &keys.2, &token, body).is_ok() {
+                                matched_keys = Some(keys);
+                                break;
+                            }
+                        }
+                        let (c2s_k, s2c_k, c2s_n, s2c_n, _) = matched_keys.unwrap();
+                        let pkts = if body.is_empty() {
+                            vec![]
+                        } else {
+                            hydra_open_batch(&c2s_k, &c2s_n, &token, body).unwrap().0
+                        };
+                        let resp_ct =
+                            hydra_seal_batch(&kb_c, &s2c_k, &s2c_n, &token, &pkts).unwrap();
+                        let resp_hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_ct.len()
+                        );
+                        let _ = sock.write_all(resp_hdr.as_bytes()).await;
+                        let _ = sock.write_all(&resp_ct).await;
+                    });
+                }
+            });
+
+            // 2. Hostile TSPU 16 KB TCP cutoff proxy: kills any TCP connection exceeding 16,000 bytes!
+            let dpi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dpi_addr = dpi_listener.local_addr().unwrap();
+            let dpi_kills = Arc::new(AtomicU64::new(0));
+            let dpi_kills_c = dpi_kills.clone();
+            let dpi_task = tokio::spawn(async move {
+                loop {
+                    let Ok((cli, _)) = dpi_listener.accept().await else {
+                        break;
+                    };
+                    let kills = dpi_kills_c.clone();
+                    tokio::spawn(async move {
+                        let Ok(srv) = TcpStream::connect(backend_addr).await else {
+                            return;
+                        };
+                        let (mut cr, mut cw) = cli.into_split();
+                        let (mut sr, mut sw) = srv.into_split();
+                        let total = Arc::new(AtomicU64::new(0));
+                        let t1 = total.clone();
+                        let k1 = kills.clone();
+                        let c2s = tokio::spawn(async move {
+                            let mut b = [0u8; 2048];
+                            loop {
+                                match cr.read(&mut b).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if t1.fetch_add(n as u64, Ordering::SeqCst) + (n as u64) > 16000 {
+                                            k1.fetch_add(1, Ordering::SeqCst);
+                                            break;
+                                        }
+                                        if sw.write_all(&b[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let t2 = total.clone();
+                        let k2 = kills.clone();
+                        let s2c = tokio::spawn(async move {
+                            let mut b = [0u8; 2048];
+                            loop {
+                                match sr.read(&mut b).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if t2.fetch_add(n as u64, Ordering::SeqCst) + (n as u64) > 16000 {
+                                            k2.fetch_add(1, Ordering::SeqCst);
+                                            break;
+                                        }
+                                        if cw.write_all(&b[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let _ = tokio::join!(c2s, s2c);
+                    });
+                }
+            });
+
+            // 3. Start Hydra client pointing through the 16 KB cutoff DPI proxy (plain HTTP via relay_url for local test)
+            let logs = Arc::new(Mutex::new(Vec::new()));
+            let handle = start_hydra_client_tunnel(
+                HydraConfig {
+                    server_host: "127.0.0.1".to_string(),
+                    server_port: dpi_addr.port(),
+                    sni: "localhost".to_string(),
+                    relay_url: Some(format!("http://127.0.0.1:{}", dpi_addr.port())),
+                    max_chunk_bytes: 9000,
+                    pool_size: 4,
+                },
+                (*kb).clone(),
+                logs,
+            )
+            .unwrap();
+
+            // 4. Push 120 packets x 1100 bytes = 132 KB through the 16 KB cutoff while draining RX concurrently!
+            let wg_sim = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            wg_sim
+                .connect(format!("127.0.0.1:{}", handle.local_wg_port))
+                .await
+                .unwrap();
+
+            let total_pkts = 120usize;
+            let wg_rx = wg_sim.clone();
+            let rx_task = tokio::spawn(async move {
+                let mut received = 0usize;
+                let mut rbuf = vec![0u8; 2048];
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while received < total_pkts && Instant::now() < deadline {
+                    if let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(200), wg_rx.recv(&mut rbuf)).await
+                    {
+                        if n == 1100 {
+                            received += 1;
+                        }
+                    }
+                }
+                received
+            });
+
+            for i in 0..total_pkts {
+                let mut pkt = vec![0x42u8; 1100];
+                pkt[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+                wg_sim.send(&pkt).await.unwrap();
+                if i % 4 == 3 {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                }
+            }
+
+            let received = rx_task.await.unwrap();
+
+            handle.stop();
+            srv_task.abort();
+            dpi_task.abort();
+
+            assert_eq!(
+                dpi_kills.load(Ordering::SeqCst),
+                0,
+                "DPI 16KB cutoff should NEVER trigger on Hydra micro-flows!"
+            );
+            assert_eq!(
+                received, total_pkts,
+                "All 120 packets (132 KB) must survive the 16 KB DPI cutoff!"
+            );
+        });
+    }
+}

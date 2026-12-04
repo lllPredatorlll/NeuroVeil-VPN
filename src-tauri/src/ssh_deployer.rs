@@ -1,6 +1,7 @@
 use crate::models::{
-    BridgeClientConfig, CreateBridgeClientRequest, DeployResult, VpnProfile, VpsAdminState,
-    VpsContainerInfo, VpsCredentials, VpsMultiProtocolGroup,
+    format_host_port, is_hydra_protocol, strip_ip_brackets, BridgeClientConfig,
+    CreateBridgeClientRequest, DeployResult, VpnProfile, VpsAdminState, VpsContainerInfo,
+    VpsCredentials, VpsMultiProtocolGroup,
 };
 use crate::singbox::{build_awg_conf, build_bridge_exit_nodes, build_profile_uri, urlencoding};
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
@@ -16,6 +17,7 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 
 const ENIGMA_SRV_C_SRC: &str = include_str!("enigma_srv.c");
+const HYDRA_SRV_C_SRC: &str = include_str!("hydra_srv.c");
 
 fn build_enigma_binary_install_cmd() -> String {
     format!(
@@ -48,6 +50,47 @@ mv -f /usr/local/bin/neuroveil-enigma-srv.tmp /usr/local/bin/neuroveil-enigma-sr
 echo "ENIGMA_BIN_OK"
 "#,
         src = ENIGMA_SRV_C_SRC
+    )
+}
+
+fn build_hydra_binary_install_cmd() -> String {
+    format!(
+        r#"
+set -e
+NEED_PKGS=0
+if ! command -v gcc >/dev/null 2>&1; then NEED_PKGS=1; fi
+if [ ! -f /usr/include/openssl/ssl.h ]; then NEED_PKGS=1; fi
+if [ "$NEED_PKGS" -eq 1 ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -y >/dev/null 2>&1 || true
+        apt-get install -y gcc libc6-dev libssl-dev >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y gcc glibc-devel openssl-devel >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y gcc glibc-devel openssl-devel >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache gcc musl-dev openssl-dev >/dev/null 2>&1 || true
+    fi
+fi
+if ! command -v gcc >/dev/null 2>&1; then
+    echo "ERR_NO_GCC"
+    exit 1
+fi
+if [ ! -f /usr/include/openssl/ssl.h ]; then
+    echo "ERR_NO_OPENSSL_DEV"
+    exit 1
+fi
+mkdir -p /usr/local/src /usr/local/bin
+cat << 'EOF_HYDRA_C_SRC' > /usr/local/src/neuroveil-hydra-srv.c
+{src}
+EOF_HYDRA_C_SRC
+gcc -O3 -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -o /usr/local/bin/neuroveil-hydra-srv.tmp /usr/local/src/neuroveil-hydra-srv.c -lssl -lcrypto -lpthread
+chmod +x /usr/local/bin/neuroveil-hydra-srv.tmp
+mv -f /usr/local/bin/neuroveil-hydra-srv.tmp /usr/local/bin/neuroveil-hydra-srv
+echo "HYDRA_BIN_OK"
+"#,
+        src = HYDRA_SRV_C_SRC
     )
 }
 
@@ -103,24 +146,77 @@ fi
     )
 }
 
+fn build_hydra_service_start_cmd(cid: &str, cdir: &str, ext_port: u16, wg_port: u16) -> String {
+    format!(
+        r#"
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    cat << 'EOF_HYDRA_SVC' > "/etc/systemd/system/neuroveil-hydra-{cid}.service"
+[Unit]
+Description=NeuroVeil Enigma v2 Hydra TLS Micro-Flow Gateway ({cid})
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/neuroveil-hydra-srv {ext_p} {wg_p} {cdir}/hydra.nvkey {cdir}/cert.pem {cdir}/key.pem
+Restart=always
+RestartSec=2
+OOMScoreAdjust=-900
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF_HYDRA_SVC
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable "neuroveil-hydra-{cid}" >/dev/null 2>&1 || true
+    systemctl restart "neuroveil-hydra-{cid}"
+    sleep 1
+    if systemctl is-active --quiet "neuroveil-hydra-{cid}"; then
+        echo "HYDRA_ACTIVE"
+    else
+        journalctl -u "neuroveil-hydra-{cid}" -n 15 --no-pager || true
+        exit 1
+    fi
+else
+    if [ -f "{cdir}/hydra.pid" ]; then
+        kill "$(cat "{cdir}/hydra.pid")" >/dev/null 2>&1 || true
+    fi
+    nohup /usr/local/bin/neuroveil-hydra-srv {ext_p} {wg_p} "{cdir}/hydra.nvkey" "{cdir}/cert.pem" "{cdir}/key.pem" >/var/log/neuroveil-hydra-{cid}.log 2>&1 &
+    echo $! > "{cdir}/hydra.pid"
+    sleep 1
+    if kill -0 "$(cat "{cdir}/hydra.pid")" 2>/dev/null; then
+        echo "HYDRA_ACTIVE"
+    else
+        cat /var/log/neuroveil-hydra-{cid}.log 2>/dev/null || true
+        exit 1
+    fi
+fi
+"#,
+        cid = cid,
+        cdir = cdir,
+        ext_p = ext_port,
+        wg_p = wg_port
+    )
+}
+
 fn build_iptables_persist_cmd() -> &'static str {
     r#"if command -v firewall-cmd >/dev/null 2>&1; then
     firewall-cmd --reload >/dev/null 2>&1 || true
 fi
 mkdir -p /etc/iptables
 iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
 if command -v netfilter-persistent >/dev/null 2>&1; then
     netfilter-persistent save >/dev/null 2>&1 || true
 elif command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
     cat << 'EOF_NV_IPT_SVC' > /etc/systemd/system/neuroveil-iptables.service
 [Unit]
-Description=NeuroVeil Restore iptables Rules
+Description=NeuroVeil Restore iptables & ip6tables Rules
 After=network-pre.target
 Before=network.target docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'IPT_RESTORE=$(command -v iptables-restore || echo /sbin/iptables-restore); [ -s /etc/iptables/rules.v4 ] && [ -x "$IPT_RESTORE" ] && "$IPT_RESTORE" < /etc/iptables/rules.v4 || true'
+ExecStart=/bin/sh -c 'IPT_RESTORE=$(command -v iptables-restore || echo /sbin/iptables-restore); [ -s /etc/iptables/rules.v4 ] && [ -x "$IPT_RESTORE" ] && "$IPT_RESTORE" < /etc/iptables/rules.v4 || true; IP6T_RESTORE=$(command -v ip6tables-restore || echo /sbin/ip6tables-restore); [ -s /etc/iptables/rules.v6 ] && [ -x "$IP6T_RESTORE" ] && "$IP6T_RESTORE" < /etc/iptables/rules.v6 || true'
 RemainAfterExit=yes
 
 [Install]
@@ -294,15 +390,24 @@ async fn connect_via_socks5(
         return Err(format!("Прокси {} отклонил SOCKS5 без авторизации", proxy_addr));
     }
 
-    // SOCKS5 CONNECT request using domain name (ATYP=0x03)
-    let host_bytes = target_host.as_bytes();
-    let mut req = Vec::with_capacity(7 + host_bytes.len());
+    // SOCKS5 CONNECT request (ATYP=0x01 IPv4, 0x04 IPv6, 0x03 domain)
+    let clean_target = strip_ip_brackets(target_host);
+    let mut req = Vec::with_capacity(24 + clean_target.len());
     req.push(0x05); // VER
     req.push(0x01); // CMD = CONNECT
     req.push(0x00); // RSV
-    req.push(0x03); // ATYP = DOMAINNAME
-    req.push(host_bytes.len() as u8);
-    req.extend_from_slice(host_bytes);
+    if let Ok(v4) = clean_target.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01); // ATYP = IPv4
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = clean_target.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04); // ATYP = IPv6
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let host_bytes = clean_target.as_bytes();
+        req.push(0x03); // ATYP = DOMAINNAME
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
+    }
     req.push((target_port >> 8) as u8);
     req.push((target_port & 0xff) as u8);
 
@@ -316,8 +421,9 @@ async fn connect_via_socks5(
 
     if hdr[1] != 0x00 {
         return Err(format!(
-            "Прокси не смог соединиться с {}:{} (SOCKS5 код {})",
-            target_host, target_port, hdr[1]
+            "Прокси не смог соединиться с {} (SOCKS5 код {})",
+            format_host_port(&clean_target, target_port),
+            hdr[1]
         ));
     }
 
@@ -354,9 +460,10 @@ async fn connect_via_http_connect(
         .map_err(|e| format!("Не удалось подключиться к HTTP-прокси {}: {}", proxy_addr, e))?;
     let _ = stream.set_nodelay(true);
 
+    let authority = format_host_port(target_host, target_port);
     let req = format!(
-        "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
-        target_host, target_port, target_host, target_port
+        "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+        authority
     );
     stream
         .write_all(req.as_bytes())
@@ -404,7 +511,7 @@ async fn connect_ssh_endpoint_single(
     password: &str,
     proxy_raw: &str,
 ) -> Result<Handle<SshClientHandler>, String> {
-    let clean_host = host.trim();
+    let clean_host = strip_ip_brackets(host);
     let proxy_raw = proxy_raw.trim();
 
     let tcp_stream = if !proxy_raw.is_empty() {
@@ -418,45 +525,47 @@ async fn connect_ssh_endpoint_single(
         emit_log(
             app,
             &format!(
-                "Подключение к {}:{} через активный туннель ({})...",
-                clean_host, port, clean_proxy
+                "Подключение к {} через активный туннель ({})...",
+                format_host_port(&clean_host, port),
+                clean_proxy
             ),
         );
 
         if proxy_raw.starts_with("http://") {
-            connect_via_http_connect(clean_proxy, clean_host, port).await?
+            connect_via_http_connect(clean_proxy, &clean_host, port).await?
         } else {
-            match connect_via_socks5(clean_proxy, clean_host, port).await {
+            match connect_via_socks5(clean_proxy, &clean_host, port).await {
                 Ok(s) => s,
-                Err(_) => connect_via_http_connect(clean_proxy, clean_host, port).await?,
+                Err(_) => connect_via_http_connect(clean_proxy, &clean_host, port).await?,
             }
         }
     } else {
-        let addr_str = format!("{}:{}", clean_host, port);
-        let addrs: Vec<SocketAddr> = addr_str
+        let addr_display = format_host_port(&clean_host, port);
+        let addrs: Vec<SocketAddr> = (clean_host.as_str(), port)
             .to_socket_addrs()
-            .map_err(|e| format!("Не удалось разрешить адрес {}: {}", addr_str, e))?
+            .map_err(|e| format!("Не удалось разрешить адрес {}: {}", addr_display, e))?
             .collect();
 
         let addr = *addrs
             .first()
-            .ok_or_else(|| format!("Не найден IP-адрес для {}", addr_str))?;
+            .ok_or_else(|| format!("Не найден IP-адрес для {}", addr_display))?;
 
         let s = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(addr))
             .await
             .map_err(|_| {
                 format!(
                     "Таймаут TCP-соединения с {}. Проверьте IP или блокировку со стороны провайдера.",
-                    addr_str
+                    addr_display
                 )
             })?
-            .map_err(|e| format!("Ошибка TCP-подключения к {}: {}", addr_str, e))?;
+            .map_err(|e| format!("Ошибка TCP-подключения к {}: {}", addr_display, e))?;
         let _ = s.set_nodelay(true);
         emit_log(
             app,
             &format!(
-                "TCP-порт {} открыт. Выполнение SSH-рукопожатия (обмен ключами)...",
-                port
+                "TCP-порт {} открыт ({}). Выполнение SSH-рукопожатия (обмен ключами)...",
+                port,
+                if addr.is_ipv6() { "IPv6" } else { "IPv4" }
             ),
         );
         s
@@ -654,6 +763,57 @@ async fn run_remote_cmd(
     Ok((exit_code, combined))
 }
 
+async fn detect_vps_public_ips(session: &Handle<SshClientHandler>) -> (Option<String>, Option<String>) {
+    let cmd = r#"
+V4=$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|veth|tun|wg|awg|virbr|lo)/ {split($4,a,"/"); print a[1]}' | grep -vE '^(10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|127\.|169\.254\.)' | head -n 1)
+if [ -z "$V4" ]; then
+  V4=$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|veth|tun|wg|awg|virbr|lo)/ {split($4,a,"/"); print a[1]}' | head -n 1)
+fi
+V6=$(ip -6 -o addr show scope global -deprecated 2>/dev/null | awk '$2 !~ /^(docker|br-|veth|tun|wg|awg|virbr|lo)/ {split($4,a,"/"); print a[1]}' | grep -viE '^(fe80:|fc|fd|::1$)' | head -n 1)
+if [ -z "$V6" ]; then
+  V6=$(ip -6 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|br-|veth|tun|wg|awg|virbr|lo)/ {split($4,a,"/"); print a[1]}' | grep -viE '^(fe80:|fc|fd|::1$)' | head -n 1)
+fi
+echo "V4=$V4"
+echo "V6=$V6"
+"#;
+    let (_, out) = run_remote_cmd(session, cmd).await.unwrap_or((1, String::new()));
+    let mut ipv4: Option<String> = None;
+    let mut ipv6: Option<String> = None;
+    for line in out.lines() {
+        let l = line.trim();
+        if let Some(v) = l.strip_prefix("V4=") {
+            let clean = v.trim();
+            if clean.parse::<std::net::Ipv4Addr>().is_ok() {
+                ipv4 = Some(clean.to_string());
+            }
+        } else if let Some(v) = l.strip_prefix("V6=") {
+            let clean = v.trim();
+            if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+                ipv6 = Some(clean.to_string());
+            }
+        }
+    }
+    (ipv4, ipv6)
+}
+
+fn resolve_connect_host(creds: &VpsCredentials, detected_v6: Option<&str>) -> String {
+    if creds.use_ipv6 {
+        if let Some(ref manual_v6) = creds.ipv6_host {
+            let clean = strip_ip_brackets(manual_v6);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+        if let Some(v6) = detected_v6 {
+            let clean = strip_ip_brackets(v6);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    strip_ip_brackets(&creds.host)
+}
+
 pub async fn test_single_endpoint(
     app: &AppHandle,
     host: &str,
@@ -735,13 +895,14 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_awg2
         || creds.deploy_wg
         || creds.deploy_enigma
+        || creds.deploy_hydra
         || creds.deploy_ssh
         || creds.deploy_shadowtls
         || creds.deploy_vless_ws
         || creds.deploy_webrtc;
 
     if !any_proto {
-        return Err("Выберите хотя бы один протокол для развертывания (VLESS Reality, Hysteria 2, TUIC v5, Shadowsocks, Enigma v1, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH Tunnel)".to_string());
+        return Err("Выберите хотя бы один протокол для развертывания (VLESS Reality, Hysteria 2, TUIC v5, Shadowsocks, Enigma v1, Enigma v2 Hydra, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH Tunnel)".to_string());
     }
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;
@@ -754,6 +915,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_awg2
         || creds.deploy_wg
         || creds.deploy_enigma
+        || creds.deploy_hydra
         || creds.deploy_shadowtls
         || creds.deploy_vless_ws
         || creds.deploy_webrtc;
@@ -774,6 +936,9 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         creds.enigma_port = random_u32_in_range(20000, 55000) as u16;
         emit_log(app, &format!("Авто-рандомизация: выбран внешний порт Enigma v1 UDP {}", creds.enigma_port));
     }
+    if creds.deploy_hydra && creds.hydra_port == 0 {
+        creds.hydra_port = 2053;
+    }
     if need_vless_server && creds.vless_port == 0 {
         creds.vless_port = 443;
     }
@@ -791,6 +956,18 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
     );
     let sess = connect_ssh(app, &creds).await?;
     emit_log(app, "SSH-соединение установлено успешно.");
+
+    let (detected_v4, detected_v6) = detect_vps_public_ips(&sess).await;
+    if detected_v4.is_some() || detected_v6.is_some() {
+        emit_log(
+            app,
+            &format!(
+                "IP-адреса VPS: IPv4={} | IPv6={}",
+                detected_v4.as_deref().unwrap_or("—"),
+                detected_v6.as_deref().unwrap_or("нет")
+            ),
+        );
+    }
 
     // 1. Check OS and install dependencies
     emit_log(
@@ -864,8 +1041,8 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             .disconnect(russh::Disconnect::ByApplication, "deploy completed", "en")
             .await;
 
-        let connect_host = creds.host.trim().to_string();
-        let ssh_name = format!("SSH Tunnel ({}:{})", connect_host, ssh_port);
+        let connect_host = resolve_connect_host(&creds, detected_v6.as_deref());
+        let ssh_name = format!("SSH Tunnel ({})", format_host_port(&connect_host, ssh_port));
         let mut ssh_profile = VpnProfile {
             id: Uuid::new_v4().to_string(),
             name: ssh_name,
@@ -976,7 +1153,7 @@ echo "DOCKER_OK=$DOCKER_OK"
         r#"
 echo "===PORTS==="
 ss -tulnH 2>/dev/null | awk '{print $5}' | rev | cut -d: -f1 | rev | sort -un || true
-grep -hoE '"(listen_port|external_port|wg_port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json 2>/dev/null | grep -oE '[0-9]+' || true
+grep -hoE '"(listen_port|external_port|wg_port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json /opt/neuroveil/containers/*/hydra.json 2>/dev/null | grep -oE '[0-9]+' || true
 echo "===SUBNETS==="
 grep -hoE '10\.8\.[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json 2>/dev/null | sort -u || true
 echo "===CONTAINERS==="
@@ -1106,6 +1283,21 @@ ls -1d /opt/neuroveil/containers/*/meta.json /etc/sing-box/config.json 2>/dev/nu
             &format!(
                 "Enigma v1 в контейнере {}: внешний UDP {} -> локальный WG UDP {} | подсеть 10.8.{}.0/24",
                 container_id, creds.enigma_port, enigma_wg_port, enigma_octet
+            ),
+        );
+    }
+    let mut hydra_octet = 8u8;
+    let mut hydra_wg_port = 0u16;
+    if creds.deploy_hydra {
+        let orig = creds.hydra_port;
+        creds.hydra_port = allocate_free_port(orig, &mut used_ports, false);
+        hydra_wg_port = allocate_free_port(random_u32_in_range(40000, 58000) as u16, &mut used_ports, true);
+        hydra_octet = allocate_free_subnet_octet(&mut used_octets);
+        emit_log(
+            app,
+            &format!(
+                "Enigma v2 Hydra в контейнере {}: внешний TLS TCP {} -> локальный WG UDP {} | подсеть 10.8.{}.0/24",
+                container_id, creds.hydra_port, hydra_wg_port, hydra_octet
             ),
         );
     }
@@ -1608,23 +1800,138 @@ echo "ENIGMA_KEYS_OK"
         (String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
     };
 
-    if creds.deploy_hy2 || creds.deploy_tuic || creds.deploy_webrtc || creds.deploy_vless_ws {
+    let hydra_client_ip_32 = format!("10.8.{}.2/32", hydra_octet);
+    let hydra_client_ip_24 = format!("10.8.{}.2/24", hydra_octet);
+    let hydra_server_ip = format!("10.8.{}.1/24", hydra_octet);
+    let hydra_cidr = format!("10.8.{}.0/24", hydra_octet);
+    let hydra_server_ip6 = format!("fd00:10:8:{}::1/64", hydra_octet);
+    let hydra_client_ip6_128 = format!("fd00:10:8:{}::2/128", hydra_octet);
+    let hydra_client_ip6_64 = format!("fd00:10:8:{}::2/64", hydra_octet);
+    let hydra_cidr6 = format!("fd00:10:8:{}::/64", hydra_octet);
+    let hydra_sni = if creds.hydra_sni.trim().is_empty() {
+        if !creds.sni.trim().is_empty() {
+            creds.sni.trim().to_string()
+        } else {
+            "www.microsoft.com".to_string()
+        }
+    } else {
+        creds.hydra_sni.trim().to_string()
+    };
+    let hydra_relay_url = creds
+        .hydra_relay_url
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (
+        hydra_server_priv,
+        hydra_server_pub,
+        hydra_client_priv,
+        hydra_client_pub,
+        hydra_psk,
+        hydra_keybook_b64,
+    ) = if creds.deploy_hydra {
+        emit_log(app, "Шаг 3/6: Генерация ключей и книги роторов (.nvkey 16 KB) для Enigma v2 Hydra...");
+        let (s_priv, s_pub) = generate_wg_keypair_remote(&sess).await?;
+        let (c_priv, c_pub) = generate_wg_keypair_remote(&sess).await?;
+        let psk = generate_random_base64_32();
+        let kb_b64 = crate::enigma::EnigmaKeybook::generate()?.to_base64();
+        let relay_val = hydra_relay_url.as_deref().unwrap_or("");
+        let client_ip6_val = if creds.enable_ipv6_tunnel {
+            hydra_client_ip6_128.as_str()
+        } else {
+            ""
+        };
+
+        let hydra_save_cmd = format!(
+            r#"set -e
+printf '%s' '{kb_b64}' | base64 -d > "{cdir}/hydra.nvkey"
+chmod 600 "{cdir}/hydra.nvkey"
+NV_SZ=$(wc -c < "{cdir}/hydra.nvkey" | tr -d ' ')
+if [ "$NV_SZ" != "16384" ]; then
+    echo "ERR_HYDRA_NVKEY_SIZE=$NV_SZ"
+    exit 1
+fi
+cat << 'EOF_HYDRA_JSON' > "{cdir}/hydra.json"
+{{
+  "server_private_key": "{s_priv}",
+  "server_public_key": "{s_pub}",
+  "client_private_key": "{c_priv}",
+  "client_public_key": "{c_pub}",
+  "preshared_key": "{psk}",
+  "external_port": {ext_p},
+  "wg_port": {wg_p},
+  "sni": "{h_sni}",
+  "relay_url": "{relay}",
+  "keybook_b64": "{kb_b64}",
+  "devices": [
+    {{
+      "name": "default",
+      "protocol": "enigma_v2",
+      "client_private_key": "{c_priv}",
+      "client_public_key": "{c_pub}",
+      "preshared_key": "{psk}",
+      "ip": "{client_ip}",
+      "ip6": "{client_ip6}"
+    }}
+  ]
+}}
+EOF_HYDRA_JSON
+chmod 600 "{cdir}/hydra.json"
+echo "HYDRA_KEYS_OK"
+"#,
+            cdir = container_dir,
+            kb_b64 = kb_b64,
+            s_priv = s_priv,
+            s_pub = s_pub,
+            c_priv = c_priv,
+            c_pub = c_pub,
+            psk = psk,
+            ext_p = creds.hydra_port,
+            wg_p = hydra_wg_port,
+            h_sni = hydra_sni,
+            relay = relay_val,
+            client_ip = hydra_client_ip_32,
+            client_ip6 = client_ip6_val
+        );
+        let (hk_code, hk_out) = run_remote_cmd(&sess, &hydra_save_cmd).await?;
+        if hk_code != 0 || !hk_out.contains("HYDRA_KEYS_OK") {
+            return Err(format!("Ошибка записи книги ключей Hydra v2 на VPS: {}", hk_out));
+        }
+
+        emit_log(app, "Компиляция и установка шлюза Enigma v2 Hydra на VPS (C99 + OpenSSL TLS 1.3)...");
+        let (hb_code, hb_out) = run_remote_cmd(&sess, &build_hydra_binary_install_cmd()).await?;
+        if hb_code != 0 || !hb_out.contains("HYDRA_BIN_OK") {
+            return Err(format!("Ошибка сборки шлюза Enigma v2 Hydra на VPS: {}", hb_out));
+        }
+
+        (s_priv, s_pub, c_priv, c_pub, psk, kb_b64)
+    } else {
+        (String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
+    };
+
+    if creds.deploy_hy2 || creds.deploy_tuic || creds.deploy_webrtc || creds.deploy_vless_ws || creds.deploy_hydra {
+        let cert_cn = if creds.deploy_hydra && !(creds.deploy_hy2 || creds.deploy_tuic || creds.deploy_webrtc || creds.deploy_vless_ws) {
+            hydra_sni.as_str()
+        } else {
+            sni.as_str()
+        };
         emit_log(
             app,
             &format!(
                 "Генерация TLS-сертификата (ECDSA prime256v1) для SNI '{}'...",
-                sni
+                cert_cn
             ),
         );
         let cert_cmd = format!(
             r#"
 set -e
 openssl ecparam -genkey -name prime256v1 -out "{cdir}/key.pem"
-openssl req -new -x509 -key "{cdir}/key.pem" -out "{cdir}/cert.pem" -subj "/CN={sni}" -days 3650
+openssl req -new -x509 -key "{cdir}/key.pem" -out "{cdir}/cert.pem" -subj "/CN={cert_cn}" -days 3650
 chmod 600 "{cdir}/key.pem" "{cdir}/cert.pem"
 "#,
             cdir = container_dir,
-            sni = sni
+            cert_cn = cert_cn
         );
         let (cert_code, cert_out) = run_remote_cmd(&sess, &cert_cmd).await?;
         if cert_code != 0 {
@@ -1633,14 +1940,16 @@ chmod 600 "{cdir}/key.pem" "{cdir}/cert.pem"
         emit_log(app, &format!("TLS-сертификаты созданы в {}/.", container_dir));
     }
 
-    // 4. Optimize Kernel UDP buffers & BBR
+    // 4. Optimize Kernel UDP buffers, IPv4+IPv6 forwarding & BBR
     emit_log(
         app,
-        "Шаг 4/6: Оптимизация ядра Linux (TCP BBR + увеличение буферов)...",
+        "Шаг 4/6: Оптимизация ядра Linux (TCP BBR, IPv4/IPv6 forwarding + увеличение буферов)...",
     );
     let sysctl_cmd = r#"
 cat << 'EOF' > /etc/sysctl.d/99-neuroveil-vpn.conf
 net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.default.forwarding = 1
 net.core.rmem_max = 26214400
 net.core.wmem_max = 26214400
 net.core.rmem_default = 26214400
@@ -1976,15 +2285,36 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
 
     let mut endpoints = Vec::new();
     let mut route_rules = Vec::new();
+    let mut active_tcp_ports: Vec<u16> = vec![ssh_port];
+    if need_vless_server && creds.vless_port > 0 { active_tcp_ports.push(creds.vless_port); }
+    if creds.deploy_ss && creds.ss_port > 0 { active_tcp_ports.push(creds.ss_port); }
+    if creds.deploy_shadowtls && creds.shadowtls_port > 0 { active_tcp_ports.push(creds.shadowtls_port); }
+    if creds.deploy_vless_ws && creds.vless_ws_port > 0 { active_tcp_ports.push(creds.vless_ws_port); }
+    if creds.deploy_webrtc && creds.webrtc_port > 0 { active_tcp_ports.push(creds.webrtc_port); }
+    if creds.deploy_hydra && creds.hydra_port > 0 { active_tcp_ports.push(creds.hydra_port); }
+
+    let awg1_client_ip6_64 = format!("fd00:10:8:{}::2/64", awg1_octet);
+    let awg2_client_ip6_64 = format!("fd00:10:8:{}::2/64", awg2_octet);
+    let wg_client_ip6_64 = format!("fd00:10:8:{}::2/64", wg_octet);
+    let enigma_client_ip6_64 = format!("fd00:10:8:{}::2/64", enigma_octet);
 
     if need_awg_server {
         proto_labels.push("Amnezia 3.1".to_string());
         proto_ports.push(creds.awg_port);
+        let mut awg1_addrs = vec![awg1_server_ip.clone()];
+        let mut awg1_allowed = vec![awg1_client_ip.clone()];
+        let mut awg1_src_cidrs = vec![awg1_cidr.clone()];
+        let awg1_cidr6 = format!("fd00:10:8:{}::/64", awg1_octet);
+        if creds.enable_ipv6_tunnel {
+            awg1_addrs.push(format!("fd00:10:8:{}::1/64", awg1_octet));
+            awg1_allowed.push(format!("fd00:10:8:{}::2/128", awg1_octet));
+            awg1_src_cidrs.push(awg1_cidr6.clone());
+        }
         let mut awg_ep = json!({
             "type": "wireguard",
             "tag": "awg-in",
             "listen_port": creds.awg_port,
-            "address": [awg1_server_ip],
+            "address": awg1_addrs,
             "private_key": awg_server_priv,
             "mtu": 1280,
             "header_protection_key": awg_hpk,
@@ -2006,7 +2336,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
                 {
                     "public_key": awg_client_pub,
                     "pre_shared_key": awg_psk,
-                    "allowed_ips": [awg1_client_ip]
+                    "allowed_ips": awg1_allowed
                 }
             ]
         });
@@ -2021,7 +2351,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             "outbound": "direct"
         }));
         route_rules.push(json!({
-            "source_ip_cidr": [awg1_cidr],
+            "source_ip_cidr": awg1_src_cidrs,
             "outbound": "direct"
         }));
 
@@ -2036,6 +2366,14 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             p = creds.awg_port,
             cidr = awg1_cidr
         ));
+        if creds.enable_ipv6_tunnel {
+            fw_rules.push_str(&format!(
+                "ip6tables -C FORWARD -s {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -s {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -C FORWARD -d {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -d {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -t nat -C POSTROUTING -s {c6} -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -s {c6} -j MASQUERADE >/dev/null 2>&1 || true\n",
+                c6 = awg1_cidr6
+            ));
+        }
         if creds.enable_port_hopping
             && !is_additional_container
             && !creds.deploy_hy2
@@ -2055,18 +2393,27 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
     if creds.deploy_awg2 {
         proto_labels.push("AWG 2.0".to_string());
         proto_ports.push(creds.awg2_port);
+        let mut awg2_addrs = vec![awg2_server_ip.clone()];
+        let mut awg2_allowed = vec![awg2_client_ip_32.clone()];
+        let mut awg2_src_cidrs = vec![awg2_cidr.clone()];
+        let awg2_cidr6 = format!("fd00:10:8:{}::/64", awg2_octet);
+        if creds.enable_ipv6_tunnel {
+            awg2_addrs.push(format!("fd00:10:8:{}::1/64", awg2_octet));
+            awg2_allowed.push(format!("fd00:10:8:{}::2/128", awg2_octet));
+            awg2_src_cidrs.push(awg2_cidr6.clone());
+        }
         let awg2_ep = json!({
             "type": "wireguard",
             "tag": "awg2-in",
             "listen_port": creds.awg2_port,
-            "address": [awg2_server_ip],
+            "address": awg2_addrs,
             "private_key": awg2_server_priv,
             "mtu": 1420,
             "peers": [
                 {
                     "public_key": awg2_client_pub,
                     "pre_shared_key": awg2_psk,
-                    "allowed_ips": [awg2_client_ip_32]
+                    "allowed_ips": awg2_allowed
                 }
             ]
         });
@@ -2077,7 +2424,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             "outbound": "direct"
         }));
         route_rules.push(json!({
-            "source_ip_cidr": [awg2_cidr],
+            "source_ip_cidr": awg2_src_cidrs,
             "outbound": "direct"
         }));
 
@@ -2092,23 +2439,40 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             p = creds.awg2_port,
             cidr = awg2_cidr
         ));
+        if creds.enable_ipv6_tunnel {
+            fw_rules.push_str(&format!(
+                "ip6tables -C FORWARD -s {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -s {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -C FORWARD -d {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -d {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -t nat -C POSTROUTING -s {c6} -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -s {c6} -j MASQUERADE >/dev/null 2>&1 || true\n",
+                c6 = awg2_cidr6
+            ));
+        }
     }
 
     if creds.deploy_wg {
         proto_labels.push("WireGuard".to_string());
         proto_ports.push(creds.wg_port);
+        let mut wg_addrs = vec![wg_server_ip.clone()];
+        let mut wg_allowed = vec![wg_client_ip_32.clone()];
+        let mut wg_src_cidrs = vec![wg_cidr.clone()];
+        let wg_cidr6 = format!("fd00:10:8:{}::/64", wg_octet);
+        if creds.enable_ipv6_tunnel {
+            wg_addrs.push(format!("fd00:10:8:{}::1/64", wg_octet));
+            wg_allowed.push(format!("fd00:10:8:{}::2/128", wg_octet));
+            wg_src_cidrs.push(wg_cidr6.clone());
+        }
         let wg_ep = json!({
             "type": "wireguard",
             "tag": "wg-in",
             "listen_port": creds.wg_port,
-            "address": [wg_server_ip],
+            "address": wg_addrs,
             "private_key": wg_server_priv,
             "mtu": 1420,
             "peers": [
                 {
                     "public_key": wg_client_pub,
                     "pre_shared_key": wg_psk,
-                    "allowed_ips": [wg_client_ip_32]
+                    "allowed_ips": wg_allowed
                 }
             ]
         });
@@ -2119,7 +2483,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             "outbound": "direct"
         }));
         route_rules.push(json!({
-            "source_ip_cidr": [wg_cidr],
+            "source_ip_cidr": wg_src_cidrs,
             "outbound": "direct"
         }));
 
@@ -2134,23 +2498,40 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             p = creds.wg_port,
             cidr = wg_cidr
         ));
+        if creds.enable_ipv6_tunnel {
+            fw_rules.push_str(&format!(
+                "ip6tables -C FORWARD -s {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -s {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -C FORWARD -d {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -d {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -t nat -C POSTROUTING -s {c6} -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -s {c6} -j MASQUERADE >/dev/null 2>&1 || true\n",
+                c6 = wg_cidr6
+            ));
+        }
     }
 
     if creds.deploy_enigma {
         proto_labels.push("Enigma v1".to_string());
         proto_ports.push(creds.enigma_port);
+        let mut enigma_addrs = vec![enigma_server_ip.clone()];
+        let mut enigma_allowed = vec![enigma_client_ip_32.clone()];
+        let mut enigma_src_cidrs = vec![enigma_cidr.clone()];
+        let enigma_cidr6 = format!("fd00:10:8:{}::/64", enigma_octet);
+        if creds.enable_ipv6_tunnel {
+            enigma_addrs.push(format!("fd00:10:8:{}::1/64", enigma_octet));
+            enigma_allowed.push(format!("fd00:10:8:{}::2/128", enigma_octet));
+            enigma_src_cidrs.push(enigma_cidr6.clone());
+        }
         let enigma_ep = json!({
             "type": "wireguard",
             "tag": "enigma-in",
             "listen_port": enigma_wg_port,
-            "address": [enigma_server_ip],
+            "address": enigma_addrs,
             "private_key": enigma_server_priv,
             "mtu": 1280,
             "peers": [
                 {
                     "public_key": enigma_client_pub,
                     "pre_shared_key": enigma_psk,
-                    "allowed_ips": [enigma_client_ip_32]
+                    "allowed_ips": enigma_allowed
                 }
             ]
         });
@@ -2161,7 +2542,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             "outbound": "direct"
         }));
         route_rules.push(json!({
-            "source_ip_cidr": [enigma_cidr],
+            "source_ip_cidr": enigma_src_cidrs,
             "outbound": "direct"
         }));
 
@@ -2171,6 +2552,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
              iptables -C INPUT -p udp --dport {ext_p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {ext_p} -j ACCEPT >/dev/null 2>&1 || true\n\
              iptables -C OUTPUT -p udp --sport {ext_p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {ext_p} -j ACCEPT >/dev/null 2>&1 || true\n\
              iptables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || iptables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
+             ip6tables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || ip6tables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
              iptables -C FORWARD -s {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
              iptables -C FORWARD -d {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
              iptables -t nat -C POSTROUTING -s {cidr} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {cidr} -j MASQUERADE >/dev/null 2>&1 || true\n",
@@ -2178,6 +2560,14 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             wg_p = enigma_wg_port,
             cidr = enigma_cidr
         ));
+        if creds.enable_ipv6_tunnel {
+            fw_rules.push_str(&format!(
+                "ip6tables -C FORWARD -s {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -s {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -C FORWARD -d {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -d {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -t nat -C POSTROUTING -s {c6} -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -s {c6} -j MASQUERADE >/dev/null 2>&1 || true\n",
+                c6 = enigma_cidr6
+            ));
+        }
 
         if creds.enable_port_hopping && !is_additional_container && !creds.deploy_hy2 {
             fw_rules.push_str(&format!(
@@ -2190,7 +2580,69 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
         }
     }
 
+    if creds.deploy_hydra {
+        proto_labels.push("Hydra v2".to_string());
+        proto_ports.push(creds.hydra_port);
+        let mut hydra_addrs = vec![hydra_server_ip.clone()];
+        let mut hydra_allowed = vec![hydra_client_ip_32.clone()];
+        let mut hydra_src_cidrs = vec![hydra_cidr.clone()];
+        if creds.enable_ipv6_tunnel {
+            hydra_addrs.push(hydra_server_ip6.clone());
+            hydra_allowed.push(hydra_client_ip6_128.clone());
+            hydra_src_cidrs.push(hydra_cidr6.clone());
+        }
+        let hydra_ep = json!({
+            "type": "wireguard",
+            "tag": "hydra-in",
+            "listen_port": hydra_wg_port,
+            "address": hydra_addrs,
+            "private_key": hydra_server_priv,
+            "mtu": 1280,
+            "peers": [
+                {
+                    "public_key": hydra_client_pub,
+                    "pre_shared_key": hydra_psk,
+                    "allowed_ips": hydra_allowed
+                }
+            ]
+        });
+        endpoints.push(hydra_ep);
+
+        route_rules.push(json!({
+            "inbound": ["hydra-in"],
+            "outbound": "direct"
+        }));
+        route_rules.push(json!({
+            "source_ip_cidr": hydra_src_cidrs,
+            "outbound": "direct"
+        }));
+
+        fw_rules.push_str(&format!(
+            "if command -v ufw >/dev/null 2>&1; then ufw allow {ext_p}/tcp >/dev/null 2>&1 || true; ufw default allow routed >/dev/null 2>&1 || true; fi\n\
+             if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={ext_p}/tcp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-masquerade >/dev/null 2>&1 || true; fi\n\
+             iptables -C INPUT -p tcp --dport {ext_p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport {ext_p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C OUTPUT -p tcp --sport {ext_p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p tcp --sport {ext_p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || iptables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
+             ip6tables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || ip6tables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
+             iptables -C FORWARD -s {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C FORWARD -d {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -t nat -C POSTROUTING -s {cidr} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {cidr} -j MASQUERADE >/dev/null 2>&1 || true\n",
+            ext_p = creds.hydra_port,
+            wg_p = hydra_wg_port,
+            cidr = hydra_cidr
+        ));
+        if creds.enable_ipv6_tunnel {
+            fw_rules.push_str(&format!(
+                "ip6tables -C FORWARD -s {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -s {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -C FORWARD -d {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -d {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -t nat -C POSTROUTING -s {c6} -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -s {c6} -j MASQUERADE >/dev/null 2>&1 || true\n",
+                c6 = hydra_cidr6
+            ));
+        }
+    }
+
     // Exempt this container's dedicated UDP ports from any port-hopping PREROUTING REDIRECT rules
+    // and ensure ip6tables allows all deployed TCP/UDP ports for full dual-stack IPv6 access.
     let mut active_udp_ports: Vec<u16> = Vec::new();
     if creds.deploy_hy2 && creds.hy2_port > 0 { active_udp_ports.push(creds.hy2_port); }
     if creds.deploy_tuic && creds.tuic_port > 0 { active_udp_ports.push(creds.tuic_port); }
@@ -2199,10 +2651,19 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
     if creds.deploy_awg2 && creds.awg2_port > 0 { active_udp_ports.push(creds.awg2_port); }
     if creds.deploy_wg && creds.wg_port > 0 { active_udp_ports.push(creds.wg_port); }
     if creds.deploy_enigma && creds.enigma_port > 0 { active_udp_ports.push(creds.enigma_port); }
-    for udp_p in active_udp_ports {
+    for udp_p in &active_udp_ports {
         fw_rules.push_str(&format!(
-            "iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n",
+            "iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n\
+             ip6tables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             ip6tables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || ip6tables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
             p = udp_p
+        ));
+    }
+    for tcp_p in &active_tcp_ports {
+        fw_rules.push_str(&format!(
+            "ip6tables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             ip6tables -C OUTPUT -p tcp --sport {p} -j ACCEPT 2>/dev/null || ip6tables -I OUTPUT 1 -p tcp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
+            p = tcp_p
         ));
     }
 
@@ -2249,7 +2710,10 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
         "enable_port_hopping": creds.enable_port_hopping && !is_additional_container,
         "has_enigma": creds.deploy_enigma,
         "enigma_port": creds.enigma_port,
-        "enigma_wg_port": enigma_wg_port
+        "enigma_wg_port": enigma_wg_port,
+        "has_hydra": creds.deploy_hydra,
+        "hydra_port": creds.hydra_port,
+        "hydra_wg_port": hydra_wg_port
     });
     let meta_str = serde_json::to_string_pretty(&meta_json).unwrap();
 
@@ -2394,14 +2858,40 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         }
     }
 
+    if creds.deploy_hydra {
+        emit_log(
+            app,
+            &format!(
+                "Запуск шлюза Enigma v2 Hydra (TLS 1.3 TCP {} <-> 127.0.0.1:{})...",
+                creds.hydra_port, hydra_wg_port
+            ),
+        );
+        let hydra_svc_cmd = build_hydra_service_start_cmd(
+            &container_id,
+            &container_dir,
+            creds.hydra_port,
+            hydra_wg_port,
+        );
+        let (h_code, h_out) = run_remote_cmd(&sess, &hydra_svc_cmd).await?;
+        if h_code != 0 || !h_out.contains("HYDRA_ACTIVE") {
+            let _ = sess
+                .disconnect(russh::Disconnect::ByApplication, "error", "en")
+                .await;
+            return Err(format!(
+                "Шлюз Enigma v2 Hydra (neuroveil-hydra-{}) не запустился: {}",
+                container_id, h_out
+            ));
+        }
+    }
+
     let _ = sess
         .disconnect(russh::Disconnect::ByApplication, "deploy completed", "en")
         .await;
 
-    let connect_host = creds.host.trim().to_string();
+    let connect_host = resolve_connect_host(&creds, detected_v6.as_deref());
     let format_prof_name = |label: &str, p: u16| -> String {
         if is_additional_container {
-            format!("{} ({}:{})", label, connect_host, p)
+            format!("{} ({})", label, format_host_port(&connect_host, p))
         } else {
             format!("{} ({})", label, connect_host)
         }
@@ -2523,6 +3013,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             awg_public_key: Some(awg_server_pub),
             awg_preshared_key: Some(awg_psk),
             awg_local_address: Some(awg1_client_ip),
+            awg_local_address_v6: if creds.enable_ipv6_tunnel { Some(awg1_client_ip6_64) } else { None },
             awg_version: Some("3.1".to_string()),
             awg_header_protection_key: Some(awg_hpk),
             awg_jc: Some(awg_jc),
@@ -2609,6 +3100,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             awg_public_key: Some(awg2_server_pub),
             awg_preshared_key: Some(awg2_psk),
             awg_local_address: Some(awg2_client_ip_24),
+            awg_local_address_v6: if creds.enable_ipv6_tunnel { Some(awg2_client_ip6_64) } else { None },
             awg_version: Some("2.0".to_string()),
             awg_port_probing: Some(false),
             up_mbps: 100,
@@ -2633,6 +3125,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             awg_public_key: Some(wg_server_pub),
             awg_preshared_key: Some(wg_psk),
             awg_local_address: Some(wg_client_ip_32),
+            awg_local_address_v6: if creds.enable_ipv6_tunnel { Some(wg_client_ip6_64) } else { None },
             awg_persistent_keepalive: Some("25".to_string()),
             awg_port_probing: Some(false),
             up_mbps: 100,
@@ -2646,7 +3139,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
     }
 
     if creds.deploy_ssh {
-        let ssh_name = format!("SSH Tunnel ({}:{})", creds.host.trim(), ssh_port);
+        let ssh_name = format!("SSH Tunnel ({})", format_host_port(&connect_host, ssh_port));
         let mut ssh_profile = VpnProfile {
             id: Uuid::new_v4().to_string(),
             name: ssh_name,
@@ -2760,6 +3253,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             awg_public_key: Some(enigma_server_pub),
             awg_preshared_key: Some(enigma_psk),
             awg_local_address: Some(enigma_client_ip_24),
+            awg_local_address_v6: if creds.enable_ipv6_tunnel { Some(enigma_client_ip6_64) } else { None },
             awg_hop_ports: enigma_hop.clone(),
             hop_ports: enigma_hop,
             enigma_keybook: Some(enigma_keybook_b64),
@@ -2772,6 +3266,34 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         };
         enigma_profile.uri = build_profile_uri(&enigma_profile);
         created_profiles.push(enigma_profile);
+    }
+
+    if creds.deploy_hydra {
+        let mut hydra_profile = VpnProfile {
+            id: Uuid::new_v4().to_string(),
+            name: format_prof_name("Enigma v2 Hydra", creds.hydra_port),
+            protocol: "enigma_v2".to_string(),
+            server: connect_host.clone(),
+            port: creds.hydra_port,
+            sni: hydra_sni.clone(),
+            password: hydra_client_priv.clone(),
+            awg_private_key: Some(hydra_client_priv),
+            awg_public_key: Some(hydra_server_pub),
+            awg_preshared_key: Some(hydra_psk),
+            awg_local_address: Some(hydra_client_ip_24),
+            awg_local_address_v6: if creds.enable_ipv6_tunnel { Some(hydra_client_ip6_64) } else { None },
+            enigma_keybook: Some(hydra_keybook_b64),
+            hydra_relay_url: hydra_relay_url.clone(),
+            hydra_max_chunk_kb: Some(10),
+            hydra_pool_size: Some(6),
+            up_mbps: 100,
+            down_mbps: 100,
+            pinned_on_pc: Some(true),
+            container_id: Some(container_id.clone()),
+            ..Default::default()
+        };
+        hydra_profile.uri = build_profile_uri(&hydra_profile);
+        created_profiles.push(hydra_profile);
     }
 
     emit_log(
@@ -2986,7 +3508,7 @@ for unit in /etc/systemd/system/neuroveil-*.service; do
         rm -f "$unit"
     fi
 done
-for pf in /opt/neuroveil/containers/*/enigma.pid /etc/sing-box/enigma.pid; do
+for pf in /opt/neuroveil/containers/*/enigma.pid /etc/sing-box/enigma.pid /opt/neuroveil/containers/*/hydra.pid /etc/sing-box/hydra.pid; do
     if [ -f "$pf" ]; then
         kill "$(cat "$pf" 2>/dev/null)" >/dev/null 2>&1 || true
     fi
@@ -3000,7 +3522,7 @@ systemctl disable fail2ban >/dev/null 2>&1 || true
 systemctl disable neuroveil-iptables >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/sing-box.service
 rm -f /etc/systemd/system/neuroveil-iptables.service
-rm -f /etc/iptables/rules.v4
+rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
 rm -f /etc/systemd/system/ssh.socket.d/neuroveil-ports.conf
 systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl restart ssh.socket >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || true
@@ -3009,6 +3531,9 @@ rm -f /usr/local/bin/sing-box
 rm -f /usr/local/bin/neuroveil-enigma-srv
 rm -f /usr/local/src/neuroveil-enigma-srv.c
 rm -f /var/log/neuroveil-enigma-*.log
+rm -f /usr/local/bin/neuroveil-hydra-srv
+rm -f /usr/local/src/neuroveil-hydra-srv.c
+rm -f /var/log/neuroveil-hydra-*.log
 rm -f /usr/local/bin/neuroveil-antisleep.sh
 rm -f /var/run/neuroveil-antisleep.pid
 rm -f /etc/sysctl.d/99-neuroveil-vpn.conf
@@ -3258,7 +3783,7 @@ async fn probe_vps_used_ports_and_octets(
         r#"
 echo "===PORTS==="
 ss -tulnH 2>/dev/null | awk '{print $5}' | rev | cut -d: -f1 | rev | sort -un || true
-grep -hoE '"(listen_port|external_port|wg_port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /etc/sing-box/enigma.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json 2>/dev/null | grep -oE '[0-9]+' || true
+grep -hoE '"(listen_port|external_port|wg_port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /etc/sing-box/enigma.json /etc/sing-box/hydra.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json /opt/neuroveil/containers/*/hydra.json 2>/dev/null | grep -oE '[0-9]+' || true
 echo "===SUBNETS==="
 grep -hoE '10\.8\.[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json 2>/dev/null | sort -u || true
 "#,
@@ -3424,7 +3949,9 @@ fn append_tcp_fw_rule(fw: &mut String, port: u16) {
         "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/tcp >/dev/null 2>&1 || true; fi\n\
          if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true; fi\n\
          iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-         iptables -C OUTPUT -p tcp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT -p tcp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
+         iptables -C OUTPUT -p tcp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT -p tcp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+         ip6tables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || ip6tables -I INPUT -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+         ip6tables -C OUTPUT -p tcp --sport {p} -j ACCEPT 2>/dev/null || ip6tables -I OUTPUT -p tcp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
         p = port
     ));
 }
@@ -3438,6 +3965,8 @@ fn append_udp_fw_rule(fw: &mut String, port: u16, wg_cidr: Option<&str>) {
          if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; fi\n\
          iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
          iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+         ip6tables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+         ip6tables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || ip6tables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
          iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n",
         p = port
     ));
@@ -3467,15 +3996,15 @@ fn find_wg_endpoint_idx(cfg: &serde_json::Value, variant: WgVariant, target_tag:
             return Some(idx);
         }
     }
-    if target_tag == "enigma-in" {
+    if target_tag == "enigma-in" || target_tag == "hydra-in" {
         return None;
     }
     for (idx, ep) in endpoints.iter().enumerate() {
         let tag = ep["tag"].as_str().unwrap_or("");
         let tag_excluded = match variant {
-            WgVariant::Awg31 => tag == "enigma-in" || tag == "awg2-in" || tag == "wg-in",
-            WgVariant::Awg2 => tag == "enigma-in" || tag == "awg-in" || tag == "wg-in",
-            WgVariant::WireGuard => tag == "enigma-in" || tag == "awg-in" || tag == "awg2-in",
+            WgVariant::Awg31 => tag == "enigma-in" || tag == "hydra-in" || tag == "awg2-in" || tag == "wg-in",
+            WgVariant::Awg2 => tag == "enigma-in" || tag == "hydra-in" || tag == "awg-in" || tag == "wg-in",
+            WgVariant::WireGuard => tag == "enigma-in" || tag == "hydra-in" || tag == "awg-in" || tag == "awg2-in",
         };
         if ep["type"].as_str() == Some("wireguard")
             && !tag_excluded
@@ -4398,6 +4927,217 @@ async fn ensure_enigma_ready(
     Ok(())
 }
 
+fn extract_wg_ipv6_prefix(wg_ep: &serde_json::Value) -> Option<String> {
+    wg_ep["address"].as_array()?.iter().find_map(|v| {
+        let s = v.as_str()?;
+        let ip_part = s.split('/').next()?;
+        if ip_part.contains(':') {
+            let idx = ip_part.rfind("::")?;
+            Some(ip_part[..idx + 2].to_string())
+        } else {
+            None
+        }
+    })
+}
+
+async fn ensure_hydra_ready(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    target: &ResolvedContainer,
+    creds: &VpsCredentials,
+    cfg: &mut serde_json::Value,
+    hydra_json_opt: &mut Option<serde_json::Value>,
+    hydra_loaded: &mut bool,
+    hydra_dirty: &mut bool,
+    hydra_need_daemon: &mut bool,
+    cfg_dirty: &mut bool,
+    host_probe: &mut Option<(HashSet<u16>, HashSet<u8>)>,
+    certs_ready: &mut bool,
+    fw_rules: &mut String,
+) -> Result<(), String> {
+    let file_path = format!("{}/hydra.json", target.cdir);
+    if !*hydra_loaded {
+        let (_, raw) = run_remote_cmd(sess, &format!("cat \"{}\" 2>/dev/null || true", file_path)).await?;
+        *hydra_json_opt = serde_json::from_str(&raw).ok();
+        *hydra_loaded = true;
+    }
+
+    let ep_idx = find_wg_endpoint_idx(cfg, WgVariant::WireGuard, "hydra-in", 0);
+    let json_valid = hydra_json_opt
+        .as_ref()
+        .map(|j| {
+            !j["server_public_key"].as_str().unwrap_or("").trim().is_empty()
+                && !j["keybook_b64"].as_str().unwrap_or("").trim().is_empty()
+                && j["external_port"].as_u64().unwrap_or(0) > 0
+                && j["wg_port"].as_u64().unwrap_or(0) > 0
+        })
+        .unwrap_or(false);
+
+    if json_valid && ep_idx.is_some() {
+        return Ok(());
+    }
+
+    if host_probe.is_none() {
+        *host_probe = Some(probe_vps_used_ports_and_octets(sess, cfg).await);
+    }
+    let (used_ports, used_octets) = host_probe.as_mut().unwrap();
+
+    let (ep_existing_wg_port, ep_existing_octet) = if let Some(idx) = ep_idx {
+        let ep = &cfg["endpoints"][idx];
+        let p = ep["listen_port"].as_u64().unwrap_or(0) as u16;
+        let oct = ep["address"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.strip_prefix("10.8."))
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|o| o.parse::<u8>().ok());
+        (if p > 0 { Some(p) } else { None }, oct)
+    } else {
+        (None, None)
+    };
+
+    let subnet_octet = ep_existing_octet.unwrap_or_else(|| allocate_free_subnet_octet(used_octets));
+    let wg_port = if let Some(p) = ep_existing_wg_port {
+        used_ports.insert(p);
+        p
+    } else if let Some(jp) = hydra_json_opt
+        .as_ref()
+        .and_then(|j| j["wg_port"].as_u64())
+        .map(|v| v as u16)
+        .filter(|&p| p >= 1024 && !used_ports.contains(&p))
+    {
+        used_ports.insert(jp);
+        jp
+    } else {
+        allocate_free_port(random_u32_in_range(40000, 58000) as u16, used_ports, true)
+    };
+
+    let ext_port = if let Some(jp) = hydra_json_opt
+        .as_ref()
+        .and_then(|j| j["external_port"].as_u64())
+        .map(|v| v as u16)
+        .filter(|&p| p >= 1024 && !used_ports.contains(&p))
+    {
+        used_ports.insert(jp);
+        jp
+    } else {
+        let pref = if creds.hydra_port == 0 { 2053 } else { creds.hydra_port };
+        allocate_free_port(pref, used_ports, false)
+    };
+
+    let h_sni = if !creds.hydra_sni.trim().is_empty() {
+        creds.hydra_sni.trim().to_string()
+    } else if !creds.sni.trim().is_empty() {
+        creds.sni.trim().to_string()
+    } else {
+        "www.microsoft.com".to_string()
+    };
+    let h_relay = creds
+        .hydra_relay_url
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let _ = ensure_container_tls_certs_remote(sess, target, &h_sni, certs_ready).await?;
+
+    if !json_valid {
+        let (s_priv, s_pub) = generate_wg_keypair_remote(sess).await?;
+        let psk = generate_random_base64_32();
+        let kb_b64 = crate::enigma::EnigmaKeybook::generate()?.to_base64();
+        *hydra_json_opt = Some(json!({
+            "server_private_key": s_priv,
+            "server_public_key": s_pub,
+            "client_private_key": "",
+            "client_public_key": "",
+            "preshared_key": psk,
+            "external_port": ext_port,
+            "wg_port": wg_port,
+            "sni": h_sni,
+            "relay_url": h_relay,
+            "keybook_b64": kb_b64,
+            "devices": []
+        }));
+        *hydra_dirty = true;
+        *hydra_need_daemon = true;
+    }
+
+    let hj = hydra_json_opt.as_ref().unwrap();
+    let server_priv = hj["server_private_key"].as_str().unwrap_or("").to_string();
+    let server_ip = format!("10.8.{}.1/24", subnet_octet);
+    let cidr = format!("10.8.{}.0/24", subnet_octet);
+    let server_ip6 = format!("fd00:10:8:{}::1/64", subnet_octet);
+    let cidr6 = format!("fd00:10:8:{}::/64", subnet_octet);
+
+    if ep_idx.is_none() {
+        let mut addrs = vec![server_ip];
+        if creds.enable_ipv6_tunnel {
+            addrs.push(server_ip6);
+        }
+        let ep_json = json!({
+            "type": "wireguard",
+            "tag": "hydra-in",
+            "listen_port": wg_port,
+            "address": addrs,
+            "private_key": server_priv,
+            "mtu": 1280,
+            "peers": []
+        });
+        if !cfg["endpoints"].is_array() {
+            cfg["endpoints"] = json!([]);
+        }
+        if let Some(endpoints) = cfg["endpoints"].as_array_mut() {
+            endpoints.push(ep_json);
+        }
+        ensure_route_direct_for_wg(cfg, "hydra-in", &cidr);
+        if creds.enable_ipv6_tunnel {
+            ensure_route_direct_for_wg(cfg, "hydra-in", &cidr6);
+        }
+        append_tcp_fw_rule(fw_rules, ext_port);
+        fw_rules.push_str(&format!(
+            "if command -v ufw >/dev/null 2>&1; then ufw default allow routed >/dev/null 2>&1 || true; fi\n\
+             if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-masquerade >/dev/null 2>&1 || true; fi\n\
+             iptables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || iptables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
+             ip6tables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || ip6tables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
+             iptables -C FORWARD -s {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C FORWARD -d {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -t nat -C POSTROUTING -s {cidr} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {cidr} -j MASQUERADE >/dev/null 2>&1 || true\n",
+            wg_p = wg_port,
+            cidr = cidr
+        ));
+        if creds.enable_ipv6_tunnel {
+            fw_rules.push_str(&format!(
+                "ip6tables -C FORWARD -s {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -s {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -C FORWARD -d {c6} -j ACCEPT 2>/dev/null || ip6tables -I FORWARD -d {c6} -j ACCEPT >/dev/null 2>&1 || true\n\
+                 ip6tables -t nat -C POSTROUTING -s {c6} -j MASQUERADE 2>/dev/null || ip6tables -t nat -A POSTROUTING -s {c6} -j MASQUERADE >/dev/null 2>&1 || true\n",
+                c6 = cidr6
+            ));
+        }
+        *cfg_dirty = true;
+        *hydra_need_daemon = true;
+    }
+
+    if *hydra_need_daemon {
+        let (has_bin, _) = run_remote_cmd(sess, "test -x /usr/local/bin/neuroveil-hydra-srv").await?;
+        if has_bin != 0 {
+            emit_log(app, "Компиляция шлюза Enigma v2 Hydra на VPS (C99 + OpenSSL TLS 1.3)...");
+            let (hb_code, hb_out) = run_remote_cmd(sess, &build_hydra_binary_install_cmd()).await?;
+            if hb_code != 0 || !hb_out.contains("HYDRA_BIN_OK") {
+                return Err(format!("Ошибка сборки шлюза Enigma v2 Hydra на VPS: {}", hb_out));
+            }
+        }
+        emit_log(
+            app,
+            &format!(
+                "В контейнере {} инициализирована Enigma v2 Hydra (TLS 1.3 TCP {} -> loopback {}).",
+                target.id, ext_port, wg_port
+            ),
+        );
+    }
+
+    Ok(())
+}
+
 pub async fn create_vps_device_keys(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -4431,6 +5171,7 @@ pub async fn create_vps_device_keys(
         ),
     );
     let sess = connect_ssh(app, creds).await?;
+    let (_, detected_v6) = detect_vps_public_ips(&sess).await;
 
     let target = resolve_container_target(&sess, container_id, None).await?;
     let (code, raw_cfg) = run_remote_cmd(&sess, &format!("cat \"{}/config.json\"", target.cdir)).await?;
@@ -4447,11 +5188,12 @@ pub async fn create_vps_device_keys(
     let mut cfg: serde_json::Value = serde_json::from_str(&raw_cfg)
         .map_err(|e| format!("Ошибка чтения серверного config.json: {}", e))?;
 
-    let connect_host = creds.host.trim().to_string();
+    let connect_host = resolve_connect_host(creds, detected_v6.as_deref());
     let awg_file = format!("{}/awg.json", target.cdir);
     let awg2_file = format!("{}/awg2.json", target.cdir);
     let wg_file = format!("{}/wg.json", target.cdir);
     let enigma_file = format!("{}/enigma.json", target.cdir);
+    let hydra_file = format!("{}/hydra.json", target.cdir);
     let reality_file = format!("{}/reality.json", target.cdir);
 
     let mut awg_json_opt: Option<serde_json::Value> = None;
@@ -4462,6 +5204,8 @@ pub async fn create_vps_device_keys(
     let mut wg_loaded = false;
     let mut enigma_json_opt: Option<serde_json::Value> = None;
     let mut enigma_loaded = false;
+    let mut hydra_json_opt: Option<serde_json::Value> = None;
+    let mut hydra_loaded = false;
     let mut reality_json_opt: Option<serde_json::Value> = None;
     let mut reality_loaded = false;
 
@@ -4471,6 +5215,8 @@ pub async fn create_vps_device_keys(
     let mut wg_dirty = false;
     let mut enigma_dirty = false;
     let mut enigma_need_daemon = false;
+    let mut hydra_dirty = false;
+    let mut hydra_need_daemon = false;
     let mut reality_dirty = false;
     let mut host_probe: Option<(HashSet<u16>, HashSet<u8>)> = None;
     let mut certs_ready = false;
@@ -4480,6 +5226,184 @@ pub async fn create_vps_device_keys(
     let mut skipped_reasons: Vec<String> = Vec::new();
 
     for proto in &unique_protos {
+        if is_hydra_protocol(proto) {
+            if let Err(err) = ensure_hydra_ready(
+                app,
+                &sess,
+                &target,
+                creds,
+                &mut cfg,
+                &mut hydra_json_opt,
+                &mut hydra_loaded,
+                &mut hydra_dirty,
+                &mut hydra_need_daemon,
+                &mut cfg_dirty,
+                &mut host_probe,
+                &mut certs_ready,
+                &mut extra_fw_rules,
+            )
+            .await
+            {
+                skipped_reasons.push(err);
+                continue;
+            }
+
+            let Some(hydra_json) = hydra_json_opt.as_mut() else {
+                skipped_reasons.push(format!("Не удалось инициализировать hydra.json в {}.", target.id));
+                continue;
+            };
+            let Some(wg_idx) = find_wg_endpoint_idx(&cfg, WgVariant::WireGuard, "hydra-in", 0) else {
+                skipped_reasons.push(format!("В контейнере {} не найден endpoint hydra-in.", target.id));
+                continue;
+            };
+            let Some(endpoints) = cfg["endpoints"].as_array_mut() else {
+                skipped_reasons.push("В конфиге отсутствует секция endpoints.".to_string());
+                continue;
+            };
+
+            let (dev_priv, dev_pub) = match generate_wg_keypair_remote(&sess).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    skipped_reasons.push(e);
+                    continue;
+                }
+            };
+
+            let wg_ep = &mut endpoints[wg_idx];
+            let ipv6_prefix = extract_wg_ipv6_prefix(wg_ep);
+            let subnet_prefix = wg_ep["address"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .and_then(|cidr| {
+                    let ip_part = cidr.split('/').next()?;
+                    let mut parts: Vec<&str> = ip_part.split('.').collect();
+                    if parts.len() == 4 {
+                        parts.pop();
+                        Some(format!("{}.", parts.join(".")))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "10.8.8.".to_string());
+
+            let ext_port = hydra_json["external_port"].as_u64().unwrap_or(if creds.hydra_port == 0 { 2053 } else { creds.hydra_port } as u64) as u16;
+            let psk = hydra_json["preshared_key"].as_str().map(|s| s.to_string());
+            let kb_b64 = hydra_json["keybook_b64"].as_str().unwrap_or("").to_string();
+            let h_sni = hydra_json["sni"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "www.microsoft.com".to_string());
+            let h_relay = hydra_json["relay_url"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let Some(peers) = wg_ep["peers"].as_array_mut() else {
+                skipped_reasons.push(format!("В endpoint hydra-in контейнера {} отсутствует массив peers.", target.id));
+                continue;
+            };
+            let mut used_ips = HashSet::new();
+            for p in peers.iter() {
+                if let Some(arr) = p["allowed_ips"].as_array() {
+                    for a in arr {
+                        if let Some(s) = a.as_str() {
+                            used_ips.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+            let mut chosen_octet = 2;
+            for octet in 2..=254 {
+                let candidate = format!("{}{}/32", subnet_prefix, octet);
+                if !used_ips.contains(&candidate) {
+                    chosen_octet = octet;
+                    break;
+                }
+            }
+            let peer_ip_32 = format!("{}{}/32", subnet_prefix, chosen_octet);
+            let peer_ip_24 = format!("{}{}/24", subnet_prefix, chosen_octet);
+            let peer_ip6_128 = ipv6_prefix.as_ref().map(|p| format!("{}{}/128", p, chosen_octet));
+            let peer_ip6_64 = ipv6_prefix.as_ref().map(|p| format!("{}{}/64", p, chosen_octet));
+
+            let mut allowed_ips = vec![peer_ip_32.clone()];
+            if let Some(ref ip6) = peer_ip6_128 {
+                allowed_ips.push(ip6.clone());
+            }
+            let mut new_peer = json!({
+                "public_key": dev_pub,
+                "allowed_ips": allowed_ips
+            });
+            if let Some(ref p) = psk {
+                if !p.trim().is_empty() {
+                    new_peer["pre_shared_key"] = json!(p.trim());
+                }
+            }
+            peers.push(new_peer);
+            cfg_dirty = true;
+
+            if !hydra_json["devices"].is_array() {
+                hydra_json["devices"] = json!([]);
+            }
+            let dev_label = if unique_protos.len() > 1 {
+                format!("{} (Hydra v2)", clean_name)
+            } else {
+                clean_name.clone()
+            };
+            if let Some(devs) = hydra_json["devices"].as_array_mut() {
+                let mut dev_entry = json!({
+                    "name": dev_label,
+                    "protocol": "enigma_v2",
+                    "client_private_key": dev_priv,
+                    "client_public_key": dev_pub,
+                    "ip": peer_ip_32,
+                    "ip6": peer_ip6_128.clone().unwrap_or_default()
+                });
+                if let Some(ref p) = psk {
+                    if !p.trim().is_empty() {
+                        dev_entry["preshared_key"] = json!(p.trim());
+                    }
+                }
+                devs.push(dev_entry);
+            }
+            if hydra_json["client_private_key"].as_str().unwrap_or("").trim().is_empty() {
+                hydra_json["client_private_key"] = json!(dev_priv);
+            }
+            if hydra_json["client_public_key"].as_str().unwrap_or("").trim().is_empty() {
+                hydra_json["client_public_key"] = json!(dev_pub);
+            }
+            hydra_dirty = true;
+
+            let server_pub = hydra_json["server_public_key"].as_str().unwrap_or("").to_string();
+            let mut hydra_prof = VpnProfile {
+                id: Uuid::new_v4().to_string(),
+                name: dev_label,
+                protocol: "enigma_v2".to_string(),
+                server: connect_host.clone(),
+                port: ext_port,
+                sni: h_sni,
+                password: dev_priv.clone(),
+                awg_private_key: Some(dev_priv),
+                awg_public_key: Some(server_pub),
+                awg_preshared_key: psk,
+                awg_local_address: Some(peer_ip_24),
+                awg_local_address_v6: peer_ip6_64,
+                enigma_keybook: Some(kb_b64),
+                hydra_relay_url: h_relay,
+                hydra_max_chunk_kb: Some(10),
+                hydra_pool_size: Some(6),
+                up_mbps: 100,
+                down_mbps: 100,
+                pinned_on_pc: Some(false),
+                container_id: Some(target.id.clone()),
+                ..Default::default()
+            };
+            hydra_prof.uri = build_profile_uri(&hydra_prof);
+            created_profiles.push(hydra_prof);
+            continue;
+        }
+
         if proto == "enigma" {
             if let Err(err) = ensure_enigma_ready(
                 app,
@@ -5480,7 +6404,7 @@ pub async fn create_vps_device_keys(
         multi_dirty = true;
     }
 
-    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || enigma_need_daemon || reality_dirty || multi_dirty || !extra_fw_rules.is_empty() {
+    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || enigma_need_daemon || hydra_dirty || hydra_need_daemon || reality_dirty || multi_dirty || !extra_fw_rules.is_empty() {
         let mut cmd_parts = Vec::new();
         if cfg_dirty {
             let new_cfg_str = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -5529,6 +6453,22 @@ pub async fn create_vps_device_keys(
                 cmd_parts.push(format!(
                     "cat << 'EOF_ENIGMA' > \"{}\"\n{}\nEOF_ENIGMA\nchmod 600 \"{}\"",
                     enigma_file, new_enigma_str, enigma_file
+                ));
+            }
+        }
+        if hydra_dirty {
+            if let Some(ref hj) = hydra_json_opt {
+                let kb_b64 = hj["keybook_b64"].as_str().unwrap_or("");
+                if !kb_b64.trim().is_empty() {
+                    cmd_parts.push(format!(
+                        "printf '%s' '{}' | base64 -d > \"{}/hydra.nvkey\"\nchmod 600 \"{}/hydra.nvkey\"",
+                        kb_b64, target.cdir, target.cdir
+                    ));
+                }
+                let new_hydra_str = serde_json::to_string_pretty(hj).unwrap_or_default();
+                cmd_parts.push(format!(
+                    "cat << 'EOF_HYDRA' > \"{}\"\n{}\nEOF_HYDRA\nchmod 600 \"{}\"",
+                    hydra_file, new_hydra_str, hydra_file
                 ));
             }
         }
@@ -5592,6 +6532,26 @@ pub async fn create_vps_device_keys(
             }
         }
 
+        if hydra_need_daemon {
+            if let Some(ref hj) = hydra_json_opt {
+                let ext_p = hj["external_port"].as_u64().unwrap_or(if creds.hydra_port == 0 { 2053 } else { creds.hydra_port } as u64) as u16;
+                let wg_p = hj["wg_port"].as_u64().unwrap_or(0) as u16;
+                if ext_p > 0 && wg_p > 0 {
+                    let h_cmd = build_hydra_service_start_cmd(&target.id, &target.cdir, ext_p, wg_p);
+                    let (hc, ho) = run_remote_cmd(&sess, &h_cmd).await?;
+                    if hc != 0 || !ho.contains("HYDRA_ACTIVE") {
+                        let _ = sess
+                            .disconnect(russh::Disconnect::ByApplication, "err", "en")
+                            .await;
+                        return Err(format!(
+                            "Ошибка запуска шлюза Enigma v2 Hydra в контейнере {}: {}",
+                            target.id, ho
+                        ));
+                    }
+                }
+            }
+        }
+
         let _ = sess
             .disconnect(russh::Disconnect::ByApplication, "done", "en")
             .await;
@@ -5648,6 +6608,7 @@ fn parse_container_profiles(
     awg2_raw: &str,
     wg_raw: &str,
     enigma_raw: &str,
+    hydra_raw: &str,
     enable_port_hopping: bool,
     multi_container_host: bool,
 ) -> (Vec<VpnProfile>, Vec<String>, Vec<u16>) {
@@ -5678,7 +6639,7 @@ fn parse_container_profiles(
 
     let format_base_name = |proto_label: &str, port: u16| -> String {
         if multi_container_host && port > 0 {
-            format!("{} ({}:{})", proto_label, connect_host, port)
+            format!("{} ({})", proto_label, format_host_port(connect_host, port))
         } else {
             format!("{} ({})", proto_label, connect_host)
         }
@@ -5898,11 +6859,150 @@ fn parse_container_profiles(
         let awg2_json = serde_json::from_str::<serde_json::Value>(awg2_raw).ok();
         let wg_json = serde_json::from_str::<serde_json::Value>(wg_raw).ok();
         let enigma_json = serde_json::from_str::<serde_json::Value>(enigma_raw).ok();
+        let hydra_json = serde_json::from_str::<serde_json::Value>(hydra_raw).ok();
 
         for ep in endpoints {
             if ep["type"].as_str() == Some("wireguard") {
                 let tag = ep["tag"].as_str().unwrap_or("");
                 let ep_port = ep["listen_port"].as_u64().unwrap_or(51820) as u16;
+                let is_hydra = tag == "hydra-in"
+                    || hydra_json
+                        .as_ref()
+                        .and_then(|j| j["wg_port"].as_u64())
+                        .map(|p| p as u16 == ep_port)
+                        .unwrap_or(false);
+                if is_hydra {
+                    let ext_port = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["external_port"].as_u64())
+                        .map(|p| p as u16)
+                        .unwrap_or(ep_port);
+                    push_label_port(&mut proto_labels, &mut ports, "Hydra v2", ext_port);
+                    let server_pub = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["server_public_key"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let client_priv = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["client_private_key"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let psk = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["preshared_key"].as_str())
+                        .map(|s| s.to_string());
+                    let kb_b64 = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["keybook_b64"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let h_sni = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["sni"].as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("www.microsoft.com")
+                        .to_string();
+                    let h_relay = hydra_json
+                        .as_ref()
+                        .and_then(|j| j["relay_url"].as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    if let Some(devices) = hydra_json.as_ref().and_then(|j| j["devices"].as_array()) {
+                        for d in devices {
+                            let peer_name = d["name"].as_str().unwrap_or("Enigma v2 Hydra");
+                            let is_base = peer_name == "default" || peer_name == "pc" || peer_name == "neuroveil-user";
+                            let prof_name = if is_base {
+                                format_base_name("Enigma v2 Hydra", ext_port)
+                            } else {
+                                peer_name.to_string()
+                            };
+                            let c_priv = d["client_private_key"].as_str().unwrap_or(&client_priv).to_string();
+                            if c_priv.trim().is_empty() {
+                                continue;
+                            }
+                            let raw_addr = d["ip"].as_str().unwrap_or("10.8.8.2/24");
+                            let peer_addr = raw_addr.replace("/32", "/24");
+                            let peer_addr_v6 = d["ip6"]
+                                .as_str()
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.replace("/128", "/64"));
+                            let peer_psk = d["preshared_key"].as_str().map(|s| s.to_string()).or_else(|| psk.clone());
+                            let mut prof = VpnProfile {
+                                id: Uuid::new_v4().to_string(),
+                                name: prof_name,
+                                protocol: "enigma_v2".to_string(),
+                                server: connect_host.to_string(),
+                                port: ext_port,
+                                sni: h_sni.clone(),
+                                password: c_priv.clone(),
+                                awg_private_key: Some(c_priv),
+                                awg_public_key: Some(server_pub.clone()),
+                                awg_preshared_key: peer_psk,
+                                awg_local_address: Some(peer_addr),
+                                awg_local_address_v6: peer_addr_v6,
+                                enigma_keybook: if kb_b64.is_empty() { None } else { Some(kb_b64.clone()) },
+                                hydra_relay_url: h_relay.clone(),
+                                hydra_max_chunk_kb: Some(10),
+                                hydra_pool_size: Some(6),
+                                up_mbps: 100,
+                                down_mbps: 100,
+                                pinned_on_pc: if is_base { Some(true) } else { Some(false) },
+                                container_id: Some(cid.to_string()),
+                                ..Default::default()
+                            };
+                            prof.uri = build_profile_uri(&prof);
+                            profiles.push(prof);
+                        }
+                    } else if let Some(peers) = ep["peers"].as_array() {
+                        if !client_priv.trim().is_empty() {
+                            for (idx, p) in peers.iter().enumerate() {
+                                let is_base = idx == 0;
+                                let prof_name = if is_base {
+                                    format_base_name("Enigma v2 Hydra", ext_port)
+                                } else {
+                                    format!("Enigma v2 Hydra Устройство {}", idx + 1)
+                                };
+                                let raw_addr = p["allowed_ips"].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("10.8.8.2/24");
+                                let peer_addr = raw_addr.replace("/32", "/24");
+                                let peer_addr_v6 = p["allowed_ips"]
+                                    .as_array()
+                                    .and_then(|a| a.iter().find_map(|v| v.as_str().filter(|s| s.contains(':'))))
+                                    .map(|s| s.replace("/128", "/64"));
+                                let peer_psk = p["pre_shared_key"].as_str().map(|s| s.to_string()).or_else(|| psk.clone());
+                                let mut prof = VpnProfile {
+                                    id: Uuid::new_v4().to_string(),
+                                    name: prof_name,
+                                    protocol: "enigma_v2".to_string(),
+                                    server: connect_host.to_string(),
+                                    port: ext_port,
+                                    sni: h_sni.clone(),
+                                    password: client_priv.clone(),
+                                    awg_private_key: Some(client_priv.clone()),
+                                    awg_public_key: Some(server_pub.clone()),
+                                    awg_preshared_key: peer_psk,
+                                    awg_local_address: Some(peer_addr),
+                                    awg_local_address_v6: peer_addr_v6,
+                                    enigma_keybook: if kb_b64.is_empty() { None } else { Some(kb_b64.clone()) },
+                                    hydra_relay_url: h_relay.clone(),
+                                    hydra_max_chunk_kb: Some(10),
+                                    hydra_pool_size: Some(6),
+                                    up_mbps: 100,
+                                    down_mbps: 100,
+                                    pinned_on_pc: if is_base { Some(true) } else { Some(false) },
+                                    container_id: Some(cid.to_string()),
+                                    ..Default::default()
+                                };
+                                prof.uri = build_profile_uri(&prof);
+                                profiles.push(prof);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 let is_enigma = tag == "enigma-in"
                     || enigma_json
                         .as_ref()
@@ -6400,6 +7500,7 @@ pub async fn fetch_vps_admin_state(
         ),
     );
     let sess = connect_ssh(app, creds).await?;
+    let (detected_ipv4, detected_ipv6) = detect_vps_public_ips(&sess).await;
 
     let (_, docker_ps) = run_remote_cmd(
         &sess,
@@ -6433,7 +7534,7 @@ pub async fn fetch_vps_admin_state(
 
     let has_legacy = legacy_code == 0 && !legacy_cfg_raw.trim().is_empty();
     let multi_container_host = container_ids.len() + (if has_legacy { 1 } else { 0 }) > 1;
-    let connect_host = creds.host.trim().to_string();
+    let connect_host = resolve_connect_host(creds, detected_ipv6.as_deref());
 
     let (_, ipt_in_raw) = run_remote_cmd(&sess, "iptables -nvxL INPUT 2>/dev/null").await.unwrap_or((1, String::new()));
     let (_, ipt_out_raw) = run_remote_cmd(&sess, "iptables -nvxL OUTPUT 2>/dev/null").await.unwrap_or((1, String::new()));
@@ -6452,6 +7553,7 @@ pub async fn fetch_vps_admin_state(
         let (_, awg2_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/awg2.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, wg_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/wg.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, enigma_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/enigma.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
+        let (_, hydra_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/hydra.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
         let (_, multi_raw) = run_remote_cmd(&sess, "cat /etc/sing-box/multi_protocols.json 2>/dev/null || true").await.unwrap_or((1, String::new()));
 
         if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&legacy_cfg_raw) {
@@ -6465,6 +7567,7 @@ pub async fn fetch_vps_admin_state(
                 &awg2_raw,
                 &wg_raw,
                 &enigma_raw,
+                &hydra_raw,
                 creds.enable_port_hopping,
                 multi_container_host,
             );
@@ -6510,6 +7613,9 @@ pub async fn fetch_vps_admin_state(
             .await
             .unwrap_or((1, String::new()));
         let (_, enigma_raw) = run_remote_cmd(&sess, &format!("cat \"{}/enigma.json\" 2>/dev/null || true", cdir))
+            .await
+            .unwrap_or((1, String::new()));
+        let (_, hydra_raw) = run_remote_cmd(&sess, &format!("cat \"{}/hydra.json\" 2>/dev/null || true", cdir))
             .await
             .unwrap_or((1, String::new()));
         let (_, multi_raw) = run_remote_cmd(&sess, &format!("cat \"{}/multi_protocols.json\" 2>/dev/null || true", cdir))
@@ -6573,6 +7679,7 @@ pub async fn fetch_vps_admin_state(
             &awg2_raw,
             &wg_raw,
             &enigma_raw,
+            &hydra_raw,
             enable_port_hopping,
             multi_container_host,
         );
@@ -6632,8 +7739,8 @@ pub async fn fetch_vps_admin_state(
     let mut acct_setup = String::new();
     for p in &mut all_profiles {
         let port = p.port;
-        let is_tcp = p.protocol == "vless" || p.protocol == "vless_ws" || p.protocol == "webrtc" || p.protocol == "shadowsocks" || p.protocol == "shadowtls" || p.protocol == "ssh";
-        let is_udp = p.protocol != "vless" && p.protocol != "vless_ws" && p.protocol != "webrtc" && p.protocol != "shadowtls" && p.protocol != "ssh";
+        let is_tcp = p.protocol == "vless" || p.protocol == "vless_ws" || p.protocol == "webrtc" || p.protocol == "shadowsocks" || p.protocol == "shadowtls" || p.protocol == "ssh" || is_hydra_protocol(&p.protocol);
+        let is_udp = p.protocol != "vless" && p.protocol != "vless_ws" && p.protocol != "webrtc" && p.protocol != "shadowtls" && p.protocol != "ssh" && !is_hydra_protocol(&p.protocol);
         if is_tcp {
             acct_setup.push_str(&format!(
                 "iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || true\n\
@@ -6699,6 +7806,8 @@ pub async fn fetch_vps_admin_state(
         profiles: all_profiles,
         multi_groups: all_multi_groups,
         anti_sleep_enabled,
+        detected_ipv4,
+        detected_ipv6,
     })
 }
 
@@ -6730,7 +7839,8 @@ pub async fn manage_vps_container(
     let cmd = match action {
         "start" | "restart" => {
             let enigma_part = format!(
-                "if [ -f \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" ]; then systemctl {act} \"neuroveil-enigma-{cid}\" >/dev/null 2>&1 || true; fi",
+                "if [ -f \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" ]; then systemctl {act} \"neuroveil-enigma-{cid}\" >/dev/null 2>&1 || true; fi\n\
+                 if [ -f \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" ]; then systemctl {act} \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true; fi",
                 cid = cid_clean,
                 act = action
             );
@@ -6752,8 +7862,9 @@ pub async fn manage_vps_container(
         }
         "stop" => {
             let enigma_stop = format!(
-                "systemctl stop \"neuroveil-enigma-{cid}\" >/dev/null 2>&1 || true\n\
-                 if [ -f \"{cdir}/enigma.pid\" ]; then kill \"$(cat \"{cdir}/enigma.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi",
+                "systemctl stop \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                 if [ -f \"{cdir}/enigma.pid\" ]; then kill \"$(cat \"{cdir}/enigma.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                 if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi",
                 cid = cid_clean,
                 cdir = target.cdir
             );
@@ -6767,9 +7878,9 @@ pub async fn manage_vps_container(
             if target.id == "legacy-singbox" {
                 "systemctl stop sing-box >/dev/null 2>&1 || true\n\
                  systemctl disable sing-box >/dev/null 2>&1 || true\n\
-                 systemctl stop neuroveil-enigma-legacy-singbox >/dev/null 2>&1 || true\n\
-                 systemctl disable neuroveil-enigma-legacy-singbox >/dev/null 2>&1 || true\n\
-                 rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/neuroveil-enigma-legacy-singbox.service\n\
+                 systemctl stop neuroveil-enigma-legacy-singbox neuroveil-hydra-legacy-singbox >/dev/null 2>&1 || true\n\
+                 systemctl disable neuroveil-enigma-legacy-singbox neuroveil-hydra-legacy-singbox >/dev/null 2>&1 || true\n\
+                 rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/neuroveil-enigma-legacy-singbox.service /etc/systemd/system/neuroveil-hydra-legacy-singbox.service\n\
                  systemctl daemon-reload >/dev/null 2>&1 || true\n\
                  rm -rf /etc/sing-box\n\
                  echo \"OK_DELETED\""
@@ -6777,10 +7888,11 @@ pub async fn manage_vps_container(
             } else {
                 format!(
                     "if command -v docker >/dev/null 2>&1; then docker rm -f \"{u}\" >/dev/null 2>&1 || true; fi\n\
-                     systemctl stop \"{u}\" \"neuroveil-enigma-{cid}\" >/dev/null 2>&1 || true\n\
-                     systemctl disable \"{u}\" \"neuroveil-enigma-{cid}\" >/dev/null 2>&1 || true\n\
+                     systemctl stop \"{u}\" \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                     systemctl disable \"{u}\" \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
                      if [ -f \"{cdir}/enigma.pid\" ]; then kill \"$(cat \"{cdir}/enigma.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
-                     rm -f \"/etc/systemd/system/{u}.service\" \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" \"/var/log/neuroveil-enigma-{cid}.log\"\n\
+                     if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                     rm -f \"/etc/systemd/system/{u}.service\" \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" \"/var/log/neuroveil-enigma-{cid}.log\" \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" \"/var/log/neuroveil-hydra-{cid}.log\"\n\
                      systemctl daemon-reload >/dev/null 2>&1 || true\n\
                      rm -rf \"{cdir}\"\n\
                      echo \"OK_DELETED\"",
@@ -6829,6 +7941,9 @@ struct RemovalState {
     enigma_json: Option<serde_json::Value>,
     enigma_dirty: bool,
     enigma_empty: bool,
+    hydra_json: Option<serde_json::Value>,
+    hydra_dirty: bool,
+    hydra_empty: bool,
 }
 
 fn remove_profile_in_memory(
@@ -6843,10 +7958,13 @@ fn remove_profile_in_memory(
         || proto == "awg2"
         || proto == "wireguard"
         || proto == "enigma"
+        || is_hydra_protocol(proto)
     {
+        let is_hydra = is_hydra_protocol(proto);
         let is_enigma = proto == "enigma";
         let is_wg = proto == "wireguard";
-        let is_awg2 = !is_enigma
+        let is_awg2 = !is_hydra
+            && !is_enigma
             && !is_wg
             && (proto == "awg2" || profile.awg_version.as_deref() == Some("2.0"));
         let prof_priv = profile
@@ -6869,7 +7987,9 @@ fn remove_profile_in_memory(
             .filter(|s| !s.is_empty());
         let mut remaining_devices_count = 0usize;
 
-        let target_awg_opt = if is_enigma {
+        let target_awg_opt = if is_hydra {
+            &mut state.hydra_json
+        } else if is_enigma {
             &mut state.enigma_json
         } else if is_wg {
             &mut state.wg_json
@@ -6932,7 +8052,10 @@ fn remove_profile_in_memory(
                 }
             }
 
-            if is_enigma {
+            if is_hydra {
+                state.hydra_dirty = true;
+                state.hydra_empty = remaining_devices_count == 0;
+            } else if is_enigma {
                 state.enigma_dirty = true;
                 state.enigma_empty = remaining_devices_count == 0;
             } else if is_wg {
@@ -6972,13 +8095,16 @@ fn remove_profile_in_memory(
                 }
                 let ep_port = ep["listen_port"].as_u64().unwrap_or(0) as u16;
                 let tag = ep["tag"].as_str().unwrap_or("").to_string();
-                let matches_ep = if is_enigma {
+                let matches_ep = if is_hydra {
+                    tag == "hydra-in"
+                } else if is_enigma {
                     tag == "enigma-in"
                 } else if is_wg {
                     tag == "wg-in"
                         || (profile.port > 0
                             && ep_port == profile.port
                             && tag != "enigma-in"
+                            && tag != "hydra-in"
                             && tag != "awg2-in"
                             && tag != "awg-in")
                 } else if is_awg2 {
@@ -6986,12 +8112,14 @@ fn remove_profile_in_memory(
                         || (profile.port > 0
                             && ep_port == profile.port
                             && tag != "enigma-in"
+                            && tag != "hydra-in"
                             && tag != "wg-in")
                 } else {
                     tag == "awg-in"
                         || (profile.port > 0
                             && ep_port == profile.port
                             && tag != "enigma-in"
+                            && tag != "hydra-in"
                             && tag != "awg2-in"
                             && tag != "wg-in")
                 };
@@ -7225,6 +8353,7 @@ pub async fn delete_vps_device(
     let awg2_file = format!("{}/awg2.json", target.cdir);
     let wg_file = format!("{}/wg.json", target.cdir);
     let enigma_file = format!("{}/enigma.json", target.cdir);
+    let hydra_file = format!("{}/hydra.json", target.cdir);
     let multi_file = format!("{}/multi_protocols.json", target.cdir);
 
     let proto = profile.protocol.as_str();
@@ -7232,6 +8361,7 @@ pub async fn delete_vps_device(
     let needs_awg2 = proto == "awg2";
     let needs_wg = proto == "wireguard";
     let needs_enigma = proto == "enigma";
+    let needs_hydra = is_hydra_protocol(proto);
 
     let awg_json = if needs_awg {
         let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", awg_file))
@@ -7265,6 +8395,14 @@ pub async fn delete_vps_device(
     } else {
         None
     };
+    let hydra_json = if needs_hydra {
+        let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", hydra_file))
+            .await
+            .unwrap_or((1, String::new()));
+        serde_json::from_str::<serde_json::Value>(&r).ok()
+    } else {
+        None
+    };
     let (_, multi_raw) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null || true", multi_file))
         .await
         .unwrap_or((1, String::new()));
@@ -7282,6 +8420,9 @@ pub async fn delete_vps_device(
         enigma_json,
         enigma_dirty: false,
         enigma_empty: false,
+        hydra_json,
+        hydra_dirty: false,
+        hydra_empty: false,
     };
     remove_profile_in_memory(&mut cfg, &mut rem_state, profile);
 
@@ -7332,6 +8473,25 @@ pub async fn delete_vps_device(
             let s = serde_json::to_string_pretty(j).unwrap_or_default();
             awg_update_script.push_str(&format!(
                 "cat << 'EOF_ENIGMA' > \"{enigma_file}\"\n{s}\nEOF_ENIGMA\nchmod 600 \"{enigma_file}\"\n"
+            ));
+        }
+    }
+    if rem_state.hydra_dirty {
+        if rem_state.hydra_empty {
+            awg_update_script.push_str(&format!(
+                "systemctl stop \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                 systemctl disable \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                 if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                 rm -f \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" \"{hydra_file}\" \"{cdir}/hydra.nvkey\" \"{cdir}/hydra.pid\"\n\
+                 systemctl daemon-reload >/dev/null 2>&1 || true\n",
+                cid = target.id,
+                cdir = target.cdir,
+                hydra_file = hydra_file
+            ));
+        } else if let Some(ref j) = rem_state.hydra_json {
+            let s = serde_json::to_string_pretty(j).unwrap_or_default();
+            awg_update_script.push_str(&format!(
+                "cat << 'EOF_HYDRA' > \"{hydra_file}\"\n{s}\nEOF_HYDRA\nchmod 600 \"{hydra_file}\"\n"
             ));
         }
     }
@@ -7436,6 +8596,7 @@ pub async fn delete_vps_multi_group(
     let awg2_file = format!("{}/awg2.json", target.cdir);
     let wg_file = format!("{}/wg.json", target.cdir);
     let enigma_file = format!("{}/enigma.json", target.cdir);
+    let hydra_file = format!("{}/hydra.json", target.cdir);
     let multi_file = format!("{}/multi_protocols.json", target.cdir);
 
     let needs_awg = profiles.iter().any(|p| {
@@ -7444,6 +8605,7 @@ pub async fn delete_vps_multi_group(
     let needs_awg2 = profiles.iter().any(|p| p.protocol == "awg2");
     let needs_wg = profiles.iter().any(|p| p.protocol == "wireguard");
     let needs_enigma = profiles.iter().any(|p| p.protocol == "enigma");
+    let needs_hydra = profiles.iter().any(|p| is_hydra_protocol(&p.protocol));
 
     let awg_json = if needs_awg {
         let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", awg_file))
@@ -7477,6 +8639,14 @@ pub async fn delete_vps_multi_group(
     } else {
         None
     };
+    let hydra_json = if needs_hydra {
+        let (_, r) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null", hydra_file))
+            .await
+            .unwrap_or((1, String::new()));
+        serde_json::from_str::<serde_json::Value>(&r).ok()
+    } else {
+        None
+    };
     let (_, multi_raw) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null || true", multi_file))
         .await
         .unwrap_or((1, String::new()));
@@ -7494,6 +8664,9 @@ pub async fn delete_vps_multi_group(
         enigma_json,
         enigma_dirty: false,
         enigma_empty: false,
+        hydra_json,
+        hydra_dirty: false,
+        hydra_empty: false,
     };
 
     for prof in profiles {
@@ -7547,6 +8720,25 @@ pub async fn delete_vps_multi_group(
             let s = serde_json::to_string_pretty(j).unwrap_or_default();
             extra_script.push_str(&format!(
                 "cat << 'EOF_ENIGMA' > \"{enigma_file}\"\n{s}\nEOF_ENIGMA\nchmod 600 \"{enigma_file}\"\n"
+            ));
+        }
+    }
+    if rem_state.hydra_dirty {
+        if rem_state.hydra_empty {
+            extra_script.push_str(&format!(
+                "systemctl stop \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                 systemctl disable \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                 if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                 rm -f \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" \"{hydra_file}\" \"{cdir}/hydra.nvkey\" \"{cdir}/hydra.pid\"\n\
+                 systemctl daemon-reload >/dev/null 2>&1 || true\n",
+                cid = target.id,
+                cdir = target.cdir,
+                hydra_file = hydra_file
+            ));
+        } else if let Some(ref j) = rem_state.hydra_json {
+            let s = serde_json::to_string_pretty(j).unwrap_or_default();
+            extra_script.push_str(&format!(
+                "cat << 'EOF_HYDRA' > \"{hydra_file}\"\n{s}\nEOF_HYDRA\nchmod 600 \"{hydra_file}\"\n"
             ));
         }
     }
@@ -7627,7 +8819,7 @@ pub async fn deploy_bridge_client_gateway(
         let _ = app.emit("bridge-gateway-log", msg.to_string());
     };
 
-    let entry_host = req.entry_host.trim().to_string();
+    let entry_host = strip_ip_brackets(&req.entry_host);
     let entry_port = if req.entry_ssh_port == 0 {
         22
     } else {
@@ -7643,8 +8835,8 @@ pub async fn deploy_bridge_client_gateway(
     if entry_host.is_empty() || req.entry_password.trim().is_empty() {
         return Err("Укажите IP-адрес и SSH-пароль Входного моста (Сервер 1).".to_string());
     }
-    if exit_profile.protocol == "enigma" {
-        return Err("Протокол Enigma не может быть Выходным сервером для шлюза моста.".to_string());
+    if exit_profile.protocol == "enigma" || is_hydra_protocol(&exit_profile.protocol) {
+        return Err("Протокол Enigma / Hydra не может быть Выходным сервером для шлюза моста.".to_string());
     }
     if !matches!(
         proto.as_str(),
@@ -7668,8 +8860,8 @@ pub async fn deploy_bridge_client_gateway(
     };
 
     emit_gw(&format!(
-        "1/5 Подключение по SSH к Входному мосту {}:{}...",
-        entry_host, entry_port
+        "1/5 Подключение по SSH к Входному мосту {}...",
+        format_host_port(&entry_host, entry_port)
     ));
     let sess = connect_ssh_endpoint(
         app,
@@ -7920,7 +9112,7 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
                 conf.push_str(&format!("PresharedKey = {}\n", psk));
             }
             conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-            conf.push_str(&format!("Endpoint = {}:{}\n", entry_host, listen_port));
+            conf.push_str(&format!("Endpoint = {}\n", format_host_port(&entry_host, listen_port)));
             conf.push_str("PersistentKeepalive = 25\n");
 
             config_format = "conf".to_string();
@@ -8016,7 +9208,7 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
                 conf.push_str(&format!("PresharedKey = {}\n", psk));
             }
             conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-            conf.push_str(&format!("Endpoint = {}:{}\n", entry_host, listen_port));
+            conf.push_str(&format!("Endpoint = {}\n", format_host_port(&entry_host, listen_port)));
             conf.push_str("PersistentKeepalive = 25\n");
 
             config_format = "conf".to_string();
@@ -8188,10 +9380,9 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
             ));
 
             let built_uri = format!(
-                "vless://{}@{}:{}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}",
+                "vless://{}@{}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}",
                 urlencoding::encode(&client_uuid),
-                entry_host,
-                listen_port,
+                format_host_port(&entry_host, listen_port),
                 urlencoding::encode(&sni),
                 urlencoding::encode(&r_pub),
                 urlencoding::encode(&r_sid),
@@ -8234,10 +9425,9 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
             let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(format!("{}:{}", ss_method, ss_pass));
             let built_uri = format!(
-                "ss://{}@{}:{}#{}",
+                "ss://{}@{}#{}",
                 userinfo,
-                entry_host,
-                listen_port,
+                format_host_port(&entry_host, listen_port),
                 urlencoding::encode(&device_name),
             );
             config_format = "uri".to_string();
@@ -8298,10 +9488,9 @@ chmod 600 "{gdir}/key.pem"
             ));
 
             let built_uri = format!(
-                "hysteria2://{}@{}:{}/?sni={}&insecure=1#{}",
+                "hysteria2://{}@{}/?sni={}&insecure=1#{}",
                 urlencoding::encode(&hy2_pass),
-                entry_host,
-                listen_port,
+                format_host_port(&entry_host, listen_port),
                 urlencoding::encode(&sni),
                 urlencoding::encode(&device_name),
             );

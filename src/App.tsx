@@ -30,6 +30,7 @@ import {
   Cpu,
   Search,
   QrCode,
+  ScanLine,
   Smartphone,
   FileDown,
   UserPlus,
@@ -89,6 +90,7 @@ import {
   CreateBridgeClientRequest,
   DeployResult,
   PortProbeResult,
+  ReplaceVpsIpResult,
   RoutingConfig,
   RoutingPreset,
   RunningProcessInfo,
@@ -104,7 +106,23 @@ import {
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2240";
+const APP_BUILD = "2250";
+
+function isHydraProtocol(protocol?: string | null): boolean {
+  const p = (protocol || "").trim().toLowerCase();
+  return p === "enigma_v2" || p === "hydra" || p === "enigma2";
+}
+
+function isEnigmaKeybookProtocol(protocol?: string | null): boolean {
+  const p = (protocol || "").trim().toLowerCase();
+  return p === "enigma" || isHydraProtocol(p);
+}
+
+function formatHostPort(host: string, port: number): string {
+  const clean = (host || "").trim().replace(/^\[|\]$/g, "");
+  if (clean.includes(":")) return `[${clean}]:${port}`;
+  return `${clean}:${port}`;
+}
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 Б";
@@ -159,6 +177,22 @@ interface ProtocolMeta {
 }
 
 const PROTOCOL_CATALOG: Record<string, ProtocolMeta> = {
+  enigma_v2: {
+    id: "enigma_v2",
+    label: "Enigma v2 Hydra",
+    shortBadge: "TLS 1.3 • Анти-16КБ",
+    description:
+      "Анти-DPI протокол против отсечки 16 КБ и блокировки IP VPS: пул коротких TLS 1.3 + HTTP/1.1 микро-потоков (<13 КБ/сокет), 16КБ книга .nvkey и опциональный CDN/Relay.",
+    accent: "#22d3ee",
+    accentTo: "#818cf8",
+    bg: "rgba(14, 165, 233, 0.16)",
+    border: "rgba(56, 189, 248, 0.62)",
+    text: "#a5f3fc",
+    gradient:
+      "linear-gradient(135deg, rgba(6, 182, 212, 0.30), rgba(59, 130, 246, 0.28), rgba(129, 140, 248, 0.32))",
+    gradientLine: "linear-gradient(180deg, #22d3ee 0%, #3b82f6 52%, #818cf8 100%)",
+    isHybrid: true,
+  },
   vless: {
     id: "vless",
     label: "VLESS Reality",
@@ -332,6 +366,7 @@ const PROTOCOL_CATALOG: Record<string, ProtocolMeta> = {
 function getProtocolMeta(protocol: string, version?: string | null): ProtocolMeta {
   const p = (protocol || "").toLowerCase();
   if (p === "wg") return PROTOCOL_CATALOG.wireguard;
+  if (p === "hydra" || p === "enigma2" || p === "enigma_v2") return PROTOCOL_CATALOG.enigma_v2;
   if (p === "awg2" || (p === "amneziawg" && version === "2.0")) return PROTOCOL_CATALOG.awg2;
   if (PROTOCOL_CATALOG[p]) return PROTOCOL_CATALOG[p];
   return {
@@ -347,6 +382,13 @@ function getProtocolMeta(protocol: string, version?: string | null): ProtocolMet
 }
 
 const LIGHT_PROTOCOL_COLORS: Record<string, { text: string; border: string; bg: string; gradient?: string }> = {
+  enigma_v2: {
+    text: "#0369a1",
+    border: "rgba(2, 132, 199, 0.48)",
+    bg: "rgba(14, 165, 233, 0.16)",
+    gradient:
+      "linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(59, 130, 246, 0.20), rgba(99, 102, 241, 0.22))",
+  },
   vless: { text: "#0e7490", border: "rgba(14, 116, 144, 0.38)", bg: "rgba(6, 182, 212, 0.14)" },
   enigma: {
     text: "#b45309",
@@ -416,6 +458,18 @@ interface ProtocolPowerTheme {
 }
 
 const PROTOCOL_POWER_THEMES: Record<string, ProtocolPowerTheme> = {
+  enigma_v2: {
+    idleBg: "linear-gradient(135deg, #071b2e 0%, #0e3a5c 52%, #1e1b4b 100%)",
+    idleBorder: "rgba(56, 189, 248, 0.65)",
+    idleGlow: "0 4px 18px -4px rgba(56, 189, 248, 0.38)",
+    idleIconBg: "linear-gradient(135deg, rgba(6, 182, 212, 0.38), rgba(99, 102, 241, 0.38))",
+    connectedBg: "linear-gradient(135deg, #0369a1 0%, #2563eb 52%, #4f46e5 100%)",
+    connectedBorder: "rgba(165, 243, 252, 0.72)",
+    connectedGlow: "0 6px 22px -4px rgba(56, 189, 248, 0.52)",
+    connectedIconBg: "linear-gradient(135deg, #06b6d4, #6366f1)",
+    pulseOverlay: "rgba(56, 189, 248, 0.16)",
+    dotColor: "#a5f3fc",
+  },
   vless: {
     idleBg: "linear-gradient(135deg, #0b1628 0%, #0e3a4d 100%)",
     idleBorder: "rgba(34, 211, 238, 0.55)",
@@ -604,6 +658,7 @@ function getProtocolPowerTheme(meta: ProtocolMeta): ProtocolPowerTheme {
 }
 
 type VpsDeviceProtocolId =
+  | "enigma_v2"
   | "vless"
   | "enigma"
   | "amneziawg"
@@ -619,6 +674,7 @@ type VpsDeviceProtocolId =
   | "webrtc";
 
 const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
+  "enigma_v2",
   "vless",
   "enigma",
   "amneziawg",
@@ -643,6 +699,8 @@ function isProtocolAvailableInContainer(
   const hasAwg31 = labels.includes("Amnezia 3.1");
   const hasVless = labels.includes("VLESS Reality");
   switch (protoKey) {
+    case "enigma_v2":
+      return labels.includes("Hydra v2") || labels.includes("Enigma v2 Hydra");
     case "vless":
       return hasVless;
     case "enigma":
@@ -1131,6 +1189,13 @@ export default function App() {
       deploy_wg: false,
       wg_port: 51820,
       deploy_enigma: true,
+      deploy_hydra: true,
+      hydra_port: 2053,
+      hydra_sni: "www.microsoft.com",
+      hydra_relay_url: "",
+      use_ipv6: false,
+      ipv6_host: "",
+      enable_ipv6_tunnel: true,
       deploy_ssh: true,
       deploy_shadowtls: true,
       shadowtls_port: 8443,
@@ -1157,13 +1222,22 @@ export default function App() {
     error?: string;
   }>({ busy: false });
   const [vpsLogs, setVpsLogs] = useState<string[]>([
-    "[Система] Введите IP, логин и пароль от вашего VPS (Ubuntu / Debian / CentOS) для автоматической установки или очистки.",
+    "[Система] Введите IP (IPv4 / IPv6 / домен), логин и пароль от вашего VPS (Ubuntu / Debian / CentOS) для автоматической установки или очистки.",
   ]);
   const [vpsBusy, setVpsBusy] = useState<"idle" | "testing" | "deploying" | "cleaning">("idle");
   const [isVpsAdmin, setIsVpsAdmin] = useState(false);
   const [adminLoginLoading, setAdminLoginLoading] = useState(false);
   const [vpsContainers, setVpsContainers] = useState<VpsContainerInfo[]>([]);
   const [vpsMultiGroups, setVpsMultiGroups] = useState<VpsMultiProtocolGroup[]>([]);
+  const [vpsDetectedIpv4, setVpsDetectedIpv4] = useState<string | null>(null);
+  const [vpsDetectedIpv6, setVpsDetectedIpv6] = useState<string | null>(null);
+  const [showReplaceIpPanel, setShowReplaceIpPanel] = useState(false);
+  const [replaceOldIp, setReplaceOldIp] = useState("");
+  const [replaceNewIp, setReplaceNewIp] = useState("");
+  const [replaceIpBusy, setReplaceIpBusy] = useState(false);
+  const [replaceIpResult, setReplaceIpResult] = useState<ReplaceVpsIpResult | null>(null);
+  const [newKeyUseIpv6, setNewKeyUseIpv6] = useState(false);
+  const [newKeyIpv6Host, setNewKeyIpv6Host] = useState("");
   const [expandedMultiGroupIds, setExpandedMultiGroupIds] = useState<string[]>([]);
   const [copiedMultiId, setCopiedMultiId] = useState<string | null>(null);
   const [deletingMultiGroupId, setDeletingMultiGroupId] = useState<string | null>(null);
@@ -1916,7 +1990,7 @@ export default function App() {
                 ? prev.exit_profile_id
                 : "") ||
               savedExit ||
-              appState.profiles.find((p) => p.id !== savedEntry && p.protocol !== "enigma")?.id ||
+              appState.profiles.find((p) => p.id !== savedEntry && !isEnigmaKeybookProtocol(p.protocol))?.id ||
               "",
           }));
           setBridgeEntryId((prev) => {
@@ -1928,7 +2002,7 @@ export default function App() {
             if (savedExit) return savedExit;
             if (prev && validIds.has(prev)) return prev;
             const fallbackExit = appState.profiles.find(
-              (p) => p.id !== (savedEntry || appState.profiles[0]?.id) && p.protocol !== "enigma"
+              (p) => p.id !== (savedEntry || appState.profiles[0]?.id) && !isEnigmaKeybookProtocol(p.protocol)
             );
             return fallbackExit?.id || "";
           });
@@ -1938,7 +2012,7 @@ export default function App() {
           setBridgeExitId((prev) => {
             if (prev && validIds.has(prev)) return prev;
             const second = appState.profiles.find(
-              (p) => p.id !== appState.profiles[0]?.id && p.protocol !== "enigma"
+              (p) => p.id !== appState.profiles[0]?.id && !isEnigmaKeybookProtocol(p.protocol)
             );
             return second?.id || "";
           });
@@ -2699,30 +2773,31 @@ export default function App() {
       (status.active_profile_id !== profileId || status.bridge_active)
     ) {
       if (
-        target?.protocol === "amneziawg" ||
-        target?.protocol === "awg_quic" ||
-        target?.protocol === "awg_vless" ||
-        target?.protocol === "awg2" ||
-        target?.protocol === "enigma"
+        target &&
+        (target.protocol === "amneziawg" ||
+          target.protocol === "awg_quic" ||
+          target.protocol === "awg_vless" ||
+          target.protocol === "awg2" ||
+          isEnigmaKeybookProtocol(target.protocol))
       ) {
         const privKey = (target.awg_private_key || target.password || "").trim();
         if (!privKey) {
           showNotice(
             "error",
-            target.protocol === "enigma"
-              ? "В профиле Enigma не указан приватный ключ (Private Key). Откройте настройки (✏️)."
+            isEnigmaKeybookProtocol(target.protocol)
+              ? "В профиле Enigma / Hydra не указан приватный ключ (Private Key). Откройте настройки (✏️)."
               : "В профиле Amnezia не указан приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
           );
           handleOpenEditModal(target);
           return;
         }
         if (
-          target.protocol === "enigma" &&
+          isEnigmaKeybookProtocol(target.protocol) &&
           !(target.enigma_keybook || target.enigma_key_path || "").trim()
         ) {
           showNotice(
             "error",
-            "В профиле Enigma отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
+            "В профиле Enigma / Hydra отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
           );
           handleOpenEditModal(target);
           return;
@@ -2936,14 +3011,14 @@ export default function App() {
         selectedProfile.protocol === "awg_vless" ||
         selectedProfile.protocol === "awg2" ||
         selectedProfile.protocol === "wireguard" ||
-        selectedProfile.protocol === "enigma"
+        isEnigmaKeybookProtocol(selectedProfile.protocol)
       ) {
         const privKey = (selectedProfile.awg_private_key || selectedProfile.password || "").trim();
         if (!privKey) {
           showNotice(
             "error",
-            selectedProfile.protocol === "enigma"
-              ? "В профиле Enigma отсутствует приватный ключ (Private Key). Откройте настройки (✏️)."
+            isEnigmaKeybookProtocol(selectedProfile.protocol)
+              ? "В профиле Enigma / Hydra отсутствует приватный ключ (Private Key). Откройте настройки (✏️)."
               : selectedProfile.protocol === "wireguard"
               ? "В профиле WireGuard отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
               : "В профиле Amnezia отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
@@ -2952,12 +3027,12 @@ export default function App() {
           return;
         }
         if (
-          selectedProfile.protocol === "enigma" &&
+          isEnigmaKeybookProtocol(selectedProfile.protocol) &&
           !(selectedProfile.enigma_keybook || selectedProfile.enigma_key_path || "").trim()
         ) {
           showNotice(
             "error",
-            "В профиле Enigma отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
+            "В профиле Enigma / Hydra отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
           );
           handleOpenEditModal(selectedProfile);
           return;
@@ -3009,8 +3084,8 @@ export default function App() {
   ): string | null => {
     if (!entry || !exit) return "Выберите Входной мост и Выходной сервер.";
     if (entry.id === exit.id) return "Входной мост и Выходной сервер должны быть разными профилями.";
-    if (exit.protocol === "enigma") {
-      return "Enigma не может быть Выходным сервером (использует локальный UDP-шлюз). Поставьте Enigma на Входной мост.";
+    if (isEnigmaKeybookProtocol(exit.protocol)) {
+      return "Enigma / Hydra не может быть Выходным сервером (использует локальный шлюз). Поставьте его на Входной мост.";
     }
     const isTcpOnlyEntry = entry.protocol === "ssh" || entry.protocol === "shadowtls";
     const isUdpOnlyExit =
@@ -3045,7 +3120,7 @@ export default function App() {
     setBridgeEntryPing(null);
     let nextExit = bridgeExitId;
     if (nextExit === id) {
-      const other = profiles.find((p) => p.id !== id && p.protocol !== "enigma");
+      const other = profiles.find((p) => p.id !== id && !isEnigmaKeybookProtocol(p.protocol));
       nextExit = other?.id || "";
       setBridgeExitId(nextExit);
     }
@@ -3066,8 +3141,8 @@ export default function App() {
   const handleSwapBridgeNodes = () => {
     if (!bridgeEntryId || !bridgeExitId) return;
     const prevEntry = profiles.find((p) => p.id === bridgeEntryId);
-    if (prevEntry?.protocol === "enigma") {
-      showNotice("error", "Enigma нельзя перенести на Выходной сервер — оставьте его на Входе.");
+    if (isEnigmaKeybookProtocol(prevEntry?.protocol)) {
+      showNotice("error", "Enigma / Hydra нельзя перенести на Выходной сервер — оставьте его на Входе.");
       return;
     }
     const nextEntry = bridgeExitId;
@@ -3773,6 +3848,7 @@ export default function App() {
       vpsCreds.deploy_awg2 ||
       vpsCreds.deploy_wg ||
       vpsCreds.deploy_enigma ||
+      vpsCreds.deploy_hydra ||
       vpsCreds.deploy_ssh ||
       vpsCreds.deploy_shadowtls ||
       vpsCreds.deploy_vless_ws ||
@@ -3781,7 +3857,7 @@ export default function App() {
     if (!hasAnyProtocol) {
       showNotice(
         "error",
-        "Выберите хотя бы один протокол для развертывания (VLESS, Enigma v1, Hysteria 2, TUIC, Shadowsocks, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH)"
+        "Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS, Enigma v1, Hysteria 2, TUIC, Shadowsocks, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH)"
       );
       return;
     }
@@ -3797,6 +3873,8 @@ export default function App() {
       vpsCreds.enigma_port && vpsCreds.enigma_port > 0
         ? vpsCreds.enigma_port
         : getRandomInt(21000, 55000);
+    const autoHydraPort =
+      vpsCreds.hydra_port && vpsCreds.hydra_port > 0 ? vpsCreds.hydra_port : 2053;
 
     const deployedCreds: VpsCredentials = {
       ...vpsCreds,
@@ -3805,10 +3883,17 @@ export default function App() {
       deploy_awg2: vpsCreds.deploy_awg2 ?? false,
       deploy_wg: vpsCreds.deploy_wg ?? false,
       deploy_enigma: vpsCreds.deploy_enigma ?? true,
+      deploy_hydra: vpsCreds.deploy_hydra ?? true,
       awg2_port: autoAwg2Port,
       wg_port: autoWgPort,
       enigma_port: autoEnigmaPort,
       enigma_hop_ports: vpsCreds.enigma_hop_ports || vpsCreds.awg_hop_ports || "20000:65000",
+      hydra_port: autoHydraPort,
+      hydra_sni: (vpsCreds.hydra_sni || vpsCreds.reality_sni || "www.microsoft.com").trim(),
+      hydra_relay_url: (vpsCreds.hydra_relay_url || "").trim(),
+      use_ipv6: Boolean(vpsCreds.use_ipv6),
+      ipv6_host: (vpsCreds.ipv6_host || "").trim(),
+      enable_ipv6_tunnel: vpsCreds.enable_ipv6_tunnel ?? true,
       ...r31,
       awg_port: autoAwgPort,
       awg_disable_cookies: vpsCreds.awg_disable_cookies ?? true,
@@ -3829,6 +3914,12 @@ export default function App() {
     }
     if (deployedCreds.deploy_enigma) {
       logMessages.push(`[Enigma v1] Выбран внешний шлюз-порт UDP ${autoEnigmaPort} + роторная книга .nvkey (16 384 Б).`);
+    }
+    if (deployedCreds.deploy_hydra) {
+      logMessages.push(`[Enigma v2 Hydra] Выбран TLS 1.3 порт TCP ${autoHydraPort} (SNI: ${deployedCreds.hydra_sni}, анти-отсечка 16 КБ + книга .nvkey).`);
+    }
+    if (deployedCreds.use_ipv6) {
+      logMessages.push(`[IPv6] Конфиги будут создаваться с IPv6 адресом сервера${deployedCreds.ipv6_host ? ` (${deployedCreds.ipv6_host})` : " (автоопределение на VPS)"}.`);
     }
     setVpsLogs((prev) => [
       ...prev,
@@ -3924,6 +4015,43 @@ export default function App() {
     }
   };
 
+  const handleScanQrCode = async () => {
+    try {
+      const created = await invoke<VpnProfile[]>("scan_qr_code_and_import");
+      if (created && created.length > 0) {
+        const appState = await invoke<AppPersistentState>("get_app_state");
+        setProfiles(appState.profiles);
+        setSelectedProfileId(created[0].id);
+        if (isMobilePlatform && popupMode === "key") {
+          await closePopupWindow();
+        }
+        const needsKeybook =
+          created.length === 1 &&
+          isEnigmaKeybookProtocol(created[0].protocol) &&
+          !(created[0].enigma_keybook || created[0].enigma_key_path || "").trim();
+        if (needsKeybook) {
+          showNotice(
+            "info",
+            `Профиль «${created[0].name}» добавлен по QR! Осталось загрузить файл .nvkey в настройках профиля (✏️).`
+          );
+        } else if (created.length === 1) {
+          showNotice(
+            "success",
+            `Профиль «${created[0].name}» успешно добавлен по QR-коду!`
+          );
+        } else {
+          const gName = created[0].multi_group_name || "Мульти-протокол";
+          showNotice(
+            "success",
+            `Мульти-протокол «${gName}» (${created.length} шт.) успешно добавлен по QR-коду!`
+          );
+        }
+      }
+    } catch (err: any) {
+      showNotice("error", String(err));
+    }
+  };
+
   const handleSaveManualProfile = async () => {
     if (!newProfile.server.trim() || !newProfile.password.trim()) {
       showNotice("error", "Заполните адрес сервера и пароль");
@@ -3935,6 +4063,8 @@ export default function App() {
           ? "SSH Tunnel"
           : newProfile.protocol === "vless"
           ? "VLESS Reality"
+          : isHydraProtocol(newProfile.protocol)
+          ? "Enigma v2 Hydra"
           : newProfile.protocol === "enigma"
           ? "Enigma v1"
           : newProfile.protocol === "vless_ws"
@@ -3965,7 +4095,8 @@ export default function App() {
       const isAwg20 = newProfile.protocol === "awg2";
       const isWg = newProfile.protocol === "wireguard";
       const isEnigma = newProfile.protocol === "enigma";
-      const isProfileAwg = isAwg31 || isAwg20 || isWg || isEnigma;
+      const isHydra = isHydraProtocol(newProfile.protocol);
+      const isProfileAwg = isAwg31 || isAwg20 || isWg || isEnigma || isHydra;
       const isUuidProto =
         newProfile.protocol === "vless" ||
         newProfile.protocol === "vless_ws" ||
@@ -3976,7 +4107,9 @@ export default function App() {
         uuid: isUuidProto ? newProfile.uuid || newProfile.password : newProfile.uuid,
         awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : isWg ? undefined : newProfile.awg_version,
         awg_private_key: isProfileAwg ? (newProfile.awg_private_key || newProfile.password) : newProfile.awg_private_key,
-        awg_local_address: isEnigma
+        awg_local_address: isHydra
+          ? (newProfile.awg_local_address || "10.8.8.2/24")
+          : isEnigma
           ? (newProfile.awg_local_address || "10.8.7.2/24")
           : isAwg20
           ? (newProfile.awg_local_address || "10.8.1.2/24")
@@ -3984,21 +4117,24 @@ export default function App() {
           ? (newProfile.awg_local_address || "10.8.2.2/32")
           : newProfile.awg_local_address,
         awg_hop_ports: isAwg31 || isEnigma ? newProfile.awg_hop_ports : undefined,
-        hop_ports: isAwg31 || isEnigma ? (newProfile.hop_ports || newProfile.awg_hop_ports) : isAwg20 || isWg ? undefined : newProfile.hop_ports,
+        hop_ports: isAwg31 || isEnigma ? (newProfile.hop_ports || newProfile.awg_hop_ports) : isAwg20 || isWg || isHydra ? undefined : newProfile.hop_ports,
         enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
-        awg_jc: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_jc,
-        awg_jmin: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_jmin,
-        awg_jmax: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_jmax,
-        awg_s1: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s1,
-        awg_s2: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s2,
-        awg_s3: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s3,
-        awg_s4: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_s4,
-        awg_h1: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h1,
-        awg_h2: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h2,
-        awg_h3: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h3,
-        awg_h4: isAwg20 || isWg || isEnigma ? undefined : newProfile.awg_h4,
-        awg_persistent_keepalive: isWg ? (newProfile.awg_persistent_keepalive || "25") : isAwg20 || isEnigma ? undefined : newProfile.awg_persistent_keepalive,
-        awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma ? false : newProfile.awg_port_probing,
+        sni: isHydra ? (newProfile.sni || "www.microsoft.com") : newProfile.sni,
+        hydra_max_chunk_kb: isHydra ? (newProfile.hydra_max_chunk_kb || 11) : newProfile.hydra_max_chunk_kb,
+        hydra_pool_size: isHydra ? (newProfile.hydra_pool_size || 6) : newProfile.hydra_pool_size,
+        awg_jc: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_jc,
+        awg_jmin: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_jmin,
+        awg_jmax: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_jmax,
+        awg_s1: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_s1,
+        awg_s2: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_s2,
+        awg_s3: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_s3,
+        awg_s4: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_s4,
+        awg_h1: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_h1,
+        awg_h2: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_h2,
+        awg_h3: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_h3,
+        awg_h4: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_h4,
+        awg_persistent_keepalive: isWg ? (newProfile.awg_persistent_keepalive || "25") : isAwg20 || isEnigma || isHydra ? undefined : newProfile.awg_persistent_keepalive,
+        awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma || isHydra ? false : newProfile.awg_port_probing,
         name:
           newProfile.name.trim() ||
           `${defaultLabel} (${newProfile.server.trim()})`,
@@ -4193,7 +4329,19 @@ export default function App() {
 
   const loadQrForProfile = async (profile: VpnProfile) => {
     try {
-      const dataUrl = await QRCode.toDataURL(profile.uri, {
+      let qrPayload = profile.uri;
+      if (qrPayload.length > 2200 && /(?:[?&])(?:keybook|enigma_keybook|kb)=/i.test(qrPayload)) {
+        const [beforeHash, hashPart] = qrPayload.split("#");
+        const [basePart, queryPart] = beforeHash.split("?");
+        if (queryPart) {
+          const filtered = queryPart
+            .split("&")
+            .filter((kv) => !/^(?:keybook|enigma_keybook|kb)=/i.test(kv))
+            .join("&");
+          qrPayload = `${basePart}${filtered ? `?${filtered}` : ""}${hashPart ? `#${hashPart}` : ""}`;
+        }
+      }
+      const dataUrl = await QRCode.toDataURL(qrPayload, {
         width: 280,
         margin: 2,
         color: {
@@ -4428,6 +4576,11 @@ export default function App() {
       setSyncedServerProfiles(adminState.profiles);
       setVpsMultiGroups(adminState.multi_groups || []);
       setVpsAntiSleepEnabled(Boolean(adminState.anti_sleep_enabled));
+      setVpsDetectedIpv4(adminState.detected_ipv4 || null);
+      setVpsDetectedIpv6(adminState.detected_ipv6 || null);
+      if (adminState.detected_ipv6 && !newKeyIpv6Host.trim()) {
+        setNewKeyIpv6Host(adminState.detected_ipv6);
+      }
       if (adminState.containers.length > 0) {
         const nextCid =
           selectedAdminContainerId && adminState.containers.some((c) => c.id === selectedAdminContainerId)
@@ -4468,6 +4621,10 @@ export default function App() {
     setVpsContainers([]);
     setSyncedServerProfiles([]);
     setVpsMultiGroups([]);
+    setVpsDetectedIpv4(null);
+    setVpsDetectedIpv6(null);
+    setShowReplaceIpPanel(false);
+    setReplaceIpResult(null);
     setVpsAntiSleepEnabled(false);
     setExpandedMultiGroupIds([]);
     setSelectedAdminContainerId("");
@@ -4476,6 +4633,52 @@ export default function App() {
     setLastCreatedKeys(null);
     setVpsCreds((prev) => ({ ...prev, password: "" }));
     showNotice("info", "Вы вышли из режима управления VPS");
+  };
+
+  const handleReplaceVpsIp = async () => {
+    const oldHost = replaceOldIp.trim();
+    const newHost = replaceNewIp.trim();
+    if (!oldHost || !newHost) {
+      showNotice("error", "Укажите старый и новый IP-адрес (или домен) сервера.");
+      return;
+    }
+    setReplaceIpBusy(true);
+    setReplaceIpResult(null);
+    try {
+      const res = await invoke<ReplaceVpsIpResult>("replace_vps_ip_cmd", {
+        oldHost,
+        newHost,
+      });
+      setReplaceIpResult(res);
+      const appState = await invoke<AppPersistentState>("get_app_state");
+      setProfiles(appState.profiles);
+      if (appState.bridge) {
+        setBridgeConfig(appState.bridge);
+      }
+      const cleanOld = oldHost.replace(/^\[|\]$/g, "").toLowerCase();
+      const cleanNew = newHost.replace(/^\[|\]$/g, "");
+      const currentVpsHost = (vpsCreds.host || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+      const updatedCreds: VpsCredentials =
+        currentVpsHost === cleanOld
+          ? { ...vpsCreds, host: cleanNew }
+          : vpsCreds;
+      if (currentVpsHost === cleanOld) {
+        setVpsCreds(updatedCreds);
+      }
+      setSyncedServerProfiles((prev) =>
+        prev.map((p) => {
+          const srv = (p.server || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+          if (srv !== cleanOld) return p;
+          const fresh = appState.profiles.find((ap) => ap.id === p.id);
+          return fresh ? { ...p, server: fresh.server, uri: fresh.uri } : { ...p, server: cleanNew };
+        })
+      );
+      showNotice("success", res.message);
+    } catch (err: any) {
+      showNotice("error", `Ошибка замены IP: ${String(err)}`);
+    } finally {
+      setReplaceIpBusy(false);
+    }
   };
 
   const handleToggleVpsAntiSleep = async () => {
@@ -4571,8 +4774,15 @@ export default function App() {
     }
     setCreatingDevice(true);
     try {
+      const effectiveCreds: VpsCredentials = {
+        ...vpsCreds,
+        use_ipv6: newKeyUseIpv6,
+        ipv6_host: newKeyUseIpv6
+          ? (newKeyIpv6Host.trim() || vpsDetectedIpv6 || vpsCreds.ipv6_host || "")
+          : "",
+      };
       const res = await invoke<{ created: VpnProfile[]; skipped: string[] }>("create_device_keys", {
-        creds: vpsCreds,
+        creds: effectiveCreds,
         deviceName: deviceNameInput.trim(),
         protocols: selectedDeviceProtocols,
         containerId: selectedAdminContainerId || null,
@@ -5021,7 +5231,9 @@ export default function App() {
   const renderProtocolBadge = (protocol: string, version?: string | null) => {
     const meta = getProtocolMeta(protocol, version);
     const shortLabel =
-      meta.id === "enigma"
+      meta.id === "enigma_v2"
+        ? "HYDRA v2"
+        : meta.id === "enigma"
         ? "ENIGMA v1"
         : meta.id === "awg2"
         ? "AWG 2.0"
@@ -5249,7 +5461,7 @@ export default function App() {
                 <option value="">— Выберите Выходной сервер —</option>
                 {profiles.map((p) => {
                   const pm = getProtocolMeta(p.protocol, p.awg_version);
-                  const disabledOpt = p.protocol === "enigma";
+                  const disabledOpt = isEnigmaKeybookProtocol(p.protocol);
                   return (
                     <option key={p.id} value={p.id} disabled={disabledOpt}>
                       {p.name} ({pm.label} • {p.server})
@@ -5993,16 +6205,16 @@ export default function App() {
             <option value="">— Выберите Выходной сервер —</option>
             {profiles.map((p) => {
               const pm = getProtocolMeta(p.protocol, p.awg_version);
-              const disabledOpt = p.id === bridgeEntryId || p.protocol === "enigma";
+              const disabledOpt = p.id === bridgeEntryId || isEnigmaKeybookProtocol(p.protocol);
               const suffix =
-                p.protocol === "enigma"
+                isEnigmaKeybookProtocol(p.protocol)
                   ? " [только для Входа]"
                   : p.id === bridgeEntryId
                   ? " [выбран как Вход]"
                   : "";
               return (
                 <option key={p.id} value={p.id} disabled={disabledOpt}>
-                  {p.name} ({pm.label} • {p.server}:{p.port}){suffix}
+                  {p.name} ({pm.label} • {formatHostPort(p.server, p.port)}){suffix}
                 </option>
               );
             })}
@@ -6404,6 +6616,7 @@ export default function App() {
               }
               className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs text-white outline-none disabled:opacity-50"
             >
+              <option value="enigma_v2">Enigma v2 Hydra (TLS 1.3 • Анти-16КБ + .nvkey)</option>
               <option value="vless">VLESS Reality (Рекомендуется — TCP+UDP, обход DPI)</option>
               <option value="amneziawg">AmneziaWG 3.1 (Максимальная скорость UDP)</option>
               <option value="hysteria2">Hysteria 2 (QUIC / UDP, стабилен при потерях)</option>
@@ -6996,7 +7209,7 @@ export default function App() {
                 <div>
                   <h2 className="text-sm font-bold text-white">Вставить ключ или текст конфига</h2>
                   <p className="text-[11px] text-slate-400">
-                    Поддерживаются ключи <code>enigma://</code>, <code>vless://</code>, <code>awg://</code>, <code>hy2://</code>, <code>ss://</code>, <code>tuic://</code> или текст <code>[Interface]</code>
+                    Поддерживаются ключи <code>hydra://</code>, <code>enigma://</code>, <code>vless://</code>, <code>awg://</code>, <code>hy2://</code>, <code>ss://</code>, <code>tuic://</code> или текст <code>[Interface]</code>
                   </p>
                 </div>
               </div>
@@ -7004,13 +7217,23 @@ export default function App() {
               <div className="space-y-2">
                 <textarea
                   rows={5}
-                  placeholder="Вставьте сюда ссылку-ключ (enigma://..., vless://..., awg://..., hy2://..., ss://..., tuic://...) или полный текст .conf / .json"
+                  placeholder="Вставьте сюда ссылку-ключ (hydra://..., enigma://..., vless://..., awg://..., hy2://..., ss://..., tuic://...) или полный текст .conf / .json"
                   value={uriInput}
                   onChange={(e) => setUriInput(e.target.value)}
                   className="w-full p-3 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-cyan-200 focus:border-cyan-500 focus:outline-none select-text resize-none"
                 />
 
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  {isMobilePlatform && (
+                    <button
+                      type="button"
+                      onClick={() => void handleScanQrCode()}
+                      className="px-3 py-2 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/50 text-xs font-bold text-cyan-300 flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <ScanLine className="w-3.5 h-3.5" />
+                      <span>Сканировать QR</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={async () => {
@@ -7052,6 +7275,7 @@ export default function App() {
                         <div className="grid grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1 custom-scrollbar">
                           {(
                             [
+                              "enigma_v2",
                               "vless",
                               "enigma",
                               "amneziawg",
@@ -7082,11 +7306,17 @@ export default function App() {
                                   const isAwg20 = protoKey === "awg2";
                                   const isWg = protoKey === "wireguard";
                                   const isEnigma = protoKey === "enigma";
+                                  const isHydra = protoKey === "enigma_v2";
                                   setNewProfile({
                                     ...newProfile,
                                     protocol: protoKey as any,
                                     enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
-                                    awg_local_address: isEnigma
+                                    sni: isHydra ? (newProfile.sni || "www.microsoft.com") : newProfile.sni,
+                                    hydra_max_chunk_kb: isHydra ? (newProfile.hydra_max_chunk_kb || 11) : newProfile.hydra_max_chunk_kb,
+                                    hydra_pool_size: isHydra ? (newProfile.hydra_pool_size || 6) : newProfile.hydra_pool_size,
+                                    awg_local_address: isHydra
+                                      ? (newProfile.awg_local_address || "10.8.8.2/24")
+                                      : isEnigma
                                       ? (newProfile.awg_local_address || "10.8.7.2/24")
                                       : isWg
                                       ? (newProfile.awg_local_address || "10.8.2.2/32")
@@ -7096,6 +7326,8 @@ export default function App() {
                                         ? 22
                                         : protoKey === "vless"
                                         ? 443
+                                        : isHydra
+                                        ? 2053
                                         : protoKey === "tuic"
                                         ? 9443
                                         : protoKey === "shadowsocks"
@@ -7263,13 +7495,13 @@ export default function App() {
 
                 <div className="grid grid-cols-3 gap-3">
                   <div className="col-span-2">
-                    <label className="block text-xs text-slate-400 mb-1">IP-адрес или домен VPS</label>
+                    <label className="block text-xs text-slate-400 mb-1">IP-адрес (IPv4 / IPv6) или домен VPS</label>
                     <input
                       type="text"
-                      placeholder="Например: 185.22.14.99"
+                      placeholder="185.22.14.99 или 2a01:4f8:c17:..."
                       value={vpsCreds.host}
                       onChange={(e) => setVpsCreds({ ...vpsCreds, host: e.target.value })}
-                      className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                      className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -7283,6 +7515,46 @@ export default function App() {
                       className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
                     />
                   </div>
+                </div>
+
+                {/* IPv6 Deployment Controls */}
+                <div className="p-2.5 rounded-xl bg-cyan-950/20 border border-cyan-500/30 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(vpsCreds.use_ipv6)}
+                        onChange={(e) => setVpsCreds({ ...vpsCreds, use_ipv6: e.target.checked })}
+                      />
+                      <span className="text-[11px] font-bold text-cyan-300">
+                        Создавать конфиги с IPv6 адресом сервера
+                      </span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={vpsCreds.enable_ipv6_tunnel ?? true}
+                        onChange={(e) => setVpsCreds({ ...vpsCreds, enable_ipv6_tunnel: e.target.checked })}
+                      />
+                      <span className="text-[10.5px] text-slate-300">
+                        IPv6 внутри туннеля (NAT6)
+                      </span>
+                    </label>
+                  </div>
+                  {Boolean(vpsCreds.use_ipv6) && (
+                    <div className="space-y-1">
+                      <label className="block text-[10px] text-slate-400">
+                        Публичный IPv6 сервера (опционально — если оставить пустым, определится автоматически на VPS)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Например: 2a01:4f8:c17:1234::1 (или пусто для автоопределения)"
+                        value={vpsCreds.ipv6_host || ""}
+                        onChange={(e) => setVpsCreds({ ...vpsCreds, ipv6_host: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-[11px] text-white font-mono focus:border-cyan-500 focus:outline-none"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
@@ -7376,6 +7648,7 @@ export default function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {(
                     [
+                      { key: "enigma_v2", field: "deploy_hydra", defaultChecked: true },
                       { key: "vless", field: "deploy_vless", defaultChecked: true },
                       { key: "enigma", field: "deploy_enigma", defaultChecked: true },
                       { key: "amneziawg", field: "deploy_awg", defaultChecked: true },
@@ -7445,6 +7718,71 @@ export default function App() {
                     );
                   })}
                 </div>
+                {(vpsCreds.deploy_hydra ?? true) && (
+                  <div className="p-2.5 rounded-xl bg-cyan-950/20 border border-cyan-500/35 space-y-2.5">
+                    <div>
+                      <div className="text-[11px] font-bold text-cyan-300">
+                        Параметры Enigma v2 Hydra (TLS 1.3 • Анти-отсечка 16 КБ + Relay)
+                      </div>
+                      <div className="text-[10px] text-slate-400 leading-snug">
+                        На VPS автоматически скомпилируется dual-stack шлюз <code>neuroveil-hydra-srv</code> (IPv4+IPv6) и создастся книга <code>hydra.nvkey</code> (16 384 Б). Короткие микро-потоки (&lt;13 КБ) обходят DPI-отсечку 16 КБ.
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Порт Hydra (TCP/TLS)
+                        </label>
+                        <input
+                          type="number"
+                          value={vpsCreds.hydra_port ?? 2053}
+                          placeholder="2053"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              hydra_port: e.target.value ? Number(e.target.value) || 2053 : 2053,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          TLS SNI (маскировка)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.hydra_sni ?? "www.microsoft.com"}
+                          placeholder="www.microsoft.com"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              hydra_sni: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          CDN / Relay URL (если IP VPS в бане)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.hydra_relay_url ?? ""}
+                          placeholder="https://worker.example.com (опц.)"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              hydra_relay_url: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
                 {(vpsCreds.deploy_enigma ?? true) && (
                   <div className="p-2.5 rounded-xl bg-amber-950/20 border border-amber-500/30 grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
                     <div>
@@ -8339,7 +8677,9 @@ export default function App() {
                               <td className="py-2 pr-2 font-sans font-bold text-white uppercase">
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[10px] border ${
-                                    s.protocol === "enigma"
+                                    isHydraProtocol(s.protocol)
+                                      ? "bg-sky-500/15 border-sky-400/45 text-sky-300"
+                                      : s.protocol === "enigma"
                                       ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
                                       : s.protocol === "vless"
                                       ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
@@ -8660,11 +9000,13 @@ export default function App() {
                       <span>Подключение смартфона: {qrModalProfile.name}</span>
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Сервер: {qrModalProfile.server}:{qrModalProfile.port} (
+                      Сервер: {formatHostPort(qrModalProfile.server, qrModalProfile.port)} (
                       {qrModalProfile.protocol === "ssh"
                         ? "SSH Tunnel"
                         : qrModalProfile.protocol === "vless"
                         ? "VLESS Reality"
+                        : isHydraProtocol(qrModalProfile.protocol)
+                        ? "Enigma v2 Hydra (TLS 1.3)"
                         : qrModalProfile.protocol === "enigma"
                         ? "Enigma v1 (Прототип)"
                         : qrModalProfile.protocol === "vless_ws"
@@ -8722,6 +9064,8 @@ export default function App() {
                               ? "SSH Tunnel"
                               : alt.protocol === "vless"
                               ? "VLESS Reality"
+                              : isHydraProtocol(alt.protocol)
+                              ? "Hydra v2"
                               : alt.protocol === "enigma"
                               ? "Enigma v1"
                               : alt.protocol === "vless_ws"
@@ -8762,7 +9106,7 @@ export default function App() {
                     qrModalProfile.protocol === "amneziawg" ||
                     qrModalProfile.protocol === "awg2" ||
                     qrModalProfile.protocol === "wireguard" ||
-                    qrModalProfile.protocol === "enigma"
+                    isEnigmaKeybookProtocol(qrModalProfile.protocol)
                       ? "grid-cols-3"
                       : "grid-cols-2"
                   } gap-2`}
@@ -8777,6 +9121,8 @@ export default function App() {
                       Ссылка{" "}
                       {qrModalProfile.protocol === "ssh"
                         ? "ssh://"
+                        : isHydraProtocol(qrModalProfile.protocol)
+                        ? "hydra://"
                         : qrModalProfile.protocol === "enigma"
                         ? "enigma://"
                         : qrModalProfile.protocol === "vless" ||
@@ -8812,11 +9158,15 @@ export default function App() {
                       </span>
                     </button>
                   )}
-                  {qrModalProfile.protocol === "enigma" && (
+                  {isEnigmaKeybookProtocol(qrModalProfile.protocol) && (
                     <button
                       type="button"
                       onClick={() => void handleExportEnigmaKeybook(qrModalProfile)}
-                      className="py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white"
+                      className={`py-2 px-3 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white ${
+                        isHydraProtocol(qrModalProfile.protocol)
+                          ? "bg-sky-600 hover:bg-sky-500"
+                          : "bg-amber-600 hover:bg-amber-500"
+                      }`}
                     >
                       <FileDown className="w-4 h-4 shrink-0" />
                       <span className="truncate">Файл .nvkey</span>
@@ -8880,7 +9230,9 @@ export default function App() {
                       </h3>
                       <p className="text-[11px] text-slate-400 truncate">
                         Протокол:{" "}
-                        {editingProfile.protocol === "enigma"
+                        {isHydraProtocol(editingProfile.protocol)
+                          ? "ENIGMA v2 HYDRA (TLS 1.3)"
+                          : editingProfile.protocol === "enigma"
                           ? "ENIGMA v1 (ПРОТОТИП)"
                           : editingProfile.protocol === "awg2"
                           ? "AMNEZIAWG 2.0"
@@ -9072,7 +9424,7 @@ export default function App() {
                             </label>
                           </div>
                         )}
-                        {editingProfile.protocol !== "enigma" && (
+                        {!isEnigmaKeybookProtocol(editingProfile.protocol) && (
                           <div
                             className={
                               editingProfile.protocol !== "amneziawg" &&
@@ -9098,7 +9450,7 @@ export default function App() {
                           editingProfile.protocol !== "awg_vless" &&
                           editingProfile.protocol !== "awg2" &&
                           editingProfile.protocol !== "wireguard" &&
-                          editingProfile.protocol !== "enigma" && (
+                          !isEnigmaKeybookProtocol(editingProfile.protocol) && (
                             <div className={editingProfile.protocol === "tuic" ? "col-span-1" : "col-span-2"}>
                               <label className="block text-xs text-slate-400 mb-1">
                                 {editingProfile.protocol === "vless" ||
@@ -9459,6 +9811,177 @@ export default function App() {
                                   />
                                 </div>
                               </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {isHydraProtocol(editingProfile.protocol) && (
+                        <div className="p-3.5 rounded-xl bg-sky-950/20 border border-sky-500/35 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-bold text-sky-300">
+                                Параметры NeuroVeil Enigma v2 Hydra (TLS 1.3 • Анти-16КБ)
+                              </div>
+                              <span className="text-[10px] text-slate-400">
+                                Короткие TLS 1.3 + HTTP/1.1 микро-потоки (&lt;13 КБ/сокет), 16КБ книга .nvkey, пул прогретых соединений и опциональный CDN/Relay.
+                              </span>
+                            </div>
+                            <span
+                              className={`text-[10px] px-2 py-0.5 rounded-full border font-mono font-bold shrink-0 ${
+                                (editForm.enigma_keybook || editForm.enigma_key_path || "").trim()
+                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                                  : "bg-rose-500/15 text-rose-300 border-rose-500/40"
+                              }`}
+                            >
+                              {(editForm.enigma_keybook || editForm.enigma_key_path || "").trim()
+                                ? ".nvkey ✓ (16 384 Б)"
+                                : "Нет .nvkey файла"}
+                            </span>
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[11px] font-semibold text-slate-200">
+                                Файл ключ-книги (.nvkey)
+                              </div>
+                              <div className="text-[10px] text-slate-400 font-mono truncate">
+                                {editForm.enigma_key_path
+                                  ? editForm.enigma_key_path
+                                  : editForm.enigma_keybook
+                                  ? "Встроена в профиль (Base64 • 16 384 Б)"
+                                  : "Файл .nvkey не привязан — импортируйте файл с VPS"}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleExportEnigmaKeybook({
+                                    ...editingProfile,
+                                    ...editForm,
+                                  } as VpnProfile)
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-[11px] font-semibold text-sky-200 flex items-center gap-1 cursor-pointer transition"
+                              >
+                                <FileDown className="w-3.5 h-3.5" />
+                                <span>Экспорт .nvkey</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleImportEnigmaKeybook(editingProfile.id)}
+                                className="px-2.5 py-1.5 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer transition"
+                              >
+                                <FolderOpen className="w-3.5 h-3.5" />
+                                <span>Импорт .nvkey</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">
+                                TLS 1.3 SNI (маскировка)
+                              </label>
+                              <input
+                                type="text"
+                                value={editForm.sni || "www.microsoft.com"}
+                                placeholder="www.microsoft.com"
+                                onChange={(e) => setEditForm({ ...editForm, sni: e.target.value })}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">
+                                CDN / Relay URL (обход бана IP VPS)
+                              </label>
+                              <input
+                                type="text"
+                                value={editForm.hydra_relay_url || ""}
+                                placeholder="https://worker.example.com (опц.)"
+                                onChange={(e) => setEditForm({ ...editForm, hydra_relay_url: e.target.value })}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">
+                                Лимит на сокет (КБ, 4–12)
+                              </label>
+                              <input
+                                type="number"
+                                min={4}
+                                max={12}
+                                value={editForm.hydra_max_chunk_kb ?? 11}
+                                onChange={(e) =>
+                                  setEditForm({
+                                    ...editForm,
+                                    hydra_max_chunk_kb: Number(e.target.value) || 11,
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">
+                                Пул TLS-сокетов (2–16)
+                              </label>
+                              <input
+                                type="number"
+                                min={2}
+                                max={16}
+                                value={editForm.hydra_pool_size ?? 6}
+                                onChange={(e) =>
+                                  setEditForm({
+                                    ...editForm,
+                                    hydra_pool_size: Number(e.target.value) || 6,
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">
+                                WireGuard Private Key {!editForm.awg_private_key && !editForm.password && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
+                              </label>
+                              <input
+                                type="text"
+                                value={editForm.awg_private_key || editForm.password || ""}
+                                placeholder="Base64 PrivateKey"
+                                onChange={(e) => setEditForm({ ...editForm, awg_private_key: e.target.value, password: e.target.value })}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">
+                                WireGuard Server Public Key {!editForm.awg_public_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
+                              </label>
+                              <input
+                                type="text"
+                                value={editForm.awg_public_key || ""}
+                                placeholder="Base64 PublicKey сервера"
+                                onChange={(e) => setEditForm({ ...editForm, awg_public_key: e.target.value })}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address IPv4</label>
+                              <input
+                                type="text"
+                                value={editForm.awg_local_address || ""}
+                                placeholder="10.8.8.2/24"
+                                onChange={(e) => setEditForm({ ...editForm, awg_local_address: e.target.value })}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address IPv6 (опц.)</label>
+                              <input
+                                type="text"
+                                value={editForm.awg_local_address_v6 || ""}
+                                placeholder="fd00:10:8:8::2/64"
+                                onChange={(e) => setEditForm({ ...editForm, awg_local_address_v6: e.target.value })}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
+                              />
                             </div>
                           </div>
                         </div>
@@ -10486,13 +11009,13 @@ export default function App() {
 
                   <div className="grid grid-cols-3 gap-2.5">
                     <div className="col-span-2">
-                      <label className="block text-[11px] text-slate-400 mb-1">IP-адрес сервера</label>
+                      <label className="block text-[11px] text-slate-400 mb-1">IP-адрес (IPv4 / IPv6) или домен</label>
                       <input
                         type="text"
-                        placeholder="185.x.x.x"
+                        placeholder="185.x.x.x или 2a01:4f8:..."
                         value={vpsCreds.host}
                         onChange={(e) => setVpsCreds({ ...vpsCreds, host: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
+                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
                       />
                     </div>
                     <div>
@@ -10560,6 +11083,88 @@ export default function App() {
                       <span>{adminLoginLoading ? "Подключение по SSH..." : "Войти в управление VPS"}</span>
                     </button>
                   </div>
+
+                  <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showReplaceIpPanel;
+                        setShowReplaceIpPanel(next);
+                        if (next && !replaceOldIp.trim()) {
+                          const firstSrv = profiles[0]?.server || vpsCreds.host || "";
+                          if (firstSrv) setReplaceOldIp(firstSrv);
+                        }
+                      }}
+                      className="w-full py-2 px-3 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-[11px] font-semibold text-indigo-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>
+                        {showReplaceIpPanel
+                          ? "Скрыть массовую замену IP"
+                          : "Сменился IP у VPS? Заменить IP на всех созданных конфигах"}
+                      </span>
+                    </button>
+
+                    {showReplaceIpPanel && (() => {
+                      const uniqueServers = Array.from(
+                        new Set(profiles.map((p) => (p.server || "").trim()).filter(Boolean))
+                      );
+                      return (
+                        <div className="p-3 rounded-xl bg-[#0b101d] border border-indigo-500/35 space-y-2.5">
+                          <div className="text-[11px] text-slate-300 leading-snug">
+                            Обновляет IP/домен во всех профилях, URI-ссылках, шлюзах моста и сохранённых данных VPS без пересоздания контейнеров.
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">Старый IP / хост</label>
+                            <input
+                              type="text"
+                              placeholder="Старый IPv4 / IPv6 / домен"
+                              value={replaceOldIp}
+                              onChange={(e) => setReplaceOldIp(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-white font-mono focus:border-indigo-500 focus:outline-none select-text"
+                            />
+                            {uniqueServers.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1.5">
+                                {uniqueServers.slice(0, 6).map((srv) => (
+                                  <button
+                                    key={srv}
+                                    type="button"
+                                    onClick={() => setReplaceOldIp(srv)}
+                                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer"
+                                  >
+                                    {srv}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-slate-400 mb-1">Новый IP / хост (IPv4, IPv6 или домен)</label>
+                            <input
+                              type="text"
+                              placeholder="Новый IPv4 / IPv6 / домен"
+                              value={replaceNewIp}
+                              onChange={(e) => setReplaceNewIp(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleReplaceVpsIp()}
+                            disabled={replaceIpBusy}
+                            className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-xs font-bold text-white cursor-pointer keep-white"
+                          >
+                            {replaceIpBusy ? "Обновление конфигов..." : "Заменить IP на всех конфигах"}
+                          </button>
+                          {replaceIpResult && (
+                            <div className="p-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 text-[11px] text-emerald-300">
+                              {replaceIpResult.message}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
                 </div>
               </div>
             ) : (
@@ -10571,22 +11176,77 @@ export default function App() {
                       <Server className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-bold text-white flex items-center gap-2 truncate">
-                        <span>
-                          {vpsCreds.username || "root"}@{vpsCreds.host}:{vpsCreds.ssh_port}
+                      <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
+                        <span className="font-mono truncate">
+                          {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
                         </span>
                         <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
                           SSH Активен
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-400">
-                        Контейнеров: <b className="text-slate-200">{vpsContainers.length}</b> • Конфигураций:{" "}
-                        <b className="text-slate-200">{buildVpsConfigEntries(syncedServerProfiles).length}</b>
+                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5">
+                        <span>
+                          Контейнеров: <b className="text-slate-200">{vpsContainers.length}</b> • Конфигураций:{" "}
+                          <b className="text-slate-200">{buildVpsConfigEntries(syncedServerProfiles).length}</b>
+                        </span>
+                        {vpsDetectedIpv4 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(vpsDetectedIpv4).catch(() => {});
+                              showNotice("info", `IPv4 скопирован: ${vpsDetectedIpv4}`);
+                            }}
+                            className="px-1.5 py-0.2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-cyan-300 cursor-pointer"
+                            title="Публичный IPv4 VPS (нажмите, чтобы скопировать)"
+                          >
+                            IPv4: {vpsDetectedIpv4}
+                          </button>
+                        )}
+                        {vpsDetectedIpv6 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(vpsDetectedIpv6).catch(() => {});
+                              showNotice("info", `IPv6 скопирован: ${vpsDetectedIpv6}`);
+                            }}
+                            className="px-1.5 py-0.2 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-[10px] font-mono text-indigo-300 cursor-pointer"
+                            title="Публичный IPv6 VPS (нажмите, чтобы скопировать)"
+                          >
+                            IPv6: {vpsDetectedIpv6}
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showReplaceIpPanel;
+                        setShowReplaceIpPanel(next);
+                        if (next) {
+                          if (!replaceOldIp.trim()) {
+                            const otherServer = profiles
+                              .map((p) => (p.server || "").trim())
+                              .find((s) => s && s !== vpsCreds.host.trim());
+                            setReplaceOldIp(otherServer || vpsCreds.host.trim());
+                          }
+                          if (!replaceNewIp.trim() && vpsDetectedIpv4 && vpsDetectedIpv4 !== replaceOldIp.trim()) {
+                            setReplaceNewIp(vpsDetectedIpv4);
+                          }
+                        }
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                        showReplaceIpPanel
+                          ? "bg-indigo-500/25 border-indigo-400/55 text-indigo-200"
+                          : "bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-500/35 text-indigo-300"
+                      }`}
+                      title="Массово заменить IP-адрес VPS на всех созданных конфигах без пересоздания контейнеров"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>Сменить IP</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleToggleVpsAntiSleep()}
@@ -10641,6 +11301,118 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Inline Bulk VPS IP Replacement Panel */}
+                {showReplaceIpPanel && (() => {
+                  const uniqueServers = Array.from(
+                    new Set(profiles.map((p) => (p.server || "").trim()).filter(Boolean))
+                  );
+                  const quickNewTargets = Array.from(
+                    new Set(
+                      [vpsDetectedIpv4, vpsDetectedIpv6, vpsCreds.host.trim()]
+                        .filter((x): x is string => Boolean(x && x.trim()))
+                    )
+                  );
+                  return (
+                    <div className="p-3.5 rounded-2xl bg-indigo-950/25 border border-indigo-500/40 space-y-2.5 shrink-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-indigo-200">
+                            Массовая замена IP-адреса VPS на всех созданных конфигах
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            Контейнеры и протоколы на VPS слушают <code>::</code> и не привязаны к старому IP. Укажите старый и новый адрес (IPv4, IPv6 или домен) — все профили, URI-ссылки и мосты обновятся мгновенно.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowReplaceIpPanel(false)}
+                          className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded-lg bg-slate-800/80 cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="block text-[10.5px] text-slate-400">
+                            Старый IP / хост (в конфигах)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Например: 185.22.14.99"
+                            value={replaceOldIp}
+                            onChange={(e) => setReplaceOldIp(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-indigo-500 focus:outline-none select-text"
+                          />
+                          {uniqueServers.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {uniqueServers.slice(0, 6).map((srv) => (
+                                <button
+                                  key={srv}
+                                  type="button"
+                                  onClick={() => setReplaceOldIp(srv)}
+                                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer"
+                                  title="Выбрать как старый IP"
+                                >
+                                  {srv}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="block text-[10.5px] text-slate-400">
+                            Новый IP / хост (IPv4, IPv6 или домен)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Например: 45.10.20.30 или 2a01:4f8:..."
+                            value={replaceNewIp}
+                            onChange={(e) => setReplaceNewIp(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
+                          />
+                          {quickNewTargets.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {quickNewTargets.map((srv) => (
+                                <button
+                                  key={srv}
+                                  type="button"
+                                  onClick={() => setReplaceNewIp(srv)}
+                                  className="px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-mono text-cyan-300 cursor-pointer"
+                                  title="Выбрать как новый IP"
+                                >
+                                  {srv}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleReplaceVpsIp()}
+                          disabled={replaceIpBusy || !replaceOldIp.trim() || !replaceNewIp.trim()}
+                          className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${replaceIpBusy ? "animate-spin" : ""}`} />
+                          <span>
+                            {replaceIpBusy ? "Замена IP..." : "Заменить IP на всех конфигах"}
+                          </span>
+                        </button>
+                        {replaceIpResult && (
+                          <span className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>{replaceIpResult.message}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Subtabs */}
                 <div className="grid grid-cols-3 gap-2 p-1 rounded-xl bg-[#0d1322] border shrink-0">
@@ -11177,12 +11949,16 @@ export default function App() {
                                                 </button>
                                               )}
 
-                                              {sub.protocol === "enigma" && (
+                                              {isEnigmaKeybookProtocol(sub.protocol) && (
                                                 <button
                                                   type="button"
                                                   onClick={() => void handleExportEnigmaKeybook(sub)}
-                                                  className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[10.5px] font-semibold text-amber-300 flex items-center gap-1 transition cursor-pointer"
-                                                  title="Скачать .nvkey ключ-книгу Enigma (ZIP)"
+                                                  className={`px-2 py-1 rounded-lg border text-[10.5px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                                                    isHydraProtocol(sub.protocol)
+                                                      ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
+                                                      : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
+                                                  }`}
+                                                  title="Скачать .nvkey ключ-книгу (ZIP)"
                                                 >
                                                   <Key className="w-3 h-3" />
                                                   <span>.nvkey</span>
@@ -11265,7 +12041,7 @@ export default function App() {
                                   </div>
                                   <div className="text-[11px] text-slate-400 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
                                     <span>
-                                      {p.server}:{p.port}
+                                      {formatHostPort(p.server, p.port)}
                                     </span>
                                     {p.awg_local_address && <span>IP: {p.awg_local_address}</span>}
                                     <span>
@@ -11312,12 +12088,16 @@ export default function App() {
                                     </button>
                                   )}
 
-                                  {p.protocol === "enigma" && (
+                                  {isEnigmaKeybookProtocol(p.protocol) && (
                                     <button
                                       type="button"
                                       onClick={() => void handleExportEnigmaKeybook(p)}
-                                      className="px-2 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[11px] font-semibold text-amber-300 flex items-center gap-1 transition cursor-pointer"
-                                      title="Скачать .nvkey ключ-книгу Enigma (ZIP)"
+                                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                                        isHydraProtocol(p.protocol)
+                                          ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
+                                          : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
+                                      }`}
+                                      title="Скачать .nvkey ключ-книгу (ZIP)"
                                     >
                                       <Key className="w-3.5 h-3.5" />
                                       <span>.nvkey</span>
@@ -11447,6 +12227,53 @@ export default function App() {
                                 }}
                                 className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
                               />
+                            </div>
+
+                            {/* IPv4 / IPv6 Endpoint Selector */}
+                            <div className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-slate-300">
+                                  Адрес сервера в создаваемых конфигах:
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setNewKeyUseIpv6(false)}
+                                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border transition cursor-pointer ${
+                                      !newKeyUseIpv6
+                                        ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                                        : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white"
+                                    }`}
+                                  >
+                                    IPv4 ({vpsDetectedIpv4 || vpsCreds.host || "по умолчанию"})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNewKeyUseIpv6(true);
+                                      if (!newKeyIpv6Host.trim() && vpsDetectedIpv6) {
+                                        setNewKeyIpv6Host(vpsDetectedIpv6);
+                                      }
+                                    }}
+                                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border transition cursor-pointer ${
+                                      newKeyUseIpv6
+                                        ? "bg-indigo-500/25 border-indigo-400/55 text-indigo-200"
+                                        : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white"
+                                    }`}
+                                  >
+                                    IPv6 {vpsDetectedIpv6 ? `(${vpsDetectedIpv6.slice(0, 18)}${vpsDetectedIpv6.length > 18 ? "…" : ""})` : "(авто / вручную)"}
+                                  </button>
+                                </div>
+                              </div>
+                              {newKeyUseIpv6 && (
+                                <input
+                                  type="text"
+                                  placeholder="Публичный IPv6 сервера (если пусто — автоопределение на VPS)"
+                                  value={newKeyIpv6Host}
+                                  onChange={(e) => setNewKeyIpv6Host(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#111827] border border-indigo-500/35 text-[11px] text-white font-mono focus:border-indigo-400 focus:outline-none select-text"
+                                />
+                              )}
                             </div>
 
                             <div>
@@ -11715,12 +12542,16 @@ export default function App() {
                                               <span>.conf</span>
                                             </button>
                                           )}
-                                          {p.protocol === "enigma" && (
+                                          {isEnigmaKeybookProtocol(p.protocol) && (
                                             <button
                                               type="button"
                                               onClick={() => void handleExportEnigmaKeybook(p)}
-                                              className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-[11px] font-semibold text-amber-300 flex items-center gap-1 cursor-pointer transition"
-                                              title="Скачать .nvkey ключ-книгу Enigma (ZIP)"
+                                              className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition ${
+                                                isHydraProtocol(p.protocol)
+                                                  ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
+                                                  : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
+                                              }`}
+                                              title="Скачать .nvkey ключ-книгу (ZIP)"
                                             >
                                               <Key className="w-3 h-3" />
                                               <span>.nvkey</span>
@@ -12129,6 +12960,15 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleScanQrCode()}
+                className="px-2 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-500/45 hover:border-cyan-400 text-cyan-300 flex items-center gap-1 text-[10px] font-bold cursor-pointer transition"
+                title="Сканировать QR-код"
+              >
+                <ScanLine className="w-3.5 h-3.5 text-cyan-400" />
+                <span>QR</span>
+              </button>
               <button
                 type="button"
                 onClick={() => void openPopupWindow("speedtest")}
@@ -12999,12 +13839,12 @@ export default function App() {
                           </div>
                           <div className="text-[10px] text-slate-400 font-mono truncate flex items-center gap-1.5">
                             <span className="truncate">
-                              {p.server}:{shownServerPort}
+                              {formatHostPort(p.server, shownServerPort)}
                             </span>
                             {(p.protocol === "amneziawg" ||
                               p.protocol === "awg_quic" ||
                               p.protocol === "awg2" ||
-                              p.protocol === "enigma" ||
+                              isEnigmaKeybookProtocol(p.protocol) ||
                               p.protocol === "wireguard") &&
                               shownListenPort && (
                                 <span
@@ -13018,7 +13858,7 @@ export default function App() {
                                   :{shownListenPort}
                                 </span>
                               )}
-                            {p.protocol === "enigma" &&
+                            {isEnigmaKeybookProtocol(p.protocol) &&
                               !(p.enigma_keybook || p.enigma_key_path)?.trim() && (
                                 <button
                                   type="button"
@@ -13114,8 +13954,40 @@ export default function App() {
                 </p>
               </div>
 
-              {/* 4 Main Action Buttons */}
+              {/* Main Action Buttons */}
               <div className="space-y-2.5 pt-0.5">
+                {/* 0. Сканировать QR-код (Android) -> Цветной (Cyan/Teal) */}
+                {isMobilePlatform && (
+                  <button
+                    type="button"
+                    onClick={() => void handleScanQrCode()}
+                    className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-cyan-950/35 border border-cyan-500/50 hover:border-cyan-400/80 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-cyan-500/15"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-400/50 flex items-center justify-center text-cyan-400 group-hover:scale-105 transition shrink-0">
+                        <ScanLine className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold text-white group-hover:text-cyan-300 transition">
+                          Сканировать QR-код
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                          Навести камеру на QR-код с ПК или выбрать скриншот QR из галереи
+                        </div>
+                      </div>
+                    </div>
+                    <div
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
+                        isLightTheme
+                          ? "bg-cyan-600/15 border-cyan-600/40 text-cyan-700"
+                          : "bg-cyan-500/20 border-cyan-400/40 text-cyan-300"
+                      }`}
+                    >
+                      Камера
+                    </div>
+                  </button>
+                )}
+
                 {/* 1. Добавить из файла -> Цветной (Sky) */}
                 <button
                   type="button"
@@ -13376,23 +14248,24 @@ export default function App() {
                     <select
                       value={newProfile.protocol}
                       onChange={(e) => {
-                        const proto = e.target.value as "vless" | "hysteria2" | "tuic" | "shadowsocks" | "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "wireguard" | "enigma" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
+                        const proto = e.target.value as "vless" | "hysteria2" | "tuic" | "shadowsocks" | "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "wireguard" | "enigma" | "enigma_v2" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
                         const isAwg31 = proto === "amneziawg" || proto === "awg_quic" || proto === "awg_vless";
                         const isAwg20 = proto === "awg2";
                         const isWg = proto === "wireguard";
                         const isEnigma = proto === "enigma";
+                        const isHydra = proto === "enigma_v2";
                         const existingAwg = profiles.find((p) => p.protocol === "amneziawg");
                         const existingVless = profiles.find((p) => p.protocol === "vless" && p.reality_public_key);
                         setNewProfile({
                           ...newProfile,
                           protocol: proto,
                           server: newProfile.server || existingAwg?.server || existingVless?.server || "",
-                          port: proto === "ssh" ? 22 : proto === "shadowsocks" ? 8388 : proto === "vless" ? 443 : proto === "tuic" ? 9443 : proto === "vless_ws" ? 8080 : proto === "webrtc" ? 2053 : proto === "shadowtls" ? 8443 : isWg ? 51820 : isAwg31 ? (existingAwg?.port || getRandomInt(21000, 55000)) : isAwg20 || isEnigma ? getRandomInt(21000, 55000) : 8443,
+                          port: proto === "ssh" ? 22 : proto === "shadowsocks" ? 8388 : proto === "vless" ? 443 : isHydra ? 2053 : proto === "tuic" ? 9443 : proto === "vless_ws" ? 8080 : proto === "webrtc" ? 2053 : proto === "shadowtls" ? 8443 : isWg ? 51820 : isAwg31 ? (existingAwg?.port || getRandomInt(21000, 55000)) : isAwg20 || isEnigma ? getRandomInt(21000, 55000) : 8443,
                           vless_port: proto === "awg_vless" ? (newProfile.vless_port || existingVless?.port || 443) : newProfile.vless_port,
                           uuid: proto === "awg_vless" ? (newProfile.uuid || existingVless?.uuid || existingVless?.password || "") : newProfile.uuid,
                           reality_public_key: proto === "awg_vless" ? (newProfile.reality_public_key || existingVless?.reality_public_key || "") : newProfile.reality_public_key,
                           reality_short_id: proto === "awg_vless" ? (newProfile.reality_short_id || existingVless?.reality_short_id || "") : newProfile.reality_short_id,
-                          sni: proto === "ssh" ? (newProfile.sni || "root") : proto === "shadowtls" ? (newProfile.sni || "gateway.icloud.com") : proto === "webrtc" ? (newProfile.sni || "zoom.us") : proto === "awg_vless" ? (existingVless?.sni || newProfile.sni || "www.microsoft.com") : newProfile.sni,
+                          sni: proto === "ssh" ? (newProfile.sni || "root") : proto === "shadowtls" ? (newProfile.sni || "gateway.icloud.com") : proto === "webrtc" ? (newProfile.sni || "zoom.us") : proto === "awg_vless" ? (existingVless?.sni || newProfile.sni || "www.microsoft.com") : isHydra ? (newProfile.sni || "www.microsoft.com") : newProfile.sni,
                           shadowtls_sni: proto === "shadowtls" ? (newProfile.shadowtls_sni || "gateway.icloud.com") : newProfile.shadowtls_sni,
                           ws_path: proto === "vless_ws" ? (newProfile.ws_path || "/neuroveil-ws") : proto === "webrtc" ? (newProfile.ws_path || "neuroveil-webrtc") : newProfile.ws_path,
                           tls_fragment: proto === "ssh" ? false : true,
@@ -13406,14 +14279,17 @@ export default function App() {
                           awg_h3: isAwg31 ? (newProfile.awg_h3 || existingAwg?.awg_h3 || String(getRandomInt(1000000000, 1499999999))) : newProfile.awg_h3,
                           awg_h4: isAwg31 ? (newProfile.awg_h4 || existingAwg?.awg_h4 || String(getRandomInt(1500000000, 2140000000))) : newProfile.awg_h4,
                           awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : isWg ? undefined : newProfile.awg_version,
-                          awg_local_address: isEnigma ? (newProfile.awg_local_address || "10.8.7.2/24") : isAwg20 ? (newProfile.awg_local_address || "10.8.1.2/24") : isWg ? (newProfile.awg_local_address || "10.8.2.2/32") : isAwg31 ? (newProfile.awg_local_address || existingAwg?.awg_local_address || "10.8.0.2/32") : newProfile.awg_local_address,
-                          awg_hop_ports: isAwg31 || isEnigma ? (newProfile.awg_hop_ports || existingAwg?.awg_hop_ports || "20000:65000") : isAwg20 || isWg ? undefined : newProfile.awg_hop_ports,
-                          awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma ? false : newProfile.awg_port_probing,
+                          awg_local_address: isHydra ? (newProfile.awg_local_address || "10.8.8.2/24") : isEnigma ? (newProfile.awg_local_address || "10.8.7.2/24") : isAwg20 ? (newProfile.awg_local_address || "10.8.1.2/24") : isWg ? (newProfile.awg_local_address || "10.8.2.2/32") : isAwg31 ? (newProfile.awg_local_address || existingAwg?.awg_local_address || "10.8.0.2/32") : newProfile.awg_local_address,
+                          awg_hop_ports: isAwg31 || isEnigma ? (newProfile.awg_hop_ports || existingAwg?.awg_hop_ports || "20000:65000") : isAwg20 || isWg || isHydra ? undefined : newProfile.awg_hop_ports,
+                          awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma || isHydra ? false : newProfile.awg_port_probing,
                           enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
+                          hydra_max_chunk_kb: isHydra ? (newProfile.hydra_max_chunk_kb || 11) : newProfile.hydra_max_chunk_kb,
+                          hydra_pool_size: isHydra ? (newProfile.hydra_pool_size || 6) : newProfile.hydra_pool_size,
                         });
                       }}
                       className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
                     >
+                      <option value="enigma_v2">Enigma v2 Hydra (TLS 1.3 • Анти-16КБ + .nvkey)</option>
                       <option value="enigma">Enigma v1 (Прототип • Ротор .nvkey + 1-RTT)</option>
                       <option value="ssh">SSH Tunnel (порт 22 • Direct TCP/IP)</option>
                       <option value="vless">VLESS Reality (порт 443 + TLS Fragment)</option>
@@ -13814,6 +14690,89 @@ export default function App() {
                           value={newProfile.awg_persistent_keepalive || "25-35"}
                           onChange={(e) => setNewProfile({ ...newProfile, awg_persistent_keepalive: e.target.value })}
                           className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : isHydraProtocol(newProfile.protocol) ? (
+                  <div className="space-y-3 pt-1">
+                    <div className="p-3 rounded-xl bg-sky-950/25 border border-sky-500/35">
+                      <div className="text-xs font-bold text-sky-300">
+                        Параметры протокола NeuroVeil Enigma v2 Hydra (TLS 1.3 • Анти-16КБ)
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Короткие TLS 1.3 + HTTP/1.1 микро-потоки (&lt;13 КБ) с общей ключ-книгой <code>.nvkey</code> (16 384 Б) и опциональным CDN/Relay. Импортируйте <code>.nvkey</code> через кнопку ✏️ сразу после сохранения.
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">TLS 1.3 SNI</label>
+                        <input
+                          type="text"
+                          placeholder="www.microsoft.com"
+                          value={newProfile.sni || "www.microsoft.com"}
+                          onChange={(e) => setNewProfile({ ...newProfile, sni: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">CDN / Relay URL (опц.)</label>
+                        <input
+                          type="text"
+                          placeholder="https://worker.example.com"
+                          value={newProfile.hydra_relay_url || ""}
+                          onChange={(e) => setNewProfile({ ...newProfile, hydra_relay_url: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">IP клиента (Address)</label>
+                        <input
+                          type="text"
+                          placeholder="10.8.8.2/24"
+                          value={newProfile.awg_local_address || "10.8.8.2/24"}
+                          onChange={(e) => setNewProfile({ ...newProfile, awg_local_address: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Приватный ключ клиента (Base64)</label>
+                        <input
+                          type="text"
+                          placeholder="PrivateKey"
+                          value={newProfile.awg_private_key || newProfile.password || ""}
+                          onChange={(e) =>
+                            setNewProfile({
+                              ...newProfile,
+                              awg_private_key: e.target.value,
+                              password: e.target.value,
+                            })
+                          }
+                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Публичный ключ сервера (Base64)</label>
+                        <input
+                          type="text"
+                          placeholder="Server PublicKey"
+                          value={newProfile.awg_public_key || ""}
+                          onChange={(e) => setNewProfile({ ...newProfile, awg_public_key: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">IPv6 клиента (опц.)</label>
+                        <input
+                          type="text"
+                          placeholder="fd00:10:8:8::2/64"
+                          value={newProfile.awg_local_address_v6 || ""}
+                          onChange={(e) => setNewProfile({ ...newProfile, awg_local_address_v6: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
                         />
                       </div>
                     </div>
@@ -14470,7 +15429,7 @@ export default function App() {
                         prof.protocol === "awg_quic" ||
                         prof.protocol === "awg_vless" ||
                         prof.protocol === "awg2" ||
-                        prof.protocol === "enigma" ||
+                        isEnigmaKeybookProtocol(prof.protocol) ||
                         prof.protocol === "wireguard") &&
                         !(prof.awg_private_key || prof.password)?.trim() && (
                           <div className="flex items-center">
@@ -14496,8 +15455,8 @@ export default function App() {
                           </div>
                         )}
 
-                      {/* Missing .nvkey Keybook Warning for Enigma v1 */}
-                      {prof.protocol === "enigma" &&
+                      {/* Missing .nvkey Keybook Warning for Enigma / Hydra */}
+                      {isEnigmaKeybookProtocol(prof.protocol) &&
                         !(prof.enigma_keybook || prof.enigma_key_path)?.trim() && (
                           <div className="flex items-center">
                             <span
@@ -14525,7 +15484,7 @@ export default function App() {
                       {/* Row 2: Server Endpoint & Ports */}
                       <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono">
                         <span className="tunnel-meta-chip font-semibold px-2 py-0.5 rounded truncate max-w-[195px]">
-                          {prof.server}:{prof.port}
+                          {formatHostPort(prof.server, prof.port)}
                         </span>
                         {prof.listen_port && (
                           <span className="tunnel-meta-chip px-1.5 py-0.5 rounded shrink-0">
@@ -14553,7 +15512,7 @@ export default function App() {
                                 prof.protocol === "awg_quic" ||
                                 prof.protocol === "awg_vless" ||
                                 prof.protocol === "awg2" ||
-                                prof.protocol === "enigma" ||
+                                isEnigmaKeybookProtocol(prof.protocol) ||
                                 prof.protocol === "wireguard") &&
                               !(prof.awg_private_key || prof.password)?.trim()
                             ) {
@@ -14562,12 +15521,12 @@ export default function App() {
                                 "Внимание: в профиле не указан приватный ключ (Private Key). Введите ключ в настройках (✏️) или выберите .conf / .nvkey файл."
                               );
                             } else if (
-                              prof.protocol === "enigma" &&
+                              isEnigmaKeybookProtocol(prof.protocol) &&
                               !(prof.enigma_keybook || prof.enigma_key_path)?.trim()
                             ) {
                               showNotice(
                                 "info",
-                                "Внимание: в профиле Enigma отсутствует файл-книга .nvkey. Импортируйте .nvkey в настройках (✏️)."
+                                "Внимание: в профиле Enigma / Hydra отсутствует файл-книга .nvkey. Импортируйте .nvkey в настройках (✏️)."
                               );
                             }
                             setActiveTab("dashboard");
@@ -14598,7 +15557,7 @@ export default function App() {
 
                           <button
                             onClick={() => {
-                              if (prof.protocol === "enigma") {
+                              if (isEnigmaKeybookProtocol(prof.protocol)) {
                                 void handleExportEnigmaKeybook(prof);
                               } else if (
                                 prof.protocol === "amneziawg" ||
@@ -14613,13 +15572,15 @@ export default function App() {
                               }
                             }}
                             className={`p-1 rounded-lg flex items-center justify-center transition shrink-0 cursor-pointer border ${
-                              prof.protocol === "enigma"
+                              isHydraProtocol(prof.protocol)
+                                ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
+                                : prof.protocol === "enigma"
                                 ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
                                 : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300"
                             }`}
                             title={
-                              prof.protocol === "enigma"
-                                ? "Скачать архив с .nvkey ключ-книгой Enigma (ZIP)"
+                              isEnigmaKeybookProtocol(prof.protocol)
+                                ? "Скачать архив с .nvkey ключ-книгой (ZIP)"
                                 : prof.protocol === "amneziawg" ||
                                   prof.protocol === "awg_quic" ||
                                   prof.protocol === "awg_vless" ||

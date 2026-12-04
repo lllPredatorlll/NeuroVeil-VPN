@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.2.4"
-description = "NeuroVeil VPN Client 2.2.4 (Enigma v1, AmneziaWG 3.1, WireGuard, VLESS Reality, 2-Hop Cascade & QUIC over sing-box)"
+version = "2.2.5"
+description = "NeuroVeil VPN Client 2.2.5 (Enigma v2 Hydra, IPv6, Bulk VPS IP Replace, Android QR Scanner, Enigma v1, AmneziaWG 3.1, WireGuard, VLESS Reality, 2-Hop Cascade & QUIC over sing-box)"
 authors = ["vlad"]
 edition = "2021"
 
@@ -26,6 +26,9 @@ chrono = "0.4"
 dirs = "5.0"
 base64 = "0.22"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

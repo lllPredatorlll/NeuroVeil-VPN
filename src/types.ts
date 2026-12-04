@@ -1,7 +1,7 @@
 export interface VpnProfile {
   id: string;
   name: string;
-  protocol: "hysteria2" | "tuic" | "vless" | "shadowsocks" | "amneziawg" | "awg2" | "awg_quic" | "awg_vless" | "enigma" | "wireguard" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
+  protocol: "hysteria2" | "tuic" | "vless" | "shadowsocks" | "amneziawg" | "awg2" | "awg_quic" | "awg_vless" | "enigma" | "enigma_v2" | "wireguard" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
   server: string;
   port: number;
   vless_port?: number | null;
@@ -72,6 +72,10 @@ export interface VpnProfile {
   enigma_keybook?: string | null;
   enigma_key_path?: string | null;
   enigma_mimic?: string | null;
+  hydra_relay_url?: string | null;
+  hydra_max_chunk_kb?: number | null;
+  hydra_pool_size?: number | null;
+  awg_local_address_v6?: string | null;
 }
 
 export interface RoutingConfig {
@@ -183,6 +187,13 @@ export interface VpsCredentials {
   deploy_enigma?: boolean;
   enigma_port?: number;
   enigma_hop_ports?: string;
+  deploy_hydra?: boolean;
+  hydra_port?: number;
+  hydra_sni?: string;
+  hydra_relay_url?: string;
+  use_ipv6?: boolean;
+  ipv6_host?: string;
+  enable_ipv6_tunnel?: boolean;
   enable_salamander: boolean;
   enable_port_hopping?: boolean;
   ssh_proxy: string;
@@ -366,6 +377,18 @@ export interface VpsAdminState {
   profiles: VpnProfile[];
   multi_groups?: VpsMultiProtocolGroup[];
   anti_sleep_enabled?: boolean;
+  detected_ipv4?: string | null;
+  detected_ipv6?: string | null;
+}
+
+export interface ReplaceVpsIpResult {
+  success: boolean;
+  old_host: string;
+  new_host: string;
+  updated_profiles: number;
+  updated_bridge_configs: number;
+  updated_saved_vps: boolean;
+  message: string;
 }
 
 export interface AppUpdateInfo {

@@ -134,6 +134,14 @@ pub struct VpnProfile {
     pub enigma_key_path: Option<String>,
     #[serde(default)]
     pub enigma_mimic: Option<String>,
+    #[serde(default)]
+    pub hydra_relay_url: Option<String>,
+    #[serde(default)]
+    pub hydra_max_chunk_kb: Option<u16>,
+    #[serde(default)]
+    pub hydra_pool_size: Option<u16>,
+    #[serde(default)]
+    pub awg_local_address_v6: Option<String>,
 }
 
 impl Default for VpnProfile {
@@ -212,6 +220,10 @@ impl Default for VpnProfile {
             enigma_keybook: None,
             enigma_key_path: None,
             enigma_mimic: None,
+            hydra_relay_url: None,
+            hydra_max_chunk_kb: None,
+            hydra_pool_size: None,
+            awg_local_address_v6: None,
         }
     }
 }
@@ -646,6 +658,11 @@ fn default_wg_port() -> u16 {
     51820
 }
 
+pub fn is_hydra_protocol(proto: &str) -> bool {
+    let p = proto.trim().to_lowercase();
+    p == "enigma_v2" || p == "hydra" || p == "enigma2"
+}
+
 pub fn is_awg_protocol(proto: &str) -> bool {
     let p = proto.trim().to_lowercase();
     p == "amneziawg"
@@ -659,6 +676,43 @@ pub fn is_awg_protocol(proto: &str) -> bool {
         || p == "wireguard"
         || p == "wg"
         || p == "enigma"
+        || p == "enigma_v2"
+        || p == "hydra"
+}
+
+/// Strip surrounding `[...]` from IPv6 literals and trim whitespace.
+pub fn strip_ip_brackets(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_string()
+}
+
+/// Returns true if `host` parses as an IPv6 address (with or without brackets).
+pub fn is_ipv6_host(host: &str) -> bool {
+    let clean = strip_ip_brackets(host);
+    clean.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// Formats `host` and `port` as `[ipv6]:port` for IPv6 literals or `host:port` otherwise.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = strip_ip_brackets(host);
+    if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]:{}", clean, port)
+    } else {
+        format!("{}:{}", clean, port)
+    }
+}
+
+/// Formats host for URL authority (brackets IPv6 literals without port).
+pub fn format_url_host(host: &str) -> String {
+    let clean = strip_ip_brackets(host);
+    if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]", clean)
+    } else {
+        clean
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -798,6 +852,20 @@ pub struct VpsCredentials {
     pub enigma_port: u16,
     #[serde(default = "default_awg_hop_ports")]
     pub enigma_hop_ports: String,
+    #[serde(default)]
+    pub deploy_hydra: bool,
+    #[serde(default = "default_hydra_port")]
+    pub hydra_port: u16,
+    #[serde(default = "default_reality_sni")]
+    pub hydra_sni: String,
+    #[serde(default)]
+    pub hydra_relay_url: Option<String>,
+    #[serde(default)]
+    pub use_ipv6: bool,
+    #[serde(default)]
+    pub ipv6_host: Option<String>,
+    #[serde(default = "default_true")]
+    pub enable_ipv6_tunnel: bool,
     pub enable_salamander: bool,
     #[serde(default)]
     pub enable_port_hopping: bool,
@@ -807,6 +875,10 @@ pub struct VpsCredentials {
 
 fn default_enigma_port() -> u16 {
     0
+}
+
+fn default_hydra_port() -> u16 {
+    2053
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -906,6 +978,21 @@ pub struct VpsAdminState {
     pub multi_groups: Vec<VpsMultiProtocolGroup>,
     #[serde(default)]
     pub anti_sleep_enabled: bool,
+    #[serde(default)]
+    pub detected_ipv4: Option<String>,
+    #[serde(default)]
+    pub detected_ipv6: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceVpsIpResult {
+    pub success: bool,
+    pub old_host: String,
+    pub new_host: String,
+    pub updated_profiles: usize,
+    pub updated_bridge_configs: usize,
+    pub updated_saved_vps: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

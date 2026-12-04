@@ -31,17 +31,22 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2240)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2250)"
           body: |
-            ### NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2240)
-            - **Нативная поддержка Enigma v1 на Android**:
-              - Реализован встроенный Kotlin-шлюз `EnigmaClientTunnel` непосредственно внутри процесса `:vpn` (`NeuroVeilVpnService`) с полной криптографической совместимостью с серверным и десктопным `enigma.rs` (3 ротора, `.nvkey`, мимикрия QUIC/DTLS/STUN/NTP, ChaCha20-Poly1305 с fallback для Android 7–8, decoy-пакеты и replay-кеш).
-              - Сокет к серверу защищён через `VpnService.protect()` и не рвётся при переключении Wi-Fi ↔ 4G/5G; работает в фоне после смахивания приложения, из плитки быстрых настроек, при смене split-tunneling и в режиме 2-Hop Bridge.
-              - В режиме белого списка (`openTun`) собственный пакет NeuroVeil автоматически исключается из TUN, предотвращая петлю трафика.
-            - **Импорт `.nvkey` на Android**:
-              - Включён системный файловый выбор для импорта ключей Enigma `.nvkey` прямо на телефоне.
-            - **Тесты перекрёстной проверки**:
-              - Добавлены детерминированные wire-векторы Rust ↔ Android JUnit (`EnigmaClientTunnelTest`), подтверждающие 100% побайтовое совпадение рукопожатий и data-пакетов.
+            ### NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2250)
+            - **Новый анти-DPI протокол Enigma v2 «Hydra» (`enigma_v2` / `hydra://`)**:
+              - Защита от жёсткой отсечки TCP на 16 КБ (ТСПУ): трафик WireGuard коалесцируется в короткоживущие TLS 1.3 + HTTP/1.1 микро-потоки (`Connection: close`, лимит TX+RX < 13 КБ на сокет) с предпрогретым пулом соединений.
+              - Шифрование ChaCha20-Poly1305 AEAD на базе 16 КБ ключ-книги `.nvkey`, временная HMAC-авторизация в `Cookie: _nv_sid=...` и реалистичный decoy-ответ nginx 404 при активном зондировании.
+              - Поддержка `hydra_relay_url` (HTTPS Reverse Proxy / CDN / Cloudflare Worker) для обхода блокировок IP VPS.
+              - Лёгкий серверный dual-stack демон `neuroveil-hydra-srv` (`hydra_srv.c`, C99 + OpenSSL TLS 1.3) с автодеплоем по SSH.
+            - **Полная поддержка IPv6**:
+              - Подключение к VPS по IPv6 (SSH, sing-box, Enigma v1, Hydra v2, ping и пробинг портов).
+              - Автоопределение публичных IPv4 и IPv6 на VPS, выбор IPv6-эндпоинта при автодеплое и выпуске новых ключей, dual-stack слушатели, `ip6tables` + NAT6 masquerade + сохранение `rules.v6`, опциональные IPv6 ULA адреса туннеля (`fd00:10:8:x::/64`), корректное форматирование `[ipv6]:port` в URI и `.conf`, `/128` CIDR в TUN excludes.
+            - **Массовая замена IP адреса VPS в «Управлении VPS»**:
+              - Новая функция **«Сменить IP»** (доступна как внутри подключённого VPS с кликабельными чипами IPv4/IPv6, так и на экране входа в VPS офлайн) обновляет IP/хост и перегенерирует URI сразу на всех созданных конфигах без пересоздания Docker-контейнеров и протоколов с нуля.
+            - **Нативный QR-сканер в Android-клиенте**:
+              - Встроенный офлайн-сканер на базе CameraX + ZXing (работает без Google Play Services) с видоискателем NeuroVeil, фонариком, тап-фокусом и распознаванием QR-кодов из фото/скриншотов галереи.
+              - Кнопки сканирования добавлены в верхнюю панель (1 тап), на экран добавления конфигураций и в окно вставки ключа; исправлена генерация QR-кодов для длинных `enigma://`/`hydra://` ссылок.
           draft: false
           prerelease: false
           fail_on_unmatched_files: false

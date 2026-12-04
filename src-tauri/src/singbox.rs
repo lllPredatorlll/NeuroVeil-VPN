@@ -1,4 +1,7 @@
-use crate::models::{is_awg_protocol, RoutingConfig, VpnProfile};
+use crate::models::{
+    format_host_port, is_awg_protocol, is_hydra_protocol, is_ipv6_host, strip_ip_brackets,
+    RoutingConfig, VpnProfile,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -9,6 +12,60 @@ use std::process::Command;
 use std::os::windows::process::CommandExt;
 use url::Url;
 use uuid::Uuid;
+
+fn ip_to_cidr(raw: &str) -> String {
+    let t = strip_ip_brackets(raw);
+    if t.contains('/') {
+        t
+    } else if t.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("{}/128", t)
+    } else {
+        format!("{}/32", t)
+    }
+}
+
+fn collect_server_exclude_cidrs(profile: &VpnProfile, resolve_dns: bool) -> Vec<String> {
+    let mut cidrs = Vec::new();
+    let mut hosts_to_check: Vec<(String, u16)> = vec![(strip_ip_brackets(&profile.server), profile.port)];
+    if is_hydra_protocol(&profile.protocol) {
+        if let Some(ref relay) = profile.hydra_relay_url {
+            if let Ok(u) = Url::parse(relay.trim()) {
+                if let Some(h) = u.host_str() {
+                    let p = u.port_or_known_default().unwrap_or(443);
+                    hosts_to_check.push((strip_ip_brackets(h), p));
+                }
+            }
+        }
+    }
+    for (host, port) in hosts_to_check {
+        if host.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let c = match ip {
+                std::net::IpAddr::V4(v4) => format!("{}/32", v4),
+                std::net::IpAddr::V6(v6) => format!("{}/128", v6),
+            };
+            if !cidrs.contains(&c) {
+                cidrs.push(c);
+            }
+        } else if resolve_dns {
+            use std::net::ToSocketAddrs;
+            if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+                for sa in addrs {
+                    let c = match sa {
+                        std::net::SocketAddr::V4(v4) => format!("{}/32", v4.ip()),
+                        std::net::SocketAddr::V6(v6) => format!("{}/128", v6.ip()),
+                    };
+                    if !cidrs.contains(&c) {
+                        cidrs.push(c);
+                    }
+                }
+            }
+        }
+    }
+    cidrs
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -570,7 +627,7 @@ pub fn build_domain_ip_ruleset_content(domains: &[String], ips: &[String]) -> Va
         rules.push(Value::Object(d_rule));
     }
 
-    // 2. Custom IPs / CIDRs
+    // 2. Custom IPs / CIDRs (IPv4 -> /32, IPv6 -> /128)
     let mut cidrs = Vec::new();
     for ip in ips {
         let t = ip.trim();
@@ -578,7 +635,7 @@ pub fn build_domain_ip_ruleset_content(domains: &[String], ips: &[String]) -> Va
             if t.contains('/') {
                 cidrs.push(t.to_string());
             } else {
-                cidrs.push(format!("{}/32", t));
+                cidrs.push(ip_to_cidr(t));
             }
         }
     }
@@ -721,6 +778,7 @@ fn detect_physical_ipv4(server_ip: &str) -> Option<String> {
 
 fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str>, override_port: Option<u16>) -> Value {
     let effective_port = override_port.unwrap_or(profile.port);
+    let clean_server = strip_ip_brackets(&profile.server);
     let mut out = if profile.protocol == "vless" {
         let flow = profile.reality_flow.as_deref().unwrap_or("xtls-rprx-vision");
         let tls_frag = profile.tls_fragment.unwrap_or(true);
@@ -740,7 +798,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
         let mut vless_out = json!({
             "type": "vless",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "uuid": profile.uuid.clone().unwrap_or_else(|| profile.password.clone()),
             "flow": flow,
@@ -762,7 +820,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
     } else if profile.protocol == "vless_ws" {
         let ws_path = profile.ws_path.as_deref().unwrap_or("/neuroveil-ws");
         let cdn_host = profile.cdn_host.as_deref().unwrap_or(&profile.sni);
-        let host_header = if !cdn_host.trim().is_empty() { cdn_host.trim() } else { profile.server.as_str() };
+        let host_header = if !cdn_host.trim().is_empty() { cdn_host.trim() } else { clean_server.as_str() };
         let tls_frag = profile.tls_fragment.unwrap_or(true);
 
         let mut tls_obj = json!({
@@ -783,7 +841,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
         json!({
             "type": "vless",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "uuid": profile.uuid.clone().unwrap_or_else(|| profile.password.clone()),
             "packet_encoding": "xudp",
@@ -817,11 +875,11 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
     } else if profile.protocol == "webrtc" {
         // High-Stealth UDP WebRTC transport via VLESS gRPC/HTTPUpgrade with audio packet pacing
         let service_name = profile.ws_path.as_deref().unwrap_or("neuroveil-webrtc");
-        let sni = if !profile.sni.is_empty() { &profile.sni } else { &profile.server };
+        let sni = if !profile.sni.is_empty() { profile.sni.as_str() } else { clean_server.as_str() };
         json!({
             "type": "vless",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "uuid": profile.uuid.clone().unwrap_or_else(|| profile.password.clone()),
             "packet_encoding": "xudp",
@@ -857,7 +915,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
         json!({
             "type": "tuic",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "uuid": profile.uuid.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
             "password": profile.password,
@@ -872,7 +930,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
         let mut ss_out = json!({
             "type": "shadowsocks",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "method": method,
             "password": profile.password
@@ -897,7 +955,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
         let mut ssh_out = json!({
             "type": "ssh",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "user": user,
             "client_version": "SSH-2.0-OpenSSH_9.0"
@@ -926,7 +984,7 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
         let mut hy2 = json!({
             "type": "hysteria2",
             "tag": tag,
-            "server": profile.server,
+            "server": clean_server,
             "server_port": effective_port,
             "up_mbps": profile.up_mbps.max(10),
             "down_mbps": profile.down_mbps.max(50),
@@ -1221,7 +1279,7 @@ fn append_bridge_profile_nodes(
             active_port,
             include_listen,
         );
-        if profile.protocol == "enigma" && !for_mobile && !is_chained {
+        if (profile.protocol == "enigma" || is_hydra_protocol(&profile.protocol)) && !for_mobile && !is_chained {
             ep["inet4_bind_address"] = json!("127.0.0.1");
         }
         if is_chained {
@@ -1260,7 +1318,7 @@ fn append_bridge_profile_nodes(
             let mut st_ob = json!({
                 "type": "shadowtls",
                 "tag": st_detour_tag,
-                "server": profile.server,
+                "server": strip_ip_brackets(&profile.server),
                 "server_port": active_port,
                 "version": 3,
                 "password": st_pass,
@@ -1463,11 +1521,18 @@ pub fn generate_singbox_config_with_bridge(
         } else {
             1400
         };
+        let outer_profile = entry_profile.unwrap_or(profile);
+        let server_is_ipv6 = is_ipv6_host(&outer_profile.server);
+        let tun_addrs = if routing.block_ipv6 && !server_is_ipv6 {
+            json!(["172.19.0.1/30"])
+        } else {
+            json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+        };
         let mut tun_obj = json!({
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "neuroveil-tun",
-            "address": ["172.19.0.1/30"],
+            "address": tun_addrs,
             "mtu": tun_mtu,
             "auto_route": true,
             "strict_route": routing.kill_switch,
@@ -1476,23 +1541,13 @@ pub fn generate_singbox_config_with_bridge(
             "udp_mapping": "endpoint_independent",
             "udp_filtering": "endpoint_independent"
         });
-        // Exclude the outer hop (Entry Bridge in 2-Hop mode, or Exit profile in direct mode) from TUN
-        let outer_profile = entry_profile.unwrap_or(profile);
-        if let Ok(ipv4) = outer_profile.server.trim().parse::<std::net::Ipv4Addr>() {
-            tun_obj["route_exclude_address"] = json!([format!("{}/32", ipv4)]);
-        } else if outer_profile.protocol == "enigma" || entry_profile.is_some() {
-            use std::net::ToSocketAddrs;
-            if let Ok(addrs) = (outer_profile.server.trim(), outer_profile.port).to_socket_addrs() {
-                let v4_cidrs: Vec<String> = addrs
-                    .filter_map(|sa| match sa {
-                        std::net::SocketAddr::V4(v4) => Some(format!("{}/32", v4.ip())),
-                        _ => None,
-                    })
-                    .collect();
-                if !v4_cidrs.is_empty() {
-                    tun_obj["route_exclude_address"] = json!(v4_cidrs);
-                }
-            }
+        // Exclude the outer hop (Entry Bridge in 2-Hop mode, or Exit profile in direct mode) from TUN (IPv4 + IPv6)
+        let need_dns_exclude = outer_profile.protocol == "enigma"
+            || is_hydra_protocol(&outer_profile.protocol)
+            || entry_profile.is_some();
+        let exclude_cidrs = collect_server_exclude_cidrs(outer_profile, need_dns_exclude);
+        if !exclude_cidrs.is_empty() {
+            tun_obj["route_exclude_address"] = json!(exclude_cidrs);
         }
         inbounds.push(tun_obj);
     }
@@ -1515,7 +1570,8 @@ pub fn generate_singbox_config_with_bridge(
         }),
     ];
 
-    if routing.block_ipv6 {
+    let outer_is_ipv6 = is_ipv6_host(&entry_profile.unwrap_or(profile).server);
+    if routing.block_ipv6 && !outer_is_ipv6 {
         route_rules.push(json!({
             "ip_version": 6,
             "outbound": "block"
@@ -1635,11 +1691,7 @@ pub fn generate_singbox_config_with_bridge(
                 for ip in &routing.proxy_ips {
                     let t = ip.trim();
                     if !t.is_empty() {
-                        if t.contains('/') {
-                            proxy_cidrs.push(t.to_string());
-                        } else {
-                            proxy_cidrs.push(format!("{}/32", t));
-                        }
+                        proxy_cidrs.push(ip_to_cidr(t));
                     }
                 }
                 if !proxy_cidrs.is_empty() {
@@ -1655,11 +1707,7 @@ pub fn generate_singbox_config_with_bridge(
                 for ip in &routing.direct_ips {
                     let t = ip.trim();
                     if !t.is_empty() {
-                        if t.contains('/') {
-                            direct_cidrs.push(t.to_string());
-                        } else {
-                            direct_cidrs.push(format!("{}/32", t));
-                        }
+                        direct_cidrs.push(ip_to_cidr(t));
                     }
                 }
                 if !direct_cidrs.is_empty() {
@@ -1850,7 +1898,7 @@ pub fn generate_singbox_config_with_bridge(
             ],
             "rules": dns_rules,
             "final": final_dns,
-            "strategy": "ipv4_only",
+            "strategy": if routing.block_ipv6 && !outer_is_ipv6 { "ipv4_only" } else { "prefer_ipv4" },
             "reverse_mapping": true
         },
         "inbounds": inbounds,
@@ -1899,11 +1947,9 @@ pub fn generate_mobile_singbox_config(profile: &VpnProfile, routing: &RoutingCon
             tun_map.insert("endpoint_independent_nat".to_string(), json!(true));
             tun_map.insert("udp_mapping".to_string(), json!("endpoint_independent"));
             tun_map.insert("udp_filtering".to_string(), json!("endpoint_independent"));
-            if profile.server.parse::<std::net::Ipv4Addr>().is_ok() {
-                tun_map.insert(
-                    "route_exclude_address".to_string(),
-                    json!([format!("{}/32", profile.server)]),
-                );
+            let mob_excludes = collect_server_exclude_cidrs(profile, false);
+            if !mob_excludes.is_empty() {
+                tun_map.insert("route_exclude_address".to_string(), json!(mob_excludes));
             }
             *inbounds = vec![Value::Object(tun_map)];
         }
@@ -1989,7 +2035,9 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             let mut tun_map = serde_json::Map::new();
             tun_map.insert("type".to_string(), json!("tun"));
             tun_map.insert("tag".to_string(), json!("tun-in"));
-            let tun_addrs = if routing.block_ipv6 {
+            let outer_profile = entry_profile.unwrap_or(profile);
+            let outer_is_v6 = is_ipv6_host(&outer_profile.server);
+            let tun_addrs = if routing.block_ipv6 && !outer_is_v6 {
                 json!(["172.19.0.1/28"])
             } else {
                 json!(["172.19.0.1/28", "fdfe:dcba:9876::1/126"])
@@ -2017,12 +2065,9 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             tun_map.insert("strict_route".to_string(), json!(routing.kill_switch));
             tun_map.insert("stack".to_string(), json!("gvisor"));
             tun_map.insert("endpoint_independent_nat".to_string(), json!(true));
-            let outer_profile = entry_profile.unwrap_or(profile);
-            if outer_profile.server.parse::<std::net::Ipv4Addr>().is_ok() {
-                tun_map.insert(
-                    "route_exclude_address".to_string(),
-                    json!([format!("{}/32", outer_profile.server)]),
-                );
+            let and_excludes = collect_server_exclude_cidrs(outer_profile, false);
+            if !and_excludes.is_empty() {
+                tun_map.insert("route_exclude_address".to_string(), json!(and_excludes));
             }
 
             if routing.split_tunneling {
@@ -2050,12 +2095,12 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
         }
 
         let enigma_meta_target = if let Some(entry) = entry_profile {
-            if entry.protocol == "enigma" {
+            if entry.protocol == "enigma" || is_hydra_protocol(&entry.protocol) {
                 Some((entry, "bridge-entry"))
             } else {
                 None
             }
-        } else if profile.protocol == "enigma" {
+        } else if profile.protocol == "enigma" || is_hydra_protocol(&profile.protocol) {
             Some((profile, "proxy"))
         } else {
             None
@@ -2078,16 +2123,32 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                     .map(|(kb, _)| kb.to_base64())
                 });
             if let Some(kb_b64) = keybook_b64 {
-                obj.insert(
-                    "_neuroveil_enigma".to_string(),
-                    json!({
-                        "target_tag": target_tag,
-                        "server": e_prof.server.trim(),
-                        "port": e_prof.port,
-                        "mimic": e_prof.enigma_mimic.as_deref().unwrap_or("auto"),
-                        "keybook": kb_b64
-                    }),
-                );
+                if is_hydra_protocol(&e_prof.protocol) {
+                    obj.insert(
+                        "_neuroveil_hydra".to_string(),
+                        json!({
+                            "target_tag": target_tag,
+                            "server": strip_ip_brackets(&e_prof.server),
+                            "port": e_prof.port,
+                            "sni": if !e_prof.sni.trim().is_empty() { e_prof.sni.trim() } else { "www.microsoft.com" },
+                            "relay_url": e_prof.hydra_relay_url.as_deref().unwrap_or(""),
+                            "max_chunk_kb": e_prof.hydra_max_chunk_kb.unwrap_or(10),
+                            "pool_size": e_prof.hydra_pool_size.unwrap_or(6),
+                            "keybook": kb_b64
+                        }),
+                    );
+                } else {
+                    obj.insert(
+                        "_neuroveil_enigma".to_string(),
+                        json!({
+                            "target_tag": target_tag,
+                            "server": strip_ip_brackets(&e_prof.server),
+                            "port": e_prof.port,
+                            "mimic": e_prof.enigma_mimic.as_deref().unwrap_or("auto"),
+                            "keybook": kb_b64
+                        }),
+                    );
+                }
             }
         }
     }
@@ -2101,6 +2162,8 @@ fn multi_protocol_short_label(protocol: &str) -> &'static str {
         "webrtc" => "WebRTC",
         "hysteria2" => "Hysteria2",
         "tuic" => "TUIC",
+        "enigma" => "Enigma v1",
+        "enigma_v2" | "hydra" => "Hydra v2",
         "shadowtls" => "ShadowTLS",
         "shadowsocks" => "SS-2022",
         "ssh" => "SSH",
@@ -2140,10 +2203,11 @@ fn build_wireguard_endpoint(
     active_peer_port: u16,
     include_listen_port: bool,
 ) -> (Value, Option<Value>) {
-    let peer_server = if profile.protocol == "enigma" {
-        "127.0.0.1"
+    let is_local_gateway = profile.protocol == "enigma" || is_hydra_protocol(&profile.protocol);
+    let peer_server = if is_local_gateway {
+        "127.0.0.1".to_string()
     } else {
-        profile.server.as_str()
+        strip_ip_brackets(&profile.server)
     };
     let mut peer_obj = json!({
         "address": peer_server,
@@ -2187,21 +2251,42 @@ fn build_wireguard_endpoint(
     let is_plain_wg = profile.protocol == "wireguard"
         || profile.protocol == "wg"
         || profile.protocol == "awg2"
-        || profile.protocol == "enigma"
+        || is_local_gateway
         || (profile.awg_jc.is_none()
             && profile.awg_s1.is_none()
             && profile.awg_header_protection_key.is_none());
 
+    let default_v4_addr = if profile.protocol == "awg2" {
+        "10.8.1.2/24"
+    } else if is_hydra_protocol(&profile.protocol) {
+        "10.8.8.2/24"
+    } else if profile.protocol == "enigma" {
+        "10.8.7.2/24"
+    } else {
+        "10.8.0.2/32"
+    };
+    let mut wg_addrs = vec![profile
+        .awg_local_address
+        .as_deref()
+        .unwrap_or(default_v4_addr)
+        .to_string()];
+    if let Some(ref v6) = profile.awg_local_address_v6 {
+        let v6t = v6.trim();
+        if !v6t.is_empty() {
+            wg_addrs.push(v6t.to_string());
+        }
+    }
+
     let mut ep = json!({
         "type": "wireguard",
         "tag": ep_tag,
-        "address": [profile.awg_local_address.as_deref().unwrap_or(if profile.protocol == "awg2" { "10.8.1.2/24" } else if profile.protocol == "enigma" { "10.8.7.2/24" } else { "10.8.0.2/32" })],
+        "address": wg_addrs,
         "private_key": profile.awg_private_key.as_deref().unwrap_or(&profile.password),
-        "mtu": if profile.protocol == "enigma" { 1280 } else { 1420 },
+        "mtu": if is_local_gateway { 1280 } else { 1420 },
         "peers": [peer_obj]
     });
 
-    if include_listen_port && profile.protocol != "awg_vless" && profile.protocol != "enigma" {
+    if include_listen_port && profile.protocol != "awg_vless" && !is_local_gateway {
         if let Some(lp) = profile.listen_port {
             if lp > 0 {
                 ep["listen_port"] = json!(lp);
@@ -2409,8 +2494,7 @@ pub fn generate_multi_singbox_config(
         }
         used_tags.insert(tag.clone());
 
-        if prof.server.parse::<std::net::Ipv4Addr>().is_ok() {
-            let cidr = format!("{}/32", prof.server);
+        for cidr in collect_server_exclude_cidrs(prof, false) {
             if !server_excludes.contains(&cidr) {
                 server_excludes.push(cidr);
             }
@@ -2443,7 +2527,7 @@ pub fn generate_multi_singbox_config(
                 outbounds.push(json!({
                     "type": "shadowtls",
                     "tag": format!("{}-st-detour", tag),
-                    "server": prof.server,
+                    "server": strip_ip_brackets(&prof.server),
                     "server_port": prof.port,
                     "version": 3,
                     "password": st_pass,
@@ -2615,13 +2699,7 @@ pub fn generate_multi_singbox_config(
                 .iter()
                 .map(|ip| ip.trim())
                 .filter(|ip| !ip.is_empty())
-                .map(|ip| {
-                    if ip.contains('/') {
-                        ip.to_string()
-                    } else {
-                        format!("{}/32", ip)
-                    }
-                })
+                .map(ip_to_cidr)
                 .collect();
             if !proxy_cidrs.is_empty() {
                 route_rules.push(json!({
@@ -2637,13 +2715,7 @@ pub fn generate_multi_singbox_config(
                 .iter()
                 .map(|ip| ip.trim())
                 .filter(|ip| !ip.is_empty())
-                .map(|ip| {
-                    if ip.contains('/') {
-                        ip.to_string()
-                    } else {
-                        format!("{}/32", ip)
-                    }
-                })
+                .map(ip_to_cidr)
                 .collect();
             if !direct_cidrs.is_empty() {
                 route_rules.push(json!({
@@ -2685,6 +2757,7 @@ pub fn generate_multi_singbox_config(
             .iter()
             .all(|p| p.protocol == "ssh" || p.protocol == "shadowtls");
     let remote_dns_type = if all_tcp_only { "tcp" } else { "udp" };
+    let any_v6_server = profiles.iter().any(|p| is_ipv6_host(&p.server));
 
     let mut cfg = json!({
         "log": {
@@ -2707,7 +2780,7 @@ pub fn generate_multi_singbox_config(
             ],
             "rules": dns_rules,
             "final": final_dns,
-            "strategy": "ipv4_only",
+            "strategy": if routing.block_ipv6 && !any_v6_server { "ipv4_only" } else { "prefer_ipv4" },
             "reverse_mapping": true
         },
         "inbounds": inbounds,
@@ -2772,10 +2845,11 @@ pub fn build_multi_zip_bytes(
         .map_err(|e| format!("Ошибка записи _keys.txt в архив: {}", e))?;
 
     for (idx, p) in profiles.iter().enumerate() {
-        if p.protocol == "enigma" {
+        if p.protocol == "enigma" || is_hydra_protocol(&p.protocol) {
             if let Some(ref b64) = p.enigma_keybook {
                 if let Ok(kb) = crate::enigma::EnigmaKeybook::from_base64(b64) {
-                    let nv_name = format!("{}_enigma_{}.nvkey", stem, idx + 1);
+                    let slug = if is_hydra_protocol(&p.protocol) { "hydra" } else { "enigma" };
+                    let nv_name = format!("{}_{}_{}.nvkey", stem, slug, idx + 1);
                     writer
                         .start_file(nv_name, opts)
                         .map_err(|e| format!("Ошибка создания .nvkey в архиве: {}", e))?;
@@ -2812,16 +2886,16 @@ pub fn build_multi_zip_bytes(
 pub fn build_profile_uri(profile: &VpnProfile) -> String {
     let encoded_name = urlencoding::encode(&profile.name).replace('+', "%20");
     let insecure_val = if profile.insecure { "1" } else { "0" };
+    let host_port = format_host_port(&profile.server, profile.port);
     if profile.protocol == "vless" {
         let uuid = profile.uuid.clone().unwrap_or_else(|| profile.password.clone());
         let pbk = profile.reality_public_key.as_deref().unwrap_or_default();
         let sid = profile.reality_short_id.as_deref().unwrap_or_default();
         let flow = profile.reality_flow.as_deref().unwrap_or("xtls-rprx-vision");
         format!(
-            "vless://{}@{}:{}?security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp&flow={}#{}",
+            "vless://{}@{}?security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp&flow={}#{}",
             urlencoding::encode(&uuid),
-            profile.server,
-            profile.port,
+            host_port,
             urlencoding::encode(&profile.sni),
             urlencoding::encode(pbk),
             urlencoding::encode(sid),
@@ -2831,11 +2905,10 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
     } else if profile.protocol == "tuic" {
         let uuid = profile.uuid.clone().unwrap_or_default();
         format!(
-            "tuic://{}:{}@{}:{}/?congestion_control=bbr&alpn=h3&sni={}&udp_relay_mode=native&allow_insecure={}&insecure={}&allowInsecure={}#{}",
+            "tuic://{}:{}@{}/?congestion_control=bbr&alpn=h3&sni={}&udp_relay_mode=native&allow_insecure={}&insecure={}&allowInsecure={}#{}",
             urlencoding::encode(&uuid),
             urlencoding::encode(&profile.password),
-            profile.server,
-            profile.port,
+            host_port,
             urlencoding::encode(&profile.sni),
             insecure_val,
             insecure_val,
@@ -2863,11 +2936,60 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
             }
         }
         format!(
-            "ss://{}@{}:{}{}#{}",
+            "ss://{}@{}{}#{}",
             b64_userinfo,
-            profile.server,
-            profile.port,
+            host_port,
             query,
+            encoded_name
+        )
+    } else if is_hydra_protocol(&profile.protocol) {
+        let priv_key = profile.awg_private_key.as_deref().unwrap_or(&profile.password);
+        let pub_key = profile.awg_public_key.as_deref().unwrap_or_default();
+        let addr = profile.awg_local_address.as_deref().unwrap_or("10.8.8.2/24");
+        let psk = profile.awg_preshared_key.as_deref().unwrap_or_default();
+        let sni = if !profile.sni.trim().is_empty() {
+            profile.sni.trim()
+        } else {
+            "www.microsoft.com"
+        };
+        let chunk_kb = profile.hydra_max_chunk_kb.unwrap_or(10);
+        let pool_sz = profile.hydra_pool_size.unwrap_or(6);
+        let mut params = format!(
+            "public_key={}&address={}&sni={}&chunk_kb={}&pool={}",
+            urlencoding::encode(pub_key),
+            urlencoding::encode(addr),
+            urlencoding::encode(sni),
+            chunk_kb,
+            pool_sz
+        );
+        if let Some(ref addr6) = profile.awg_local_address_v6 {
+            if !addr6.trim().is_empty() {
+                params.push_str(&format!("&address6={}", urlencoding::encode(addr6.trim())));
+            }
+        }
+        if !psk.is_empty() {
+            params.push_str(&format!("&psk={}", urlencoding::encode(psk)));
+        }
+        if let Some(ref relay) = profile.hydra_relay_url {
+            if !relay.trim().is_empty() {
+                params.push_str(&format!("&relay={}", urlencoding::encode(relay.trim())));
+            }
+        }
+        if let Some(ref kb) = profile.enigma_keybook {
+            if !kb.trim().is_empty() {
+                params.push_str(&format!("&keybook={}", urlencoding::encode(kb.trim())));
+            }
+        }
+        if let Some(ref kp) = profile.enigma_key_path {
+            if !kp.trim().is_empty() {
+                params.push_str(&format!("&key_path={}", urlencoding::encode(kp.trim())));
+            }
+        }
+        format!(
+            "hydra://{}@{}?{}#{}",
+            urlencoding::encode(priv_key),
+            host_port,
+            params,
             encoded_name
         )
     } else if profile.protocol == "enigma" {
@@ -2882,6 +3004,11 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
             urlencoding::encode(addr),
             urlencoding::encode(mimic)
         );
+        if let Some(ref addr6) = profile.awg_local_address_v6 {
+            if !addr6.trim().is_empty() {
+                params.push_str(&format!("&address6={}", urlencoding::encode(addr6.trim())));
+            }
+        }
         if !psk.is_empty() {
             params.push_str(&format!("&psk={}", urlencoding::encode(psk)));
         }
@@ -2901,10 +3028,9 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
             }
         }
         format!(
-            "enigma://{}@{}:{}?{}#{}",
+            "enigma://{}@{}?{}#{}",
             urlencoding::encode(priv_key),
-            profile.server,
-            profile.port,
+            host_port,
             params,
             encoded_name
         )
@@ -3021,6 +3147,11 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
         if !psk.is_empty() {
             params.push_str(&format!("&psk={}", urlencoding::encode(psk)));
         }
+        if let Some(ref addr6) = profile.awg_local_address_v6 {
+            if !addr6.trim().is_empty() {
+                params.push_str(&format!("&address6={}", urlencoding::encode(addr6.trim())));
+            }
+        }
         if let Some(lp) = profile.listen_port {
             if lp > 0 {
                 params.push_str(&format!("&listen_port={}", lp));
@@ -3061,11 +3192,10 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
         };
 
         format!(
-            "{}://{}@{}:{}?{}#{}",
+            "{}://{}@{}?{}#{}",
             scheme,
             urlencoding::encode(priv_key),
-            profile.server,
-            profile.port,
+            host_port,
             params,
             encoded_name
         )
@@ -3074,10 +3204,9 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
         let st_sni = profile.shadowtls_sni.as_deref().unwrap_or(if !profile.sni.is_empty() { &profile.sni } else { "www.microsoft.com" });
         let st_pass = profile.shadowtls_password.as_deref().unwrap_or(&profile.password);
         format!(
-            "shadowtls://{}@{}:{}?method={}&password={}&st_password={}&sni={}#{}",
+            "shadowtls://{}@{}?method={}&password={}&st_password={}&sni={}#{}",
             urlencoding::encode(&profile.password),
-            profile.server,
-            profile.port,
+            host_port,
             urlencoding::encode(method),
             urlencoding::encode(&profile.password),
             urlencoding::encode(st_pass),
@@ -3089,10 +3218,9 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
         let ws_path = profile.ws_path.as_deref().unwrap_or("/neuroveil-ws");
         let host = profile.cdn_host.as_deref().unwrap_or(&profile.sni);
         format!(
-            "vless://{}@{}:{}?type=ws&path={}&host={}&sni={}&security=tls&insecure={}&fp=chrome#{}",
+            "vless://{}@{}?type=ws&path={}&host={}&sni={}&security=tls&insecure={}&fp=chrome#{}",
             urlencoding::encode(&uuid),
-            profile.server,
-            profile.port,
+            host_port,
             urlencoding::encode(ws_path),
             urlencoding::encode(host),
             urlencoding::encode(host),
@@ -3104,10 +3232,9 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
         let service = profile.ws_path.as_deref().unwrap_or("neuroveil-webrtc");
         let sni = if !profile.sni.is_empty() { &profile.sni } else { &profile.server };
         format!(
-            "vless://{}@{}:{}?type=grpc&serviceName={}&sni={}&security=tls&insecure={}&fp=chrome#{}",
+            "vless://{}@{}?type=grpc&serviceName={}&sni={}&security=tls&insecure={}&fp=chrome#{}",
             urlencoding::encode(&uuid),
-            profile.server,
-            profile.port,
+            host_port,
             urlencoding::encode(service),
             urlencoding::encode(sni),
             insecure_val,
@@ -3116,11 +3243,10 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
     } else if profile.protocol == "ssh" {
         let user = if profile.sni.trim().is_empty() { "root" } else { profile.sni.trim() };
         format!(
-            "ssh://{}:{}@{}:{}#{}",
+            "ssh://{}:{}@{}#{}",
             urlencoding::encode(user),
             urlencoding::encode(&profile.password),
-            profile.server,
-            profile.port,
+            host_port,
             encoded_name
         )
     } else {
@@ -3150,10 +3276,9 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
             }
         }
         format!(
-            "hysteria2://{}@{}:{}/?{}#{}",
+            "hysteria2://{}@{}/?{}#{}",
             urlencoding::encode(&profile.password),
-            profile.server,
-            profile.port,
+            host_port,
             query,
             encoded_name
         )
@@ -3163,9 +3288,20 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
 pub fn build_awg_conf(profile: &VpnProfile) -> String {
     let priv_key = profile.awg_private_key.as_deref().unwrap_or(&profile.password);
     let pub_key = profile.awg_public_key.as_deref().unwrap_or_default();
+    let endpoint_str = format_host_port(&profile.server, profile.port);
+    let format_addr = |v4_default: &str| -> String {
+        let v4 = profile.awg_local_address.as_deref().unwrap_or(v4_default);
+        if let Some(ref v6) = profile.awg_local_address_v6 {
+            let v6t = v6.trim();
+            if !v6t.is_empty() {
+                return format!("{}, {}", v4, v6t);
+            }
+        }
+        v4.to_string()
+    };
 
     if profile.protocol == "awg2" {
-        let addr = profile.awg_local_address.as_deref().unwrap_or("10.8.1.2/24");
+        let addr = format_addr("10.8.1.2/24");
         let mut conf = String::new();
         conf.push_str("[Interface]\n");
         conf.push_str(&format!("PrivateKey = {}\n", priv_key));
@@ -3180,11 +3316,11 @@ pub fn build_awg_conf(profile: &VpnProfile) -> String {
             }
         }
         conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-        conf.push_str(&format!("Endpoint = {}:{}\n", profile.server, profile.port));
+        conf.push_str(&format!("Endpoint = {}\n", endpoint_str));
         return conf;
     }
 
-    let addr = profile.awg_local_address.as_deref().unwrap_or("10.8.0.2/32");
+    let addr = format_addr("10.8.0.2/32");
 
     let is_wireguard = profile.protocol == "wireguard"
         || profile.protocol == "wg"
@@ -3209,7 +3345,7 @@ pub fn build_awg_conf(profile: &VpnProfile) -> String {
             }
         }
         conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-        conf.push_str(&format!("Endpoint = {}:{}\n", profile.server, profile.port));
+        conf.push_str(&format!("Endpoint = {}\n", endpoint_str));
         let pk = profile.awg_persistent_keepalive.as_deref().unwrap_or("25");
         conf.push_str(&format!("PersistentKeepalive = {}\n", pk));
         return conf;
@@ -3311,7 +3447,7 @@ pub fn build_awg_conf(profile: &VpnProfile) -> String {
         }
     }
     conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-    conf.push_str(&format!("Endpoint = {}:{}\n", profile.server, profile.port));
+    conf.push_str(&format!("Endpoint = {}\n", endpoint_str));
 
     let pk = profile.awg_persistent_keepalive.as_deref().unwrap_or_else(|| {
         if is_v31 { "25-35" } else { "25" }
@@ -3527,6 +3663,8 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
         || trimmed.to_lowercase().starts_with("awgquic://")
         || trimmed.to_lowercase().starts_with("awgvless://")
         || trimmed.to_lowercase().starts_with("enigma://")
+        || trimmed.to_lowercase().starts_with("hydra://")
+        || trimmed.to_lowercase().starts_with("enigmav2://")
         || trimmed.to_lowercase().starts_with("wg://")
         || trimmed.to_lowercase().starts_with("wireguard://")
     {
@@ -3540,10 +3678,11 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
     let parsed = Url::parse(trimmed).map_err(|e| format!("Некорректный формат URI: {}", e))?;
     let scheme = parsed.scheme().to_lowercase();
 
-    let server = parsed
-        .host_str()
-        .ok_or_else(|| "В ссылке не указан адрес сервера".to_string())?
-        .to_string();
+    let server = strip_ip_brackets(
+        parsed
+            .host_str()
+            .ok_or_else(|| "В ссылке не указан адрес сервера".to_string())?,
+    );
     let port = parsed.port().unwrap_or(443);
     let name = parsed
         .fragment()
@@ -3825,13 +3964,15 @@ fn decode_b64_str(input: &str) -> Option<String> {
 fn parse_host_port(hp: &str, default_port: u16) -> Result<(String, u16), String> {
     let clean = hp.trim().trim_end_matches('/');
     if let Some(bracket_end) = clean.rfind(']') {
-        let host = &clean[1..bracket_end];
+        let host = clean[..bracket_end].trim_start_matches('[');
         let port = if let Some(colon) = clean[bracket_end..].find(':') {
             clean[bracket_end + colon + 1..].parse::<u16>().unwrap_or(default_port)
         } else {
             default_port
         };
         Ok((host.to_string(), port))
+    } else if clean.parse::<std::net::Ipv6Addr>().is_ok() {
+        Ok((clean.to_string(), default_port))
     } else if let Some((h, p)) = clean.rsplit_once(':') {
         let port = p.parse::<u16>().map_err(|_| format!("Некорректный порт: {}", p))?;
         Ok((h.to_string(), port))
@@ -3959,7 +4100,12 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
     let is_explicit_awg_quic = lower.starts_with("awgquic://");
     let is_explicit_awg_vless = lower.starts_with("awgvless://");
     let is_explicit_enigma = lower.starts_with("enigma://");
-    let without_scheme = if is_explicit_enigma {
+    let is_explicit_hydra = lower.starts_with("hydra://") || lower.starts_with("enigmav2://");
+    let without_scheme = if lower.starts_with("hydra://") {
+        &raw[8..]
+    } else if lower.starts_with("enigmav2://") {
+        &raw[11..]
+    } else if is_explicit_enigma {
         &raw[9..]
     } else if let Some(s) = raw.strip_prefix("awg://") {
         s
@@ -3988,7 +4134,9 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
         .map(|f| urlencoding::decode(f).unwrap_or_else(|_| f.to_string()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            if is_explicit_enigma {
+            if is_explicit_hydra {
+                "Enigma v2 Hydra".to_string()
+            } else if is_explicit_enigma {
                 "Enigma v1 (Keybook)".to_string()
             } else if is_explicit_awg_vless {
                 "Hybrid AWG + VLESS Reality".to_string()
@@ -4008,21 +4156,25 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
 
     let (priv_key_raw, host_port) = match user_host.split_once('@') {
         Some((u, hp)) => (u, hp),
-        None => return Err("Некорректная awg:// / enigma:// ссылка: отсутствует разделитель @".to_string()),
+        None => return Err("Некорректная awg:// / enigma:// / hydra:// ссылка: отсутствует разделитель @".to_string()),
     };
 
     let priv_key = urlencoding::decode(priv_key_raw).unwrap_or_else(|_| priv_key_raw.to_string());
-    let (server, port) = parse_host_port(host_port, 51820)?;
+    let default_port = if is_explicit_hydra { 2053 } else { 51820 };
+    let (server, port) = parse_host_port(host_port, default_port)?;
 
     let mut pub_key = None;
     let mut psk = None;
-    let mut addr = Some(if is_explicit_enigma {
+    let mut addr = Some(if is_explicit_hydra {
+        "10.8.8.2/24".to_string()
+    } else if is_explicit_enigma {
         "10.8.7.2/24".to_string()
     } else if is_explicit_awg2 {
         "10.8.1.2/24".to_string()
     } else {
         "10.8.0.2/32".to_string()
     });
+    let mut addr_v6: Option<String> = None;
     let mut jc = None;
     let mut jmin = None;
     let mut jmax = None;
@@ -4058,6 +4210,9 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
     let mut enigma_keybook = None;
     let mut enigma_key_path = None;
     let mut enigma_mimic = None;
+    let mut hydra_relay_url = None;
+    let mut hydra_max_chunk_kb = None;
+    let mut hydra_pool_size = None;
 
     if let Some(q) = query {
         for pair in q.split('&') {
@@ -4073,6 +4228,11 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
                     "public_key" | "pubkey" | "publickey" | "peer" => pub_key = Some(dec_v),
                     "psk" | "preshared_key" | "presharedkey" => psk = Some(dec_v),
                     "address" | "ip" => addr = Some(dec_v),
+                    "address6" | "ip6" | "awg_local_address_v6" => {
+                        if !dec_v.trim().is_empty() {
+                            addr_v6 = Some(dec_v);
+                        }
+                    }
                     "jc" => jc = dec_v.parse().ok(),
                     "jmin" => jmin = dec_v.parse().ok(),
                     "jmax" => jmax = dec_v.parse().ok(),
@@ -4102,14 +4262,23 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
                     "keybook" | "enigma_keybook" | "kb" => enigma_keybook = Some(dec_v),
                     "key_path" | "enigma_key_path" => enigma_key_path = Some(dec_v),
                     "mimic" | "enigma_mimic" => enigma_mimic = Some(dec_v),
+                    "relay" | "hydra_relay_url" | "relay_url" => {
+                        if !dec_v.trim().is_empty() {
+                            hydra_relay_url = Some(dec_v);
+                        }
+                    }
+                    "chunk_kb" | "hydra_max_chunk_kb" => hydra_max_chunk_kb = dec_v.parse().ok(),
+                    "pool" | "hydra_pool_size" => hydra_pool_size = dec_v.parse().ok(),
                     _ => {}
                 }
             }
         }
     }
 
-    let is_v2 = !is_explicit_enigma && (is_explicit_awg2 || parsed_version.as_deref() == Some("2.0") || parsed_version.as_deref() == Some("2"));
-    let protocol = if is_explicit_enigma {
+    let is_v2 = !is_explicit_enigma && !is_explicit_hydra && (is_explicit_awg2 || parsed_version.as_deref() == Some("2.0") || parsed_version.as_deref() == Some("2"));
+    let protocol = if is_explicit_hydra {
+        "enigma_v2".to_string()
+    } else if is_explicit_enigma {
         "enigma".to_string()
     } else if is_explicit_wg {
         "wireguard".to_string()
@@ -4122,7 +4291,7 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
     } else {
         "amneziawg".to_string()
     };
-    let version_str = if is_explicit_wg || is_explicit_enigma {
+    let version_str = if is_explicit_wg || is_explicit_enigma || is_explicit_hydra {
         None
     } else if is_v2 {
         Some("2.0".to_string())
@@ -4130,7 +4299,11 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
         Some("3.1".to_string())
     };
 
-    let is_clean = protocol == "wireguard" || protocol == "awg2" || protocol == "enigma";
+    if is_explicit_hydra && vless_sni.trim().is_empty() {
+        vless_sni = "www.microsoft.com".to_string();
+    }
+
+    let is_clean = protocol == "wireguard" || protocol == "awg2" || protocol == "enigma" || protocol == "enigma_v2";
     let (final_jc, final_jmin, final_jmax, final_s1, final_s2, final_s3, final_s4, final_h1, final_h2, final_h3, final_h4, final_hop_ports, final_probing) = if protocol == "enigma" {
         (None, None, None, None, None, None, None, None, None, None, None, hop_ports.clone(), Some(true))
     } else if is_clean {
@@ -4178,6 +4351,7 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
         awg_public_key: pub_key,
         awg_preshared_key: psk,
         awg_local_address: addr,
+        awg_local_address_v6: addr_v6,
         awg_jc: final_jc,
         awg_jmin: final_jmin,
         awg_jmax: final_jmax,
@@ -4210,6 +4384,9 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
         enigma_keybook,
         enigma_key_path,
         enigma_mimic: if is_explicit_enigma { enigma_mimic.or_else(|| Some("auto".to_string())) } else { None },
+        hydra_relay_url: if is_explicit_hydra { hydra_relay_url } else { None },
+        hydra_max_chunk_kb: if is_explicit_hydra { hydra_max_chunk_kb.or(Some(10)) } else { None },
+        hydra_pool_size: if is_explicit_hydra { hydra_pool_size.or(Some(6)) } else { None },
         ..Default::default()
     };
     prof.uri = build_profile_uri(&prof);
@@ -4219,6 +4396,7 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
 pub fn parse_amnezia_conf(text: &str) -> Result<VpnProfile, String> {
     let mut priv_key = String::new();
     let mut local_addr = None;
+    let mut local_addr_v6 = None;
     let mut pub_key = None;
     let mut psk = None;
     let mut server = String::new();
@@ -4270,15 +4448,29 @@ pub fn parse_amnezia_conf(text: &str) -> Result<VpnProfile, String> {
             let val = v.trim().to_string();
             match key.as_str() {
                 "privatekey" => priv_key = val,
-                "address" => local_addr = Some(val),
+                "address" => {
+                    for part in val.split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        if p.contains(':') {
+                            if local_addr_v6.is_none() {
+                                local_addr_v6 = Some(p.to_string());
+                            }
+                        } else if local_addr.is_none() {
+                            local_addr = Some(p.to_string());
+                        }
+                    }
+                }
                 "publickey" => pub_key = Some(val),
                 "presharedkey" => psk = Some(val),
                 "endpoint" => {
-                    if let Some((h, p)) = val.rsplit_once(':') {
-                        server = h.trim().trim_start_matches('[').trim_end_matches(']').to_string();
-                        port = p.trim().parse().unwrap_or(51820);
+                    if let Ok((h, p)) = parse_host_port(&val, 51820) {
+                        server = h;
+                        port = p;
                     } else {
-                        server = val;
+                        server = strip_ip_brackets(&val);
                     }
                 }
                 "jc" => jc = val.parse().ok(),
@@ -4401,6 +4593,7 @@ pub fn parse_amnezia_conf(text: &str) -> Result<VpnProfile, String> {
         awg_public_key: pub_key,
         awg_preshared_key: psk,
         awg_local_address: local_addr.or_else(|| Some("10.8.0.2/32".to_string())),
+        awg_local_address_v6: local_addr_v6,
         awg_jc: final_jc,
         awg_jmin: final_jmin,
         awg_jmax: final_jmax,
@@ -4978,8 +5171,10 @@ pub fn parse_multi_profiles_input(content: &str) -> Result<Vec<VpnProfile>, Stri
         "shadowtls://",
         "wireguard://",
         "awgvless://",
+        "enigmav2://",
         "awgquic://",
         "enigma://",
+        "hydra://",
         "vless://",
         "awg2://",
         "tuic://",
@@ -5087,7 +5282,25 @@ pub fn parse_multi_zip_bytes(bytes: &[u8]) -> Result<Vec<VpnProfile>, String> {
         }
         let mut key_idx = 0usize;
         for p in profiles.iter_mut() {
-            if p.protocol == "enigma" && p.enigma_keybook.is_none() {
+            let needs_kb = p.protocol == "enigma" || is_hydra_protocol(&p.protocol);
+            if needs_kb && p.enigma_keybook.is_none() {
+                let want_hydra = is_hydra_protocol(&p.protocol);
+                // First try matching by filename hint (hydra / enigma_v2 vs enigma)
+                let matched = nvkey_entries.iter().find(|(fname, _)| {
+                    let fl = fname.to_lowercase();
+                    if want_hydra {
+                        fl.contains("hydra") || fl.contains("enigma_v2")
+                    } else {
+                        fl.contains("enigma") && !fl.contains("enigma_v2") && !fl.contains("hydra")
+                    }
+                });
+                if let Some((_, raw)) = matched {
+                    if let Ok(kb) = crate::enigma::EnigmaKeybook::from_bytes(raw) {
+                        p.enigma_keybook = Some(kb.to_base64());
+                        p.uri = build_profile_uri(p);
+                        continue;
+                    }
+                }
                 while key_idx < nvkey_entries.len() {
                     let (_, raw) = &nvkey_entries[key_idx];
                     key_idx += 1;
@@ -6409,8 +6622,124 @@ PersistentKeepalive = 25
             );
         }
     }
+
+    #[test]
+    fn test_ipv6_uri_roundtrip_vless_hydra_awg_and_conf() {
+        // 1. VLESS over IPv6
+        let vless_prof = VpnProfile {
+            id: "v6-vless".to_string(),
+            name: "VPS IPv6 VLESS".to_string(),
+            protocol: "vless".to_string(),
+            server: "2001:db8:abcd::10".to_string(),
+            port: 443,
+            uuid: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            sni: "www.microsoft.com".to_string(),
+            reality_public_key: Some("pubkey123456".to_string()),
+            reality_short_id: Some("a1b2c3d4".to_string()),
+            ..Default::default()
+        };
+        let vless_uri = build_profile_uri(&vless_prof);
+        assert!(
+            vless_uri.contains("@[2001:db8:abcd::10]:443"),
+            "VLESS URI must bracket IPv6 host: {}",
+            vless_uri
+        );
+        let parsed_vless = parse_profile_uri(&vless_uri).expect("parse vless ipv6 uri");
+        assert_eq!(parsed_vless.server, "2001:db8:abcd::10");
+        assert_eq!(parsed_vless.port, 443);
+        assert_eq!(parsed_vless.protocol, "vless");
+
+        // 2. Enigma v2 Hydra over IPv6 with relay, chunk, pool, and IPv6 tunnel address
+        let hydra_prof = VpnProfile {
+            id: "v6-hydra".to_string(),
+            name: "VPS IPv6 Hydra".to_string(),
+            protocol: "enigma_v2".to_string(),
+            server: "2001:db8:abcd::10".to_string(),
+            port: 2053,
+            password: "WD1HjbUyguB9cfZ43v/oYavzFhaW/obLY0BlTyaOdEo=".to_string(),
+            awg_private_key: Some("WD1HjbUyguB9cfZ43v/oYavzFhaW/obLY0BlTyaOdEo=".to_string()),
+            awg_public_key: Some("DRRsYgL85ZNKPjyVKOKnGdT76CcZpEyTDAulvxZtumc=".to_string()),
+            awg_local_address: Some("10.8.8.2/24".to_string()),
+            awg_local_address_v6: Some("fd00:10:8:8::2/64".to_string()),
+            sni: "cdn.example.com".to_string(),
+            hydra_relay_url: Some("https://relay.example.workers.dev/h".to_string()),
+            hydra_max_chunk_kb: Some(11),
+            hydra_pool_size: Some(8),
+            ..Default::default()
+        };
+        let hydra_uri = build_profile_uri(&hydra_prof);
+        assert!(
+            hydra_uri.starts_with("hydra://"),
+            "Hydra URI must start with hydra://: {}",
+            hydra_uri
+        );
+        assert!(
+            hydra_uri.contains("@[2001:db8:abcd::10]:2053"),
+            "Hydra URI must bracket IPv6 host: {}",
+            hydra_uri
+        );
+        let parsed_hydra = parse_profile_uri(&hydra_uri).expect("parse hydra ipv6 uri");
+        assert_eq!(parsed_hydra.protocol, "enigma_v2");
+        assert_eq!(parsed_hydra.server, "2001:db8:abcd::10");
+        assert_eq!(parsed_hydra.port, 2053);
+        assert_eq!(parsed_hydra.sni, "cdn.example.com");
+        assert_eq!(
+            parsed_hydra.hydra_relay_url.as_deref(),
+            Some("https://relay.example.workers.dev/h")
+        );
+        assert_eq!(parsed_hydra.hydra_max_chunk_kb, Some(11));
+        assert_eq!(parsed_hydra.hydra_pool_size, Some(8));
+        assert_eq!(
+            parsed_hydra.awg_local_address_v6.as_deref(),
+            Some("fd00:10:8:8::2/64")
+        );
+
+        // 3. AmneziaWG over IPv6 + .conf generation
+        let awg_prof = VpnProfile {
+            id: "v6-awg".to_string(),
+            name: "VPS IPv6 AWG".to_string(),
+            protocol: "amneziawg".to_string(),
+            server: "2001:db8:abcd::10".to_string(),
+            port: 51820,
+            password: "WD1HjbUyguB9cfZ43v/oYavzFhaW/obLY0BlTyaOdEo=".to_string(),
+            awg_private_key: Some("WD1HjbUyguB9cfZ43v/oYavzFhaW/obLY0BlTyaOdEo=".to_string()),
+            awg_public_key: Some("DRRsYgL85ZNKPjyVKOKnGdT76CcZpEyTDAulvxZtumc=".to_string()),
+            awg_local_address: Some("10.8.0.2/32".to_string()),
+            awg_local_address_v6: Some("fd00:10:8:0::2/64".to_string()),
+            ..Default::default()
+        };
+        let awg_uri = build_profile_uri(&awg_prof);
+        assert!(
+            awg_uri.contains("@[2001:db8:abcd::10]:51820"),
+            "AWG URI must bracket IPv6 host: {}",
+            awg_uri
+        );
+        let parsed_awg = parse_profile_uri(&awg_uri).expect("parse awg ipv6 uri");
+        assert_eq!(parsed_awg.server, "2001:db8:abcd::10");
+        assert_eq!(parsed_awg.port, 51820);
+        assert_eq!(
+            parsed_awg.awg_local_address_v6.as_deref(),
+            Some("fd00:10:8:0::2/64")
+        );
+
+        let conf = build_awg_conf(&awg_prof);
+        assert!(
+            conf.contains("Endpoint = [2001:db8:abcd::10]:51820"),
+            "AWG .conf must bracket IPv6 endpoint:\n{}",
+            conf
+        );
+        assert!(
+            conf.contains("Address = 10.8.0.2/32, fd00:10:8:0::2/64"),
+            "AWG .conf must include dual-stack Address:\n{}",
+            conf
+        );
+
+        // 4. ip_to_cidr IPv4 & IPv6 + bracket stripping
+        assert_eq!(ip_to_cidr("1.2.3.4"), "1.2.3.4/32");
+        assert_eq!(ip_to_cidr("2001:db8::1"), "2001:db8::1/128");
+        assert_eq!(ip_to_cidr("[2001:db8::1]"), "2001:db8::1/128");
+        assert_eq!(ip_to_cidr("2001:db8::/32"), "2001:db8::/32");
+        assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(format_host_port("1.2.3.4", 443), "1.2.3.4:443");
+    }
 }
-
-
-
-

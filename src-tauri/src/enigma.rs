@@ -732,16 +732,22 @@ pub fn start_enigma_client_tunnel(
     mimic_mode: MimicMode,
     runtime_log: Arc<Mutex<Vec<String>>>,
 ) -> Result<EnigmaTunnelHandle, String> {
-    let target_addr: SocketAddr = format!("{}:{}", server_host.trim(), server_port)
-        .parse()
-        .or_else(|_| {
-            use std::net::ToSocketAddrs;
-            format!("{}:{}", server_host.trim(), server_port)
-                .to_socket_addrs()
-                .map_err(|e| format!("DNS error for Enigma server: {}", e))?
-                .find(|a| a.is_ipv4())
-                .ok_or_else(|| "Не найден IPv4-адрес сервера Enigma".to_string())
-        })?;
+    let clean_host = server_host.trim().trim_start_matches('[').trim_end_matches(']');
+    let target_addr: SocketAddr = if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        SocketAddr::new(ip, server_port)
+    } else {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<SocketAddr> = (clean_host, server_port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS error for Enigma server: {}", e))?
+            .collect();
+        addrs
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first().copied())
+            .ok_or_else(|| "Не найден IPv4/IPv6-адрес сервера Enigma".to_string())?
+    };
 
     let std_local = std::net::UdpSocket::bind("127.0.0.1:0")
         .map_err(|e| format!("Не удалось открыть локальный UDP-порт Enigma: {}", e))?;
@@ -753,7 +759,8 @@ pub fn start_enigma_client_tunnel(
         .map_err(|e| format!("local_addr error: {}", e))?
         .port();
 
-    let std_remote = std::net::UdpSocket::bind("0.0.0.0:0")
+    let remote_bind = if target_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let std_remote = std::net::UdpSocket::bind(remote_bind)
         .map_err(|e| format!("Не удалось открыть внешний UDP-сокет Enigma: {}", e))?;
     std_remote
         .connect(target_addr)
