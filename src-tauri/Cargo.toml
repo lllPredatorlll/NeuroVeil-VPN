@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.2.9"
-description = "NeuroVeil VPN Client 2.2.9 (Hydra v2 automatic clock-skew sync on HTTP 404 + Date header + TLS mode race fix)"
+version = "2.3.0"
+description = "NeuroVeil VPN Client 2.3.0 (Blurred update overlay with real-time progress, VPS UI fixes, updated About, Cascade & legacy protocols cleanup)"
 authors = ["vlad"]
 edition = "2021"
 

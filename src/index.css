@@ -800,3 +800,38 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
+/* Full-screen blurred dark update overlay (immune to light-theme overrides) */
+.app-update-overlay {
+  background-color: rgba(5, 8, 18, 0.86) !important;
+  backdrop-filter: blur(18px) saturate(135%);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  color: #f8fafc !important;
+}
+
+.app-update-overlay .update-overlay-title {
+  color: #ffffff !important;
+}
+
+.app-update-overlay .update-overlay-sub {
+  color: #cbd5e1 !important;
+}
+
+.app-update-overlay .update-overlay-muted {
+  color: #94a3b8 !important;
+}
+
+.app-update-overlay .update-overlay-accent {
+  color: #67e8f9 !important;
+}
+
+.app-update-overlay .update-overlay-logo-box {
+  background-color: #0b1120 !important;
+  border-color: rgba(34, 211, 238, 0.55) !important;
+}
+
+.app-update-overlay .update-overlay-track {
+  background-color: rgba(30, 41, 59, 0.92) !important;
+  border-color: rgba(71, 85, 105, 0.7) !important;
+}
+
+

@@ -6196,6 +6196,11 @@ async fn create_device_key(
         );
     }
 
+    let proto_lower = protocol.trim().to_lowercase();
+    if matches!(proto_lower.as_str(), "ssh" | "webrtc" | "vless_ws" | "shadowsocks") {
+        return Err(format!("Протокол «{}» больше не поддерживается.", protocol));
+    }
+
     let profile = ssh_deployer::create_vps_device_user(
         &app,
         &creds,
@@ -6236,15 +6241,25 @@ async fn create_device_keys(
         );
     }
 
-    if protocols.is_empty() {
-        return Err("Выберите хотя бы один протокол для выпуска ключа".to_string());
+    let filtered_protocols: Vec<String> = protocols
+        .into_iter()
+        .filter(|p| {
+            !matches!(
+                p.trim().to_lowercase().as_str(),
+                "ssh" | "webrtc" | "vless_ws" | "shadowsocks"
+            )
+        })
+        .collect();
+
+    if filtered_protocols.is_empty() {
+        return Err("Выберите хотя бы один поддерживаемый протокол для выпуска ключа".to_string());
     }
 
     let result = ssh_deployer::create_vps_device_keys(
         &app,
         &creds,
         &clean_name,
-        &protocols,
+        &filtered_protocols,
         container_id.as_deref(),
     )
     .await?;
@@ -7508,9 +7523,7 @@ async fn open_popup_window(
             "file" => ("NeuroVeil VPN — Добавить из файла", 480.0, 390.0, 400.0, 320.0),
             "key" => ("NeuroVeil VPN — Вставить ключ", 500.0, 430.0, 400.0, 340.0),
             "vps" => ("NeuroVeil VPN — Добавить VPS (Автодеплой по SSH)", 740.0, 660.0, 520.0, 460.0),
-            "vps_admin" => ("NeuroVeil VPN — Управление VPS", 760.0, 660.0, 560.0, 480.0),
-            "bridge_deploy" => ("NeuroVeil VPN — Деплой моста (2 VPS в связке)", 820.0, 690.0, 560.0, 500.0),
-            "bridge_manage" => ("NeuroVeil VPN — Управление каскадом (2-Hop)", 720.0, 670.0, 500.0, 480.0),
+            "vps_admin" => ("NeuroVeil VPN — Управление VPS", 820.0, 680.0, 560.0, 480.0),
             "logs" => ("NeuroVeil VPN — Журнал ядра sing-box", 720.0, 520.0, 460.0, 340.0),
             "qr" => ("NeuroVeil VPN — QR-код и подключение смартфона", 540.0, 640.0, 420.0, 480.0),
             "edit" => ("NeuroVeil VPN — Редактирование конфигурации", 660.0, 650.0, 460.0, 440.0),
@@ -7726,44 +7739,150 @@ fn fetch_url_text_with_tunnel(url: &str) -> Result<String, String> {
     Err(format!("Не удалось получить данные по адресу {}", url))
 }
 
-#[allow(dead_code)]
-fn download_url_to_file_with_tunnel(url: &str, dest: &std::path::Path) -> Result<(), String> {
-    let agent = build_ureq_agent(None, 10, 120);
+#[derive(Debug, Clone, serde::Serialize)]
+struct AppUpdateProgressEvent {
+    stage: String,
+    downloaded: u64,
+    total: u64,
+    percent: f64,
+    speed_bps: u64,
+}
 
-    if let Ok(resp) = agent
-        .get(url)
-        .set("User-Agent", "NeuroVeilVPN-Updater/1.0.0")
-        .call()
-    {
-        let mut reader = resp.into_reader();
-        let mut file = fs::File::create(dest)
-            .map_err(|e| format!("Не удалось создать временный файл обновления: {}", e))?;
-        if std::io::copy(&mut reader, &mut file).is_ok() {
-            if let Ok(meta) = fs::metadata(dest) {
-                if meta.len() > 1024 {
-                    return Ok(());
-                }
-            }
+fn emit_update_progress(
+    app: &AppHandle,
+    stage: &str,
+    downloaded: u64,
+    total: u64,
+    speed_bps: u64,
+) {
+    use tauri::Emitter;
+    let percent = if total > 0 {
+        ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    } else if matches!(stage, "verifying" | "installing" | "restarting") {
+        100.0
+    } else {
+        0.0
+    };
+    let _ = app.emit(
+        "app-update-progress",
+        AppUpdateProgressEvent {
+            stage: stage.to_string(),
+            downloaded,
+            total,
+            percent,
+            speed_bps,
+        },
+    );
+}
+
+fn stream_ureq_response_to_file<F>(
+    resp: ureq::Response,
+    dest: &std::path::Path,
+    expected_total: u64,
+    on_progress: &mut F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64, u64),
+{
+    use std::io::{Read, Write};
+    let header_len = resp
+        .header("Content-Length")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let total = if header_len > 0 {
+        header_len
+    } else {
+        expected_total
+    };
+
+    let mut reader = resp.into_reader();
+    let mut file = fs::File::create(dest)
+        .map_err(|e| format!("Не удалось создать временный файл обновления: {}", e))?;
+
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded: u64 = 0;
+    let started = std::time::Instant::now();
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(200))
+        .unwrap_or(started);
+
+    on_progress(0, total, 0);
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Сбой чтения потока загрузки: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Ошибка записи файла обновления: {}", e))?;
+        downloaded += n as u64;
+
+        let now = std::time::Instant::now();
+        if now.duration_since(last_emit) >= std::time::Duration::from_millis(80) {
+            let elapsed = now.duration_since(started).as_secs_f64().max(0.05);
+            let speed_bps = (downloaded as f64 / elapsed) as u64;
+            on_progress(downloaded, total.max(downloaded), speed_bps);
+            last_emit = now;
         }
     }
 
+    file.flush()
+        .map_err(|e| format!("Ошибка завершения записи файла обновления: {}", e))?;
+
+    if header_len > 0 && downloaded < header_len {
+        return Err(format!(
+            "Загрузка прервалась неполностью ({} из {} байт)",
+            downloaded, header_len
+        ));
+    }
+    if downloaded <= 1024 {
+        return Err("Скачанный файл обновления слишком мал или поврежден.".to_string());
+    }
+
+    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+    let speed_bps = (downloaded as f64 / elapsed) as u64;
+    on_progress(downloaded, total.max(downloaded), speed_bps);
+    Ok(downloaded)
+}
+
+fn download_url_to_file_with_progress<F>(
+    url: &str,
+    dest: &std::path::Path,
+    expected_total: u64,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64, u64),
+{
+    let agent = build_ureq_agent(None, 12, 300);
+
+    if let Ok(resp) = agent
+        .get(url)
+        .set("User-Agent", "NeuroVeilVPN-Updater/2.0")
+        .call()
+    {
+        if let Ok(bytes) = stream_ureq_response_to_file(resp, dest, expected_total, &mut on_progress)
+        {
+            return Ok(bytes);
+        }
+        let _ = fs::remove_file(dest);
+    }
+
     if let Some(port) = active_local_tunnel_socks_port() {
-        let proxied = build_ureq_agent(Some(port), 10, 180);
+        let proxied = build_ureq_agent(Some(port), 12, 300);
         if let Ok(resp) = proxied
             .get(url)
-            .set("User-Agent", "NeuroVeilVPN-Updater/1.0.0")
+            .set("User-Agent", "NeuroVeilVPN-Updater/2.0")
             .call()
         {
-            let mut reader = resp.into_reader();
-            let mut file = fs::File::create(dest)
-                .map_err(|e| format!("Не удалось создать временный файл обновления: {}", e))?;
-            if std::io::copy(&mut reader, &mut file).is_ok() {
-                if let Ok(meta) = fs::metadata(dest) {
-                    if meta.len() > 1024 {
-                        return Ok(());
-                    }
-                }
+            if let Ok(bytes) =
+                stream_ureq_response_to_file(resp, dest, expected_total, &mut on_progress)
+            {
+                return Ok(bytes);
             }
+            let _ = fs::remove_file(dest);
         }
 
         #[cfg(target_os = "windows")]
@@ -7773,28 +7892,57 @@ fn download_url_to_file_with_tunnel(url: &str, dest: &std::path::Path) -> Result
                 "-sSL",
                 "--fail",
                 "--connect-timeout",
-                "10",
+                "12",
                 "--max-time",
-                "180",
+                "300",
                 "-x",
                 &format!("socks5h://127.0.0.1:{}", port),
                 "-A",
-                "NeuroVeilVPN-Updater/1.0.0",
+                "NeuroVeilVPN-Updater/2.0",
                 "-o",
                 &dest.to_string_lossy(),
                 url,
             ]);
             cmd.creation_flags(CREATE_NO_WINDOW);
 
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
-                    if let Ok(meta) = fs::metadata(dest) {
-                        if meta.len() > 1024 {
-                            return Ok(());
+            if let Ok(mut child) = cmd.spawn() {
+                let started = std::time::Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if status.success() {
+                                if let Ok(meta) = fs::metadata(dest) {
+                                    let len = meta.len();
+                                    if len > 1024 {
+                                        let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                        on_progress(
+                                            len,
+                                            expected_total.max(len),
+                                            (len as f64 / elapsed) as u64,
+                                        );
+                                        return Ok(len);
+                                    }
+                                }
+                            }
+                            break;
                         }
+                        Ok(None) => {
+                            if let Ok(meta) = fs::metadata(dest) {
+                                let len = meta.len();
+                                let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                on_progress(
+                                    len,
+                                    expected_total.max(len),
+                                    (len as f64 / elapsed) as u64,
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                        Err(_) => break,
                     }
                 }
             }
+            let _ = fs::remove_file(dest);
         }
     }
 
@@ -8050,7 +8198,7 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
                     current_version: current_version.clone(),
                     latest_version: current_version.clone(),
                     has_update: false,
-                    release_name: format!("NeuroVeil VPN v{} (Build 2100)", current_version),
+                    release_name: format!("NeuroVeil VPN v{}", current_version),
                     release_notes: "В репозитории GitHub пока нет опубликованных релизов. У вас установлена актуальная версия приложения.".to_string(),
                     published_at: None,
                     html_url: GITHUB_REPO_URL.to_string(),
@@ -8063,12 +8211,12 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
             Err(e) if e == "HTTP 404" || e == "HTTP 403" => {
                 let note = if e == "HTTP 404" {
                     format!(
-                        "Связь с GitHub установлена. У вас актуальная версия v{} (Build 2100).\nПодсказка: если репозиторий lllPredatorlll/NeuroVeil-VPN сейчас закрыт (Private) или пуст, сделайте его публичным (Public) в настройках GitHub (Settings -> Change repository visibility -> Public) и выгрузите файлы проекта.",
+                        "Связь с GitHub установлена. У вас актуальная версия v{}.\nПодсказка: если репозиторий lllPredatorlll/NeuroVeil-VPN сейчас закрыт (Private) или пуст, сделайте его публичным (Public) в настройках GitHub и выгрузите релиз.",
                         current_version
                     )
                 } else {
                     format!(
-                        "Связь с GitHub установлена. У вас актуальная версия v{} (Build 2100).",
+                        "Связь с GitHub установлена. У вас актуальная версия v{}.",
                         current_version
                     )
                 };
@@ -8076,7 +8224,7 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
                     current_version: current_version.clone(),
                     latest_version: current_version.clone(),
                     has_update: false,
-                    release_name: format!("NeuroVeil VPN v{} (Build 2100)", current_version),
+                    release_name: format!("NeuroVeil VPN v{}", current_version),
                     release_notes: note,
                     published_at: None,
                     html_url: GITHUB_REPO_URL.to_string(),
@@ -8099,9 +8247,13 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
 async fn download_and_install_update(
     download_url: String,
     asset_name: Option<String>,
+    expected_size: Option<u64>,
     app: AppHandle,
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
+    let expected_total = expected_size.unwrap_or(0);
+    emit_update_progress(&app, "connecting", 0, expected_total, 0);
+
     #[cfg(target_os = "android")]
     {
         let _ = state;
@@ -8132,19 +8284,33 @@ async fn download_and_install_update(
 
         let url_clone = trimmed_url.clone();
         let dl_path_clone = tmp_path.clone();
-        if let Err(dl_err) = tokio::task::spawn_blocking(move || {
-            download_url_to_file_with_tunnel(&url_clone, &dl_path_clone)
+        let app_for_dl = app.clone();
+        let downloaded_bytes = match tokio::task::spawn_blocking(move || {
+            download_url_to_file_with_progress(
+                &url_clone,
+                &dl_path_clone,
+                expected_total,
+                |downloaded, total, speed| {
+                    emit_update_progress(&app_for_dl, "downloading", downloaded, total, speed);
+                },
+            )
         })
         .await
         .map_err(|e| format!("Ошибка задачи загрузки APK: {}", e))?
         {
-            let _ = fs::remove_file(&tmp_path);
-            let _ = crate::android_vpn::open_url(&app, trimmed_url);
-            return Err(format!(
-                "Не удалось скачать APK напрямую ({}). Открыта ссылка в браузере.",
-                dl_err
-            ));
-        }
+            Ok(bytes) => bytes,
+            Err(dl_err) => {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = crate::android_vpn::open_url(&app, trimmed_url);
+                return Err(format!(
+                    "Не удалось скачать APK напрямую ({}). Открыта ссылка в браузере.",
+                    dl_err
+                ));
+            }
+        };
+
+        let final_total = expected_total.max(downloaded_bytes);
+        emit_update_progress(&app, "verifying", downloaded_bytes, final_total, 0);
 
         let valid_apk = (|| -> bool {
             use std::io::Read;
@@ -8173,9 +8339,12 @@ async fn download_and_install_update(
             .map_err(|e| format!("Не удалось сохранить APK для установки: {}", e))?;
         let _ = fs::remove_file(&tmp_path);
 
+        emit_update_progress(&app, "installing", final_total, final_total, 0);
+
         let apk_str = apk_path.to_string_lossy().to_string();
+        let app_for_install = app.clone();
         let res = tauri::async_runtime::spawn_blocking(move || {
-            crate::android_vpn::install_apk(&app, apk_str)
+            crate::android_vpn::install_apk(&app_for_install, apk_str)
         })
         .await
         .map_err(|e| format!("Ошибка запуска установщика APK: {}", e))??;
@@ -8185,31 +8354,119 @@ async fn download_and_install_update(
 
     #[cfg(not(target_os = "android"))]
     {
-    let fname = asset_name
-        .unwrap_or_else(|| "NeuroVeil_Update.exe".to_string())
-        .to_lowercase();
+        let fname = asset_name
+            .unwrap_or_else(|| "NeuroVeil_Update.exe".to_string())
+            .to_lowercase();
 
-    let temp_dir = std::env::temp_dir();
-    let temp_download_path = temp_dir.join(format!("neuroveil_update_{}.tmp", Uuid::new_v4()));
-    let url_clone = download_url.clone();
-    let dl_path_clone = temp_download_path.clone();
+        let temp_dir = std::env::temp_dir();
+        let temp_download_path = temp_dir.join(format!("neuroveil_update_{}.tmp", Uuid::new_v4()));
+        let url_clone = download_url.clone();
+        let dl_path_clone = temp_download_path.clone();
+        let app_for_dl = app.clone();
 
-    tokio::task::spawn_blocking(move || {
-        download_url_to_file_with_tunnel(&url_clone, &dl_path_clone)
-    })
-    .await
-    .map_err(|e| format!("Ошибка загрузки обновления: {}", e))??;
+        let downloaded_bytes = tokio::task::spawn_blocking(move || {
+            download_url_to_file_with_progress(
+                &url_clone,
+                &dl_path_clone,
+                expected_total,
+                |downloaded, total, speed| {
+                    emit_update_progress(&app_for_dl, "downloading", downloaded, total, speed);
+                },
+            )
+        })
+        .await
+        .map_err(|e| format!("Ошибка загрузки обновления: {}", e))??;
 
-    // If the downloaded file is a Setup installer (.exe with setup), run installer and close app
-    let is_installer = fname.contains("setup") || fname.ends_with(".msi");
+        let final_total = expected_total.max(downloaded_bytes);
+        emit_update_progress(&app, "verifying", downloaded_bytes, final_total, 0);
 
-    if is_installer {
-        let ext = if fname.ends_with(".msi") { "msi" } else { "exe" };
-        let installer_path = temp_dir.join(format!("NeuroVeil_VPN_Update_Setup.{}", ext));
-        let _ = fs::remove_file(&installer_path);
-        fs::rename(&temp_download_path, &installer_path)
-            .or_else(|_| fs::copy(&temp_download_path, &installer_path).map(|_| ()))
-            .map_err(|e| format!("Не удалось подготовить установщик обновления: {}", e))?;
+        // Verify downloaded binary header & size before touching the installed app
+        let is_msi = fname.ends_with(".msi");
+        let valid_binary = (|| -> bool {
+            use std::io::Read;
+            let Ok(meta) = fs::metadata(&temp_download_path) else {
+                return false;
+            };
+            if meta.len() < 500_000 {
+                return false;
+            }
+            let Ok(mut f) = fs::File::open(&temp_download_path) else {
+                return false;
+            };
+            if is_msi {
+                let mut magic = [0u8; 4];
+                f.read_exact(&mut magic).is_ok() && magic == [0xD0, 0xCF, 0x11, 0xE0]
+            } else {
+                let mut magic = [0u8; 2];
+                f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+            }
+        })();
+
+        if !valid_binary {
+            let _ = fs::remove_file(&temp_download_path);
+            return Err("Скачанный файл обновления поврежден или не является исполняемым файлом Windows.".to_string());
+        }
+
+        emit_update_progress(&app, "installing", final_total, final_total, 0);
+
+        // If the downloaded file is a Setup installer (.exe with setup), run installer and close app
+        let is_installer = fname.contains("setup") || is_msi;
+
+        if is_installer {
+            let ext = if is_msi { "msi" } else { "exe" };
+            let installer_path = temp_dir.join(format!("NeuroVeil_VPN_Update_Setup.{}", ext));
+            let _ = fs::remove_file(&installer_path);
+            fs::rename(&temp_download_path, &installer_path)
+                .or_else(|_| fs::copy(&temp_download_path, &installer_path).map(|_| ()))
+                .map_err(|e| format!("Не удалось подготовить установщик обновления: {}", e))?;
+            let _ = fs::remove_file(&temp_download_path);
+
+            if let Ok(mut rt) = state.lock() {
+                stop_singbox_internal(&mut rt);
+                save_persistent_state(&rt.persistent);
+            }
+
+            emit_update_progress(&app, "restarting", final_total, final_total, 0);
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+            let installer_str = installer_path.to_string_lossy().to_string();
+            let mut cmd = Command::new("cmd");
+            if ext == "msi" {
+                cmd.args([
+                    "/C",
+                    &format!("ping 127.0.0.1 -n 2 > nul & msiexec /i \"{}\"", installer_str),
+                ]);
+            } else {
+                cmd.args([
+                    "/C",
+                    &format!("ping 127.0.0.1 -n 2 > nul & start \"\" \"{}\"", installer_str),
+                ]);
+            }
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.spawn();
+
+            app.exit(0);
+            return Ok("Запуск установщика обновления...".to_string());
+        }
+
+        // Portable / Standalone executable in-place self-update
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь текущего .exe: {}", e))?;
+        let old_exe = current_exe.with_extension("old.exe");
+        let _ = fs::remove_file(&old_exe);
+
+        fs::rename(&current_exe, &old_exe).map_err(|e| {
+            let _ = fs::remove_file(&temp_download_path);
+            format!("Не удалось переименовать текущий исполняемый файл для обновления: {}", e)
+        })?;
+
+        if let Err(e) = fs::copy(&temp_download_path, &current_exe) {
+            // Rollback on failure
+            let _ = fs::rename(&old_exe, &current_exe);
+            let _ = fs::remove_file(&temp_download_path);
+            return Err(format!("Не удалось записать новый исполняемый файл: {}", e));
+        }
         let _ = fs::remove_file(&temp_download_path);
 
         if let Ok(mut rt) = state.lock() {
@@ -8217,67 +8474,25 @@ async fn download_and_install_update(
             save_persistent_state(&rt.persistent);
         }
 
-        let installer_str = installer_path.to_string_lossy().to_string();
+        emit_update_progress(&app, "restarting", final_total, final_total, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let current_exe_str = current_exe.to_string_lossy().to_string();
+        let old_exe_str = old_exe.to_string_lossy().to_string();
         let mut cmd = Command::new("cmd");
-        if ext == "msi" {
-            cmd.args([
-                "/C",
-                &format!("ping 127.0.0.1 -n 2 > nul & msiexec /i \"{}\"", installer_str),
-            ]);
-        } else {
-            cmd.args([
-                "/C",
-                &format!("ping 127.0.0.1 -n 2 > nul & start \"\" \"{}\"", installer_str),
-            ]);
-        }
+        cmd.args([
+            "/C",
+            &format!(
+                "ping 127.0.0.1 -n 2 > nul & del /F /Q \"{}\" > nul 2>&1 & start \"\" \"{}\"",
+                old_exe_str, current_exe_str
+            ),
+        ]);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.spawn();
 
         app.exit(0);
-        return Ok("Запуск установщика обновления...".to_string());
-    }
-
-    // Portable / Standalone executable in-place self-update
-    let current_exe = std::env::current_exe()
-        .map_err(|e| format!("Не удалось определить путь текущего .exe: {}", e))?;
-    let old_exe = current_exe.with_extension("old.exe");
-    let _ = fs::remove_file(&old_exe);
-
-    fs::rename(&current_exe, &old_exe).map_err(|e| {
-        let _ = fs::remove_file(&temp_download_path);
-        format!("Не удалось переименовать текущий исполняемый файл для обновления: {}", e)
-    })?;
-
-    if let Err(e) = fs::copy(&temp_download_path, &current_exe) {
-        // Rollback on failure
-        let _ = fs::rename(&old_exe, &current_exe);
-        let _ = fs::remove_file(&temp_download_path);
-        return Err(format!("Не удалось записать новый исполняемый файл: {}", e));
-    }
-    let _ = fs::remove_file(&temp_download_path);
-
-    if let Ok(mut rt) = state.lock() {
-        stop_singbox_internal(&mut rt);
-        save_persistent_state(&rt.persistent);
-    }
-
-    let current_exe_str = current_exe.to_string_lossy().to_string();
-    let old_exe_str = old_exe.to_string_lossy().to_string();
-    let mut cmd = Command::new("cmd");
-    cmd.args([
-        "/C",
-        &format!(
-            "ping 127.0.0.1 -n 2 > nul & del /F /Q \"{}\" > nul 2>&1 & start \"\" \"{}\"",
-            old_exe_str, current_exe_str
-        ),
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.spawn();
-
-    app.exit(0);
-    Ok("Обновление установлено, перезапуск приложения...".to_string())
+        Ok("Обновление установлено, перезапуск приложения...".to_string())
     }
 }
 

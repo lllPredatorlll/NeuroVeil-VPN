@@ -824,7 +824,7 @@ pub struct VpsCredentials {
     pub deploy_ss: bool,
     #[serde(default)]
     pub deploy_awg: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub deploy_ssh: bool,
     #[serde(default = "default_true")]
     pub deploy_shadowtls: bool,
@@ -832,13 +832,13 @@ pub struct VpsCredentials {
     pub shadowtls_port: u16,
     #[serde(default = "default_reality_sni")]
     pub shadowtls_sni: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub deploy_vless_ws: bool,
     #[serde(default = "default_vless_ws_port")]
     pub vless_ws_port: u16,
     #[serde(default)]
     pub cdn_domain: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub deploy_webrtc: bool,
     #[serde(default = "default_webrtc_port")]
     pub webrtc_port: u16,

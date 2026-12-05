@@ -885,10 +885,17 @@ pub async fn test_ssh_connection(app: &AppHandle, creds: &VpsCredentials) -> Res
 }
 
 pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<DeployResult, String> {
+    let mut creds = creds.clone();
+    // Removed standalone protocols (kept disabled so legacy state never deploys them;
+    // ShadowTLS v3 keeps its internal 127.0.0.1 loopback backend independently).
+    creds.deploy_ss = false;
+    creds.deploy_ssh = false;
+    creds.deploy_vless_ws = false;
+    creds.deploy_webrtc = false;
+
     let any_proto = creds.deploy_vless
         || creds.deploy_hy2
         || creds.deploy_tuic
-        || creds.deploy_ss
         || creds.deploy_awg
         || creds.deploy_awg_quic
         || creds.deploy_awg_vless
@@ -896,13 +903,10 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_wg
         || creds.deploy_enigma
         || creds.deploy_hydra
-        || creds.deploy_ssh
-        || creds.deploy_shadowtls
-        || creds.deploy_vless_ws
-        || creds.deploy_webrtc;
+        || creds.deploy_shadowtls;
 
     if !any_proto {
-        return Err("Выберите хотя бы один протокол для развертывания (VLESS Reality, Hysteria 2, TUIC v5, Shadowsocks, Enigma v1, Enigma v2 Hydra, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH Tunnel)".to_string());
+        return Err("Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS Reality, Enigma v1, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, Hysteria 2, TUIC v5 или ShadowTLS v3)".to_string());
     }
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;
@@ -911,16 +915,11 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || need_awg_server
         || creds.deploy_hy2
         || creds.deploy_tuic
-        || creds.deploy_ss
         || creds.deploy_awg2
         || creds.deploy_wg
         || creds.deploy_enigma
         || creds.deploy_hydra
-        || creds.deploy_shadowtls
-        || creds.deploy_vless_ws
-        || creds.deploy_webrtc;
-
-    let mut creds = creds.clone();
+        || creds.deploy_shadowtls;
     if need_awg_server && (creds.awg_port == 0 || creds.awg_port == 51820) {
         creds.awg_port = random_u32_in_range(20000, 55000) as u16;
         emit_log(app, &format!("Авто-рандомизация: выбран порт Amnezia 3.1 UDP {}", creds.awg_port));

@@ -71,9 +71,6 @@ import {
   MapPin,
   BarChart3,
   Clock,
-  Waypoints,
-  ArrowRight,
-  ArrowLeftRight,
 } from "lucide-react";
 import QRCode from "qrcode";
 import appIconLogo from "./assets/app-icon.png";
@@ -82,12 +79,7 @@ import { LOCALES, Language } from "./locales";
 import {
   AppPersistentState,
   AppUpdateInfo,
-  BridgeClientConfig,
-  BridgeConfig,
-  BridgePairDeployRequest,
-  BridgePairDeployResult,
-  BridgePairPreset,
-  CreateBridgeClientRequest,
+  AppUpdateProgressEvent,
   DeployResult,
   PortProbeResult,
   ReplaceVpsIpResult,
@@ -106,7 +98,7 @@ import {
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2290";
+const APP_BUILD = "2300";
 
 function isHydraProtocol(protocol?: string | null): boolean {
   const p = (protocol || "").trim().toLowerCase();
@@ -668,10 +660,7 @@ type VpsDeviceProtocolId =
   | "wireguard"
   | "hysteria2"
   | "tuic"
-  | "shadowtls"
-  | "shadowsocks"
-  | "vless_ws"
-  | "webrtc";
+  | "shadowtls";
 
 const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
   "enigma_v2",
@@ -685,9 +674,6 @@ const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
   "hysteria2",
   "tuic",
   "shadowtls",
-  "shadowsocks",
-  "vless_ws",
-  "webrtc",
 ];
 
 function isProtocolAvailableInContainer(
@@ -720,12 +706,6 @@ function isProtocolAvailableInContainer(
       return labels.includes("TUIC v5");
     case "shadowtls":
       return labels.includes("ShadowTLS v3");
-    case "shadowsocks":
-      return labels.includes("Shadowsocks");
-    case "vless_ws":
-      return labels.includes("VLESS WS");
-    case "webrtc":
-      return labels.includes("WebRTC");
   }
 }
 
@@ -768,70 +748,8 @@ function NeuralWiresIcon({ className = "w-6 h-6" }: { className?: string }) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "vps" | "profiles" | "routing" | "bridge" | "settings" | "about"
+    "dashboard" | "vps" | "profiles" | "routing" | "settings" | "about"
   >("dashboard");
-
-  // Bridge Mode (2-Hop Cascade) state
-  const [bridgeConfig, setBridgeConfig] = useState<BridgeConfig>({
-    enabled: false,
-    entry_profile_id: null,
-    exit_profile_id: null,
-    saved_pairs: [],
-  });
-  const [bridgeEntryId, setBridgeEntryId] = useState<string>("");
-  const [bridgeExitId, setBridgeExitId] = useState<string>("");
-  const [bridgePairName, setBridgePairName] = useState<string>("");
-  const [bridgeConnecting, setBridgeConnecting] = useState<boolean>(false);
-  const [bridgeEntryPing, setBridgeEntryPing] = useState<number | null>(null);
-  const [bridgePingingEntry, setBridgePingingEntry] = useState<boolean>(false);
-  const [bridgeSavingPair, setBridgeSavingPair] = useState<boolean>(false);
-  const [selectedBridgePairId, setSelectedBridgePairId] = useState<string>("");
-  const [bridgePairForm, setBridgePairForm] = useState<BridgePairDeployRequest>({
-    pair_name: "",
-    entry_host: "",
-    entry_ssh_port: 22,
-    entry_username: "root",
-    entry_password: "",
-    entry_protocol: "vless",
-    exit_host: "",
-    exit_ssh_port: 22,
-    exit_username: "root",
-    exit_password: "",
-    exit_protocol: "amneziawg",
-    save_pair_preset: true,
-    auto_connect_after_deploy: true,
-  });
-  const [bridgeDeploying, setBridgeDeploying] = useState<boolean>(false);
-  const bridgeDeployingRef = useRef<boolean>(false);
-  const [bridgeDeployLogs, setBridgeDeployLogs] = useState<string[]>([]);
-  const bridgeDeployLogsEndRef = useRef<HTMLDivElement | null>(null);
-  const [bridgeTestingServer, setBridgeTestingServer] = useState<null | "entry" | "exit">(null);
-  const [showBridgeEntryPass, setShowBridgeEntryPass] = useState<boolean>(false);
-  const [showBridgeExitPass, setShowBridgeExitPass] = useState<boolean>(false);
-  const [bridgeLastDeployResult, setBridgeLastDeployResult] =
-    useState<BridgePairDeployResult | null>(null);
-  const [bridgeManageSection, setBridgeManageSection] = useState<"cascade" | "clients">("cascade");
-  const [bridgeClientForm, setBridgeClientForm] = useState<CreateBridgeClientRequest>({
-    name: "",
-    protocol: "wireguard",
-    entry_host: "",
-    entry_ssh_port: 22,
-    entry_username: "root",
-    entry_password: "",
-    exit_profile_id: "",
-    custom_port: 0,
-    reality_sni: "www.microsoft.com",
-  });
-  const [bridgeClientCreating, setBridgeClientCreating] = useState<boolean>(false);
-  const [bridgeClientLogs, setBridgeClientLogs] = useState<string[]>([]);
-  const bridgeClientLogsEndRef = useRef<HTMLDivElement | null>(null);
-  const [showBridgeClientPass, setShowBridgeClientPass] = useState<boolean>(false);
-  const [bridgeClientExpandedId, setBridgeClientExpandedId] = useState<string | null>(null);
-  const [bridgeClientQrOpenId, setBridgeClientQrOpenId] = useState<string | null>(null);
-  const [bridgeClientQrMap, setBridgeClientQrMap] = useState<Record<string, string>>({});
-  const [bridgeClientDeletingId, setBridgeClientDeletingId] = useState<string | null>(null);
-  const [bridgeClientRemoveFromServer, setBridgeClientRemoveFromServer] = useState<boolean>(true);
-  const [bridgeClientCopiedId, setBridgeClientCopiedId] = useState<string | null>(null);
 
   const [popupParams, setPopupParams] = useState<{
     mode: string | null;
@@ -1196,14 +1114,14 @@ export default function App() {
       use_ipv6: false,
       ipv6_host: "",
       enable_ipv6_tunnel: true,
-      deploy_ssh: true,
+      deploy_ssh: false,
       deploy_shadowtls: true,
       shadowtls_port: 8443,
       shadowtls_sni: "www.microsoft.com",
-      deploy_vless_ws: true,
+      deploy_vless_ws: false,
       vless_ws_port: 2096,
       cdn_domain: "",
-      deploy_webrtc: true,
+      deploy_webrtc: false,
       webrtc_port: 3478,
       awg_port: autoAwgPort,
       awg_hop_ports: "20000:65000",
@@ -1253,6 +1171,7 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
   const [lastUpdateCheck, setLastUpdateCheck] = useState<string | null>(null);
 
   const handleCheckUpdate = async (silent = false) => {
@@ -1291,6 +1210,13 @@ export default function App() {
       return;
     }
     setInstallingUpdate(true);
+    setUpdateProgress({
+      stage: "connecting",
+      downloaded: 0,
+      total: updateInfo.asset_size || 0,
+      percent: 0,
+      speed_bps: 0,
+    });
     showNotice(
       "info",
       isMobilePlatform
@@ -1301,13 +1227,16 @@ export default function App() {
       const res = await invoke<string>("download_and_install_update", {
         downloadUrl: updateInfo.download_url,
         assetName: updateInfo.asset_name ?? null,
+        expectedSize: updateInfo.asset_size ?? null,
       });
       setInstallingUpdate(false);
+      setUpdateProgress(null);
       if (res) {
         showNotice("success", res);
       }
     } catch (err: any) {
       setInstallingUpdate(false);
+      setUpdateProgress(null);
       showNotice("error", `Не удалось установить обновление: ${String(err)}`);
     }
   };
@@ -1459,15 +1388,6 @@ export default function App() {
 
       if (restored.routing_presets) setRoutingPresets(restored.routing_presets);
       setActivePresetId(restored.active_preset_id || null);
-      if (restored.bridge) {
-        setBridgeConfig(restored.bridge);
-        setBridgeEntryId(restored.bridge.entry_profile_id || "");
-        setBridgeExitId(restored.bridge.exit_profile_id || "");
-      } else {
-        setBridgeConfig({ enabled: false, entry_profile_id: null, exit_profile_id: null, saved_pairs: [] });
-        setBridgeEntryId("");
-        setBridgeExitId("");
-      }
       if (restored.autostart !== undefined) setAutostart(restored.autostart);
       if (restored.start_minimized !== undefined) setStartMinimized(restored.start_minimized);
       if (restored.close_to_tray !== undefined) setCloseToTray(restored.close_to_tray);
@@ -1520,11 +1440,6 @@ export default function App() {
       setRouting(defState.routing);
       setRoutingPresets(defState.routing_presets || []);
       setActivePresetId(null);
-      setBridgeConfig({ enabled: false, entry_profile_id: null, exit_profile_id: null, saved_pairs: [] });
-      setBridgeEntryId("");
-      setBridgeExitId("");
-      setBridgePairName("");
-      setBridgeEntryPing(null);
       setDirectDomainsText("");
       setProxyDomainsText("");
       setDirectIpsText("");
@@ -1937,87 +1852,6 @@ export default function App() {
         if (appState.active_preset_id !== undefined) {
           setActivePresetId(appState.active_preset_id || null);
         }
-        if (appState.bridge) {
-          setBridgeConfig(appState.bridge);
-          setBridgePairForm((prev) => ({
-            ...prev,
-            entry_host: prev.entry_host || appState.bridge?.last_entry_host || "",
-            entry_ssh_port: prev.entry_host
-              ? prev.entry_ssh_port
-              : appState.bridge?.last_entry_ssh_port || prev.entry_ssh_port || 22,
-            entry_username: prev.entry_host
-              ? prev.entry_username
-              : appState.bridge?.last_entry_username || prev.entry_username || "root",
-            entry_protocol: prev.entry_host
-              ? prev.entry_protocol
-              : appState.bridge?.last_entry_protocol || prev.entry_protocol || "vless",
-            exit_host: prev.exit_host || appState.bridge?.last_exit_host || "",
-            exit_ssh_port: prev.exit_host
-              ? prev.exit_ssh_port
-              : appState.bridge?.last_exit_ssh_port || prev.exit_ssh_port || 22,
-            exit_username: prev.exit_host
-              ? prev.exit_username
-              : appState.bridge?.last_exit_username || prev.exit_username || "root",
-            exit_protocol: prev.exit_host
-              ? prev.exit_protocol
-              : appState.bridge?.last_exit_protocol || prev.exit_protocol || "amneziawg",
-          }));
-          const validIds = new Set(appState.profiles.map((p) => p.id));
-          const savedEntry =
-            appState.bridge.entry_profile_id && validIds.has(appState.bridge.entry_profile_id)
-              ? appState.bridge.entry_profile_id
-              : "";
-          const savedExit =
-            appState.bridge.exit_profile_id && validIds.has(appState.bridge.exit_profile_id)
-              ? appState.bridge.exit_profile_id
-              : "";
-          const savedEntryProf = appState.profiles.find((p) => p.id === savedEntry);
-          setBridgeClientForm((prev) => ({
-            ...prev,
-            entry_host:
-              prev.entry_host ||
-              appState.bridge?.last_entry_host ||
-              savedEntryProf?.server ||
-              "",
-            entry_ssh_port: prev.entry_host
-              ? prev.entry_ssh_port
-              : appState.bridge?.last_entry_ssh_port || prev.entry_ssh_port || 22,
-            entry_username: prev.entry_host
-              ? prev.entry_username
-              : appState.bridge?.last_entry_username || prev.entry_username || "root",
-            exit_profile_id:
-              (prev.exit_profile_id && validIds.has(prev.exit_profile_id)
-                ? prev.exit_profile_id
-                : "") ||
-              savedExit ||
-              appState.profiles.find((p) => p.id !== savedEntry && !isEnigmaKeybookProtocol(p.protocol))?.id ||
-              "",
-          }));
-          setBridgeEntryId((prev) => {
-            if (savedEntry) return savedEntry;
-            if (prev && validIds.has(prev)) return prev;
-            return appState.profiles[0]?.id || "";
-          });
-          setBridgeExitId((prev) => {
-            if (savedExit) return savedExit;
-            if (prev && validIds.has(prev)) return prev;
-            const fallbackExit = appState.profiles.find(
-              (p) => p.id !== (savedEntry || appState.profiles[0]?.id) && !isEnigmaKeybookProtocol(p.protocol)
-            );
-            return fallbackExit?.id || "";
-          });
-        } else if (appState.profiles.length > 0) {
-          const validIds = new Set(appState.profiles.map((p) => p.id));
-          setBridgeEntryId((prev) => (prev && validIds.has(prev) ? prev : appState.profiles[0]?.id || ""));
-          setBridgeExitId((prev) => {
-            if (prev && validIds.has(prev)) return prev;
-            const second = appState.profiles.find(
-              (p) => p.id !== appState.profiles[0]?.id && !isEnigmaKeybookProtocol(p.protocol)
-            );
-            return second?.id || "";
-          });
-        }
-
         if (appState.saved_vps) {
           const savedH1 = appState.saved_vps!.awg_h1;
           const savedH2 = appState.saved_vps!.awg_h2;
@@ -2029,20 +1863,20 @@ export default function App() {
             deploy_vless: appState.saved_vps!.deploy_vless !== undefined ? appState.saved_vps!.deploy_vless : true,
             deploy_hy2: appState.saved_vps!.deploy_hy2 !== undefined ? appState.saved_vps!.deploy_hy2 : true,
             deploy_tuic: appState.saved_vps!.deploy_tuic !== undefined ? appState.saved_vps!.deploy_tuic : false,
-            deploy_ss: appState.saved_vps!.deploy_ss !== undefined ? appState.saved_vps!.deploy_ss : false,
+            deploy_ss: false,
             deploy_awg: appState.saved_vps!.deploy_awg !== undefined ? appState.saved_vps!.deploy_awg : true,
             deploy_awg_quic: appState.saved_vps!.deploy_awg_quic !== undefined ? appState.saved_vps!.deploy_awg_quic : true,
             deploy_awg_vless: appState.saved_vps!.deploy_awg_vless !== undefined ? appState.saved_vps!.deploy_awg_vless : true,
             deploy_awg2: appState.saved_vps!.deploy_awg2 !== undefined ? appState.saved_vps!.deploy_awg2 : false,
             deploy_wg: appState.saved_vps!.deploy_wg !== undefined ? appState.saved_vps!.deploy_wg : false,
-            deploy_ssh: appState.saved_vps!.deploy_ssh !== undefined ? appState.saved_vps!.deploy_ssh : true,
+            deploy_ssh: false,
             deploy_shadowtls: appState.saved_vps!.deploy_shadowtls !== undefined ? appState.saved_vps!.deploy_shadowtls : true,
             shadowtls_port: appState.saved_vps!.shadowtls_port || 8443,
             shadowtls_sni: appState.saved_vps!.shadowtls_sni || "www.microsoft.com",
-            deploy_vless_ws: appState.saved_vps!.deploy_vless_ws !== undefined ? appState.saved_vps!.deploy_vless_ws : true,
+            deploy_vless_ws: false,
             vless_ws_port: appState.saved_vps!.vless_ws_port || 2096,
             cdn_domain: appState.saved_vps!.cdn_domain || "",
-            deploy_webrtc: appState.saved_vps!.deploy_webrtc !== undefined ? appState.saved_vps!.deploy_webrtc : true,
+            deploy_webrtc: false,
             webrtc_port: appState.saved_vps!.webrtc_port || 3478,
             awg_port: (appState.saved_vps!.awg_port && appState.saved_vps!.awg_port !== 51820) ? appState.saved_vps!.awg_port : getRandomInt(21000, 55000),
             awg_hop_ports: appState.saved_vps!.awg_hop_ports || "20000:65000",
@@ -2179,18 +2013,14 @@ export default function App() {
 
     const unlistenPromise = listen<string>("vps-log", (event) => {
       setVpsLogs((prev) => [...prev, event.payload]);
-      if (bridgeDeployingRef.current) {
-        setBridgeDeployLogs((prev) => [...prev, event.payload]);
+    });
+
+    const unlistenUpdateProgressPromise = listen<AppUpdateProgressEvent>(
+      "app-update-progress",
+      (event) => {
+        setUpdateProgress(event.payload);
       }
-    });
-
-    const unlistenBridgeDeployLogPromise = listen<string>("bridge-deploy-log", (event) => {
-      setBridgeDeployLogs((prev) => [...prev, event.payload]);
-    });
-
-    const unlistenBridgeGatewayLogPromise = listen<string>("bridge-gateway-log", (event) => {
-      setBridgeClientLogs((prev) => [...prev, event.payload]);
-    });
+    );
 
     const unlistenStatePromise = listen("state-updated", () => {
       init();
@@ -2248,22 +2078,13 @@ export default function App() {
       window.removeEventListener("popstate", handlePopState);
       unlistenUiPrefsPromise.then((unlisten) => unlisten());
       unlistenPromise.then((unlisten) => unlisten());
-      unlistenBridgeDeployLogPromise.then((unlisten) => unlisten());
-      unlistenBridgeGatewayLogPromise.then((unlisten) => unlisten());
+      unlistenUpdateProgressPromise.then((unlisten) => unlisten());
       unlistenStatePromise.then((unlisten) => unlisten());
       unlistenPopupParamsPromise.then((unlisten) => unlisten());
       unlistenProcessPickedPromise.then((unlisten) => unlisten());
       unlistenConfirmCleanPromise.then((unlisten) => unlisten());
     };
   }, []);
-
-  useEffect(() => {
-    bridgeDeployLogsEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [bridgeDeployLogs]);
-
-  useEffect(() => {
-    bridgeClientLogsEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [bridgeClientLogs]);
 
   useEffect(() => {
     if (!status.is_connecting && !status.is_handshaking) return;
@@ -2535,47 +2356,14 @@ export default function App() {
   // PC dashboard and routing tabs only show profiles designated for this PC
   const dashboardProfiles = profiles.filter((p) => p.pinned_on_pc !== false);
   const effectiveDashboardProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
-
-  const isBridgeAutoProfileName = (name?: string | null) => {
-    const n = (name || "").trim();
-    return (
-      n.startsWith("Мост Вход • ") ||
-      n.startsWith("Мост Выход • ") ||
-      n.endsWith(" [Вход]") ||
-      n.endsWith(" [Выход]")
-    );
-  };
-
-  const validSavedBridgePairs = (bridgeConfig.saved_pairs || []).filter(
-    (pair) =>
-      profiles.some((p) => p.id === pair.entry_profile_id) &&
-      profiles.some((p) => p.id === pair.exit_profile_id)
-  );
-
-  const hiddenBridgeServiceIds = new Set<string>();
-  for (const pair of validSavedBridgePairs) {
-    const entryP = profiles.find((p) => p.id === pair.entry_profile_id);
-    const exitP = profiles.find((p) => p.id === pair.exit_profile_id);
-    if (entryP && isBridgeAutoProfileName(entryP.name)) {
-      hiddenBridgeServiceIds.add(entryP.id);
-    }
-    if (exitP && isBridgeAutoProfileName(exitP.name)) {
-      hiddenBridgeServiceIds.add(exitP.id);
-    }
-  }
-
-  const visibleDashboardProfiles = effectiveDashboardProfiles.filter(
-    (p) => !hiddenBridgeServiceIds.has(p.id)
-  );
+  const visibleDashboardProfiles = effectiveDashboardProfiles;
 
   // Sync block in Tab 3 ONLY shows active server profiles when logged in as VPS admin,
   // and completely clears them upon logout or disconnection.
   const serverProfiles = isVpsAdmin ? syncedServerProfiles : [];
   const effectiveClientProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
-  const visibleClientProfiles = effectiveClientProfiles.filter(
-    (p) => !hiddenBridgeServiceIds.has(p.id)
-  );
-  const totalVisibleTunnelCount = validSavedBridgePairs.length + visibleDashboardProfiles.length;
+  const visibleClientProfiles = effectiveClientProfiles;
+  const totalVisibleTunnelCount = visibleDashboardProfiles.length;
 
   const selectedProfile =
     dashboardProfiles.find((p) => p.id === selectedProfileId) ||
@@ -2583,33 +2371,6 @@ export default function App() {
     profiles.find((p) => p.id === selectedProfileId) ||
     profiles[0] ||
     null;
-
-  const selectedBridgePair: BridgePairPreset | null = (() => {
-    if ((status.connected || status.is_connecting) && status.bridge_active) {
-      const livePair = validSavedBridgePairs.find(
-        (pair) =>
-          pair.entry_profile_id === status.bridge_entry_profile_id &&
-          pair.exit_profile_id === status.active_profile_id
-      );
-      if (livePair) return livePair;
-    }
-    if (selectedBridgePairId) {
-      const picked = validSavedBridgePairs.find((pair) => pair.id === selectedBridgePairId);
-      if (picked) return picked;
-    }
-    if (selectedProfile && hiddenBridgeServiceIds.has(selectedProfile.id)) {
-      const matching = validSavedBridgePairs.find(
-        (pair) =>
-          pair.exit_profile_id === selectedProfile.id ||
-          pair.entry_profile_id === selectedProfile.id
-      );
-      if (matching) return matching;
-    }
-    if (visibleDashboardProfiles.length === 0 && validSavedBridgePairs.length > 0) {
-      return validSavedBridgePairs[0];
-    }
-    return null;
-  })();
 
   const activeRoutingProfile =
     dashboardProfiles.find((p) => p.id === (routingProfileId || selectedProfileId)) ||
@@ -2620,7 +2381,6 @@ export default function App() {
 
   const hasTunnelsOrVps =
     effectiveDashboardProfiles.length > 0 ||
-    validSavedBridgePairs.length > 0 ||
     Boolean(vpsCreds.host && vpsCreds.host.trim().length > 0) ||
     isVpsAdmin;
 
@@ -2683,77 +2443,7 @@ export default function App() {
     }
   };
 
-  const handleQuickSelectBridgePair = async (pair: BridgePairPreset) => {
-    setSelectedBridgePairId(pair.id);
-    setSelectedProfileId(pair.exit_profile_id);
-    setRoutingProfileId(pair.exit_profile_id);
-    setBridgeEntryId(pair.entry_profile_id);
-    setBridgeExitId(pair.exit_profile_id);
-    void invoke("select_profile", { profileId: pair.exit_profile_id }).catch(() => {});
-    void persistBridgeSelection(pair.entry_profile_id, pair.exit_profile_id);
-
-    const exitProf = profiles.find((p) => p.id === pair.exit_profile_id);
-    if (exitProf) {
-      const targetRouting = { ...(exitProf.routing || routing), mode: routing.mode };
-      setRouting(targetRouting);
-      setDirectDomainsText((targetRouting.direct_domains || []).join("\n"));
-      setProxyDomainsText((targetRouting.proxy_domains || []).join("\n"));
-      setDirectIpsText((targetRouting.direct_ips || []).join("\n"));
-      setProxyIpsText((targetRouting.proxy_ips || []).join("\n"));
-      setDirectProcessesList(targetRouting.direct_processes || []);
-      setProxyProcessesList(targetRouting.proxy_processes || []);
-    }
-
-    const isSameLiveBridge =
-      status.connected &&
-      status.bridge_active &&
-      status.bridge_entry_profile_id === pair.entry_profile_id &&
-      status.active_profile_id === pair.exit_profile_id;
-
-    if (status.connected && !connecting && !bridgeConnecting && !isSameLiveBridge) {
-      await handleConnectBridge(pair.entry_profile_id, pair.exit_profile_id);
-    }
-  };
-
-  const handleDeleteBridgePairAndServiceProfiles = async (pair: BridgePairPreset) => {
-    try {
-      const updatedBridge = await invoke<BridgeConfig>("delete_bridge_pair_preset", {
-        pairId: pair.id,
-      });
-      setBridgeConfig(updatedBridge);
-      if (selectedBridgePairId === pair.id) {
-        setSelectedBridgePairId("");
-      }
-
-      const remainingIds = new Set<string>();
-      for (const rem of updatedBridge.saved_pairs || []) {
-        remainingIds.add(rem.entry_profile_id);
-        remainingIds.add(rem.exit_profile_id);
-      }
-
-      const toDeleteIds = [pair.entry_profile_id, pair.exit_profile_id].filter((pid) => {
-        if (remainingIds.has(pid)) return false;
-        const prof = profiles.find((p) => p.id === pid);
-        return Boolean(prof && isBridgeAutoProfileName(prof.name));
-      });
-
-      let latestProfiles: VpnProfile[] | null = null;
-      for (const pid of toDeleteIds) {
-        try {
-          latestProfiles = await invoke<VpnProfile[]>("delete_profile", { id: pid });
-        } catch {}
-      }
-      if (latestProfiles) {
-        setProfiles(latestProfiles);
-      }
-      showNotice("info", `Связка моста «${pair.name}» удалена.`);
-    } catch (err: any) {
-      showNotice("error", String(err));
-    }
-  };
-
   const handleQuickSwitchProfile = async (profileId: string) => {
-    setSelectedBridgePairId("");
     setSelectedProfileId(profileId);
     setRoutingProfileId(profileId);
     void invoke("select_profile", { profileId }).catch(() => {});
@@ -2770,7 +2460,7 @@ export default function App() {
     if (
       status.connected &&
       !connecting &&
-      (status.active_profile_id !== profileId || status.bridge_active)
+      status.active_profile_id !== profileId
     ) {
       if (
         target &&
@@ -2986,14 +2676,6 @@ export default function App() {
       return;
     }
 
-    if (selectedBridgePair) {
-      await handleConnectBridge(
-        selectedBridgePair.entry_profile_id,
-        selectedBridgePair.exit_profile_id
-      );
-      return;
-    }
-
     const myGen = ++connectAttemptGenRef.current;
     setConnecting(true);
     try {
@@ -3071,546 +2753,6 @@ export default function App() {
       if (connectAttemptGenRef.current === myGen) {
         setConnecting(false);
       }
-    }
-  };
-
-  // Bridge Mode (2-Hop Cascade) helpers & handlers
-  const bridgeEntryProfile = profiles.find((p) => p.id === bridgeEntryId) || null;
-  const bridgeExitProfile = profiles.find((p) => p.id === bridgeExitId) || null;
-
-  const getBridgeCompatError = (
-    entry: VpnProfile | null,
-    exit: VpnProfile | null
-  ): string | null => {
-    if (!entry || !exit) return "Выберите Входной мост и Выходной сервер.";
-    if (entry.id === exit.id) return "Входной мост и Выходной сервер должны быть разными профилями.";
-    if (isEnigmaKeybookProtocol(exit.protocol)) {
-      return "Enigma / Hydra не может быть Выходным сервером (использует локальный шлюз). Поставьте его на Входной мост.";
-    }
-    const isTcpOnlyEntry = entry.protocol === "ssh" || entry.protocol === "shadowtls";
-    const isUdpOnlyExit =
-      exit.protocol === "wireguard" ||
-      exit.protocol === "amneziawg" ||
-      exit.protocol === "awg2" ||
-      exit.protocol === "awg_quic" ||
-      exit.protocol === "hysteria2" ||
-      exit.protocol === "tuic";
-    if (isTcpOnlyEntry && isUdpOnlyExit) {
-      return `TCP-вход (${entry.protocol.toUpperCase()}) не передаёт чистый UDP-выход (${exit.protocol.toUpperCase()}). Выберите на Выход TCP-протокол (VLESS Reality, AWG+VLESS, VLESS WS, WebRTC, Shadowsocks) или смените Входной мост.`;
-    }
-    return null;
-  };
-
-  const bridgeCompatError = getBridgeCompatError(bridgeEntryProfile, bridgeExitProfile);
-
-  const persistBridgeSelection = async (nextEntryId: string, nextExitId: string) => {
-    const nextCfg: BridgeConfig = {
-      ...bridgeConfig,
-      entry_profile_id: nextEntryId || null,
-      exit_profile_id: nextExitId || null,
-    };
-    setBridgeConfig(nextCfg);
-    try {
-      await invoke<BridgeConfig>("save_bridge_config", { config: nextCfg });
-    } catch {}
-  };
-
-  const handleSelectBridgeEntry = (id: string) => {
-    setBridgeEntryId(id);
-    setBridgeEntryPing(null);
-    let nextExit = bridgeExitId;
-    if (nextExit === id) {
-      const other = profiles.find((p) => p.id !== id && !isEnigmaKeybookProtocol(p.protocol));
-      nextExit = other?.id || "";
-      setBridgeExitId(nextExit);
-    }
-    void persistBridgeSelection(id, nextExit);
-  };
-
-  const handleSelectBridgeExit = (id: string) => {
-    setBridgeExitId(id);
-    let nextEntry = bridgeEntryId;
-    if (nextEntry === id) {
-      const other = profiles.find((p) => p.id !== id);
-      nextEntry = other?.id || "";
-      setBridgeEntryId(nextEntry);
-    }
-    void persistBridgeSelection(nextEntry, id);
-  };
-
-  const handleSwapBridgeNodes = () => {
-    if (!bridgeEntryId || !bridgeExitId) return;
-    const prevEntry = profiles.find((p) => p.id === bridgeEntryId);
-    if (isEnigmaKeybookProtocol(prevEntry?.protocol)) {
-      showNotice("error", "Enigma / Hydra нельзя перенести на Выходной сервер — оставьте его на Входе.");
-      return;
-    }
-    const nextEntry = bridgeExitId;
-    const nextExit = bridgeEntryId;
-    setBridgeEntryId(nextEntry);
-    setBridgeExitId(nextExit);
-    setBridgeEntryPing(null);
-    void persistBridgeSelection(nextEntry, nextExit);
-  };
-
-  const handlePingBridgeEntry = async () => {
-    if (!bridgeEntryId || bridgePingingEntry) return;
-    setBridgePingingEntry(true);
-    try {
-      const ms = await invoke<number>("ping_profile", { id: bridgeEntryId });
-      setBridgeEntryPing(ms);
-      showNotice("success", `Входной мост доступен: ${ms} мс`);
-    } catch (err: any) {
-      setBridgeEntryPing(-1);
-      showNotice("error", `Входной мост недоступен: ${String(err)}`);
-    } finally {
-      setBridgePingingEntry(false);
-    }
-  };
-
-  const handleConnectBridge = async (overrideEntryId?: string, overrideExitId?: string) => {
-    if (disconnecting || reconnectCooldown || bridgeConnecting) return;
-    const targetEntryId = overrideEntryId ?? bridgeEntryId;
-    const targetExitId = overrideExitId ?? bridgeExitId;
-
-    const isSameActiveBridge =
-      status.connected &&
-      status.bridge_active &&
-      status.bridge_entry_profile_id === targetEntryId &&
-      status.active_profile_id === targetExitId;
-
-    if (isSameActiveBridge && !overrideEntryId && !overrideExitId) {
-      await handleToggleConnect();
-      return;
-    }
-
-    const entryProf = profiles.find((p) => p.id === targetEntryId) || null;
-    const exitProf = profiles.find((p) => p.id === targetExitId) || null;
-    const compatErr = getBridgeCompatError(entryProf, exitProf);
-    if (compatErr) {
-      showNotice("error", compatErr);
-      return;
-    }
-
-    if (overrideEntryId && overrideExitId) {
-      setBridgeEntryId(overrideEntryId);
-      setBridgeExitId(overrideExitId);
-    }
-
-    setBridgeConnecting(true);
-    try {
-      const profRouting = exitProf?.routing || routing;
-      const st = await invoke<VpnStatus>("connect_bridge", {
-        entryProfileId: targetEntryId,
-        exitProfileId: targetExitId,
-        mode: routing.mode || profRouting.mode,
-        splitTunneling: profRouting.split_tunneling,
-      });
-      applyStatusUpdate(st);
-      if (st.connected || st.is_connecting) {
-        showNotice(
-          "success",
-          `Мост 2-Hop запущен: ${entryProf?.name} → ${exitProf?.name}`
-        );
-      } else {
-        showNotice("error", "Не удалось запустить каскад Моста 2-Hop");
-      }
-    } catch (err: any) {
-      showNotice("error", String(err));
-    } finally {
-      setBridgeConnecting(false);
-    }
-  };
-
-  const handleSaveBridgePair = async () => {
-    if (bridgeSavingPair) return;
-    if (bridgeCompatError) {
-      showNotice("error", bridgeCompatError);
-      return;
-    }
-    setBridgeSavingPair(true);
-    try {
-      const preset: BridgePairPreset = {
-        id: "",
-        name:
-          bridgePairName.trim() ||
-          `${bridgeEntryProfile?.name || "Вход"} → ${bridgeExitProfile?.name || "Выход"}`,
-        entry_profile_id: bridgeEntryId,
-        exit_profile_id: bridgeExitId,
-      };
-      const updated = await invoke<BridgeConfig>("save_bridge_pair_preset", { preset });
-      setBridgeConfig(updated);
-      setBridgePairName("");
-      showNotice("success", `Связка «${preset.name}» сохранена!`);
-    } catch (err: any) {
-      showNotice("error", String(err));
-    } finally {
-      setBridgeSavingPair(false);
-    }
-  };
-
-  const handleDeleteBridgePair = async (pairId: string) => {
-    try {
-      const updated = await invoke<BridgeConfig>("delete_bridge_pair_preset", { pairId });
-      setBridgeConfig(updated);
-      showNotice("info", "Связка моста удалена.");
-    } catch (err: any) {
-      showNotice("error", String(err));
-    }
-  };
-
-  const bridgeDeployCompatError = (() => {
-    const eHost = bridgePairForm.entry_host.trim();
-    const xHost = bridgePairForm.exit_host.trim();
-    if (eHost && xHost && eHost.toLowerCase() === xHost.toLowerCase()) {
-      return "IP / хост Сервера 1 (Вход) и Сервера 2 (Выход) должны отличаться.";
-    }
-    const isTcpOnlyEntry = bridgePairForm.entry_protocol === "shadowtls";
-    const isUdpOnlyExit =
-      bridgePairForm.exit_protocol === "amneziawg" ||
-      bridgePairForm.exit_protocol === "hysteria2" ||
-      bridgePairForm.exit_protocol === "tuic";
-    if (isTcpOnlyEntry && isUdpOnlyExit) {
-      return `TCP-вход (${bridgePairForm.entry_protocol.toUpperCase()}) не передаёт чистый UDP-выход (${bridgePairForm.exit_protocol.toUpperCase()}). Выберите на Выход VLESS Reality, AWG+VLESS или Shadowsocks, либо смените Входной протокол.`;
-    }
-    return null;
-  })();
-
-  const handleSwapBridgeDeployServers = () => {
-    if (bridgeDeploying) return;
-    setBridgePairForm((prev) => ({
-      ...prev,
-      entry_host: prev.exit_host,
-      entry_ssh_port: prev.exit_ssh_port,
-      entry_username: prev.exit_username,
-      entry_password: prev.exit_password,
-      exit_host: prev.entry_host,
-      exit_ssh_port: prev.entry_ssh_port,
-      exit_username: prev.entry_username,
-      exit_password: prev.entry_password,
-    }));
-  };
-
-  const handleTestBridgeServerSsh = async (which: "entry" | "exit") => {
-    if (bridgeTestingServer || bridgeDeploying) return;
-    const host = (which === "entry" ? bridgePairForm.entry_host : bridgePairForm.exit_host).trim();
-    const port = which === "entry" ? bridgePairForm.entry_ssh_port : bridgePairForm.exit_ssh_port;
-    const username = (which === "entry" ? bridgePairForm.entry_username : bridgePairForm.exit_username).trim() || "root";
-    const password = which === "entry" ? bridgePairForm.entry_password : bridgePairForm.exit_password;
-    const label = which === "entry" ? "Сервер 1 (Вход)" : "Сервер 2 (Выход)";
-
-    if (!host || !password) {
-      showNotice("error", `${label}: укажите IP/хост и SSH пароль.`);
-      return;
-    }
-
-    setBridgeTestingServer(which);
-    try {
-      const res = await invoke<string>("test_single_vps_ssh", {
-        host,
-        port: Number(port) || 22,
-        username,
-        password,
-        proxy: null,
-      });
-      showNotice("success", `${label}: ${res}`);
-    } catch (err: any) {
-      const msg = String(err);
-      if (which === "exit") {
-        showNotice(
-          "info",
-          `${label} недоступен напрямую (${msg}) — при запуске настройки установщик автоматически подключится к нему через Сервер 1!`
-        );
-      } else {
-        showNotice("error", `${label}: ${msg}`);
-      }
-    } finally {
-      setBridgeTestingServer(null);
-    }
-  };
-
-  const handleDeployBridgePair = async () => {
-    if (bridgeDeploying) return;
-    if (!bridgePairForm.entry_host.trim() || !bridgePairForm.entry_password) {
-      showNotice("error", "Укажите IP/хост и SSH пароль для Сервера 1 (Входной мост).");
-      return;
-    }
-    if (!bridgePairForm.exit_host.trim() || !bridgePairForm.exit_password) {
-      showNotice("error", "Укажите IP/хост и SSH пароль для Сервера 2 (Выходной сервер).");
-      return;
-    }
-    if (bridgeDeployCompatError) {
-      showNotice("error", bridgeDeployCompatError);
-      return;
-    }
-
-    setBridgeDeploying(true);
-    bridgeDeployingRef.current = true;
-    setBridgeLastDeployResult(null);
-    setBridgeDeployLogs([
-      `[Мост] Запуск автоматической настройки пары серверов: ${bridgePairForm.entry_host.trim()} → ${bridgePairForm.exit_host.trim()}...`,
-    ]);
-
-    try {
-      const reqPayload: BridgePairDeployRequest = {
-        ...bridgePairForm,
-        pair_name: bridgePairForm.pair_name.trim(),
-        entry_host: bridgePairForm.entry_host.trim(),
-        entry_ssh_port: Number(bridgePairForm.entry_ssh_port) || 22,
-        entry_username: bridgePairForm.entry_username.trim() || "root",
-        exit_host: bridgePairForm.exit_host.trim(),
-        exit_ssh_port: Number(bridgePairForm.exit_ssh_port) || 22,
-        exit_username: bridgePairForm.exit_username.trim() || "root",
-      };
-
-      const res = await invoke<BridgePairDeployResult>("deploy_bridge_pair", {
-        req: reqPayload,
-      });
-
-      const appState = await invoke<AppPersistentState>("get_app_state");
-      setProfiles(appState.profiles || []);
-      if (appState.bridge) {
-        setBridgeConfig(appState.bridge);
-      }
-      setBridgeEntryId(res.entry_profile.id);
-      setBridgeExitId(res.exit_profile.id);
-      if (res.saved_pair?.id) {
-        setSelectedBridgePairId(res.saved_pair.id);
-      }
-      setBridgePairForm((prev) => ({
-        ...prev,
-        entry_ssh_port: res.entry_new_ssh_port ?? prev.entry_ssh_port,
-        exit_ssh_port: res.exit_new_ssh_port ?? prev.exit_ssh_port,
-      }));
-      setBridgeLastDeployResult(res);
-
-      const st = await invoke<VpnStatus>("get_vpn_status");
-      applyStatusUpdate(st);
-
-      showNotice("success", res.message);
-    } catch (err: any) {
-      const msg = String(err);
-      setBridgeDeployLogs((prev) => [...prev, `[ОШИБКА] ${msg}`]);
-      showNotice("error", `Ошибка настройки пары моста: ${msg}`);
-    } finally {
-      bridgeDeployingRef.current = false;
-      setBridgeDeploying(false);
-    }
-  };
-
-  const getBridgeClientProtocolLabel = (proto: string): string => {
-    switch (proto) {
-      case "wireguard":
-        return "WireGuard (.conf)";
-      case "amneziawg_router":
-        return "AmneziaWG 1.0 (.conf)";
-      case "amneziawg":
-        return "AmneziaWG 3.1";
-      case "vless":
-        return "VLESS Reality";
-      case "shadowsocks":
-        return "Shadowsocks";
-      case "hysteria2":
-        return "Hysteria 2";
-      default:
-        return proto.toUpperCase();
-    }
-  };
-
-  const handleCreateBridgeClientConfig = async () => {
-    if (bridgeClientCreating) return;
-    const resolvedEntryHost =
-      bridgeClientForm.entry_host.trim() ||
-      bridgeEntryProfile?.server ||
-      bridgeConfig.last_entry_host ||
-      "";
-    const resolvedExitId =
-      bridgeClientForm.exit_profile_id ||
-      bridgeExitId ||
-      profiles.find((p) => p.id !== bridgeEntryId && p.protocol !== "enigma")?.id ||
-      "";
-    const resolvedPassword =
-      bridgeClientForm.entry_password || bridgePairForm.entry_password || "";
-
-    if (!resolvedEntryHost) {
-      showNotice("error", "Укажите IP-адрес Входного моста (Сервер 1).");
-      return;
-    }
-    if (!resolvedPassword.trim()) {
-      showNotice("error", "Введите SSH-пароль Входного моста (Сервер 1).");
-      return;
-    }
-    if (!resolvedExitId) {
-      showNotice("error", "Выберите Выходной сервер (Сервер 2).");
-      return;
-    }
-
-    setBridgeClientCreating(true);
-    setBridgeClientLogs([
-      `Запуск создания шлюза (${getBridgeClientProtocolLabel(bridgeClientForm.protocol)}) на ${resolvedEntryHost}...`,
-    ]);
-    try {
-      const req: CreateBridgeClientRequest = {
-        name: bridgeClientForm.name.trim(),
-        protocol: bridgeClientForm.protocol,
-        entry_host: resolvedEntryHost,
-        entry_ssh_port: Number(bridgeClientForm.entry_ssh_port) || 22,
-        entry_username: bridgeClientForm.entry_username.trim() || "root",
-        entry_password: resolvedPassword,
-        exit_profile_id: resolvedExitId,
-        custom_port: Number(bridgeClientForm.custom_port) || 0,
-        reality_sni: bridgeClientForm.reality_sni.trim(),
-      };
-      const created = await invoke<BridgeClientConfig>("create_bridge_client_config", { req });
-      const appState = await invoke<AppPersistentState>("get_app_state");
-      if (appState.bridge) {
-        setBridgeConfig(appState.bridge);
-      }
-      setBridgeClientForm((prev) => ({
-        ...prev,
-        name: "",
-        custom_port: 0,
-        entry_host: resolvedEntryHost,
-        entry_password: resolvedPassword,
-      }));
-      setBridgeClientExpandedId(created.id);
-      showNotice(
-        "success",
-        `Конфиг «${created.name}» (${getBridgeClientProtocolLabel(created.protocol)}) создан на ${created.entry_host}:${created.listen_port}!`
-      );
-    } catch (err: any) {
-      const msg = String(err);
-      setBridgeClientLogs((prev) => [...prev, `[ОШИБКА] ${msg}`]);
-      showNotice("error", `Не удалось создать конфиг через мост: ${msg}`);
-    } finally {
-      setBridgeClientCreating(false);
-    }
-  };
-
-  const handleDeleteBridgeClientConfig = async (
-    cfg: BridgeClientConfig,
-    removeFromServer: boolean
-  ) => {
-    if (bridgeClientDeletingId) return;
-    const pass = bridgeClientForm.entry_password || bridgePairForm.entry_password || "";
-    if (removeFromServer && !pass.trim()) {
-      showNotice(
-        "error",
-        "Введите SSH-пароль Входного моста выше, чтобы остановить шлюз на сервере (или снимите галочку «Удалить с сервера»)."
-      );
-      return;
-    }
-    setBridgeClientDeletingId(cfg.id);
-    try {
-      const msg = await invoke<string>("delete_bridge_client_config", {
-        req: {
-          config_id: cfg.id,
-          remove_from_server: removeFromServer,
-          entry_password: pass,
-        },
-      });
-      const appState = await invoke<AppPersistentState>("get_app_state");
-      if (appState.bridge) {
-        setBridgeConfig(appState.bridge);
-      }
-      if (bridgeClientExpandedId === cfg.id) setBridgeClientExpandedId(null);
-      if (bridgeClientQrOpenId === cfg.id) setBridgeClientQrOpenId(null);
-      showNotice("success", msg);
-    } catch (err: any) {
-      showNotice("error", String(err));
-    } finally {
-      setBridgeClientDeletingId(null);
-    }
-  };
-
-  const handleCopyBridgeClientConfig = async (cfg: BridgeClientConfig, preferUri = false) => {
-    try {
-      const text = preferUri && cfg.uri ? cfg.uri : cfg.config_text || cfg.uri;
-      await navigator.clipboard.writeText(text);
-      setBridgeClientCopiedId(cfg.id);
-      setTimeout(() => {
-        setBridgeClientCopiedId((prev) => (prev === cfg.id ? null : prev));
-      }, 1800);
-      showNotice(
-        "success",
-        cfg.config_format === "conf" && !preferUri
-          ? `Конфиг .conf «${cfg.name}» скопирован в буфер`
-          : `Ключ «${cfg.name}» скопирован в буфер`
-      );
-    } catch (err: any) {
-      showNotice("error", `Ошибка копирования: ${String(err)}`);
-    }
-  };
-
-  const handleDownloadBridgeClientConfig = (cfg: BridgeClientConfig) => {
-    try {
-      const cleanName =
-        (cfg.name || "bridge_router")
-          .replace(/[^\w\d_а-яА-Я]/g, "_")
-          .replace(/_+/g, "_")
-          .replace(/^_|_$/g, "") || "bridge_router";
-      const ext = cfg.config_format === "conf" ? "conf" : "txt";
-      const content = cfg.config_text || cfg.uri;
-      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${cleanName}.${ext}`;
-      a.click();
-      URL.revokeObjectURL(url);
-      showNotice("success", `Файл ${cleanName}.${ext} сохранён`);
-    } catch (err: any) {
-      showNotice("error", `Ошибка сохранения файла: ${String(err)}`);
-    }
-  };
-
-  const handleToggleBridgeClientQr = async (cfg: BridgeClientConfig) => {
-    if (bridgeClientQrOpenId === cfg.id) {
-      setBridgeClientQrOpenId(null);
-      return;
-    }
-    setBridgeClientQrOpenId(cfg.id);
-    if (bridgeClientQrMap[cfg.id]) return;
-    try {
-      const qrPayload = cfg.config_format === "conf" ? cfg.config_text : cfg.uri;
-      const dataUrl = await QRCode.toDataURL(qrPayload, {
-        width: 240,
-        margin: 2,
-        color: { dark: "#0f172a", light: "#ffffff" },
-      });
-      setBridgeClientQrMap((prev) => ({ ...prev, [cfg.id]: dataUrl }));
-    } catch (err: any) {
-      showNotice("error", `Не удалось сгенерировать QR-код: ${String(err)}`);
-    }
-  };
-
-  const handleExportRouterSingboxJson = async (mode: "copy" | "download") => {
-    const entryId = bridgeEntryId;
-    const exitId = bridgeClientForm.exit_profile_id || bridgeExitId;
-    if (!entryId || !exitId) {
-      showNotice("error", "Сначала выберите Входной мост и Выходной сервер.");
-      return;
-    }
-    try {
-      const jsonText = await invoke<string>("export_bridge_router_singbox_json", {
-        entryProfileId: entryId,
-        exitProfileId: exitId,
-      });
-      if (mode === "copy") {
-        await navigator.clipboard.writeText(jsonText);
-        showNotice("success", "2-Hop sing-box JSON для роутера (OpenWrt / XKeen) скопирован!");
-      } else {
-        const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "neuroveil_bridge_2hop_singbox.json";
-        a.click();
-        URL.revokeObjectURL(url);
-        showNotice("success", "Файл neuroveil_bridge_2hop_singbox.json сохранён!");
-      }
-    } catch (err: any) {
-      showNotice("error", String(err));
     }
   };
 
@@ -3841,7 +2983,6 @@ export default function App() {
       vpsCreds.deploy_vless ||
       vpsCreds.deploy_hy2 ||
       vpsCreds.deploy_tuic ||
-      vpsCreds.deploy_ss ||
       vpsCreds.deploy_awg ||
       vpsCreds.deploy_awg_quic ||
       vpsCreds.deploy_awg_vless ||
@@ -3849,15 +2990,12 @@ export default function App() {
       vpsCreds.deploy_wg ||
       vpsCreds.deploy_enigma ||
       vpsCreds.deploy_hydra ||
-      vpsCreds.deploy_ssh ||
-      vpsCreds.deploy_shadowtls ||
-      vpsCreds.deploy_vless_ws ||
-      vpsCreds.deploy_webrtc;
+      vpsCreds.deploy_shadowtls;
 
     if (!hasAnyProtocol) {
       showNotice(
         "error",
-        "Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS, Enigma v1, Hysteria 2, TUIC, Shadowsocks, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, ShadowTLS, Cloudflare WS, WebRTC или SSH)"
+        "Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS, Enigma v1, Hysteria 2, TUIC, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard или ShadowTLS)"
       );
       return;
     }
@@ -3878,6 +3016,10 @@ export default function App() {
 
     const deployedCreds: VpsCredentials = {
       ...vpsCreds,
+      deploy_ss: false,
+      deploy_ssh: false,
+      deploy_vless_ws: false,
+      deploy_webrtc: false,
       deploy_awg_quic: vpsCreds.deploy_awg_quic ?? true,
       deploy_awg_vless: vpsCreds.deploy_awg_vless ?? true,
       deploy_awg2: vpsCreds.deploy_awg2 ?? false,
@@ -4058,36 +3200,7 @@ export default function App() {
       return;
     }
     try {
-      const defaultLabel =
-        newProfile.protocol === "ssh"
-          ? "SSH Tunnel"
-          : newProfile.protocol === "vless"
-          ? "VLESS Reality"
-          : isHydraProtocol(newProfile.protocol)
-          ? "Enigma v2 Hydra"
-          : newProfile.protocol === "enigma"
-          ? "Enigma v1"
-          : newProfile.protocol === "vless_ws"
-          ? "VLESS CDN Shield"
-          : newProfile.protocol === "webrtc"
-          ? "WebRTC Media"
-          : newProfile.protocol === "shadowtls"
-          ? "ShadowTLS v3"
-          : newProfile.protocol === "tuic"
-          ? "TUIC v5"
-          : newProfile.protocol === "shadowsocks"
-          ? "Shadowsocks"
-          : newProfile.protocol === "awg2"
-          ? "AmneziaWG 2.0"
-          : newProfile.protocol === "awg_quic"
-          ? "AWG + QUIC Pre-Warm"
-          : newProfile.protocol === "awg_vless"
-          ? "Hybrid AWG + Reality"
-          : newProfile.protocol === "amneziawg"
-          ? "Amnezia 3.1"
-          : newProfile.protocol === "wireguard"
-          ? "WireGuard"
-          : "Hysteria 2";
+      const defaultLabel = getProtocolMeta(newProfile.protocol, newProfile.awg_version).label;
       const isAwg31 =
         newProfile.protocol === "amneziawg" ||
         newProfile.protocol === "awg_quic" ||
@@ -4097,10 +3210,7 @@ export default function App() {
       const isEnigma = newProfile.protocol === "enigma";
       const isHydra = isHydraProtocol(newProfile.protocol);
       const isProfileAwg = isAwg31 || isAwg20 || isWg || isEnigma || isHydra;
-      const isUuidProto =
-        newProfile.protocol === "vless" ||
-        newProfile.protocol === "vless_ws" ||
-        newProfile.protocol === "webrtc";
+      const isUuidProto = newProfile.protocol === "vless";
       const profToSave: VpnProfile = {
         ...newProfile,
         pinned_on_pc: true,
@@ -4652,9 +3762,6 @@ export default function App() {
       setReplaceIpResult(res);
       const appState = await invoke<AppPersistentState>("get_app_state");
       setProfiles(appState.profiles);
-      if (appState.bridge) {
-        setBridgeConfig(appState.bridge);
-      }
       const cleanOld = oldHost.replace(/^\[|\]$/g, "").toLowerCase();
       const cleanNew = newHost.replace(/^\[|\]$/g, "");
       const currentVpsHost = (vpsCreds.host || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
@@ -5265,1665 +4372,11 @@ export default function App() {
     );
   };
 
-  const renderBridgeClientsSection = () => {
-    const clientConfigs = bridgeConfig.client_configs || [];
-    const selectedExitForClient =
-      profiles.find((p) => p.id === (bridgeClientForm.exit_profile_id || bridgeExitId)) || null;
-    const isExitWg = selectedExitForClient
-      ? ["amneziawg", "awg", "awg2", "wireguard", "wg", "awg_vless"].includes(
-          selectedExitForClient.protocol
-        )
-      : false;
-    const resolvedEntryDisplay =
-      bridgeClientForm.entry_host.trim() ||
-      bridgeEntryProfile?.server ||
-      bridgeConfig.last_entry_host ||
-      "Входной VPS";
-
-    const protocolOptions: {
-      id: string;
-      title: string;
-      badge: string;
-      devices: string;
-      recommended?: boolean;
-    }[] = [
-      {
-        id: "wireguard",
-        title: "WireGuard (.conf)",
-        badge: "UDP • .conf",
-        devices: "Keenetic, MikroTik, OpenWrt, Asus, iOS/Android",
-        recommended: true,
-      },
-      {
-        id: "amneziawg_router",
-        title: "AmneziaWG 1.0 (.conf)",
-        badge: "UDP • DPI",
-        devices: "Keenetic AWG, OpenWrt, AmneziaWG app",
-      },
-      {
-        id: "vless",
-        title: "VLESS Reality",
-        badge: "TCP • TLS 1.3",
-        devices: "Keenetic XKeen, OpenWrt, Hiddify, v2rayNG, Happ",
-      },
-      {
-        id: "shadowsocks",
-        title: "Shadowsocks",
-        badge: "TCP+UDP • AEAD",
-        devices: "Keenetic, OpenWrt, Asus, TV, Shadowrocket",
-      },
-      {
-        id: "hysteria2",
-        title: "Hysteria 2",
-        badge: "UDP • QUIC",
-        devices: "OpenWrt, Hiddify, Nekobox, Streisand, Happ",
-      },
-      {
-        id: "amneziawg",
-        title: "AmneziaWG 3.1",
-        badge: "UDP • HPK",
-        devices: "NeuroVeil, sing-box-lx (макс. маскировка)",
-      },
-    ];
-
-    const showSniField =
-      bridgeClientForm.protocol === "vless" || bridgeClientForm.protocol === "hysteria2";
-
-    return (
-      <div className="space-y-3.5">
-        {/* Visual Router-Through-Bridge Pipeline */}
-        <div
-          className={`p-3 rounded-2xl border soft-edge-block space-y-2 ${currentTheme.styles.cardBorder}`}
-          style={{ backgroundColor: currentTheme.styles.cardBg }}
-        >
-          <div className="flex items-center justify-between gap-1 text-[10px]">
-            <div className="flex flex-col items-center gap-1 min-w-[54px]">
-              <div className="w-8 h-8 rounded-xl bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-cyan-300">
-                <Wifi className="w-4 h-4" />
-              </div>
-              <span className="text-[9px] font-semibold text-cyan-200 text-center leading-tight">
-                Роутер / ТВ
-              </span>
-            </div>
-
-            <ArrowRight className="w-3.5 h-3.5 shrink-0 text-violet-400" />
-
-            <div className="flex-1 min-w-0 p-2 rounded-xl bg-[#0b1120]/90 border border-violet-500/35 text-center">
-              <div className="text-[8.5px] uppercase tracking-wider font-bold text-violet-300">
-                Шлюз на Входном мосте
-              </div>
-              <div className="text-[11px] font-bold text-white font-mono truncate mt-0.5">
-                {resolvedEntryDisplay}
-              </div>
-              <div className="text-[9px] text-slate-400 truncate">
-                {getBridgeClientProtocolLabel(bridgeClientForm.protocol)}
-              </div>
-            </div>
-
-            <ArrowRight className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
-
-            <div className="flex-1 min-w-0 p-2 rounded-xl bg-[#0b1120]/90 border border-cyan-500/35 text-center">
-              <div className="text-[8.5px] uppercase tracking-wider font-bold text-cyan-300">
-                Выходной сервер
-              </div>
-              <div className="text-[11px] font-bold text-white truncate mt-0.5">
-                {selectedExitForClient ? selectedExitForClient.name : "Не выбран"}
-              </div>
-              <div className="text-[9px] font-mono text-slate-400 truncate">
-                {selectedExitForClient ? selectedExitForClient.server : "—"}
-              </div>
-            </div>
-
-            <ArrowRight className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
-
-            <div className="flex flex-col items-center gap-1 min-w-[40px]">
-              <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center text-emerald-300">
-                <Globe className="w-4 h-4" />
-              </div>
-              <span className="text-[9px] font-semibold text-slate-400">Сеть</span>
-            </div>
-          </div>
-
-          <p className="text-[10.5px] text-slate-400 leading-relaxed pt-1 border-t border-slate-800/80">
-            На <b>Входном мосте</b> поднимается отдельный шлюз, который принимает <b>1 обычный конфиг</b> от вашего роутера, телефона или ТВ и автоматически заворачивает весь трафик в <b>Выходной сервер</b>. Роутеру не нужна поддержка двойного VPN!
-          </p>
-        </div>
-
-        {/* Create New Config Through Bridge Card */}
-        <div
-          className={`p-3.5 rounded-2xl border soft-edge-block space-y-3 ${currentTheme.styles.cardBorder}`}
-          style={{ backgroundColor: currentTheme.styles.cardBg }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-xs font-bold text-white flex items-center gap-1.5">
-              <Key className="w-4 h-4 text-cyan-400" />
-              <span>Создать конфиг через мост</span>
-            </h3>
-            {validSavedBridgePairs.length > 0 && (
-              <select
-                value=""
-                onChange={(e) => {
-                  const p = validSavedBridgePairs.find((x) => x.id === e.target.value);
-                  if (!p) return;
-                  const entryP = profiles.find((pr) => pr.id === p.entry_profile_id);
-                  setBridgeClientForm((prev) => ({
-                    ...prev,
-                    entry_host: entryP?.server || prev.entry_host,
-                    exit_profile_id: p.exit_profile_id,
-                  }));
-                  setBridgeEntryId(p.entry_profile_id);
-                  setBridgeExitId(p.exit_profile_id);
-                }}
-                className="px-2 py-1 rounded-lg bg-[#0a0f1d] border border-violet-500/40 text-[10.5px] text-violet-200 outline-none cursor-pointer max-w-[210px]"
-                title="Подставить серверы из сохранённой связки моста"
-              >
-                <option value="">Заполнить из связки...</option>
-                {validSavedBridgePairs.map((pair) => (
-                  <option key={pair.id} value={pair.id}>
-                    {pair.name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          {/* Device Name + Exit Server */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="space-y-1">
-              <label className="text-[10.5px] font-semibold text-slate-300">
-                Название устройства / конфига
-              </label>
-              <input
-                type="text"
-                value={bridgeClientForm.name}
-                onChange={(e) =>
-                  setBridgeClientForm((prev) => ({ ...prev, name: e.target.value }))
-                }
-                placeholder="Напр. Роутер Keenetic / iPhone / ТВ"
-                className="w-full px-2.5 py-2 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs text-white placeholder-slate-500 outline-none transition"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[10.5px] font-semibold text-cyan-300">
-                Выходной сервер (куда пойдёт трафик)
-              </label>
-              <select
-                value={bridgeClientForm.exit_profile_id || bridgeExitId}
-                onChange={(e) =>
-                  setBridgeClientForm((prev) => ({
-                    ...prev,
-                    exit_profile_id: e.target.value,
-                  }))
-                }
-                className="w-full px-2.5 py-2 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs text-white outline-none transition"
-              >
-                <option value="">— Выберите Выходной сервер —</option>
-                {profiles.map((p) => {
-                  const pm = getProtocolMeta(p.protocol, p.awg_version);
-                  const disabledOpt = isEnigmaKeybookProtocol(p.protocol);
-                  return (
-                    <option key={p.id} value={p.id} disabled={disabledOpt}>
-                      {p.name} ({pm.label} • {p.server})
-                      {disabledOpt ? " [не для Выхода]" : ""}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-          </div>
-
-          {isExitWg && (
-            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/35 flex items-start gap-2 text-[10.5px] text-amber-100 leading-snug">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-              <span>
-                Выходной сервер использует <b>WireGuard / AmneziaWG</b>: один ключ WG нельзя использовать одновременно с ПК и шлюза роутера (будет конфликт сессий). Для одновременной работы многих устройств лучше выбрать <b>VLESS Reality / Hysteria 2</b> на Выходе или подключать ПК тоже через шлюз.
-              </span>
-            </div>
-          )}
-
-          {/* Protocol Grid Picker */}
-          <div className="space-y-1.5">
-            <label className="text-[10.5px] font-semibold text-slate-300">
-              Протокол для роутера / устройства (подключение к Входному мосту)
-            </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {protocolOptions.map((opt) => {
-                const active = bridgeClientForm.protocol === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() =>
-                      setBridgeClientForm((prev) => ({
-                        ...prev,
-                        protocol: opt.id,
-                        reality_sni:
-                          opt.id === "hysteria2"
-                            ? prev.reality_sni === "www.microsoft.com" || !prev.reality_sni
-                              ? "www.bing.com"
-                              : prev.reality_sni
-                            : opt.id === "vless"
-                            ? prev.reality_sni === "www.bing.com" || !prev.reality_sni
-                              ? "www.microsoft.com"
-                              : prev.reality_sni
-                            : prev.reality_sni,
-                      }))
-                    }
-                    className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
-                      active
-                        ? "bg-gradient-to-br from-violet-600/25 via-indigo-600/20 to-cyan-600/20 border-cyan-400/70 shadow-md shadow-cyan-500/10"
-                        : "bg-[#0a0f1d]/80 border-slate-800/90 hover:border-slate-700"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="text-[11.5px] font-bold text-white flex items-center gap-1.5">
-                        <span>{opt.title}</span>
-                        {opt.recommended && (
-                          <span className="text-[8.5px] px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
-                            РОУТЕРЫ
-                          </span>
-                        )}
-                      </span>
-                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 shrink-0">
-                        {opt.badge}
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-1 leading-snug">
-                      {opt.devices}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Entry VPS SSH Access + Port / SNI */}
-          <div className="p-2.5 rounded-xl bg-[#0a0f1d]/75 border border-violet-500/25 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[10.5px] font-bold text-violet-300 flex items-center gap-1.5">
-                <Server className="w-3.5 h-3.5" />
-                <span>SSH-доступ к Входному мосту (Сервер 1)</span>
-              </span>
-              <span className="text-[9.5px] text-slate-500">Пароль не сохраняется на диск</span>
-            </div>
-
-            <div className="grid grid-cols-12 gap-2">
-              <div className="col-span-6 sm:col-span-5 space-y-1">
-                <label className="text-[10px] text-slate-400">IP Входного моста</label>
-                <input
-                  type="text"
-                  value={bridgeClientForm.entry_host}
-                  onChange={(e) =>
-                    setBridgeClientForm((prev) => ({ ...prev, entry_host: e.target.value }))
-                  }
-                  placeholder={bridgeEntryProfile?.server || "109.248.x.x"}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0d1424] border border-slate-700/80 focus:border-violet-400/70 text-[11.5px] font-mono text-white outline-none"
-                />
-              </div>
-              <div className="col-span-3 sm:col-span-2 space-y-1">
-                <label className="text-[10px] text-slate-400">SSH порт</label>
-                <input
-                  type="number"
-                  value={bridgeClientForm.entry_ssh_port}
-                  onChange={(e) =>
-                    setBridgeClientForm((prev) => ({
-                      ...prev,
-                      entry_ssh_port: Number(e.target.value) || 22,
-                    }))
-                  }
-                  className="w-full px-2 py-1.5 rounded-lg bg-[#0d1424] border border-slate-700/80 focus:border-violet-400/70 text-[11.5px] font-mono text-white outline-none"
-                />
-              </div>
-              <div className="col-span-3 sm:col-span-2 space-y-1">
-                <label className="text-[10px] text-slate-400">Логин</label>
-                <input
-                  type="text"
-                  value={bridgeClientForm.entry_username}
-                  onChange={(e) =>
-                    setBridgeClientForm((prev) => ({ ...prev, entry_username: e.target.value }))
-                  }
-                  placeholder="root"
-                  className="w-full px-2 py-1.5 rounded-lg bg-[#0d1424] border border-slate-700/80 focus:border-violet-400/70 text-[11.5px] font-mono text-white outline-none"
-                />
-              </div>
-              <div className="col-span-12 sm:col-span-3 space-y-1">
-                <label className="text-[10px] text-slate-400">Пароль SSH</label>
-                <div className="relative">
-                  <input
-                    type={showBridgeClientPass ? "text" : "password"}
-                    value={bridgeClientForm.entry_password}
-                    onChange={(e) =>
-                      setBridgeClientForm((prev) => ({
-                        ...prev,
-                        entry_password: e.target.value,
-                      }))
-                    }
-                    placeholder={
-                      bridgePairForm.entry_password ? "•••• (из деплоя)" : "Пароль root"
-                    }
-                    className="w-full pl-2.5 pr-7 py-1.5 rounded-lg bg-[#0d1424] border border-slate-700/80 focus:border-violet-400/70 text-[11.5px] text-white outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowBridgeClientPass((v) => !v)}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
-                  >
-                    {showBridgeClientPass ? (
-                      <EyeOff className="w-3.5 h-3.5" />
-                    ) : (
-                      <Eye className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Optional Custom Port & SNI */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div className="space-y-1">
-                <label className="text-[10px] text-slate-400">
-                  Порт шлюза на Входном мосте (0 = автоподбор)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={65535}
-                  value={bridgeClientForm.custom_port}
-                  onChange={(e) =>
-                    setBridgeClientForm((prev) => ({
-                      ...prev,
-                      custom_port: Math.max(0, Math.min(65535, Number(e.target.value) || 0)),
-                    }))
-                  }
-                  placeholder="0 (авто)"
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0d1424] border border-slate-700/80 focus:border-cyan-400/70 text-[11.5px] font-mono text-white outline-none"
-                />
-              </div>
-              {showSniField && (
-                <div className="space-y-1">
-                  <label className="text-[10px] text-slate-400">
-                    SNI хост маскировки ({bridgeClientForm.protocol === "vless" ? "Reality" : "TLS"})
-                  </label>
-                  <input
-                    type="text"
-                    value={bridgeClientForm.reality_sni}
-                    onChange={(e) =>
-                      setBridgeClientForm((prev) => ({
-                        ...prev,
-                        reality_sni: e.target.value,
-                      }))
-                    }
-                    placeholder={
-                      bridgeClientForm.protocol === "vless"
-                        ? "www.microsoft.com"
-                        : "www.bing.com"
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0d1424] border border-slate-700/80 focus:border-cyan-400/70 text-[11.5px] font-mono text-white outline-none"
-                  />
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Create Gateway Primary CTA */}
-          <button
-            type="button"
-            disabled={bridgeClientCreating}
-            onClick={() => void handleCreateBridgeClientConfig()}
-            className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 hover:from-violet-500 hover:via-indigo-500 hover:to-cyan-500 disabled:opacity-45 text-white text-xs font-extrabold tracking-wide shadow-lg shadow-violet-500/20 transition flex items-center justify-center gap-2 cursor-pointer keep-white"
-          >
-            {bridgeClientCreating ? (
-              <RefreshCw className="w-4 h-4 animate-spin" />
-            ) : (
-              <Plus className="w-4 h-4" />
-            )}
-            <span>
-              {bridgeClientCreating
-                ? "Развёртывание шлюза на Входном мосте..."
-                : `Создать конфиг (${getBridgeClientProtocolLabel(bridgeClientForm.protocol)}) через мост`}
-            </span>
-          </button>
-
-          {/* Live Bridge Gateway Deployment Logs */}
-          {bridgeClientLogs.length > 0 && (
-            <div className="p-2.5 rounded-xl bg-[#070b14] border border-slate-800/90 max-h-32 overflow-y-auto font-mono text-[10.5px] space-y-1">
-              {bridgeClientLogs.map((line, idx) => (
-                <div
-                  key={idx}
-                  className={
-                    line.includes("[ОШИБКА]")
-                      ? "text-rose-400"
-                      : line.startsWith("5/5")
-                      ? "text-emerald-400 font-semibold"
-                      : "text-slate-300"
-                  }
-                >
-                  {line}
-                </div>
-              ))}
-              <div ref={bridgeClientLogsEndRef} />
-            </div>
-          )}
-
-          {/* Quick Local 2-Hop sing-box JSON Export (No SSH required!) */}
-          <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-[10.5px] font-bold text-slate-200 flex items-center gap-1.5">
-                <FileCode className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                <span>Локальный 2-Hop sing-box JSON (без SSH)</span>
-              </div>
-              <div className="text-[9.5px] text-slate-400">
-                Для роутеров OpenWrt (HomeProxy / sing-box), Keenetic (XKeen), Hiddify, Nekobox
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={!bridgeEntryId || !(bridgeClientForm.exit_profile_id || bridgeExitId)}
-                onClick={() => void handleExportRouterSingboxJson("copy")}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-200 disabled:opacity-40 transition flex items-center gap-1 cursor-pointer"
-              >
-                <Copy className="w-3 h-3 text-cyan-400" />
-                <span>Копировать JSON</span>
-              </button>
-              <button
-                type="button"
-                disabled={!bridgeEntryId || !(bridgeClientForm.exit_profile_id || bridgeExitId)}
-                onClick={() => void handleExportRouterSingboxJson("download")}
-                className="px-2.5 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/40 text-[10.5px] font-semibold text-cyan-200 disabled:opacity-40 transition flex items-center gap-1 cursor-pointer"
-              >
-                <Download className="w-3 h-3" />
-                <span>.json</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Created Bridge Client Configs List */}
-        <div
-          className={`p-3.5 rounded-2xl border soft-edge-block space-y-2.5 ${currentTheme.styles.cardBorder}`}
-          style={{ backgroundColor: currentTheme.styles.cardBg }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-bold text-white flex items-center gap-1.5">
-              <Layers className="w-4 h-4 text-violet-400" />
-              <span>Созданные конфиги через мост</span>
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/35 text-violet-200">
-                {clientConfigs.length}
-              </span>
-            </h3>
-            <label className="flex items-center gap-1.5 text-[10px] text-slate-400 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={bridgeClientRemoveFromServer}
-                onChange={(e) => setBridgeClientRemoveFromServer(e.target.checked)}
-                className="accent-rose-500 rounded"
-              />
-              <span>При удалении останавливать шлюз на VPS</span>
-            </label>
-          </div>
-
-          {clientConfigs.length === 0 ? (
-            <div className="p-4 rounded-xl bg-[#0a0f1d]/70 border border-slate-800/80 text-center space-y-1">
-              <div className="text-[11.5px] font-semibold text-slate-300">
-                Пока нет созданных конфигов для роутера и других устройств
-              </div>
-              <div className="text-[10px] text-slate-500">
-                Выберите протокол выше (например, WireGuard или AmneziaWG 1.0 для Keenetic / OpenWrt), введите SSH-пароль Входного моста и нажмите «Создать конфиг».
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {clientConfigs.map((cfg) => {
-                const isExpanded = bridgeClientExpandedId === cfg.id;
-                const isQrOpen = bridgeClientQrOpenId === cfg.id;
-                const isDeleting = bridgeClientDeletingId === cfg.id;
-                const isCopied = bridgeClientCopiedId === cfg.id;
-                return (
-                  <div
-                    key={cfg.id}
-                    className="p-3 rounded-xl bg-[#0a0f1d]/85 border border-slate-800/90 hover:border-violet-500/40 transition space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[12px] font-bold text-white truncate">
-                            {cfg.name}
-                          </span>
-                          <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-violet-500/20 border border-violet-400/35 text-violet-200">
-                            {getBridgeClientProtocolLabel(cfg.protocol)}
-                          </span>
-                          <span className="text-[9px] font-mono text-slate-500">
-                            {cfg.created_at}
-                          </span>
-                        </div>
-                        <div className="text-[10px] font-mono text-slate-400 mt-1 flex items-center gap-1 flex-wrap">
-                          <span className="text-violet-300">
-                            {cfg.entry_host}:{cfg.listen_port}
-                          </span>
-                          <ArrowRight className="w-3 h-3 text-slate-500 shrink-0" />
-                          <span className="text-cyan-300">
-                            {cfg.exit_server} ({cfg.exit_protocol.toUpperCase()})
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyBridgeClientConfig(cfg, false)}
-                          className="px-2 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/40 text-cyan-200 text-[10px] font-bold transition flex items-center gap-1 cursor-pointer"
-                          title={
-                            cfg.config_format === "conf"
-                              ? "Скопировать текст .conf"
-                              : "Скопировать ключ подключения"
-                          }
-                        >
-                          {isCopied ? (
-                            <Check className="w-3 h-3 text-emerald-400" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                          <span>{isCopied ? "Скопировано" : "Копировать"}</span>
-                        </button>
-
-                        {cfg.protocol === "amneziawg" && cfg.uri && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyBridgeClientConfig(cfg, true)}
-                            className="px-2 py-1 rounded-lg bg-violet-600/20 hover:bg-violet-600/35 border border-violet-400/40 text-violet-200 text-[10px] font-bold transition cursor-pointer"
-                            title="Скопировать ссылку awg:// для импорта в NeuroVeil"
-                          >
-                            awg://
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => handleDownloadBridgeClientConfig(cfg)}
-                          className="px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[10px] font-semibold transition flex items-center gap-1 cursor-pointer"
-                          title="Сохранить файл конфигурации на диск"
-                        >
-                          <Download className="w-3 h-3 text-emerald-400" />
-                          <span>{cfg.config_format === "conf" ? ".conf" : ".txt"}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleBridgeClientQr(cfg)}
-                          className={`p-1.5 rounded-lg border transition cursor-pointer ${
-                            isQrOpen
-                              ? "bg-cyan-500/25 border-cyan-400/60 text-cyan-200"
-                              : "bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-300"
-                          }`}
-                          title="Показать QR-код для телефона"
-                        >
-                          <QrCode className="w-3.5 h-3.5" />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setBridgeClientExpandedId(isExpanded ? null : cfg.id)
-                          }
-                          className={`p-1.5 rounded-lg border transition cursor-pointer ${
-                            isExpanded
-                              ? "bg-violet-500/25 border-violet-400/60 text-violet-200"
-                              : "bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-300"
-                          }`}
-                          title="Показать / скрыть текст конфигурации"
-                        >
-                          <FileText className="w-3.5 h-3.5" />
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={isDeleting}
-                          onClick={() =>
-                            void handleDeleteBridgeClientConfig(
-                              cfg,
-                              bridgeClientRemoveFromServer
-                            )
-                          }
-                          className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-rose-600/30 border border-slate-700 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 disabled:opacity-40 transition cursor-pointer"
-                          title={
-                            bridgeClientRemoveFromServer
-                              ? "Остановить на Входном VPS и удалить"
-                              : "Удалить только из списка"
-                          }
-                        >
-                          {isDeleting ? (
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Inline QR Code Preview */}
-                    {isQrOpen && (
-                      <div className="pt-2 border-t border-slate-800/80 flex flex-col items-center gap-1.5">
-                        {bridgeClientQrMap[cfg.id] ? (
-                          <div className="p-2.5 rounded-xl bg-white shadow-lg">
-                            <img
-                              src={bridgeClientQrMap[cfg.id]}
-                              alt={`QR ${cfg.name}`}
-                              className="w-44 h-44 object-contain"
-                            />
-                          </div>
-                        ) : (
-                          <div className="text-[11px] text-slate-400 py-4">
-                            Генерация QR-кода...
-                          </div>
-                        )}
-                        <span className="text-[10px] text-slate-400">
-                          Отсканируйте в WireGuard / AmneziaWG / v2rayNG / Hiddify / Happ
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Expandable Raw Config Text */}
-                    {isExpanded && (
-                      <div className="pt-2 border-t border-slate-800/80">
-                        <pre className="p-2.5 rounded-lg bg-[#060912] border border-slate-800 text-[10px] font-mono text-cyan-200 overflow-x-auto whitespace-pre-wrap break-all max-h-48 overflow-y-auto select-all">
-                          {cfg.config_text}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  const renderBridgeManageContent = (_isPopup: boolean) => (
-    <div className="space-y-3.5">
-      {/* Section Switcher: 2-Hop PC Control vs Configs */}
-      <div
-        className={`p-1 rounded-2xl border grid grid-cols-2 gap-1 ${currentTheme.styles.cardBorder}`}
-        style={{ backgroundColor: currentTheme.styles.cardBg }}
-      >
-        <button
-          type="button"
-          onClick={() => setBridgeManageSection("cascade")}
-          className={`py-2 px-3 rounded-xl text-[11.5px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
-            bridgeManageSection === "cascade"
-              ? "bg-gradient-to-r from-violet-600/85 to-indigo-600/85 text-white shadow-md shadow-violet-500/20 keep-white"
-              : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
-          }`}
-        >
-          <Waypoints className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Связка 2-Hop (ПК)</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setBridgeManageSection("clients")}
-          className={`py-2 px-3 rounded-xl text-[11.5px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer ${
-            bridgeManageSection === "clients"
-              ? "bg-gradient-to-r from-indigo-600/85 to-cyan-600/85 text-white shadow-md shadow-cyan-500/20 keep-white"
-              : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
-          }`}
-        >
-          <Wifi className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate">Добавление конфигов</span>
-          {(bridgeConfig.client_configs || []).length > 0 && (
-            <span className="text-[9.5px] font-mono px-1.5 py-0.2 rounded-full bg-black/25 text-white">
-              {(bridgeConfig.client_configs || []).length}
-            </span>
-          )}
-        </button>
-      </div>
-
-      {bridgeManageSection === "clients" ? (
-        renderBridgeClientsSection()
-      ) : (
-        <div className="space-y-3.5">
-      {/* Not enough profiles banner */}
-      {profiles.length < 2 && (
-        <div className="p-3 rounded-2xl bg-amber-500/12 border border-amber-500/35 space-y-2">
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="text-[11px] text-amber-100 leading-relaxed">
-              Для каскада нужны как минимум <b>2 профиля</b>: один доступный <b>Входной мост</b> (например, RU-VPS) и один <b>Выходной сервер</b> (зарубежный VPS). Вы можете настроить сразу оба сервера в связке за 1 клик в разделе Автодеплой!
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => void openPopupWindow("bridge_deploy")}
-            className="w-full py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-[11px] font-bold transition flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Server className="w-3.5 h-3.5" />
-            <span>Деплой моста (настроить сразу 2 VPS)</span>
-          </button>
-        </div>
-      )}
-
-      {/* Visual 2-Hop Pipeline Card */}
-      <div
-        className={`p-3 rounded-2xl border soft-edge-block space-y-2.5 ${
-          status.bridge_active && status.connected
-            ? "border-violet-500/50 shadow-lg shadow-violet-500/10"
-            : currentTheme.styles.cardBorder
-        }`}
-        style={{ backgroundColor: currentTheme.styles.cardBg }}
-      >
-        <div className="flex items-center justify-between gap-1 text-[10px]">
-          {/* Node 0: Device */}
-          <div className="flex flex-col items-center gap-1 min-w-[44px]">
-            <div className="w-8 h-8 rounded-xl bg-slate-800/90 border border-slate-700 flex items-center justify-center text-slate-200">
-              {isMobilePlatform ? <Smartphone className="w-4 h-4" /> : <Monitor className="w-4 h-4" />}
-            </div>
-            <span className="text-[9.5px] font-semibold text-slate-400">
-              {isMobilePlatform ? "Телефон" : "ПК"}
-            </span>
-          </div>
-
-          <ArrowRight
-            className={`w-3.5 h-3.5 shrink-0 ${
-              status.bridge_active && status.connected ? "text-violet-400 animate-pulse" : "text-slate-600"
-            }`}
-          />
-
-          {/* Node 1: Entry Bridge */}
-          <div className="flex-1 min-w-0 p-2 rounded-xl bg-[#0b1120]/90 border border-violet-500/35 text-center">
-            <div className="text-[9px] uppercase tracking-wider font-bold text-violet-300">
-              1. Входной мост
-            </div>
-            <div className="text-[11px] font-bold text-white truncate mt-0.5">
-              {bridgeEntryProfile ? bridgeEntryProfile.name : "Не выбран"}
-            </div>
-            <div className="text-[9.5px] font-mono text-slate-400 truncate">
-              {bridgeEntryProfile
-                ? `${getProtocolMeta(bridgeEntryProfile.protocol, bridgeEntryProfile.awg_version).label}`
-                : "—"}
-            </div>
-          </div>
-
-          <ArrowRight
-            className={`w-3.5 h-3.5 shrink-0 ${
-              status.bridge_active && status.connected ? "text-cyan-400 animate-pulse" : "text-slate-600"
-            }`}
-          />
-
-          {/* Node 2: Exit Server */}
-          <div className="flex-1 min-w-0 p-2 rounded-xl bg-[#0b1120]/90 border border-cyan-500/35 text-center">
-            <div className="text-[9px] uppercase tracking-wider font-bold text-cyan-300">
-              2. Выход (IP)
-            </div>
-            <div className="text-[11px] font-bold text-white truncate mt-0.5">
-              {bridgeExitProfile ? bridgeExitProfile.name : "Не выбран"}
-            </div>
-            <div className="text-[9.5px] font-mono text-slate-400 truncate">
-              {bridgeExitProfile
-                ? `${getProtocolMeta(bridgeExitProfile.protocol, bridgeExitProfile.awg_version).label}`
-                : "—"}
-            </div>
-          </div>
-
-          <ArrowRight
-            className={`w-3.5 h-3.5 shrink-0 ${
-              status.bridge_active && status.connected ? "text-emerald-400 animate-pulse" : "text-slate-600"
-            }`}
-          />
-
-          {/* Node 3: Internet */}
-          <div className="flex flex-col items-center gap-1 min-w-[44px]">
-            <div
-              className={`w-8 h-8 rounded-xl border flex items-center justify-center ${
-                status.bridge_active && status.connected
-                  ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
-                  : "bg-slate-800/90 border-slate-700 text-slate-400"
-              }`}
-            >
-              <Globe className="w-4 h-4" />
-            </div>
-            <span className="text-[9.5px] font-semibold text-slate-400">Сеть</span>
-          </div>
-        </div>
-
-        {/* Live Bridge Telemetry Bar when Bridge is Active */}
-        {status.bridge_active && (status.connected || status.is_connecting) && (
-          <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[10.5px] font-mono">
-            <div className="flex items-center gap-1.5 min-w-0 truncate">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  status.is_handshaking || status.is_connecting
-                    ? "bg-amber-400 animate-ping"
-                    : "bg-emerald-400 shadow-[0_0_6px_#34d399]"
-                }`}
-              />
-              <span className="text-slate-200 truncate">
-                {status.is_handshaking || status.is_connecting
-                  ? status.handshake_status || "Установка 2-Hop цепи..."
-                  : `Активно: ${status.bridge_entry_name} → ${status.bridge_exit_name}`}
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0 text-[10px]">
-              <span className="text-cyan-300">↓ {formatBytes(status.down_speed)}/с</span>
-              <span className="text-violet-300">↑ {formatBytes(status.up_speed)}/с</span>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Entry & Exit Selection Card */}
-      <div
-        className={`p-3.5 rounded-2xl border soft-edge-block space-y-3 ${currentTheme.styles.cardBorder}`}
-        style={{ backgroundColor: currentTheme.styles.cardBg }}
-      >
-        {/* Entry Selector */}
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label className="text-[11px] font-bold text-violet-300 flex items-center gap-1.5">
-              <span className="w-4 h-4 rounded-md bg-violet-500/20 border border-violet-400/40 text-[10px] flex items-center justify-center">
-                1
-              </span>
-              Входной мост (куда подключается ваш ПК)
-            </label>
-            <button
-              type="button"
-              disabled={!bridgeEntryId || bridgePingingEntry}
-              onClick={handlePingBridgeEntry}
-              className="px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 disabled:opacity-40 transition flex items-center gap-1 cursor-pointer"
-              title="Проверить доступность Входного моста от вашего провайдера"
-            >
-              <Activity className={`w-3 h-3 text-cyan-400 ${bridgePingingEntry ? "animate-spin" : ""}`} />
-              <span>
-                {bridgePingingEntry
-                  ? "Пинг..."
-                  : bridgeEntryPing === null
-                  ? "Проверить"
-                  : bridgeEntryPing >= 0
-                  ? `${bridgeEntryPing} мс`
-                  : "Недоступен"}
-              </span>
-            </button>
-          </div>
-
-          <select
-            value={bridgeEntryId}
-            onChange={(e) => handleSelectBridgeEntry(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs text-white outline-none transition"
-          >
-            <option value="">— Выберите Входной мост —</option>
-            {profiles.map((p) => {
-              const pm = getProtocolMeta(p.protocol, p.awg_version);
-              return (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({pm.label} • {p.server}:{p.port})
-                </option>
-              );
-            })}
-          </select>
-          {bridgeEntryProfile && (
-            <div className="flex items-center justify-between text-[10px] text-slate-400 px-0.5">
-              <span className="font-mono truncate">
-                {bridgeEntryProfile.server}:{bridgeEntryProfile.port}
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/30 text-violet-200 font-semibold">
-                {getProtocolMeta(bridgeEntryProfile.protocol, bridgeEntryProfile.awg_version).label}
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* Swap Button Divider */}
-        <div className="flex items-center gap-2">
-          <div className="flex-1 h-px bg-slate-800/90" />
-          <button
-            type="button"
-            disabled={!bridgeEntryId || !bridgeExitId}
-            onClick={handleSwapBridgeNodes}
-            className="px-2.5 py-1 rounded-xl bg-[#0b1120] hover:bg-slate-800 border border-slate-700/80 hover:border-cyan-500/40 text-[10.5px] font-semibold text-slate-300 hover:text-cyan-300 disabled:opacity-40 transition flex items-center gap-1.5 cursor-pointer"
-            title="Поменять Входной мост и Выходной сервер местами"
-          >
-            <ArrowLeftRight className="w-3.5 h-3.5" />
-            <span>Поменять местами</span>
-          </button>
-          <div className="flex-1 h-px bg-slate-800/90" />
-        </div>
-
-        {/* Exit Selector */}
-        <div className="space-y-1.5">
-          <label className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
-            <span className="w-4 h-4 rounded-md bg-cyan-500/20 border border-cyan-400/40 text-[10px] flex items-center justify-center">
-              2
-            </span>
-            Выходной сервер (конечный IP в интернете)
-          </label>
-          <select
-            value={bridgeExitId}
-            onChange={(e) => handleSelectBridgeExit(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs text-white outline-none transition"
-          >
-            <option value="">— Выберите Выходной сервер —</option>
-            {profiles.map((p) => {
-              const pm = getProtocolMeta(p.protocol, p.awg_version);
-              const disabledOpt = p.id === bridgeEntryId || isEnigmaKeybookProtocol(p.protocol);
-              const suffix =
-                isEnigmaKeybookProtocol(p.protocol)
-                  ? " [только для Входа]"
-                  : p.id === bridgeEntryId
-                  ? " [выбран как Вход]"
-                  : "";
-              return (
-                <option key={p.id} value={p.id} disabled={disabledOpt}>
-                  {p.name} ({pm.label} • {formatHostPort(p.server, p.port)}){suffix}
-                </option>
-              );
-            })}
-          </select>
-          {bridgeExitProfile && (
-            <div className="flex items-center justify-between text-[10px] text-slate-400 px-0.5">
-              <span className="font-mono truncate">
-                {bridgeExitProfile.server}:{bridgeExitProfile.port}
-              </span>
-              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/30 text-cyan-200 font-semibold">
-                {getProtocolMeta(bridgeExitProfile.protocol, bridgeExitProfile.awg_version).label}
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* Compatibility Notice */}
-        {bridgeCompatError && profiles.length >= 2 && (
-          <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/35 flex items-start gap-2 text-[11px] text-rose-200 leading-snug">
-            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            <span>{bridgeCompatError}</span>
-          </div>
-        )}
-
-        {/* Primary Bridge Connect / Disconnect Button */}
-        {(() => {
-          const isThisBridgeRunning =
-            status.connected &&
-            status.bridge_active &&
-            status.bridge_entry_profile_id === bridgeEntryId &&
-            status.active_profile_id === bridgeExitId;
-          return (
-            <button
-              type="button"
-              disabled={
-                disconnecting ||
-                reconnectCooldown ||
-                bridgeConnecting ||
-                (!isThisBridgeRunning && Boolean(bridgeCompatError))
-              }
-              onClick={() => void handleConnectBridge()}
-              className={`w-full py-3 px-4 rounded-xl text-xs font-extrabold tracking-wide text-white transition flex items-center justify-center gap-2 shadow-lg cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed keep-white ${
-                isThisBridgeRunning
-                  ? "bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 shadow-rose-500/20"
-                  : "bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 hover:from-violet-500 hover:via-indigo-500 hover:to-cyan-500 shadow-violet-500/25"
-              }`}
-            >
-              {bridgeConnecting || disconnecting ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : isThisBridgeRunning ? (
-                <Power className="w-4 h-4" />
-              ) : (
-                <Waypoints className="w-4 h-4" />
-              )}
-              <span>
-                {disconnecting
-                  ? "Отключение..."
-                  : bridgeConnecting
-                  ? "Запуск 2-Hop моста..."
-                  : isThisBridgeRunning
-                  ? "ОТКЛЮЧИТЬ МОСТ (2-HOP)"
-                  : status.connected
-                  ? "ПЕРЕКЛЮЧИТЬ НА МОСТ (2-HOP)"
-                  : "ПОДКЛЮЧИТЬ МОСТ (2-HOP)"}
-              </span>
-            </button>
-          );
-        })()}
-      </div>
-
-      {/* Saved Bridge Pairs Card */}
-      <div
-        className={`p-3.5 rounded-2xl border soft-edge-block space-y-3 ${currentTheme.styles.cardBorder}`}
-        style={{ backgroundColor: currentTheme.styles.cardBg }}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-bold text-white flex items-center gap-1.5">
-            <Bookmark className="w-4 h-4 text-violet-400" />
-            <span>Сохранённые связки моста</span>
-          </h3>
-          <span className="text-[10px] font-mono text-slate-400">
-            {(bridgeConfig.saved_pairs || []).length} шт.
-          </span>
-        </div>
-
-        {/* Save Current Pair Row */}
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            value={bridgePairName}
-            onChange={(e) => setBridgePairName(e.target.value)}
-            placeholder="Название связки (напр. РФ → Амстердам)"
-            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-[11px] text-white placeholder-slate-500 outline-none"
-          />
-          <button
-            type="button"
-            disabled={Boolean(bridgeCompatError) || bridgeSavingPair}
-            onClick={handleSaveBridgePair}
-            className="px-3 py-1.5 rounded-xl bg-violet-600/80 hover:bg-violet-500 disabled:opacity-40 text-white text-[11px] font-bold transition flex items-center gap-1 shrink-0 cursor-pointer keep-white"
-            title="Сохранить выбранную пару Вход → Выход в избранное"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>Сохранить</span>
-          </button>
-        </div>
-
-        {/* Saved Pairs List */}
-        {(bridgeConfig.saved_pairs || []).length === 0 ? (
-          <div className="p-3 rounded-xl bg-[#0a0f1d]/70 border border-slate-800/80 text-center text-[11px] text-slate-400">
-            Нет сохранённых связок. Выберите Вход и Выход выше и нажмите «Сохранить» для запуска в 1 клик.
-          </div>
-        ) : (
-          <div className="space-y-1.5">
-            {(bridgeConfig.saved_pairs || []).map((pair) => {
-              const pEntry = profiles.find((p) => p.id === pair.entry_profile_id);
-              const pExit = profiles.find((p) => p.id === pair.exit_profile_id);
-              const isPairActive =
-                status.connected &&
-                status.bridge_active &&
-                status.bridge_entry_profile_id === pair.entry_profile_id &&
-                status.active_profile_id === pair.exit_profile_id;
-              return (
-                <div
-                  key={pair.id}
-                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 transition ${
-                    isPairActive
-                      ? "bg-violet-950/35 border-violet-400/55"
-                      : "bg-[#0a0f1d]/80 border-slate-800/90 hover:border-slate-700"
-                  }`}
-                >
-                  <div
-                    className="min-w-0 flex-1 cursor-pointer"
-                    onClick={() => {
-                      setBridgeEntryId(pair.entry_profile_id);
-                      setBridgeExitId(pair.exit_profile_id);
-                      void persistBridgeSelection(pair.entry_profile_id, pair.exit_profile_id);
-                    }}
-                  >
-                    <div className="text-[11.5px] font-bold text-white truncate flex items-center gap-1.5">
-                      <span>{pair.name}</span>
-                      {isPairActive && (
-                        <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold">
-                          LIVE
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[10px] text-slate-400 font-mono truncate mt-0.5 flex items-center gap-1">
-                      <span className="text-violet-300 truncate">{pEntry?.name || "Удалён"}</span>
-                      <ArrowRight className="w-3 h-3 shrink-0 text-slate-500" />
-                      <span className="text-cyan-300 truncate">{pExit?.name || "Удалён"}</span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      disabled={!pEntry || !pExit || bridgeConnecting || disconnecting}
-                      onClick={() => {
-                        if (isPairActive) {
-                          void handleToggleConnect();
-                        } else {
-                          void handleConnectBridge(pair.entry_profile_id, pair.exit_profile_id);
-                        }
-                      }}
-                      className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold transition flex items-center gap-1 cursor-pointer disabled:opacity-40 keep-white ${
-                        isPairActive
-                          ? "bg-rose-600 hover:bg-rose-500 text-white"
-                          : "bg-cyan-600 hover:bg-cyan-500 text-white"
-                      }`}
-                      title={isPairActive ? "Отключить связку" : "Подключить эту связку моста"}
-                    >
-                      {isPairActive ? <Power className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                      <span>{isPairActive ? "Стоп" : "Старт"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteBridgePair(pair.id)}
-                      className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-600/30 border border-slate-700/70 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition cursor-pointer"
-                      title="Удалить связку"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Info / Tip Card */}
-      <div className="p-3 rounded-2xl bg-indigo-950/25 border border-indigo-500/30 space-y-2 text-[11px] text-slate-300 leading-relaxed">
-        <div className="font-bold text-indigo-200 flex items-center gap-1.5">
-          <Sparkles className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-          <span>Как это спасает при блокировке IP и подсетей?</span>
-        </div>
-        <p className="text-[10.5px] text-slate-400">
-          Если провайдер (ТСПУ) заблокировал IP вашего зарубежного VPS, поставьте в качестве <b>Входного моста</b> любой рабочий профиль (например, недорогой RU-VPS или рабочий WG/VLESS-конфиг), а в <b>Выходной сервер</b> — ваш зарубежный VPS. Трафик пойдёт по двойному шифрованному каскаду, и все правила <b>Раздельного туннелирования</b> продолжат работать автоматически.
-        </p>
-        <div className="flex flex-wrap items-center gap-3 pt-0.5">
-          <button
-            type="button"
-            onClick={() => setBridgeManageSection("clients")}
-            className="text-[11px] font-bold text-violet-300 hover:text-violet-200 flex items-center gap-1 cursor-pointer transition"
-          >
-            <Wifi className="w-3.5 h-3.5" />
-            <span>Добавление конфигов через каскад</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => void openPopupWindow("bridge_deploy")}
-            className="text-[11px] font-bold text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer transition"
-          >
-            <span>Деплой моста (2 VPS по SSH)</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-        </div>
-      )}
-    </div>
-  );
-
-  const renderBridgeDeployContent = (isPopup: boolean) => (
-    <div className="space-y-3">
-      {/* Pair Name & Quick Actions Card */}
-      <div
-        className={`p-3 rounded-2xl border soft-edge-block space-y-2 ${currentTheme.styles.cardBorder}`}
-        style={{ backgroundColor: currentTheme.styles.cardBg }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="text-[11px] font-bold text-slate-200 flex items-center gap-1.5">
-            <Bookmark className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-            <span>Название связки (необязательно)</span>
-          </label>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={bridgeDeploying}
-              onClick={handleSwapBridgeDeployServers}
-              className="px-2.5 py-1 rounded-lg bg-[#0b1120] hover:bg-slate-800 border border-slate-700/80 hover:border-cyan-500/40 text-[10.5px] font-semibold text-slate-300 hover:text-cyan-300 disabled:opacity-40 transition flex items-center gap-1 cursor-pointer"
-              title="Поменять данные Сервера 1 и Сервера 2 местами"
-            >
-              <ArrowLeftRight className="w-3 h-3" />
-              <span>Поменять местами</span>
-            </button>
-            {isPopup && (
-              <button
-                type="button"
-                onClick={() => void openPopupWindow("bridge_manage")}
-                className="px-2.5 py-1 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-400/40 text-[10.5px] font-bold text-violet-200 transition flex items-center gap-1 cursor-pointer"
-              >
-                <Waypoints className="w-3 h-3" />
-                <span>Управление каскадом</span>
-              </button>
-            )}
-          </div>
-        </div>
-        <input
-          type="text"
-          disabled={bridgeDeploying}
-          value={bridgePairForm.pair_name}
-          onChange={(e) =>
-            setBridgePairForm((prev) => ({ ...prev, pair_name: e.target.value }))
-          }
-          placeholder="Например: Москва → Нидерланды"
-          className="w-full px-3 py-2 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs text-white placeholder-slate-500 outline-none disabled:opacity-50"
-        />
-        <p className="text-[10px] text-slate-400 leading-snug">
-          Впишите SSH-данные сразу двух VPS: установщик развернёт протоколы на обоих серверах, создаст готовые профили, свяжет их в каскад и сохранит связку.
-        </p>
-      </div>
-
-      {/* Dual VPS Cards Grid (2 columns in desktop popup, stacked in narrow sidebar) */}
-      <div className={isPopup ? "grid grid-cols-1 md:grid-cols-2 gap-3" : "space-y-3"}>
-        {/* Server 1: Entry Bridge Card */}
-        <div
-          className="p-3.5 rounded-2xl border border-violet-500/35 soft-edge-block space-y-2.5"
-          style={{ backgroundColor: currentTheme.styles.cardBg }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-5 h-5 rounded-lg bg-violet-500/20 border border-violet-400/45 text-[11px] font-extrabold text-violet-200 flex items-center justify-center shrink-0">
-                1
-              </span>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-violet-200 truncate">
-                  Сервер 1 — Входной мост
-                </div>
-                <div className="text-[10px] text-slate-400 truncate">
-                  Доступный VPS (РФ / СНГ — вход от ПК)
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              disabled={bridgeDeploying || bridgeTestingServer !== null}
-              onClick={() => void handleTestBridgeServerSsh("entry")}
-              className="px-2.5 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-bold text-slate-200 disabled:opacity-40 transition flex items-center gap-1 shrink-0 cursor-pointer"
-              title="Проверить SSH-доступ к Серверу 1"
-            >
-              {bridgeTestingServer === "entry" ? (
-                <RefreshCw className="w-3 h-3 animate-spin text-violet-300" />
-              ) : (
-                <Activity className="w-3 h-3 text-violet-300" />
-              )}
-              <span>Тест SSH</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-12 gap-2">
-            <div className="col-span-8 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">IP или домен</label>
-              <input
-                type="text"
-                disabled={bridgeDeploying}
-                value={bridgePairForm.entry_host}
-                onChange={(e) =>
-                  setBridgePairForm((prev) => ({ ...prev, entry_host: e.target.value }))
-                }
-                placeholder="185.10.20.30"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs font-mono text-white placeholder-slate-500 outline-none disabled:opacity-50"
-              />
-            </div>
-            <div className="col-span-4 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">SSH порт</label>
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                disabled={bridgeDeploying}
-                value={bridgePairForm.entry_ssh_port}
-                onChange={(e) =>
-                  setBridgePairForm((prev) => ({
-                    ...prev,
-                    entry_ssh_port: parseInt(e.target.value, 10) || 22,
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs font-mono text-white outline-none disabled:opacity-50"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-12 gap-2">
-            <div className="col-span-5 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">Логин SSH</label>
-              <input
-                type="text"
-                disabled={bridgeDeploying}
-                value={bridgePairForm.entry_username}
-                onChange={(e) =>
-                  setBridgePairForm((prev) => ({ ...prev, entry_username: e.target.value }))
-                }
-                placeholder="root"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs font-mono text-white placeholder-slate-500 outline-none disabled:opacity-50"
-              />
-            </div>
-            <div className="col-span-7 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">Пароль SSH</label>
-              <div className="relative">
-                <input
-                  type={showBridgeEntryPass ? "text" : "password"}
-                  disabled={bridgeDeploying}
-                  value={bridgePairForm.entry_password}
-                  onChange={(e) =>
-                    setBridgePairForm((prev) => ({
-                      ...prev,
-                      entry_password: e.target.value,
-                    }))
-                  }
-                  placeholder="Пароль root"
-                  className="w-full pl-2.5 pr-8 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs font-mono text-white placeholder-slate-500 outline-none disabled:opacity-50"
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={() => setShowBridgeEntryPass((v) => !v)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  {showBridgeEntryPass ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[10px] font-semibold text-slate-400">
-              Протокол Входного моста (до Сервера 1)
-            </label>
-            <select
-              disabled={bridgeDeploying}
-              value={bridgePairForm.entry_protocol}
-              onChange={(e) =>
-                setBridgePairForm((prev) => ({ ...prev, entry_protocol: e.target.value }))
-              }
-              className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-violet-400/70 text-xs text-white outline-none disabled:opacity-50"
-            >
-              <option value="enigma_v2">Enigma v2 Hydra (TLS 1.3 • Анти-16КБ + .nvkey)</option>
-              <option value="vless">VLESS Reality (Рекомендуется — TCP+UDP, обход DPI)</option>
-              <option value="amneziawg">AmneziaWG 3.1 (Максимальная скорость UDP)</option>
-              <option value="hysteria2">Hysteria 2 (QUIC / UDP, стабилен при потерях)</option>
-              <option value="tuic">TUIC v5 (QUIC 0-RTT)</option>
-              <option value="awg_vless">Гибрид AWG + Reality</option>
-              <option value="awg_quic">Гибрид AWG + QUIC</option>
-              <option value="enigma">Enigma v1 (Мутация UDP + Port Hopping)</option>
-              <option value="shadowtls">ShadowTLS v3 (только TCP-выход)</option>
-            </select>
-          </div>
-        </div>
-
-        {/* Server 2: Exit VPS Card */}
-        <div
-          className="p-3.5 rounded-2xl border border-cyan-500/35 soft-edge-block space-y-2.5"
-          style={{ backgroundColor: currentTheme.styles.cardBg }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-5 h-5 rounded-lg bg-cyan-500/20 border border-cyan-400/45 text-[11px] font-extrabold text-cyan-200 flex items-center justify-center shrink-0">
-                2
-              </span>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-cyan-200 truncate">
-                  Сервер 2 — Выходной сервер
-                </div>
-                <div className="text-[10px] text-slate-400 truncate">
-                  Зарубежный VPS (конечный IP в сети)
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              disabled={bridgeDeploying || bridgeTestingServer !== null}
-              onClick={() => void handleTestBridgeServerSsh("exit")}
-              className="px-2.5 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-bold text-slate-200 disabled:opacity-40 transition flex items-center gap-1 shrink-0 cursor-pointer"
-              title="Проверить прямой SSH-доступ к Серверу 2"
-            >
-              {bridgeTestingServer === "exit" ? (
-                <RefreshCw className="w-3 h-3 animate-spin text-cyan-300" />
-              ) : (
-                <Activity className="w-3 h-3 text-cyan-300" />
-              )}
-              <span>Тест SSH</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-12 gap-2">
-            <div className="col-span-8 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">IP или домен</label>
-              <input
-                type="text"
-                disabled={bridgeDeploying}
-                value={bridgePairForm.exit_host}
-                onChange={(e) =>
-                  setBridgePairForm((prev) => ({ ...prev, exit_host: e.target.value }))
-                }
-                placeholder="72.56.84.168"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs font-mono text-white placeholder-slate-500 outline-none disabled:opacity-50"
-              />
-            </div>
-            <div className="col-span-4 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">SSH порт</label>
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                disabled={bridgeDeploying}
-                value={bridgePairForm.exit_ssh_port}
-                onChange={(e) =>
-                  setBridgePairForm((prev) => ({
-                    ...prev,
-                    exit_ssh_port: parseInt(e.target.value, 10) || 22,
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs font-mono text-white outline-none disabled:opacity-50"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-12 gap-2">
-            <div className="col-span-5 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">Логин SSH</label>
-              <input
-                type="text"
-                disabled={bridgeDeploying}
-                value={bridgePairForm.exit_username}
-                onChange={(e) =>
-                  setBridgePairForm((prev) => ({ ...prev, exit_username: e.target.value }))
-                }
-                placeholder="root"
-                className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs font-mono text-white placeholder-slate-500 outline-none disabled:opacity-50"
-              />
-            </div>
-            <div className="col-span-7 space-y-1">
-              <label className="text-[10px] font-semibold text-slate-400">Пароль SSH</label>
-              <div className="relative">
-                <input
-                  type={showBridgeExitPass ? "text" : "password"}
-                  disabled={bridgeDeploying}
-                  value={bridgePairForm.exit_password}
-                  onChange={(e) =>
-                    setBridgePairForm((prev) => ({
-                      ...prev,
-                      exit_password: e.target.value,
-                    }))
-                  }
-                  placeholder="Пароль root"
-                  className="w-full pl-2.5 pr-8 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs font-mono text-white placeholder-slate-500 outline-none disabled:opacity-50"
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={() => setShowBridgeExitPass((v) => !v)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  {showBridgeExitPass ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[10px] font-semibold text-slate-400">
-              Протокол Выходного сервера (туннель до Сервера 2)
-            </label>
-            <select
-              disabled={bridgeDeploying}
-              value={bridgePairForm.exit_protocol}
-              onChange={(e) =>
-                setBridgePairForm((prev) => ({ ...prev, exit_protocol: e.target.value }))
-              }
-              className="w-full px-2.5 py-1.5 rounded-xl bg-[#0a0f1d] border border-slate-700/80 focus:border-cyan-400/70 text-xs text-white outline-none disabled:opacity-50"
-            >
-              <option value="amneziawg">AmneziaWG 3.1 (Рекомендуется — быстро поверх VLESS/AWG)</option>
-              <option value="vless">VLESS Reality (Универсальный TCP+UDP)</option>
-              <option value="hysteria2">Hysteria 2 (QUIC / UDP)</option>
-              <option value="tuic">TUIC v5 (QUIC)</option>
-              <option value="awg_vless">Гибрид AWG + Reality</option>
-              <option value="shadowsocks">Shadowsocks 2022 (Лёгкий TCP+UDP)</option>
-            </select>
-          </div>
-
-          <div className="p-2 rounded-xl bg-cyan-950/35 border border-cyan-500/25 flex items-start gap-2 text-[10px] text-cyan-100/90 leading-snug">
-            <ShieldCheck className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
-            <span>
-              Если IP Сервера 2 заблокирован провайдером, установщик <b>автоматически подключится к нему по SSH через Сервер 1</b> сразу после его настройки!
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Compatibility Warning */}
-      {bridgeDeployCompatError && (
-        <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-500/35 flex items-start gap-2 text-[11px] text-rose-200 leading-snug">
-          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-          <span>{bridgeDeployCompatError}</span>
-        </div>
-      )}
-
-      {/* Success Banner after Pair Deploy */}
-      {bridgeLastDeployResult && !bridgeDeploying && (
-        <div className="p-3 rounded-2xl bg-emerald-950/35 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-start gap-2 min-w-0">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-            <div className="text-[11px] text-emerald-100 leading-snug">
-              <div className="font-bold">Связка моста успешно развёрнута!</div>
-              <div className="text-[10.5px] text-emerald-200/85 mt-0.5">
-                {bridgeLastDeployResult.entry_profile.name} → {bridgeLastDeployResult.exit_profile.name}
-                {bridgeLastDeployResult.auto_connected ? " • Мост 2-Hop уже запущен" : ""}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              if (isPopup) {
-                void openPopupWindow("bridge_manage");
-              } else {
-                setActiveTab("bridge");
-              }
-            }}
-            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-[11px] font-bold text-white flex items-center gap-1.5 cursor-pointer shrink-0 keep-white"
-          >
-            <Waypoints className="w-3.5 h-3.5" />
-            <span>Открыть Управление каскадом</span>
-          </button>
-        </div>
-      )}
-
-      {/* Options & Launch Card */}
-      <div
-        className={`p-3 rounded-2xl border soft-edge-block space-y-2.5 ${currentTheme.styles.cardBorder}`}
-        style={{ backgroundColor: currentTheme.styles.cardBg }}
-      >
-        <div className={isPopup ? "flex flex-wrap items-center gap-x-5 gap-y-2" : "space-y-2"}>
-          <label className="flex items-center gap-2 text-[11px] text-slate-200 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              disabled={bridgeDeploying}
-              checked={bridgePairForm.save_pair_preset}
-              onChange={(e) =>
-                setBridgePairForm((prev) => ({
-                  ...prev,
-                  save_pair_preset: e.target.checked,
-                }))
-              }
-              className="rounded border-slate-600 bg-[#0a0f1d] text-violet-500 focus:ring-violet-500"
-            />
-            <span>Сохранить связку в «Сохранённые связки моста»</span>
-          </label>
-          <label className="flex items-center gap-2 text-[11px] text-slate-200 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              disabled={bridgeDeploying}
-              checked={bridgePairForm.auto_connect_after_deploy}
-              onChange={(e) =>
-                setBridgePairForm((prev) => ({
-                  ...prev,
-                  auto_connect_after_deploy: e.target.checked,
-                }))
-              }
-              className="rounded border-slate-600 bg-[#0a0f1d] text-cyan-500 focus:ring-cyan-500"
-            />
-            <span>Сразу подключить 2-Hop Мост после завершения настройки</span>
-          </label>
-        </div>
-
-        <button
-          type="button"
-          disabled={
-            bridgeDeploying ||
-            !bridgePairForm.entry_host.trim() ||
-            !bridgePairForm.entry_password ||
-            !bridgePairForm.exit_host.trim() ||
-            !bridgePairForm.exit_password ||
-            Boolean(bridgeDeployCompatError)
-          }
-          onClick={() => void handleDeployBridgePair()}
-          className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 hover:from-violet-500 hover:via-indigo-500 hover:to-cyan-500 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-extrabold tracking-wide text-white shadow-lg shadow-violet-500/20 transition flex items-center justify-center gap-2 cursor-pointer keep-white"
-        >
-          {bridgeDeploying ? (
-            <RefreshCw className="w-4 h-4 animate-spin" />
-          ) : (
-            <Zap className="w-4 h-4" />
-          )}
-          <span>
-            {bridgeDeploying
-              ? "НАСТРОЙКА ПАРЫ СЕРВЕРОВ..."
-              : "НАСТРОИТЬ ПАРУ СЕРВЕРОВ В СВЯЗКЕ"}
-          </span>
-        </button>
-      </div>
-
-      {/* Live Deploy Console */}
-      {bridgeDeployLogs.length > 0 && (
-        <div className="rounded-2xl bg-[#070b14] border border-slate-800/90 overflow-hidden">
-          <div className="px-3 py-1.5 bg-slate-900/80 border-b border-slate-800 flex items-center justify-between">
-            <span className="text-[10.5px] font-bold text-slate-300 flex items-center gap-1.5">
-              <Terminal className="w-3.5 h-3.5 text-cyan-400" />
-              <span>Журнал настройки пары ({bridgeDeployLogs.length})</span>
-            </span>
-            {!bridgeDeploying && (
-              <button
-                type="button"
-                onClick={() => setBridgeDeployLogs([])}
-                className="text-[10px] text-slate-400 hover:text-slate-200 cursor-pointer"
-              >
-                Очистить
-              </button>
-            )}
-          </div>
-          <div className="p-2.5 max-h-56 overflow-y-auto font-mono text-[10px] leading-relaxed space-y-0.5 text-slate-300">
-            {bridgeDeployLogs.map((line, i) => (
-              <div
-                key={i}
-                className={`break-words whitespace-pre-wrap ${
-                  line.includes("[ОШИБКА]") || line.includes("❌")
-                    ? "text-rose-400"
-                    : line.includes("===") || line.includes("✅") || line.includes("🎉")
-                    ? "text-emerald-300 font-semibold"
-                    : line.includes("⚠️")
-                    ? "text-amber-300"
-                    : "text-slate-300"
-                }`}
-              >
-                {line}
-              </div>
-            ))}
-            <div ref={bridgeDeployLogsEndRef} />
-          </div>
-        </div>
-      )}
-    </div>
-  );
-
   const allPopupModes = [
     "file",
     "key",
     "vps",
     "vps_admin",
-    "bridge_deploy",
-    "bridge_manage",
     "logs",
     "qr",
     "edit",
@@ -6938,8 +4391,6 @@ export default function App() {
     const isPopupMaximizable =
       popupMode === "vps" ||
       popupMode === "vps_admin" ||
-      popupMode === "bridge_deploy" ||
-      popupMode === "bridge_manage" ||
       popupMode === "logs" ||
       popupMode === "edit" ||
       popupMode === "routing_rules" ||
@@ -6961,10 +4412,6 @@ export default function App() {
         ? "Добавить VPS — Автодеплой по SSH"
         : popupMode === "vps_admin"
         ? "Управление VPS — Контейнеры и ключи"
-        : popupMode === "bridge_deploy"
-        ? "Деплой моста (2 VPS) — Автонастройка пары по SSH"
-        : popupMode === "bridge_manage"
-        ? "Управление каскадом (2-Hop)"
         : popupMode === "logs"
         ? isMobilePlatform
           ? "Журнал ядра libbox"
@@ -7286,10 +4733,6 @@ export default function App() {
                               "hysteria2",
                               "tuic",
                               "shadowtls",
-                              "shadowsocks",
-                              "vless_ws",
-                              "webrtc",
-                              "ssh",
                             ] as const
                           ).map((protoKey) => {
                             const meta = getProtocolMeta(protoKey);
@@ -7322,20 +4765,12 @@ export default function App() {
                                       ? (newProfile.awg_local_address || "10.8.2.2/32")
                                       : newProfile.awg_local_address,
                                     port:
-                                      protoKey === "ssh"
-                                        ? 22
-                                        : protoKey === "vless"
+                                      protoKey === "vless"
                                         ? 443
                                         : isHydra
                                         ? 2053
                                         : protoKey === "tuic"
                                         ? 9443
-                                        : protoKey === "shadowsocks"
-                                        ? 8388
-                                        : protoKey === "vless_ws"
-                                        ? 2096
-                                        : protoKey === "webrtc"
-                                        ? 3478
                                         : isWg
                                         ? 51820
                                         : isAwg31 || isAwg20 || isEnigma
@@ -7417,7 +4852,7 @@ export default function App() {
                       </div>
                       <div>
                         <label className="block text-[10px] text-slate-400 mb-0.5">
-                          {newProfile.protocol === "ssh" ? "Логин SSH" : "SNI / Домен"}
+                          SNI / Домен
                         </label>
                         <input
                           type="text"
@@ -7659,10 +5094,6 @@ export default function App() {
                       { key: "hysteria2", field: "deploy_hy2", defaultChecked: true },
                       { key: "tuic", field: "deploy_tuic", defaultChecked: false },
                       { key: "shadowtls", field: "deploy_shadowtls", defaultChecked: true },
-                      { key: "shadowsocks", field: "deploy_ss", defaultChecked: false },
-                      { key: "vless_ws", field: "deploy_vless_ws", defaultChecked: true },
-                      { key: "webrtc", field: "deploy_webrtc", defaultChecked: true },
-                      { key: "ssh", field: "deploy_ssh", defaultChecked: true },
                     ] as const
                   ).map((item) => {
                     const meta = getProtocolMeta(item.key);
@@ -8118,7 +5549,7 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                   <button
                     type="button"
                     onClick={() => void handleTogglePassiveTelemetry()}
@@ -9001,36 +6432,7 @@ export default function App() {
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
                       Сервер: {formatHostPort(qrModalProfile.server, qrModalProfile.port)} (
-                      {qrModalProfile.protocol === "ssh"
-                        ? "SSH Tunnel"
-                        : qrModalProfile.protocol === "vless"
-                        ? "VLESS Reality"
-                        : isHydraProtocol(qrModalProfile.protocol)
-                        ? "Enigma v2 Hydra (TLS 1.3)"
-                        : qrModalProfile.protocol === "enigma"
-                        ? "Enigma v1 (Прототип)"
-                        : qrModalProfile.protocol === "vless_ws"
-                        ? "VLESS CDN Shield"
-                        : qrModalProfile.protocol === "webrtc"
-                        ? "WebRTC Media"
-                        : qrModalProfile.protocol === "shadowtls"
-                        ? "ShadowTLS v3"
-                        : qrModalProfile.protocol === "tuic"
-                        ? "TUIC v5"
-                        : qrModalProfile.protocol === "shadowsocks"
-                        ? "Shadowsocks"
-                        : qrModalProfile.protocol === "awg2"
-                        ? "AmneziaWG 2.0"
-                        : qrModalProfile.protocol === "awg_quic"
-                        ? "AWG + QUIC Pre-Warm"
-                        : qrModalProfile.protocol === "awg_vless"
-                        ? "Hybrid AWG + Reality"
-                        : qrModalProfile.protocol === "amneziawg"
-                        ? "Amnezia 3.1"
-                        : qrModalProfile.protocol === "wireguard"
-                        ? "WireGuard"
-                        : "Hysteria 2"}
-                      )
+                      {getProtocolMeta(qrModalProfile.protocol, qrModalProfile.awg_version).label})
                     </p>
                   </div>
                 </div>
@@ -9042,9 +6444,7 @@ export default function App() {
                 ) && (
                   <div className="flex flex-wrap items-center justify-between p-2.5 rounded-xl bg-[#0b101d] border border-purple-500/30 gap-2">
                     <span className="text-xs text-slate-300">
-                      {qrModalProfile.protocol === "hysteria2"
-                        ? "Для Hiddify / Shadowsocks на телефоне можно переключить:"
-                        : "Другие протоколы для этого сервера:"}
+                      Другие протоколы для этого сервера:
                     </span>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       {profiles
@@ -9060,31 +6460,7 @@ export default function App() {
                             onClick={() => loadQrForProfile(alt)}
                             className="px-2.5 py-1 rounded-lg bg-purple-600/30 hover:bg-purple-600/50 border border-purple-500/40 text-xs font-semibold text-purple-200 cursor-pointer"
                           >
-                            {alt.protocol === "ssh"
-                              ? "SSH Tunnel"
-                              : alt.protocol === "vless"
-                              ? "VLESS Reality"
-                              : isHydraProtocol(alt.protocol)
-                              ? "Hydra v2"
-                              : alt.protocol === "enigma"
-                              ? "Enigma v1"
-                              : alt.protocol === "vless_ws"
-                              ? "VLESS CDN"
-                              : alt.protocol === "webrtc"
-                              ? "WebRTC"
-                              : alt.protocol === "shadowtls"
-                              ? "ShadowTLS v3"
-                              : alt.protocol === "hysteria2"
-                              ? "Hysteria 2"
-                              : alt.protocol === "tuic"
-                              ? "TUIC v5"
-                              : alt.protocol === "awg2"
-                              ? "AWG 2.0"
-                              : alt.protocol === "amneziawg"
-                              ? "Amnezia 3.1"
-                              : alt.protocol === "wireguard"
-                              ? "WireGuard"
-                              : "Shadowsocks"}
+                            {getProtocolMeta(alt.protocol, alt.awg_version).label}
                           </button>
                         ))}
                     </div>
@@ -9119,27 +6495,23 @@ export default function App() {
                     <Copy className="w-4 h-4 shrink-0" />
                     <span className="truncate">
                       Ссылка{" "}
-                      {qrModalProfile.protocol === "ssh"
-                        ? "ssh://"
-                        : isHydraProtocol(qrModalProfile.protocol)
+                      {isHydraProtocol(qrModalProfile.protocol)
                         ? "hydra://"
                         : qrModalProfile.protocol === "enigma"
                         ? "enigma://"
-                        : qrModalProfile.protocol === "vless" ||
-                          qrModalProfile.protocol === "vless_ws" ||
-                          qrModalProfile.protocol === "webrtc"
+                        : qrModalProfile.protocol === "vless"
                         ? "vless://"
                         : qrModalProfile.protocol === "shadowtls"
                         ? "shadowtls://"
                         : qrModalProfile.protocol === "tuic"
                         ? "tuic://"
-                        : qrModalProfile.protocol === "shadowsocks"
-                        ? "ss://"
                         : qrModalProfile.protocol === "awg2"
                         ? "awg2://"
                         : qrModalProfile.protocol === "wireguard"
                         ? "wireguard://"
-                        : qrModalProfile.protocol === "amneziawg"
+                        : qrModalProfile.protocol === "amneziawg" ||
+                          qrModalProfile.protocol === "awg_quic" ||
+                          qrModalProfile.protocol === "awg_vless"
                         ? "awg://"
                         : "hysteria2://"}
                     </span>
@@ -9184,16 +6556,16 @@ export default function App() {
 
                 <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/40 text-[11px] text-amber-100 space-y-1.5">
                   <div className="font-bold text-amber-300">
-                    Почему в Hiddify пишет «Тайм-аут» и «Неизвестный IP»? Как исправить за 15 секунд:
+                    Совет по подключению со смартфона:
                   </div>
                   <div>
-                    1. <b>Используйте протокол TUIC v5 (порт 9443)</b>: в мобильном Hiddify есть баг парсера ссылок Hysteria 2 с паролем обфускации <code>obfs=salamander</code>.
+                    1. <b>Лучше всего использовать NeuroVeil VPN для Android</b> — просто отсканируйте QR-код встроенным сканером (поддерживаются все протоколы, включая Hydra v2 и Enigma v1).
                   </div>
                   <div>
-                    2. В Hiddify откройте <b>Параметры конфигурации</b> → <b>Регион</b> → <b>«Другой (other)»</b> и включите <b>«Разрешить небезопасные (Allow Insecure)»</b>.
+                    2. Для Hiddify откройте <b>Параметры конфигурации</b> → <b>Регион</b> → <b>«Другой (other)»</b> и включите <b>«Allow Insecure»</b> (для TUIC v5 / Hysteria 2).
                   </div>
                   <div>
-                    3. <b>Или используйте официальное приложение <code>sing-box</code>, Shadowsocks / v2rayNG / NekoBox</b> или скачанный <code>.json</code>.
+                    3. <b>Также подходят <code>sing-box</code>, v2rayNG / NekoBox</b> или экспорт файла <code>.json</code> / <code>.conf</code>.
                   </div>
                 </div>
               </div>
@@ -9453,9 +6825,7 @@ export default function App() {
                           !isEnigmaKeybookProtocol(editingProfile.protocol) && (
                             <div className={editingProfile.protocol === "tuic" ? "col-span-1" : "col-span-2"}>
                               <label className="block text-xs text-slate-400 mb-1">
-                                {editingProfile.protocol === "vless" ||
-                                editingProfile.protocol === "vless_ws" ||
-                                editingProfile.protocol === "webrtc"
+                                {editingProfile.protocol === "vless"
                                   ? "UUID пользователя"
                                   : "Пароль / Секретный ключ"}
                               </label>
@@ -9464,11 +6834,7 @@ export default function App() {
                                 value={editForm.password || editForm.uuid || ""}
                                 onChange={(e) => {
                                   const val = e.target.value;
-                                  if (
-                                    editingProfile.protocol === "vless" ||
-                                    editingProfile.protocol === "vless_ws" ||
-                                    editingProfile.protocol === "webrtc"
-                                  ) {
+                                  if (editingProfile.protocol === "vless") {
                                     setEditForm({ ...editForm, password: val, uuid: val });
                                   } else {
                                     setEditForm({ ...editForm, password: val });
@@ -10306,61 +7672,6 @@ export default function App() {
                         </div>
                       )}
 
-                      {editingProfile.protocol === "vless_ws" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
-                          <div className="text-xs font-bold text-orange-400">Параметры VLESS + WebSocket (CDN Shield):</div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">WebSocket Path</label>
-                              <input
-                                type="text"
-                                value={editForm.ws_path || ""}
-                                placeholder="/ws-tunnel"
-                                onChange={(e) => setEditForm({ ...editForm, ws_path: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">CDN Domain / Host header (опционально)</label>
-                              <input
-                                type="text"
-                                value={editForm.cdn_host || ""}
-                                placeholder="worker.example.workers.dev"
-                                onChange={(e) => setEditForm({ ...editForm, cdn_host: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {editingProfile.protocol === "webrtc" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
-                          <div className="text-xs font-bold text-lime-400">Параметры WebRTC Steganography:</div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">gRPC Service / Media stream</label>
-                              <input
-                                type="text"
-                                value={editForm.ws_path || "webrtc-media"}
-                                placeholder="webrtc-media"
-                                onChange={(e) => setEditForm({ ...editForm, ws_path: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">SNI (Маскировочный хост)</label>
-                              <input
-                                type="text"
-                                value={editForm.sni || ""}
-                                placeholder="zoom.us или meet.google.com"
-                                onChange={(e) => setEditForm({ ...editForm, sni: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
                     </div>
                   )}
                 </div>
@@ -10989,7 +8300,7 @@ export default function App() {
 
         {/* POPUP 11: УПРАВЛЕНИЕ VPS (КОНТЕЙНЕРЫ, КОНФИГУРАЦИИ И НОВЫЕ КЛЮЧИ) */}
         {popupMode === "vps_admin" && (
-          <div className="flex-1 flex flex-col overflow-hidden p-4 space-y-3 custom-scrollbar">
+          <div className="flex-1 flex flex-col overflow-hidden p-4 space-y-3 custom-scrollbar min-w-0 w-full">
             {!isVpsAdmin ? (
               <div className="flex-1 flex items-center justify-center overflow-y-auto">
                 <div className="w-full max-w-md p-5 rounded-2xl bg-[#111827] border space-y-4">
@@ -11112,7 +8423,7 @@ export default function App() {
                       return (
                         <div className="p-3 rounded-xl bg-[#0b101d] border border-indigo-500/35 space-y-2.5">
                           <div className="text-[11px] text-slate-300 leading-snug">
-                            Обновляет IP/домен во всех профилях, URI-ссылках, шлюзах моста и сохранённых данных VPS без пересоздания контейнеров.
+                            Обновляет IP/домен во всех профилях, URI-ссылках и сохранённых данных VPS без пересоздания контейнеров.
                           </div>
                           <div>
                             <label className="block text-[10px] text-slate-400 mb-1">Старый IP / хост</label>
@@ -11170,17 +8481,17 @@ export default function App() {
             ) : (
               <>
                 {/* Connected VPS Banner */}
-                <div className="p-3 rounded-2xl bg-[#111827] border flex flex-wrap items-center justify-between gap-2 shrink-0">
-                  <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-3 rounded-2xl bg-[#111827] border flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 shrink-0 min-w-0 w-full">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
                     <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400 shrink-0">
                       <Server className="w-4 h-4" />
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
                         <span className="font-mono truncate">
                           {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
                         </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold whitespace-nowrap">
                           SSH Активен
                         </span>
                       </div>
@@ -11219,7 +8530,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                     <button
                       type="button"
                       onClick={() => {
@@ -11237,21 +8548,21 @@ export default function App() {
                           }
                         }
                       }}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
                         showReplaceIpPanel
                           ? "bg-indigo-500/25 border-indigo-400/55 text-indigo-200"
                           : "bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-500/35 text-indigo-300"
                       }`}
                       title="Массово заменить IP-адрес VPS на всех созданных конфигах без пересоздания контейнеров"
                     >
-                      <Edit3 className="w-3.5 h-3.5" />
+                      <Edit3 className="w-3.5 h-3.5 shrink-0" />
                       <span>Сменить IP</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleToggleVpsAntiSleep()}
                       disabled={vpsAntiSleepBusy}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 ${
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
                         vpsAntiSleepEnabled
                           ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
                           : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
@@ -11262,7 +8573,7 @@ export default function App() {
                           : "Установить и включить лёгкий фоновый анти-слип на этом VPS (ARP/UDP keepalive 35с + защита от swap)."
                       }
                     >
-                      <Zap className={`w-3.5 h-3.5 ${vpsAntiSleepBusy ? "animate-pulse" : ""}`} />
+                      <Zap className={`w-3.5 h-3.5 shrink-0 ${vpsAntiSleepBusy ? "animate-pulse" : ""}`} />
                       <span>
                         {vpsAntiSleepBusy
                           ? "Применение..."
@@ -11274,29 +8585,29 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => void openPopupWindow("vps")}
-                      className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                      className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                       title="Развернуть новый изолированный контейнер на этом или другом VPS"
                     >
-                      <Plus className="w-3.5 h-3.5" />
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
                       <span>Новый контейнер</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleLoginVpsAdmin()}
                       disabled={adminLoginLoading}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
                       title="Обновить состояние контейнеров и ключей с VPS"
                     >
-                      <RefreshCw className={`w-3.5 h-3.5 ${adminLoginLoading ? "animate-spin" : ""}`} />
+                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${adminLoginLoading ? "animate-spin" : ""}`} />
                       <span>Обновить</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleLogoutVpsAdmin}
-                      className="px-2.5 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-[11px] font-semibold text-rose-300 flex items-center gap-1 transition cursor-pointer"
+                      className="px-2.5 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-[11px] font-semibold text-rose-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                       title="Завершить сессию администрирования"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
+                      <LogOut className="w-3.5 h-3.5 shrink-0" />
                       <span>Выйти</span>
                     </button>
                   </div>
@@ -11321,7 +8632,7 @@ export default function App() {
                             Массовая замена IP-адреса VPS на всех созданных конфигах
                           </div>
                           <div className="text-[11px] text-slate-400 mt-0.5">
-                            Контейнеры и протоколы на VPS слушают <code>::</code> и не привязаны к старому IP. Укажите старый и новый адрес (IPv4, IPv6 или домен) — все профили, URI-ссылки и мосты обновятся мгновенно.
+                            Контейнеры и протоколы на VPS слушают <code>::</code> и не привязаны к старому IP. Укажите старый и новый адрес (IPv4, IPv6 или домен) — все профили и URI-ссылки обновятся мгновенно.
                           </div>
                         </div>
                         <button
@@ -11415,47 +8726,47 @@ export default function App() {
                 })()}
 
                 {/* Subtabs */}
-                <div className="grid grid-cols-3 gap-2 p-1 rounded-xl bg-[#0d1322] border shrink-0">
+                <div className="grid grid-cols-3 gap-1.5 sm:gap-2 p-1 rounded-xl bg-[#0d1322] border shrink-0 min-w-0">
                   <button
                     type="button"
                     onClick={() => setVpsAdminSubTab("containers")}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer min-w-0 ${
                       vpsAdminSubTab === "containers"
                         ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 shadow-sm"
                         : "text-slate-400 hover:text-white"
                     }`}
                   >
-                    <Box className="w-3.5 h-3.5" />
-                    <span>Контейнеры ({vpsContainers.length})</span>
+                    <Box className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Контейнеры ({vpsContainers.length})</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setVpsAdminSubTab("configs")}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer min-w-0 ${
                       vpsAdminSubTab === "configs"
                         ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 shadow-sm"
                         : "text-slate-400 hover:text-white"
                     }`}
                   >
-                    <Key className="w-3.5 h-3.5" />
-                    <span>Конфигурации ({buildVpsConfigEntries(syncedServerProfiles).length})</span>
+                    <Key className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Конфигурации ({buildVpsConfigEntries(syncedServerProfiles).length})</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setVpsAdminSubTab("new_key")}
-                    className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer min-w-0 ${
                       vpsAdminSubTab === "new_key"
                         ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 shadow-sm"
                         : "text-slate-400 hover:text-white"
                     }`}
                   >
-                    <UserPlus className="w-3.5 h-3.5" />
-                    <span>Новый ключ</span>
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Новый ключ</span>
                   </button>
                 </div>
 
                 {/* Subtab Content */}
-                <div className="flex-1 overflow-y-auto space-y-2.5 pr-1 custom-scrollbar min-h-0">
+                <div className="flex-1 overflow-y-auto overflow-x-hidden space-y-2.5 pr-1 custom-scrollbar min-h-0 min-w-0">
                   {/* SUBTAB 1: CONTAINERS */}
                   {vpsAdminSubTab === "containers" && (
                     <>
@@ -11478,14 +8789,14 @@ export default function App() {
                         </div>
                       ) : (
                         <>
-                          <div className="flex items-center justify-between gap-2 px-1">
-                            <span className="text-[11px] text-slate-400">
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-1 min-w-0">
+                            <span className="text-[11px] text-slate-400 min-w-0">
                               Изолированные контейнеры со своими портами и набором протоколов
                             </span>
                             <button
                               type="button"
                               onClick={() => void openPopupWindow("vps")}
-                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-[11px] font-bold text-white flex items-center gap-1.5 shrink-0 transition cursor-pointer keep-white shadow-sm shadow-emerald-600/20"
+                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-[11px] font-bold text-white flex items-center gap-1.5 shrink-0 transition cursor-pointer keep-white shadow-sm shadow-emerald-600/20 whitespace-nowrap"
                               title="Развернуть новый изолированный мульти-протокольный контейнер на этом VPS"
                             >
                               <Plus className="w-3.5 h-3.5" />
@@ -11499,10 +8810,10 @@ export default function App() {
                             return (
                               <div
                                 key={c.id}
-                                className="p-3.5 rounded-2xl bg-[#111827] border space-y-2.5"
+                                className="p-3.5 rounded-2xl bg-[#111827] border space-y-2.5 min-w-0"
                               >
-                                <div className="flex flex-wrap items-start justify-between gap-2">
-                                  <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                                  <div className="min-w-0 flex-1 space-y-1">
                                     <div className="flex items-center gap-2 flex-wrap">
                                       <span className="text-xs font-bold text-white">{c.name}</span>
                                       <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border">
@@ -11531,7 +8842,7 @@ export default function App() {
                                         Ключей: <b className="text-slate-200">{c.client_count}</b>
                                       </span>
                                       {c.ports.length > 0 && (
-                                        <span className="font-mono">
+                                        <span className="font-mono break-all">
                                           Порты: <b className="text-cyan-300">{c.ports.join(", ")}</b>
                                         </span>
                                       )}
@@ -11539,7 +8850,7 @@ export default function App() {
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                                     <button
                                       type="button"
                                       disabled={isBusy}
@@ -11763,7 +9074,7 @@ export default function App() {
                                       </div>
                                     </div>
 
-                                    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                    <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -11912,7 +9223,7 @@ export default function App() {
                                               </div>
                                             </div>
 
-                                            <div className="flex items-center gap-1 flex-wrap shrink-0">
+                                            <div className="flex items-center gap-1 flex-wrap min-w-0 max-w-full">
                                               <button
                                                 type="button"
                                                 onClick={() => handleCopyUri(sub)}
@@ -12051,7 +9362,7 @@ export default function App() {
                                   </div>
                                 </div>
 
-                                <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                                   <button
                                     type="button"
                                     onClick={() => handleCopyUri(p)}
@@ -12511,7 +9822,7 @@ export default function App() {
                                             {p.server}:{p.port}
                                           </span>
                                         </div>
-                                        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                        <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                                           <button
                                             type="button"
                                             onClick={() => handleCopyUri(p)}
@@ -12591,32 +9902,6 @@ export default function App() {
           </div>
         )}
 
-        {/* POPUP 12: ДЕПЛОЙ МОСТА (АВТОНАСТРОЙКА 2 VPS В СВЯЗКЕ) */}
-        {popupMode === "bridge_deploy" && (
-          <div className="flex-1 overflow-y-auto p-4 custom-scrollbar min-h-0">
-            {renderBridgeDeployContent(true)}
-          </div>
-        )}
-
-        {/* POPUP 13: УПРАВЛЕНИЕ МОСТОМ (2-HOP КАСКАД И СВЯЗКИ) */}
-        {popupMode === "bridge_manage" && (
-          <div className="flex-1 overflow-y-auto p-4 custom-scrollbar min-h-0 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[11px] text-slate-400 leading-snug">
-                Каскадный туннель для обхода блокировки IP и подсетей: выберите Входной мост и Выходной сервер или запустите сохранённую связку.
-              </p>
-              <button
-                type="button"
-                onClick={() => void openPopupWindow("bridge_deploy")}
-                className="px-3 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-400/40 text-[11px] font-bold text-cyan-200 flex items-center gap-1.5 shrink-0 cursor-pointer transition"
-              >
-                <Server className="w-3.5 h-3.5" />
-                <span>Деплой 2 VPS</span>
-              </button>
-            </div>
-            {renderBridgeManageContent(true)}
-          </div>
-        )}
       </div>
     );
   };
@@ -12652,7 +9937,7 @@ export default function App() {
                 setActiveTab("dashboard");
               }}
               className="w-10 h-10 rounded-xl overflow-hidden bg-[#0c1220] border border-cyan-500/40 p-1 flex items-center justify-center shadow-lg shrink-0 cursor-pointer hover:border-cyan-400 transition"
-              title="NeuroVeil VPN 2.0 — Главная"
+              title={`NeuroVeil VPN v${APP_VERSION} — Главная`}
             >
               <img
                 src={appIconLogo}
@@ -12663,7 +9948,7 @@ export default function App() {
 
             <div className="w-7 h-px bg-slate-800/90 my-0.5" />
 
-            {/* Compact Vertical Icon Buttons Column (7 sections) */}
+            {/* Compact Vertical Icon Buttons Column (6 sections) */}
             <nav className="relative flex flex-col items-center gap-1.5 w-full">
               {/* Seamless Sliding Active Tab Connector (merges into Main Window) */}
               <div
@@ -12671,7 +9956,7 @@ export default function App() {
                   transform: `translateY(${
                     Math.max(
                       0,
-                      ["dashboard", "profiles", "routing", "bridge", "vps", "settings", "about"].indexOf(
+                      ["dashboard", "profiles", "routing", "vps", "settings", "about"].indexOf(
                         activeTab
                       )
                     ) * 46
@@ -12785,31 +10070,7 @@ export default function App() {
                   )}
               </button>
 
-              {/* 4. Каскад (2-Hop) */}
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab("bridge");
-                }}
-                title="Каскад (2-Hop)"
-                className={`relative z-10 w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-150 cursor-pointer ${
-                  activeTab === "bridge"
-                    ? "text-cyan-300"
-                    : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
-                }`}
-              >
-                <Waypoints className="w-4 h-4 shrink-0" />
-                {bridgeDeploying ? (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-ping" />
-                ) : (
-                  status.bridge_active &&
-                  (status.connected || status.is_connecting) && (
-                    <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-violet-400 shadow-[0_0_8px_#a78bfa] animate-pulse" />
-                  )
-                )}
-              </button>
-
-              {/* 5. Добавление и Автодеплой (Добавление конфиг-файлов, ключей и Автодеплой VPS) */}
+              {/* 4. Добавление и Автодеплой (Добавление конфиг-файлов, ключей и Автодеплой VPS) */}
               <button
                 type="button"
                 onClick={() => {
@@ -12897,7 +10158,7 @@ export default function App() {
                     : "bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse"
                 }`}
               />
-              <span className="text-[8px] font-mono text-slate-400 mt-1">v2.2</span>
+              <span className="text-[7.5px] font-mono text-slate-400 mt-1">v{APP_VERSION}</span>
             </button>
           </div>
         </aside>
@@ -13183,46 +10444,27 @@ export default function App() {
           {/* 1. POWER / CONNECT BUTTON CARD */}
           <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800/90 soft-edge-block space-y-2 shrink-0 shadow-md">
             {(() => {
-              const isBridgePowerMode =
-                status.connected || Boolean(status.is_connecting)
-                  ? Boolean(status.bridge_active)
-                  : Boolean(selectedBridgePair);
               const powerProfile =
                 ((status.connected || status.is_connecting) && status.active_profile_id
                   ? profiles.find((p) => p.id === status.active_profile_id)
                   : null) || selectedProfile;
-              const powerProtoMeta =
-                !isBridgePowerMode && powerProfile
-                  ? getProtocolMeta(powerProfile.protocol, powerProfile.awg_version)
-                  : null;
+              const powerProtoMeta = powerProfile
+                ? getProtocolMeta(powerProfile.protocol, powerProfile.awg_version)
+                : null;
               const powerTheme = powerProtoMeta ? getProtocolPowerTheme(powerProtoMeta) : null;
               const isConnectingBg = !status.connected && Boolean(status.is_connecting);
               const effectiveConnecting =
-                connecting || reconnectingBusy || bridgeConnecting || isConnectingBg;
+                connecting || reconnectingBusy || isConnectingBg;
               const isHandshaking = status.connected && Boolean(status.is_handshaking);
               const isWarmStage =
                 isHandshaking ||
                 isConnectingBg ||
-                ((connecting || reconnectingBusy || bridgeConnecting) &&
+                ((connecting || reconnectingBusy) &&
                   !status.connected &&
                   !reconnectCooldown);
 
               const buttonStyle: React.CSSProperties | undefined = isWarmStage
                 ? undefined
-                : isBridgePowerMode
-                ? status.connected
-                  ? {
-                      background:
-                        "linear-gradient(135deg, #6d28d9 0%, #4f46e5 52%, #0891b2 100%)",
-                      borderColor: "rgba(167, 139, 250, 0.75)",
-                      boxShadow: "0 8px 24px rgba(109, 40, 217, 0.35)",
-                    }
-                  : {
-                      background:
-                        "linear-gradient(135deg, #2e1065 0%, #1e1b4b 55%, #083344 100%)",
-                      borderColor: "rgba(139, 92, 246, 0.55)",
-                      boxShadow: "0 6px 18px rgba(79, 70, 229, 0.22)",
-                    }
                 : powerTheme
                 ? status.connected
                   ? {
@@ -13239,13 +10481,6 @@ export default function App() {
 
               const iconBoxStyle: React.CSSProperties | undefined = isWarmStage
                 ? undefined
-                : isBridgePowerMode
-                ? status.connected
-                  ? { background: "rgba(255, 255, 255, 0.18)" }
-                  : {
-                      background: "rgba(139, 92, 246, 0.22)",
-                      border: "1px solid rgba(167, 139, 250, 0.45)",
-                    }
                 : powerTheme
                 ? status.connected
                   ? { background: powerTheme.connectedIconBg }
@@ -13257,13 +10492,6 @@ export default function App() {
 
               const dotStyle: React.CSSProperties | undefined = isWarmStage
                 ? undefined
-                : isBridgePowerMode
-                ? {
-                    backgroundColor: status.connected ? "#34d399" : "#a78bfa",
-                    boxShadow: status.connected
-                      ? "0 0 8px #34d399"
-                      : "0 0 6px #a78bfa",
-                  }
                 : powerTheme
                 ? status.connected
                   ? {
@@ -13276,12 +10504,6 @@ export default function App() {
                     }
                 : undefined;
 
-              const bridgePowerLabel =
-                selectedBridgePair?.name ||
-                (status.bridge_entry_name && status.bridge_exit_name
-                  ? `${status.bridge_entry_name} → ${status.bridge_exit_name}`
-                  : "Мост (2-Hop)");
-
               return (
                 <button
                   onClick={handleToggleConnect}
@@ -13290,7 +10512,7 @@ export default function App() {
                   className={`w-full py-3.5 px-4 rounded-xl flex items-center justify-between gap-3 transition-all duration-300 cursor-pointer border relative overflow-hidden group shadow-md keep-white hover:brightness-110 ${
                     isWarmStage
                       ? "bg-gradient-to-r from-amber-600 via-orange-600 to-amber-700 text-white border-amber-400/60 shadow-amber-500/25"
-                      : !powerTheme && !isBridgePowerMode
+                      : !powerTheme
                       ? status.connected
                         ? "bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white border-emerald-400/60 shadow-emerald-500/25"
                         : "bg-gradient-to-r from-slate-800 via-[#161f33] to-slate-800 text-white border-slate-700"
@@ -13307,8 +10529,6 @@ export default function App() {
                       className={`absolute inset-0 ${
                         isWarmStage
                           ? "bg-amber-400/15"
-                          : isBridgePowerMode
-                          ? "bg-violet-400/10"
                           : !powerTheme
                           ? "bg-emerald-400/10"
                           : ""
@@ -13322,7 +10542,7 @@ export default function App() {
                       className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 transition-transform group-hover:scale-105 shadow-inner text-white ${
                         isWarmStage
                           ? "bg-amber-500 shadow-amber-700/50"
-                          : !powerTheme && !isBridgePowerMode
+                          : !powerTheme
                           ? status.connected
                             ? "bg-emerald-500 shadow-emerald-700/50"
                             : "bg-slate-700/80"
@@ -13337,8 +10557,6 @@ export default function App() {
                         ) : (
                           <ShieldCheck className="w-6 h-6" />
                         )
-                      ) : isBridgePowerMode ? (
-                        <Waypoints className="w-6 h-6 text-violet-200" />
                       ) : (
                         <Power className="w-6 h-6" />
                       )}
@@ -13351,19 +10569,13 @@ export default function App() {
                           : autoPortHunting
                           ? `Автоподбор порта (#${autoPortAttempt})`
                           : effectiveConnecting
-                          ? isBridgePowerMode
-                            ? "Запуск 2-Hop моста... Нажмите для отмены"
-                            : "Запуск туннеля... Нажмите для отмены"
+                          ? "Запуск туннеля... Нажмите для отмены"
                           : reconnectCooldown
                           ? "Защитная пауза WireGuard"
                           : status.connected
                           ? status.is_handshaking
                             ? "Рукопожатие туннеля..."
-                            : isBridgePowerMode
-                            ? `МОСТ: ${bridgePowerLabel}`
                             : status.active_profile_name || "Туннель активен"
-                          : isBridgePowerMode
-                          ? `МОСТ 2-HOP: ${bridgePowerLabel}`
                           : selectedProfile
                           ? selectedProfile.name
                           : "Туннель не выбран"}
@@ -13388,7 +10600,7 @@ export default function App() {
                       className={`w-3 h-3 rounded-full ${
                         isWarmStage
                           ? "bg-amber-300 animate-ping"
-                          : !powerTheme && !isBridgePowerMode
+                          : !powerTheme
                           ? status.connected
                             ? "bg-emerald-300 shadow-[0_0_8px_#34d399]"
                             : "bg-slate-500"
@@ -13396,12 +10608,7 @@ export default function App() {
                       }`}
                     />
                     <div className="flex items-center gap-1">
-                      {isBridgePowerMode && (
-                        <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-violet-500/35 text-violet-100 border border-violet-300/40">
-                          2-HOP
-                        </span>
-                      )}
-                      {(powerProfile || isBridgePowerMode) && (
+                      {powerProfile && (
                         <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-black/30 text-white/90 border border-white/15">
                           {isMobilePlatform || routing.mode === "tun" ? "TUN" : "Proxy"}
                         </span>
@@ -13411,31 +10618,6 @@ export default function App() {
                 </button>
               );
             })()}
-
-            {/* Live Bridge Mode (2-Hop Cascade) Telemetry Pill */}
-            {(status.connected || Boolean(status.is_connecting) || connecting || reconnectingBusy || bridgeConnecting) &&
-              status.bridge_active && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("bridge")}
-                  className="w-full px-2.5 py-1.5 rounded-xl bg-violet-950/35 hover:bg-violet-900/40 border border-violet-500/40 flex items-center justify-between gap-2 text-[10.5px] font-mono text-violet-200 transition cursor-pointer"
-                  title="Активен режим 2-Hop Моста. Нажмите для управления цепочкой."
-                >
-                  <span className="flex items-center gap-1.5 min-w-0 truncate">
-                    <Waypoints className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-                    <span className="truncate font-semibold text-white">
-                      {status.bridge_entry_name || "Вход"}
-                    </span>
-                    <ArrowRight className="w-3 h-3 text-violet-400 shrink-0" />
-                    <span className="truncate font-semibold text-cyan-200">
-                      {status.bridge_exit_name || "Выход"}
-                    </span>
-                  </span>
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-violet-500/25 border border-violet-400/40 text-violet-200 font-bold shrink-0">
-                    2-HOP МОСТ
-                  </span>
-                </button>
-              )}
 
             {/* Live Enigma v1 Rotor Telemetry Pill */}
             {(status.connected || Boolean(status.is_connecting) || connecting || reconnectingBusy) &&
@@ -13677,130 +10859,14 @@ export default function App() {
               </div>
             ) : (
               <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 custom-scrollbar min-h-0">
-                {/* Unified 2-Hop Bridge Pair Cards */}
-                {validSavedBridgePairs.map((pair) => {
-                  const entryP = profiles.find((p) => p.id === pair.entry_profile_id)!;
-                  const exitP = profiles.find((p) => p.id === pair.exit_profile_id)!;
-                  const isLiveConnected =
-                    status.connected &&
-                    status.bridge_active &&
-                    status.bridge_entry_profile_id === pair.entry_profile_id &&
-                    status.active_profile_id === pair.exit_profile_id;
-                  const isCurrentSelected =
-                    selectedBridgePair?.id === pair.id || isLiveConnected;
-
-                  return (
-                    <div
-                      key={`bridge-pair-${pair.id}`}
-                      onClick={() => void handleQuickSelectBridgePair(pair)}
-                      className={`p-2 rounded-xl border cursor-pointer transition flex items-center justify-between gap-2 group ${
-                        isCurrentSelected
-                          ? "bg-violet-500/14 border-violet-400/65 shadow-sm ring-1 ring-violet-500/30"
-                          : "bg-[#0b101d] border-violet-500/25 hover:border-violet-400/50 hover:bg-violet-950/20"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <span className="px-1.5 py-0.5 rounded-md bg-gradient-to-r from-violet-600/35 to-cyan-600/35 border border-violet-400/50 text-[9.5px] font-extrabold text-violet-100 uppercase tracking-wide inline-flex items-center gap-1 shrink-0">
-                          <Waypoints className="w-3 h-3 text-violet-300" />
-                          МОСТ
-                        </span>
-
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-bold text-white flex items-center gap-1.5 truncate">
-                            <span className="truncate">{pair.name}</span>
-                            {isLiveConnected && (
-                              <span
-                                className={`text-[9px] px-1.5 py-0.2 rounded-full border animate-pulse font-mono font-medium shrink-0 ${
-                                  isLightTheme
-                                    ? "bg-emerald-600/15 text-emerald-700 border-emerald-600/35"
-                                    : "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
-                                }`}
-                              >
-                                ON
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-slate-400 font-mono truncate flex items-center gap-1">
-                            <span className="text-violet-300 truncate">{entryP.server}</span>
-                            <ArrowRight className="w-2.5 h-2.5 text-slate-500 shrink-0" />
-                            <span className="text-cyan-300 truncate">{exitP.server}</span>
-                            <span className="text-[9px] text-slate-500 shrink-0">
-                              ({getProtocolMeta(entryP.protocol, entryP.awg_version).label}→
-                              {getProtocolMeta(exitP.protocol, exitP.awg_version).label})
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {entryP.ping_ms != null ? (
-                          <span
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handlePingProfile(entryP.id);
-                            }}
-                            className={`text-[10px] font-mono font-semibold hover:underline ${
-                              isLightTheme ? "text-emerald-700" : "text-emerald-400"
-                            }`}
-                            title="Пинг Входного моста (нажмите для повторного пинга)"
-                          >
-                            {entryP.ping_ms} мс
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handlePingProfile(entryP.id);
-                            }}
-                            disabled={pingingId === entryP.id}
-                            className="tunnel-ping-btn text-[9px] px-1.5 py-0.5 rounded transition cursor-pointer"
-                            title="Проверить пинг Входного моста"
-                          >
-                            {pingingId === entryP.id ? "..." : "Пинг"}
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openPopupWindow("bridge_manage");
-                          }}
-                          className="p-1 rounded-lg text-slate-400 hover:text-violet-300 hover:bg-slate-800 transition cursor-pointer"
-                          title="Управление каскадом"
-                        >
-                          <Sliders className="w-3.5 h-3.5" />
-                        </button>
-
-                        <div
-                          className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center transition-colors ${
-                            isCurrentSelected
-                              ? isLiveConnected
-                                ? "border-emerald-400 bg-emerald-500"
-                                : "border-violet-400 bg-violet-500"
-                              : "border-slate-600 bg-transparent group-hover:border-slate-500"
-                          }`}
-                        >
-                          {isCurrentSelected && <div className="w-1.5 h-1.5 rounded-full bg-white" />}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-
                 {visibleDashboardProfiles.map((p) => {
                   const isCurrentSelected =
-                    !selectedBridgePair &&
-                    !(status.bridge_active && (status.connected || status.is_connecting)) &&
                     p.id === (status.active_profile_id || selectedProfileId);
                   const isLiveConnected =
                     status.connected &&
-                    !status.bridge_active &&
                     status.active_profile_id === p.id;
                   const isLiveActive =
                     (status.connected || Boolean(status.is_connecting)) &&
-                    !status.bridge_active &&
                     status.active_profile_id === p.id;
                   const shownListenPort =
                     isLiveActive && status.active_listen_port
@@ -14065,7 +11131,7 @@ export default function App() {
                         Вставить ключ
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Вставить ключ-ссылку (vless://, awg://, hy2://, ss://, tuic://) или текст конфига
+                        Вставить ключ-ссылку (hydra://, enigma://, vless://, awg://, hy2://, tuic://) или текст конфига
                       </div>
                     </div>
                   </div>
@@ -14104,71 +11170,6 @@ export default function App() {
                       isLightTheme
                         ? "bg-amber-600/15 border-amber-600/40 text-amber-700"
                         : "bg-amber-500/20 border-amber-400/40 text-amber-300"
-                    }`}
-                  >
-                    Открыть
-                  </div>
-                </button>
-
-                {/* 5. Деплой моста (2 VPS в связке) -> Цветной (Cyan) */}
-                <button
-                  type="button"
-                  onClick={() => void openPopupWindow("bridge_deploy")}
-                  className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-cyan-950/30 border border-cyan-500/40 hover:border-cyan-400/75 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-cyan-500/10"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-400/50 flex items-center justify-center text-cyan-400 group-hover:scale-105 transition shrink-0">
-                      <Waypoints className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-bold text-white group-hover:text-cyan-300 transition">
-                        Деплой моста (2 VPS)
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Вписать сразу два VPS (Вход + Выход) и провести автонастройку моста в связке по SSH
-                      </div>
-                    </div>
-                  </div>
-                  <div
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
-                      isLightTheme
-                        ? "bg-cyan-600/15 border-cyan-600/40 text-cyan-700"
-                        : "bg-cyan-500/20 border-cyan-400/40 text-cyan-300"
-                    }`}
-                  >
-                    Настроить
-                  </div>
-                </button>
-
-                {/* 6. Управление каскадом -> Цветной (Fuchsia / Indigo) */}
-                <button
-                  type="button"
-                  onClick={() => void openPopupWindow("bridge_manage")}
-                  className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-fuchsia-950/30 border border-fuchsia-500/40 hover:border-fuchsia-400/75 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-fuchsia-500/10"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-fuchsia-500/20 border border-fuchsia-400/50 flex items-center justify-center text-fuchsia-400 group-hover:scale-105 transition shrink-0">
-                      <ArrowLeftRight className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-bold text-white group-hover:text-fuchsia-300 transition flex items-center gap-2">
-                        <span>Управление каскадом</span>
-                        {status.bridge_active && (status.connected || status.is_connecting) && (
-                          <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-[9.5px] font-extrabold text-emerald-300">
-                            АКТИВЕН
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Выбор Входного и Выходного серверов, сохранённые связки, пинг и запуск 2-Hop каскада
-                      </div>
-                    </div>
-                  </div>
-                  <div
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
-                      isLightTheme
-                        ? "bg-fuchsia-600/15 border-fuchsia-600/40 text-fuchsia-700"
-                        : "bg-fuchsia-500/20 border-fuchsia-400/40 text-fuchsia-300"
                     }`}
                   >
                     Открыть
@@ -14227,7 +11228,7 @@ export default function App() {
                     <h3 className="text-xs font-bold text-white flex items-center gap-2">
                       <span>Установленные туннели</span>
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-semibold font-mono">
-                        {validSavedBridgePairs.length + visibleClientProfiles.length}
+                        {visibleClientProfiles.length}
                       </span>
                     </h3>
                     <p className="text-[10px] text-slate-400 truncate">
@@ -14237,1013 +11238,10 @@ export default function App() {
                 </div>
               </div>
 
-            {false && showNewProfileForm && (
-              <div className="p-5 rounded-2xl bg-[#111827] border border-cyan-500/40 space-y-4">
-                <h3 className="text-sm font-bold text-cyan-300">
-                  Новый профиль VPN
-                </h3>
-                <div className="grid grid-cols-4 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Протокол</label>
-                    <select
-                      value={newProfile.protocol}
-                      onChange={(e) => {
-                        const proto = e.target.value as "vless" | "hysteria2" | "tuic" | "shadowsocks" | "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "wireguard" | "enigma" | "enigma_v2" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
-                        const isAwg31 = proto === "amneziawg" || proto === "awg_quic" || proto === "awg_vless";
-                        const isAwg20 = proto === "awg2";
-                        const isWg = proto === "wireguard";
-                        const isEnigma = proto === "enigma";
-                        const isHydra = proto === "enigma_v2";
-                        const existingAwg = profiles.find((p) => p.protocol === "amneziawg");
-                        const existingVless = profiles.find((p) => p.protocol === "vless" && p.reality_public_key);
-                        setNewProfile({
-                          ...newProfile,
-                          protocol: proto,
-                          server: newProfile.server || existingAwg?.server || existingVless?.server || "",
-                          port: proto === "ssh" ? 22 : proto === "shadowsocks" ? 8388 : proto === "vless" ? 443 : isHydra ? 2053 : proto === "tuic" ? 9443 : proto === "vless_ws" ? 8080 : proto === "webrtc" ? 2053 : proto === "shadowtls" ? 8443 : isWg ? 51820 : isAwg31 ? (existingAwg?.port || getRandomInt(21000, 55000)) : isAwg20 || isEnigma ? getRandomInt(21000, 55000) : 8443,
-                          vless_port: proto === "awg_vless" ? (newProfile.vless_port || existingVless?.port || 443) : newProfile.vless_port,
-                          uuid: proto === "awg_vless" ? (newProfile.uuid || existingVless?.uuid || existingVless?.password || "") : newProfile.uuid,
-                          reality_public_key: proto === "awg_vless" ? (newProfile.reality_public_key || existingVless?.reality_public_key || "") : newProfile.reality_public_key,
-                          reality_short_id: proto === "awg_vless" ? (newProfile.reality_short_id || existingVless?.reality_short_id || "") : newProfile.reality_short_id,
-                          sni: proto === "ssh" ? (newProfile.sni || "root") : proto === "shadowtls" ? (newProfile.sni || "gateway.icloud.com") : proto === "webrtc" ? (newProfile.sni || "zoom.us") : proto === "awg_vless" ? (existingVless?.sni || newProfile.sni || "www.microsoft.com") : isHydra ? (newProfile.sni || "www.microsoft.com") : newProfile.sni,
-                          shadowtls_sni: proto === "shadowtls" ? (newProfile.shadowtls_sni || "gateway.icloud.com") : newProfile.shadowtls_sni,
-                          ws_path: proto === "vless_ws" ? (newProfile.ws_path || "/neuroveil-ws") : proto === "webrtc" ? (newProfile.ws_path || "neuroveil-webrtc") : newProfile.ws_path,
-                          tls_fragment: proto === "ssh" ? false : true,
-                          password: isAwg31 ? (newProfile.password || existingAwg?.awg_private_key || existingAwg?.password || "") : newProfile.password,
-                          awg_private_key: isAwg31 ? (newProfile.awg_private_key || existingAwg?.awg_private_key || existingAwg?.password || "") : newProfile.awg_private_key,
-                          awg_public_key: isAwg31 ? (newProfile.awg_public_key || existingAwg?.awg_public_key || "") : newProfile.awg_public_key,
-                          awg_preshared_key: isAwg31 ? (newProfile.awg_preshared_key || existingAwg?.awg_preshared_key || "") : newProfile.awg_preshared_key,
-                          awg_header_protection_key: isAwg31 ? (newProfile.awg_header_protection_key || existingAwg?.awg_header_protection_key || "") : newProfile.awg_header_protection_key,
-                          awg_h1: isAwg31 ? (newProfile.awg_h1 || existingAwg?.awg_h1 || String(getRandomInt(100000000, 499999999))) : newProfile.awg_h1,
-                          awg_h2: isAwg31 ? (newProfile.awg_h2 || existingAwg?.awg_h2 || String(getRandomInt(500000000, 999999999))) : newProfile.awg_h2,
-                          awg_h3: isAwg31 ? (newProfile.awg_h3 || existingAwg?.awg_h3 || String(getRandomInt(1000000000, 1499999999))) : newProfile.awg_h3,
-                          awg_h4: isAwg31 ? (newProfile.awg_h4 || existingAwg?.awg_h4 || String(getRandomInt(1500000000, 2140000000))) : newProfile.awg_h4,
-                          awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : isWg ? undefined : newProfile.awg_version,
-                          awg_local_address: isHydra ? (newProfile.awg_local_address || "10.8.8.2/24") : isEnigma ? (newProfile.awg_local_address || "10.8.7.2/24") : isAwg20 ? (newProfile.awg_local_address || "10.8.1.2/24") : isWg ? (newProfile.awg_local_address || "10.8.2.2/32") : isAwg31 ? (newProfile.awg_local_address || existingAwg?.awg_local_address || "10.8.0.2/32") : newProfile.awg_local_address,
-                          awg_hop_ports: isAwg31 || isEnigma ? (newProfile.awg_hop_ports || existingAwg?.awg_hop_ports || "20000:65000") : isAwg20 || isWg || isHydra ? undefined : newProfile.awg_hop_ports,
-                          awg_port_probing: isAwg31 ? (newProfile.awg_port_probing ?? true) : isAwg20 || isWg || isEnigma || isHydra ? false : newProfile.awg_port_probing,
-                          enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
-                          hydra_max_chunk_kb: isHydra ? (newProfile.hydra_max_chunk_kb || 11) : newProfile.hydra_max_chunk_kb,
-                          hydra_pool_size: isHydra ? (newProfile.hydra_pool_size || 6) : newProfile.hydra_pool_size,
-                        });
-                      }}
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                    >
-                      <option value="enigma_v2">Enigma v2 Hydra (TLS 1.3 • Анти-16КБ + .nvkey)</option>
-                      <option value="enigma">Enigma v1 (Прототип • Ротор .nvkey + 1-RTT)</option>
-                      <option value="ssh">SSH Tunnel (порт 22 • Direct TCP/IP)</option>
-                      <option value="vless">VLESS Reality (порт 443 + TLS Fragment)</option>
-                      <option value="shadowtls">ShadowTLS v3 (L7 TLS 1.3 верификация)</option>
-                      <option value="vless_ws">VLESS + WebSocket (Cloudflare CDN Shield)</option>
-                      <option value="webrtc">WebRTC Steganography (VLESS over gRPC Media)</option>
-                      <option value="amneziawg">Amnezia 3.1 (Header Protection + 32-bit H1-H4)</option>
-                      <option value="awg_quic">Спецпротокол: AWG + QUIC Pre-Warm (Прогрев STUN / QUIC)</option>
-                      <option value="awg_vless">Спецпротокол: Гибрид AWG + VLESS Reality (Капсула TCP 443)</option>
-                      <option value="awg2">AmneziaWG 2.0 (AWG 2.0 • Чистый конфиг)</option>
-                      <option value="wireguard">WireGuard (Чистый WG • порт 51820)</option>
-                      <option value="hysteria2">Hysteria 2 (QUIC + Salamander)</option>
-                      <option value="tuic">TUIC v5 (QUIC BBR)</option>
-                      <option value="shadowsocks">Shadowsocks 2022</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Название</label>
-                    <input
-                      type="text"
-                      placeholder="Мой сервер"
-                      value={newProfile.name}
-                      onChange={(e) =>
-                        setNewProfile({ ...newProfile, name: e.target.value })
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">IP / Хост</label>
-                    <input
-                      type="text"
-                      placeholder="185.x.x.x"
-                      value={newProfile.server}
-                      onChange={(e) =>
-                        setNewProfile({ ...newProfile, server: e.target.value })
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Порт (сервера)</label>
-                    <input
-                      type="number"
-                      value={newProfile.port}
-                      onChange={(e) =>
-                        setNewProfile({
-                          ...newProfile,
-                          port: Number(e.target.value) || (newProfile.protocol === "ssh" ? 22 : newProfile.protocol === "shadowsocks" ? 8388 : (newProfile.protocol === "awg2" || newProfile.protocol === "enigma" || newProfile.protocol === "amneziawg" || newProfile.protocol === "awg_quic" || newProfile.protocol === "awg_vless") ? getRandomInt(21000, 55000) : 8443),
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Порт прослушивания (Listen Port)</label>
-                    <input
-                      type="number"
-                      value={newProfile.listen_port || ""}
-                      placeholder="Авто / случайный"
-                      onChange={(e) =>
-                        setNewProfile({
-                          ...newProfile,
-                          listen_port: e.target.value ? Number(e.target.value) || null : null,
-                        })
-                      }
-                      className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                    />
-                  </div>
-                </div>
-
-                {(newProfile.protocol === "amneziawg" || newProfile.protocol === "awg_quic" || newProfile.protocol === "awg_vless") ? (
-                  <div className="space-y-3 pt-1">
-                    {newProfile.protocol === "awg_quic" && (
-                      <div className="p-3 rounded-xl bg-sky-950/30 border border-sky-500/35 text-xs text-sky-200 flex items-start gap-2">
-                        <span className="text-base">⚡</span>
-                        <div>
-                          <span className="font-bold">Спецпротокол AWG + QUIC Pre-Warm:</span> за 15 мс до запуска рукопожатия с того же <code>ListenPort</code> отправляет пакеты RFC 9000 QUIC v1 Initial (1200B) и WebRTC STUN Binding Request. Сетевые маршрутизаторы (NAT/conntrack) инициализируют UDP-поток как стандартную QUIC-сессию перед рукопожатием AmneziaWG.
-                        </div>
-                      </div>
-                    )}
-                    {newProfile.protocol === "awg_vless" && (
-                      <div className="p-3.5 rounded-xl bg-fuchsia-950/25 border border-fuchsia-500/35 space-y-3">
-                        <div className="text-xs text-fuchsia-200 flex items-start gap-2">
-                          <span className="text-base">🛡️</span>
-                          <div>
-                            <span className="font-bold">Спецпротокол Гибрид AWG + VLESS Reality:</span> рукопожатие и пакеты AmneziaWG упаковываются в TLS 1.3 поток VLESS Reality (TCP порт 443, <code>detour</code>). Позволяет установить соединение даже при 100% блокировке UDP у провайдера.
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-5 gap-2.5 text-xs">
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Порт Reality (TCP)</label>
-                            <input
-                              type="number"
-                              value={newProfile.vless_port ?? 443}
-                              onChange={(e) => setNewProfile({ ...newProfile, vless_port: Number(e.target.value) || 443 })}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-white font-mono"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">UUID VLESS</label>
-                            <input
-                              type="text"
-                              placeholder="Авто из VLESS профиля"
-                              value={newProfile.uuid || ""}
-                              onChange={(e) => setNewProfile({ ...newProfile, uuid: e.target.value })}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-white font-mono"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Reality Public Key</label>
-                            <input
-                              type="text"
-                              placeholder="PublicKey Reality"
-                              value={newProfile.reality_public_key || ""}
-                              onChange={(e) => setNewProfile({ ...newProfile, reality_public_key: e.target.value })}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-white font-mono"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Short ID (sid)</label>
-                            <input
-                              type="text"
-                              placeholder="0123456789abcdef"
-                              value={newProfile.reality_short_id || ""}
-                              onChange={(e) => setNewProfile({ ...newProfile, reality_short_id: e.target.value })}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-white font-mono"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">SNI Reality</label>
-                            <input
-                              type="text"
-                              placeholder="www.microsoft.com"
-                              value={newProfile.sni || "www.microsoft.com"}
-                              onChange={(e) => setNewProfile({ ...newProfile, sni: e.target.value })}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-white font-mono"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                    <div className="flex items-center justify-between p-3 rounded-xl bg-emerald-950/25 border border-emerald-500/30">
-                      <div>
-                        <div className="text-xs font-bold text-emerald-300">
-                          Параметры протокола Amnezia 3.1
-                        </div>
-                        <div className="text-[11px] text-slate-400">
-                          Защита заголовков HeaderProtectionKey, 32-битные H1-H4, сдвиги S1-S4 ≥ 12 и таймеры
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const r = generateRandomAwg31Params();
-                          setNewProfile({ ...newProfile, ...r });
-                          showNotice("success", "Параметры Amnezia 3.1 (включая 32-битные H1-H4) рандомизированы!");
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/50 border border-emerald-500/40 text-xs font-semibold text-emerald-300 flex items-center gap-1.5 transition"
-                      >
-                        🎲 Рандомизировать параметры 3.1
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Приватный ключ клиента (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Приватный ключ"
-                          value={newProfile.password}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, password: e.target.value, awg_private_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Публичный ключ сервера (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Публичный ключ сервера"
-                          value={newProfile.awg_public_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_public_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">IP клиента (Address)</label>
-                        <input
-                          type="text"
-                          placeholder="10.8.0.2/32"
-                          value={newProfile.awg_local_address || "10.8.0.2/32"}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_local_address: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">HeaderProtectionKey (Base64 32 байта)</label>
-                        <input
-                          type="text"
-                          placeholder="Base64 32 байта"
-                          value={newProfile.awg_header_protection_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_header_protection_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">PresharedKey (Base64 32 байта, опционально)</label>
-                        <input
-                          type="text"
-                          placeholder="Base64 32 байта"
-                          value={newProfile.awg_preshared_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_preshared_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Диапазон авто-подбора портов (Port Hunting)</label>
-                        <input
-                          type="text"
-                          placeholder="20000:65000"
-                          value={newProfile.awg_hop_ports || "20000:65000"}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_hop_ports: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div className="flex items-center pt-5">
-                        <label className="flex items-center gap-2 cursor-pointer text-xs text-slate-300">
-                          <input
-                            type="checkbox"
-                            checked={newProfile.awg_port_probing ?? true}
-                            onChange={(e) =>
-                              setNewProfile({ ...newProfile, awg_port_probing: e.target.checked })
-                            }
-                            className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
-                          />
-                          <span>Автоматически перебирать порты при потере связи</span>
-                        </label>
-                      </div>
-                    </div>
-
-                    {/* AWG 3.1 Obfuscation params */}
-                    <div className="p-3 rounded-xl bg-[#070b14] border border-slate-800 grid grid-cols-4 gap-2 text-xs">
-                      <div>
-                        <span className="text-slate-400 block mb-1">Jc (Мусорные пакеты)</span>
-                        <input
-                          type="number"
-                          value={newProfile.awg_jc ?? 5}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_jc: Number(e.target.value) || 5 })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white"
-                        />
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1">Jmin / Jmax</span>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            value={newProfile.awg_jmin ?? 10}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_jmin: Number(e.target.value) || 10 })}
-                            className="w-full px-1.5 py-1 rounded bg-[#0b101d] border border-slate-700 text-white"
-                          />
-                          <input
-                            type="number"
-                            value={newProfile.awg_jmax ?? 50}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_jmax: Number(e.target.value) || 50 })}
-                            className="w-full px-1.5 py-1 rounded bg-[#0b101d] border border-slate-700 text-white"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1">S1-S4 (≥ 12 байт)</span>
-                        <div className="grid grid-cols-4 gap-0.5">
-                          <input
-                            type="number"
-                            value={newProfile.awg_s1 ?? 12}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_s1: Number(e.target.value) || 12 })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px] text-center"
-                          />
-                          <input
-                            type="number"
-                            value={newProfile.awg_s2 ?? 12}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_s2: Number(e.target.value) || 12 })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px] text-center"
-                          />
-                          <input
-                            type="number"
-                            value={newProfile.awg_s3 ?? 12}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_s3: Number(e.target.value) || 12 })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px] text-center"
-                          />
-                          <input
-                            type="number"
-                            value={newProfile.awg_s4 ?? 12}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_s4: Number(e.target.value) || 12 })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px] text-center"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1">H1-H4 (1-4)</span>
-                        <div className="grid grid-cols-4 gap-0.5">
-                          <input
-                            type="text"
-                            value={newProfile.awg_h1 ?? "1"}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_h1: e.target.value })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-center"
-                          />
-                          <input
-                            type="text"
-                            value={newProfile.awg_h2 ?? "2"}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_h2: e.target.value })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-center"
-                          />
-                          <input
-                            type="text"
-                            value={newProfile.awg_h3 ?? "3"}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_h3: e.target.value })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-center"
-                          />
-                          <input
-                            type="text"
-                            value={newProfile.awg_h4 ?? "4"}
-                            onChange={(e) => setNewProfile({ ...newProfile, awg_h4: e.target.value })}
-                            className="w-full px-1 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-center"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Amnezia 3.1 Timers */}
-                    <div className="p-3 rounded-xl bg-[#070b14] border border-slate-800 grid grid-cols-6 gap-2 text-xs">
-                      <div>
-                        <span className="text-slate-400 block mb-1 text-[11px]">RekeyAfterTime</span>
-                        <input
-                          type="text"
-                          value={newProfile.awg_rekey_after_time || "100-120"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_rekey_after_time: e.target.value })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
-                        />
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1 text-[11px]">RekeyTimeout</span>
-                        <input
-                          type="text"
-                          value={newProfile.awg_rekey_timeout || "3-7"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_rekey_timeout: e.target.value })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
-                        />
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1 text-[11px]">RejectAfterTime</span>
-                        <input
-                          type="text"
-                          value={newProfile.awg_reject_after_time || "150-180"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_reject_after_time: e.target.value })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
-                        />
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1 text-[11px]">KeepaliveTimeout</span>
-                        <input
-                          type="text"
-                          value={newProfile.awg_keepalive_timeout || "5-15"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_keepalive_timeout: e.target.value })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
-                        />
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1 text-[11px]">MaxAttempts</span>
-                        <input
-                          type="text"
-                          value={newProfile.awg_max_handshake_attempts || "15-20"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_max_handshake_attempts: e.target.value })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
-                        />
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block mb-1 text-[11px]">PersistentKeepalive</span>
-                        <input
-                          type="text"
-                          value={newProfile.awg_persistent_keepalive || "25-35"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_persistent_keepalive: e.target.value })}
-                          className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-white text-[11px]"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ) : isHydraProtocol(newProfile.protocol) ? (
-                  <div className="space-y-3 pt-1">
-                    <div className="p-3 rounded-xl bg-sky-950/25 border border-sky-500/35">
-                      <div className="text-xs font-bold text-sky-300">
-                        Параметры протокола NeuroVeil Enigma v2 Hydra (TLS 1.3 • Анти-16КБ)
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Короткие TLS 1.3 + HTTP/1.1 микро-потоки (&lt;13 КБ) с общей ключ-книгой <code>.nvkey</code> (16 384 Б) и опциональным CDN/Relay. Импортируйте <code>.nvkey</code> через кнопку ✏️ сразу после сохранения.
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">TLS 1.3 SNI</label>
-                        <input
-                          type="text"
-                          placeholder="www.microsoft.com"
-                          value={newProfile.sni || "www.microsoft.com"}
-                          onChange={(e) => setNewProfile({ ...newProfile, sni: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">CDN / Relay URL (опц.)</label>
-                        <input
-                          type="text"
-                          placeholder="https://worker.example.com"
-                          value={newProfile.hydra_relay_url || ""}
-                          onChange={(e) => setNewProfile({ ...newProfile, hydra_relay_url: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">IP клиента (Address)</label>
-                        <input
-                          type="text"
-                          placeholder="10.8.8.2/24"
-                          value={newProfile.awg_local_address || "10.8.8.2/24"}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_local_address: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Приватный ключ клиента (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="PrivateKey"
-                          value={newProfile.awg_private_key || newProfile.password || ""}
-                          onChange={(e) =>
-                            setNewProfile({
-                              ...newProfile,
-                              awg_private_key: e.target.value,
-                              password: e.target.value,
-                            })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Публичный ключ сервера (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Server PublicKey"
-                          value={newProfile.awg_public_key || ""}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_public_key: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">IPv6 клиента (опц.)</label>
-                        <input
-                          type="text"
-                          placeholder="fd00:10:8:8::2/64"
-                          value={newProfile.awg_local_address_v6 || ""}
-                          onChange={(e) => setNewProfile({ ...newProfile, awg_local_address_v6: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "enigma" ? (
-                  <div className="space-y-3 pt-1">
-                    <div className="p-3 rounded-xl bg-amber-950/25 border border-amber-500/35">
-                      <div className="text-xs font-bold text-amber-300">
-                        Параметры протокола NeuroVeil Enigma v1 (Rotor .nvkey)
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Полиморфное рукопожатие WireGuard 1-RTT с общей ключ-книгой <code>.nvkey</code> (16 384 Б), мимикрией заголовков и ложными пакетами. Импортируйте <code>.nvkey</code> через кнопку ✏️ сразу после сохранения.
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Режим мимикрии</label>
-                        <select
-                          value={newProfile.enigma_mimic || "auto"}
-                          onChange={(e) =>
-                            setNewProfile({
-                              ...newProfile,
-                              enigma_mimic: e.target.value as "auto" | "quic" | "stun" | "dtls" | "dns",
-                            })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        >
-                          <option value="auto">Auto (Ротация заголовков)</option>
-                          <option value="quic">QUIC v1 Short Header</option>
-                          <option value="stun">WebRTC STUN / RTP</option>
-                          <option value="dtls">DTLS 1.2 Record</option>
-                          <option value="dns">DNS Response</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">IP клиента (Address)</label>
-                        <input
-                          type="text"
-                          placeholder="10.8.7.2/24"
-                          value={newProfile.awg_local_address || "10.8.7.2/24"}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_local_address: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Пул портов (Hop Ports)</label>
-                        <input
-                          type="text"
-                          placeholder="20000:65000"
-                          value={newProfile.hop_ports || newProfile.awg_hop_ports || "20000:65000"}
-                          onChange={(e) =>
-                            setNewProfile({
-                              ...newProfile,
-                              hop_ports: e.target.value,
-                              awg_hop_ports: e.target.value,
-                            })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Приватный ключ клиента (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Приватный ключ"
-                          value={newProfile.password}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, password: e.target.value, awg_private_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Публичный ключ сервера (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Публичный ключ сервера"
-                          value={newProfile.awg_public_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_public_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">PresharedKey (опционально)</label>
-                        <input
-                          type="text"
-                          placeholder="Base64 32 байта"
-                          value={newProfile.awg_preshared_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_preshared_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "awg2" || newProfile.protocol === "wireguard" ? (
-                  <div className="space-y-3 pt-1">
-                    <div className="p-3 rounded-xl bg-teal-950/25 border border-teal-500/30">
-                      <div className="text-xs font-bold text-teal-300">
-                        {newProfile.protocol === "wireguard"
-                          ? "Параметры протокола WireGuard"
-                          : "Параметры протокола AmneziaWG 2.0"}
-                      </div>
-                      <div className="text-[11px] text-slate-400">
-                        Чистая WireGuard-совместимая конфигурация (MTU 1420, DNS 1.1.1.1, без лишних параметров)
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Приватный ключ клиента (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Приватный ключ"
-                          value={newProfile.password}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, password: e.target.value, awg_private_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Публичный ключ сервера (Base64)</label>
-                        <input
-                          type="text"
-                          placeholder="Публичный ключ сервера"
-                          value={newProfile.awg_public_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_public_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">IP клиента (Address)</label>
-                        <input
-                          type="text"
-                          placeholder="10.8.1.2/24"
-                          value={newProfile.awg_local_address || "10.8.1.2/24"}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_local_address: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">PresharedKey (Base64 32 байта, опционально)</label>
-                        <input
-                          type="text"
-                          placeholder="Base64 32 байта"
-                          value={newProfile.awg_preshared_key || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, awg_preshared_key: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "ssh" ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Пользователь SSH</label>
-                        <input
-                          type="text"
-                          placeholder="root"
-                          value={newProfile.sni || "root"}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, sni: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Пароль SSH или приватный ключ</label>
-                        <input
-                          type="password"
-                          placeholder="Пароль root или OpenSSH ключ"
-                          value={newProfile.password}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, password: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white font-mono"
-                        />
-                      </div>
-                    </div>
-                    <div className="p-3 rounded-xl bg-violet-950/30 border border-violet-500/30 text-xs text-violet-200 flex items-start gap-2">
-                      <span className="text-base">🛡️</span>
-                      <div>
-                        <span className="font-bold">SSH-туннель (порт 22)</span> — надежное шифрованное соединение по стандартному протоколу SSH.
-                        Вся веб-активность и DNS шифруются внутри прямого TCP-туннеля.
-                      </div>
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "shadowsocks" ? (
-                  <div className="grid grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">Метод шифрования</label>
-                      <select
-                        value={newProfile.ss_method || "2022-blake3-aes-128-gcm"}
-                        onChange={(e) =>
-                          setNewProfile({ ...newProfile, ss_method: e.target.value })
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                      >
-                        <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm (SS 2022)</option>
-                        <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm (SS 2022)</option>
-                        <option value="aes-256-gcm">aes-256-gcm (AEAD)</option>
-                        <option value="aes-128-gcm">aes-128-gcm</option>
-                        <option value="chacha20-ietf-poly1305">chacha20-ietf-poly1305</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">Пароль / PSK ключ</label>
-                      <input
-                        type="text"
-                        placeholder="Пароль или base64 ключ"
-                        value={newProfile.password}
-                        onChange={(e) =>
-                          setNewProfile({ ...newProfile, password: e.target.value })
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">Плагин (опционально)</label>
-                      <input
-                        type="text"
-                        placeholder="Например: v2ray-plugin или obfs-local"
-                        value={newProfile.ss_plugin || ""}
-                        onChange={(e) =>
-                          setNewProfile({ ...newProfile, ss_plugin: e.target.value })
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                      />
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "shadowtls" ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Пароль Shadowsocks</label>
-                        <input
-                          type="text"
-                          placeholder="Пароль внутреннего SS"
-                          value={newProfile.password}
-                          onChange={(e) => setNewProfile({ ...newProfile, password: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Пароль ShadowTLS</label>
-                        <input
-                          type="text"
-                          placeholder="Секрет рукопожатия ShadowTLS v3"
-                          value={newProfile.shadowtls_password || ""}
-                          onChange={(e) => setNewProfile({ ...newProfile, shadowtls_password: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Целевой SNI</label>
-                        <input
-                          type="text"
-                          placeholder="gateway.icloud.com"
-                          value={newProfile.shadowtls_sni || newProfile.sni || "gateway.icloud.com"}
-                          onChange={(e) => setNewProfile({ ...newProfile, shadowtls_sni: e.target.value, sni: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                    </div>
-                    <div className="p-3 rounded-xl bg-pink-950/30 border border-pink-500/30 text-xs text-pink-200 flex items-start gap-2">
-                      <span className="text-base">🪞</span>
-                      <div>
-                        <span className="font-bold">ShadowTLS v3</span> — использует стандартное TLS 1.3 рукопожатие с верификацией валидного сертификата целевого сервера и защитой от внешнего сканирования порта.
-                      </div>
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "vless_ws" ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">UUID пользователя</label>
-                        <input
-                          type="text"
-                          placeholder="00000000-0000-0000-0000-000000000000"
-                          value={newProfile.password}
-                          onChange={(e) => setNewProfile({ ...newProfile, password: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">WebSocket Path</label>
-                        <input
-                          type="text"
-                          placeholder="/neuroveil-ws"
-                          value={newProfile.ws_path || "/neuroveil-ws"}
-                          onChange={(e) => setNewProfile({ ...newProfile, ws_path: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">CDN Домен / SNI</label>
-                        <input
-                          type="text"
-                          placeholder="worker.domain.workers.dev"
-                          value={newProfile.cdn_host || newProfile.sni || ""}
-                          onChange={(e) => setNewProfile({ ...newProfile, cdn_host: e.target.value, sni: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                    </div>
-                    <div className="p-3 rounded-xl bg-orange-950/30 border border-orange-500/30 text-xs text-orange-200 flex items-start gap-2">
-                      <span className="text-base">☁️</span>
-                      <div>
-                        <span className="font-bold">Cloudflare CDN Shield</span> — туннелирование VLESS трафика через глобальную сеть Cloudflare Edge. Скрывает реальный IP VPS за сетью Cloudflare.
-                      </div>
-                    </div>
-                  </div>
-                ) : newProfile.protocol === "webrtc" ? (
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">UUID пользователя</label>
-                        <input
-                          type="text"
-                          placeholder="00000000-0000-0000-0000-000000000000"
-                          value={newProfile.password}
-                          onChange={(e) => setNewProfile({ ...newProfile, password: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Медиа-поток (Service Name)</label>
-                        <input
-                          type="text"
-                          placeholder="neuroveil-webrtc"
-                          value={newProfile.ws_path || "neuroveil-webrtc"}
-                          onChange={(e) => setNewProfile({ ...newProfile, ws_path: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">SNI (Маскировка хоста)</label>
-                        <input
-                          type="text"
-                          placeholder="zoom.us"
-                          value={newProfile.sni || "zoom.us"}
-                          onChange={(e) => setNewProfile({ ...newProfile, sni: e.target.value })}
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                    </div>
-                    <div className="p-3 rounded-xl bg-lime-950/30 border border-lime-500/30 text-xs text-lime-200 flex items-start gap-2">
-                      <span className="text-base">🎙️</span>
-                      <div>
-                        <span className="font-bold">WebRTC Steganography</span> — пакеты трафика упаковываются в непрерывный мультимедийный поток с минимальным джиттером и стабильной передачей пакетов без задержек.
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">
-                        {newProfile.protocol === "vless" ? "UUID пользователя" : "Пароль"}
-                      </label>
-                      <input
-                        type="text"
-                        placeholder={newProfile.protocol === "vless" ? "00000000-0000-0000-0000-000000000000" : "Пароль авторизации"}
-                        value={newProfile.password}
-                        onChange={(e) =>
-                          setNewProfile({ ...newProfile, password: e.target.value })
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                      />
-                    </div>
-                    {newProfile.protocol === "tuic" ? (
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">
-                          UUID пользователя (для TUIC)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="00000000-0000-0000-0000-000000000000"
-                          value={newProfile.uuid || ""}
-                          onChange={(e) =>
-                            setNewProfile({ ...newProfile, uuid: e.target.value })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                    ) : (
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">
-                          Пароль Salamander Obfs (опционально)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder="Оставьте пустым, если без obfs"
-                          value={newProfile.obfs_password || ""}
-                          onChange={(e) =>
-                            setNewProfile({
-                              ...newProfile,
-                              obfs_password: e.target.value,
-                            })
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                        />
-                      </div>
-                    )}
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">SNI (Server Name)</label>
-                      <input
-                        type="text"
-                        value={newProfile.sni}
-                        onChange={(e) =>
-                          setNewProfile({ ...newProfile, sni: e.target.value })
-                        }
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-sm text-white"
-                      />
-                    </div>
-                    {newProfile.protocol === "vless" && (
-                      <div className="col-span-3 pt-1">
-                        <label className="flex items-center gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={newProfile.tls_fragment ?? true}
-                            onChange={(e) =>
-                              setNewProfile({ ...newProfile, tls_fragment: e.target.checked })
-                            }
-                            className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-emerald-500 focus:ring-emerald-500"
-                          />
-                          <span className="text-xs text-slate-300">
-                            🛡️ Фрагментация TLS-рукопожатия (ClientHello record splitting — RFC 5246/8446)
-                          </span>
-                        </label>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="flex justify-end gap-2">
-                  <button
-                    onClick={() => setShowNewProfileForm(false)}
-                    className="px-4 py-2 rounded-xl bg-slate-800 text-xs text-slate-300"
-                  >
-                    Отмена
-                  </button>
-                  <button
-                    onClick={handleSaveManualProfile}
-                    className="px-5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-xs font-bold text-white"
-                  >
-                    Сохранить профиль
-                  </button>
-                </div>
-              </div>
-            )}
 
               {/* Client Tunnels List */}
               <div className="space-y-2.5">
-                {validSavedBridgePairs.length + visibleClientProfiles.length === 0 ? (
+                {visibleClientProfiles.length === 0 ? (
                   <div className="p-5 rounded-xl bg-[#070b14] border border-slate-800/80 text-center space-y-2">
                     <Monitor className="w-7 h-7 text-slate-500 mx-auto" />
                     <div className="text-xs font-semibold text-slate-300">
@@ -15255,114 +11253,6 @@ export default function App() {
                   </div>
                 ) : (
                   <>
-                    {/* Unified Bridge Pair Cards */}
-                    {validSavedBridgePairs.map((pair) => {
-                      const entryP = profiles.find((p) => p.id === pair.entry_profile_id)!;
-                      const exitP = profiles.find((p) => p.id === pair.exit_profile_id)!;
-                      const isPairSelected = selectedBridgePair?.id === pair.id;
-                      const isPairLive =
-                        status.connected &&
-                        status.bridge_active &&
-                        status.bridge_entry_profile_id === pair.entry_profile_id &&
-                        status.active_profile_id === pair.exit_profile_id;
-                      return (
-                        <div
-                          key={`client-bridge-${pair.id}`}
-                          style={
-                            isPairSelected
-                              ? {
-                                  borderColor: "rgba(167, 139, 250, 0.7)",
-                                  boxShadow: "0 0 18px rgba(139, 92, 246, 0.25)",
-                                }
-                              : undefined
-                          }
-                          className={`p-3 rounded-xl border transition flex flex-col gap-2 ${
-                            isPairSelected
-                              ? "bg-[#171530]"
-                              : "bg-[#070b14] border-violet-500/30 hover:border-violet-400/55"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2 min-w-0">
-                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                              <span className="px-1.5 py-0.5 rounded-md bg-gradient-to-r from-violet-600/35 to-cyan-600/35 border border-violet-400/50 text-[9.5px] font-extrabold text-violet-100 uppercase tracking-wide inline-flex items-center gap-1 shrink-0">
-                                <Waypoints className="w-3 h-3 text-violet-300" />
-                                МОСТ 2-HOP
-                              </span>
-                              <span className="text-xs font-bold text-white truncate" title={pair.name}>
-                                {pair.name}
-                              </span>
-                              {isPairLive && (
-                                <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono font-bold shrink-0">
-                                  LIVE
-                                </span>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handlePingProfile(entryP.id)}
-                              disabled={pingingId === entryP.id}
-                              className="tunnel-ping-btn px-2 py-0.5 rounded-md text-[10px] font-mono font-medium flex items-center gap-1 shrink-0 cursor-pointer transition"
-                              title="Проверить пинг Входного моста"
-                            >
-                              <Activity
-                                className={`w-3 h-3 ${
-                                  isLightTheme ? "text-emerald-600" : "text-emerald-400"
-                                }`}
-                              />
-                              {pingingId === entryP.id
-                                ? "..."
-                                : entryP.ping_ms != null
-                                ? `${entryP.ping_ms} мс`
-                                : "Пинг"}
-                            </button>
-                          </div>
-
-                          <div className="text-[10.5px] font-mono text-slate-400 flex items-center gap-1.5 flex-wrap">
-                            <span className="text-violet-300">
-                              1. {entryP.server}:{entryP.port} (
-                              {getProtocolMeta(entryP.protocol, entryP.awg_version).label})
-                            </span>
-                            <ArrowRight className="w-3 h-3 text-slate-500 shrink-0" />
-                            <span className="text-cyan-300">
-                              2. {exitP.server}:{exitP.port} (
-                              {getProtocolMeta(exitP.protocol, exitP.awg_version).label})
-                            </span>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void handleQuickSelectBridgePair(pair);
-                                  setActiveTab("dashboard");
-                                }}
-                                className="px-2.5 py-1 rounded-lg bg-violet-600/25 hover:bg-violet-600/40 border border-violet-400/40 text-[10.5px] font-bold text-violet-100 transition cursor-pointer"
-                              >
-                                Выбрать
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void openPopupWindow("bridge_manage")}
-                                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold text-slate-200 transition flex items-center gap-1 cursor-pointer"
-                              >
-                                <Sliders className="w-3 h-3 text-cyan-400" />
-                                <span>Управление каскадом</span>
-                              </button>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteBridgePairAndServiceProfiles(pair)}
-                              className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-rose-600/30 border border-slate-700/70 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition cursor-pointer"
-                              title="Удалить связку моста и её служебные профили"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-
                     {visibleClientProfiles.map((prof) => (
                     <div
                       key={prof.id}
@@ -15688,46 +11578,6 @@ export default function App() {
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 max-h-[104px] overflow-y-auto pr-1 custom-scrollbar">
-                  {validSavedBridgePairs.map((pair) => {
-                    const exitP = profiles.find((p) => p.id === pair.exit_profile_id);
-                    if (!exitP) return null;
-                    const isTarget = exitP.id === (routingProfileId || selectedProfileId);
-                    const isSplitActive = exitP.routing
-                      ? exitP.routing.split_tunneling
-                      : routing.split_tunneling;
-                    return (
-                      <button
-                        key={`routing-bridge-${pair.id}`}
-                        type="button"
-                        onClick={() => switchRoutingProfile(exitP.id)}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center justify-between gap-1.5 transition border cursor-pointer min-w-0 text-left ${
-                          isTarget
-                            ? "bg-violet-500/20 border-violet-400 text-white shadow-sm shadow-violet-500/20"
-                            : "bg-[#0b101d] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700"
-                        }`}
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          <span
-                            style={
-                              isSplitActive
-                                ? {
-                                    backgroundColor: "var(--color-accent)",
-                                    boxShadow: "0 0 5px var(--color-accent-glow)",
-                                  }
-                                : undefined
-                            }
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              isSplitActive ? "" : isLightTheme ? "bg-slate-400" : "bg-slate-600"
-                            }`}
-                          />
-                          <span className="truncate font-bold">{pair.name}</span>
-                        </div>
-                        <span className="text-[8px] px-1 py-0.5 rounded uppercase font-mono shrink-0 bg-violet-500/25 border border-violet-400/40 text-violet-200 font-bold">
-                          МОСТ
-                        </span>
-                      </button>
-                    );
-                  })}
                   {visibleDashboardProfiles.map((p) => {
                     const isTarget = p.id === (routingProfileId || selectedProfileId);
                     const isSplitActive = p.routing ? p.routing.split_tunneling : routing.split_tunneling;
@@ -16260,31 +12110,6 @@ export default function App() {
             </div>
 
 
-          </div>
-        )}
-
-        {/* TAB 4: CASCADE (2-HOP) */}
-        {activeTab === "bridge" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
-            {/* Header */}
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-bold text-white flex items-center gap-2">
-                  <Waypoints className="w-5 h-5 text-violet-400 shrink-0" />
-                  <span>Каскад</span>
-                </h2>
-                <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                  Каскадный туннель для обхода блокировки IP и подсетей: провайдер видит только Входной мост, а весь трафик выходит через Выходной сервер.
-                </p>
-              </div>
-              {status.bridge_active && (status.connected || status.is_connecting) && (
-                <span className="px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/40 text-[10px] font-bold text-violet-200 shrink-0">
-                  АКТИВЕН
-                </span>
-              )}
-            </div>
-
-            {renderBridgeManageContent(false)}
           </div>
         )}
 
@@ -17217,7 +13042,7 @@ export default function App() {
         {activeTab === "about" && (
           <div className="flex-1 overflow-y-auto p-3.5 space-y-4 animate-tab-enter">
             {/* Header */}
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
                 <h2 className="text-xl font-bold text-white flex items-center gap-2.5">
                   <Info className={`w-6 h-6 ${currentTheme.styles.accentText}`} />
@@ -17246,7 +13071,7 @@ export default function App() {
                   />
                 </div>
                 <div className="text-center md:text-left flex-1">
-                  <div className="flex items-center justify-center md:justify-start gap-2.5 flex-wrap">
+                  <div className="flex items-center justify-center md:justify-start gap-2 flex-wrap">
                     <h3 className="text-xl font-bold text-white tracking-tight">NeuroVeil VPN Client</h3>
                     <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 font-semibold">
                       Stable v{APP_VERSION}
@@ -17254,12 +13079,15 @@ export default function App() {
                     <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-mono">
                       sing-box-lx 1.14+ Core
                     </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30 font-mono">
-                      Enigma v1 Rotor Engine
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/30 font-mono">
+                      Enigma v2 Hydra
+                    </span>
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">
+                      Enigma v1 Rotor
                     </span>
                   </div>
                   <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-                    NeuroVeil VPN — высокоскоростной защищенный клиент нового поколения для стабильного и безопасного доступа к сети. Объединяет 13 современных криптографических протоколов (включая экспериментальный роторный протокол <b>Enigma v1</b>), специальные гибридные схемы защиты заголовков и рукопожатия WireGuard / Amnezia, интеллектуальный автоподбор портов, развертывание собственного VPS-сервера в 1 клик и раздельное туннелирование на лету.
+                    NeuroVeil VPN — кроссплатформенный защищенный клиент нового поколения для Windows и Android. Объединяет 11 проверенных криптографических протоколов (включая многопортовый <b>Enigma v2 «Hydra»</b> и роторный <b>Enigma v1</b>), гибридные схемы защиты заголовков и рукопожатия WireGuard / Amnezia, интеллектуальный автоподбор портов, развертывание изолированных контейнеров на VPS в 1 клик, массовую смену IP и раздельное туннелирование на лету.
                   </p>
                 </div>
               </div>
@@ -17279,20 +13107,20 @@ export default function App() {
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
                     <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    Автоподбор порта (Auto Port Hunt)
+                    Автоподбор и ротация портов
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Автоматический циклический перебор локальных UDP-портов (<code>ListenPort</code>) и пула <code>20000:65000</code> с контролем рукопожатия в реальном времени до полного установления канала связи.
+                    Динамическая смена портов для <b>Hydra v2</b>, циклический перебор <code>ListenPort</code> и пула <code>20000:65000</code> для AWG / Enigma с контролем рукопожатия в реальном времени.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-cyan-400 font-bold text-xs">
                     <Server className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                    Автодеплой на VPS по SSH в 1 клик
+                    Автодеплой VPS и изолированные контейнеры
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Полностью автоматическая настройка чистого Linux-сервера: установка ядра <code>sing-box-lx</code>, включение Google BBR, генерация ключей X25519 / WireGuard, правил NAT / iptables и создание готовых профилей.
+                    Настройка Linux-сервера по SSH в 1 клик: <code>sing-box-lx</code>, Google BBR, генерация X25519 / WireGuard / Enigma, управление Docker/systemd контейнерами и массовая смена IP сервера.
                   </p>
                 </div>
 
@@ -17302,27 +13130,27 @@ export default function App() {
                     Маршрутизация «На лету» и Пресеты
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Мгновенное переключение списков программ (<code>.exe</code>), папок с играми, доменов и IP-подсетей (Белый или Черный список) прямо во время работы VPN без разрыва соединения.
+                    Мгновенное переключение списков программ (<code>.exe</code> / Android-приложений), папок с играми, доменов и IP-подсетей (Белый или Черный список) без разрыва соединения.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-purple-400 font-bold text-xs">
                     <Smartphone className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                    Менеджер устройств, QR и экспорт
+                    Менеджер устройств, QR-сканер и экспорт
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Выпуск персональных ключей для смартфонов, ноутбуков и друзей прямо с VPS, генерация QR-кодов и выгрузка готовых файлов <code>.conf</code> (Amnezia / WireGuard), <code>.nvkey</code> и <code>.json</code>.
+                    Выпуск персональных и мультипротокольных ключей с VPS, импорт по QR-коду с камеры на Android, а также экспорт готовых <code>.conf</code>, <code>.nvkey</code> и <code>.json</code>.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-amber-400 font-bold text-xs">
                     <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    TLS ClientHello Фрагментация
+                    TLS Фрагментация и Speedtest / Телеметрия
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Фрагментация TCP-пакетов и TLS-записей рукопожатия (RFC 5246/8446) для защиты метаданных соединения на кабельных и мобильных сетях.
+                    Фрагментация TCP и TLS ClientHello (RFC 5246/8446), встроенный тест скорости и задержек с историей по протоколам и проверкой доступности ключевых сервисов.
                   </p>
                 </div>
 
@@ -17332,7 +13160,7 @@ export default function App() {
                     Kill Switch, DNS DoH & IPv6 Shield
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Аварийная блокировка трафика при обрыве туннеля, перехват DNS через зашифрованный Cloudflare DoH (1.1.1.1), защита от утечек IPv6 и атомарное сохранение состояния.
+                    Аварийная блокировка трафика при обрыве туннеля, перехват DNS через зашифрованный Cloudflare DoH (1.1.1.1), защита от утечек IPv6 и резервное копирование настроек.
                   </p>
                 </div>
               </div>
@@ -17345,17 +13173,27 @@ export default function App() {
             >
               <div className="flex items-center gap-2">
                 <Cpu className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
-                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (13 режимов)</h3>
+                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (11 режимов)</h3>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1">
+                <div className="p-3.5 rounded-xl bg-violet-950/30 border border-violet-500/40 space-y-1.5">
+                  <div className="flex items-center gap-2 text-violet-300 font-bold text-xs">
+                    <span className="w-2 h-2 rounded-full bg-violet-400" />
+                    Enigma v2 «Hydra» (Multi-Port • .nvkey)
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Флагманский протокол с пулом параллельных TLS/HTTP2-соединений, мгновенной ротацией портов (443, 8443, 2053, 2083, 2087, 2096), поддержкой HTTP Relay и низким пингом на ПК и Android.
+                  </p>
+                </div>
+
                 <div className="p-3.5 rounded-xl bg-amber-950/25 border border-amber-500/35 space-y-1.5">
                   <div className="flex items-center gap-2 text-amber-300 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-amber-400" />
                     Enigma v1 (Rotor Engine • .nvkey)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Полиморфный 1-RTT протокол поверх WireGuard: 16 КБ ключ-книга <code>.nvkey</code>, роторная смена структуры рукопожатия, разделение и перестановка половин пакетов, мимикрия заголовков (QUIC / STUN / DTLS / DNS) и 1–3 ложных пакета.
+                    Полиморфный 1-RTT протокол поверх WireGuard: 16 КБ ключ-книга <code>.nvkey</code>, роторная смена структуры рукопожатия, разделение половин пакетов, мимикрия заголовков (QUIC / STUN / DTLS / DNS) и ложные пакеты.
                   </p>
                 </div>
 
@@ -17365,7 +13203,7 @@ export default function App() {
                     AWG + QUIC Pre-Warm (Спецпротокол)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Отправляет 20-байтный пакет WebRTC STUN Binding Request (RFC 5389) и 1200-байтный QUIC v1 Initial (RFC 9000) с рабочего UDP-порта за 15 мс до старта AmneziaWG для предварительной инициализации UDP-сессии.
+                    Отправляет 20-байтный пакет STUN Binding Request (RFC 5389) и 1200-байтный QUIC v1 Initial (RFC 9000) с рабочего UDP-порта за 15 мс до старта AmneziaWG для предварительной инициализации UDP-сессии.
                   </p>
                 </div>
 
@@ -17382,10 +13220,10 @@ export default function App() {
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    AmneziaWG 3.1 & 2.0
+                    AmneziaWG 3.1, 2.0 & WireGuard
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Шифрование заголовков ChaCha20 (HPK), настоящая 32-битная рандомизация <code>H1–H4</code>, неколлидирующие сдвиги <code>S1–S4</code>, мусорные пакеты <code>Jc</code>, случайный паддинг и совместимость с чистым AWG 2.0.
+                    Шифрование заголовков ChaCha20 (HPK), 32-битная рандомизация <code>H1–H4</code>, сдвиги <code>S1–S4</code>, мусорные пакеты <code>Jc</code>, совместимость с AWG 2.0 и классический WireGuard.
                   </p>
                 </div>
 
@@ -17395,27 +13233,17 @@ export default function App() {
                     VLESS Reality (Vision)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Нативная TLS 1.3 верификация с использованием профиля браузера Chrome uTLS и высокой производительностью без необходимости настраивать собственный домен.
+                    Нативная TLS 1.3 верификация с профилем браузера Chrome uTLS, защитой от активного зондирования и высокой производительностью без покупки собственного домена.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-pink-400 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-pink-400" />
-                    ShadowTLS v3 & CDN Shield (WS)
+                    ShadowTLS v3
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Протокол верификации рукопожатия L7 с защитой от внешнего сканирования (ShadowTLS v3) и маршрутизация через глобальную сеть Cloudflare Edge / Workers (VLESS WebSocket).
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                  <div className="flex items-center gap-2 text-lime-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-lime-400" />
-                    WebRTC Steganography (gRPC)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Передача мультиплексированных потоков данных в формате мультимедийных пакетов реального времени поверх HTTP/2 gRPC с минимальной задержкой.
+                    Протокол маскировки TLS 1.3 рукопожатия с верификацией реального сертификата внешнего домена, защитой от активного сканирования и изолированным внутренним бэкендом на сервере.
                   </p>
                 </div>
 
@@ -17426,16 +13254,6 @@ export default function App() {
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
                     Ультраскоростные UDP QUIC-протоколы с контролем перегрузок BBR, обфускацией Salamander, Port Hopping (20000–65000 + порт 53) и 0-RTT рукопожатием.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                  <div className="flex items-center gap-2 text-amber-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-amber-400" />
-                    Shadowsocks 2022 & SSH Tunnel
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Криптографический стандарт AEAD <code>2022-blake3-aes-gcm</code> с мультиплексированием и прямой зашифрованный SSH-туннель (порт 22) с поддержкой каскадного проксирования.
                   </p>
                 </div>
 
@@ -17470,7 +13288,7 @@ export default function App() {
                     M
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <h3 className="text-base font-bold text-white">Разработчик: MoDiE</h3>
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">
                         Lead Developer & System Architect
@@ -17605,7 +13423,7 @@ export default function App() {
               {updateInfo && (
                 <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-white">
                         {updateInfo.release_name || `NeuroVeil VPN v${updateInfo.latest_version}`}
                       </span>
@@ -17655,7 +13473,7 @@ export default function App() {
               backgroundColor: "var(--bg-sidebar)",
               borderTopColor: "var(--color-accent-border)",
             }}
-            className="mobile-safe-bottom border-t px-1.5 pt-1.5 grid grid-cols-7 gap-0.5 shrink-0 z-30 select-none"
+            className="mobile-safe-bottom border-t px-1.5 pt-1.5 grid grid-cols-6 gap-0.5 shrink-0 z-30 select-none"
           >
             <button
               type="button"
@@ -17750,34 +13568,6 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => {
-                setActiveTab("bridge");
-              }}
-              style={
-                activeTab === "bridge"
-                  ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
-                  : undefined
-              }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-                activeTab === "bridge" ? "font-bold" : "text-slate-400"
-              }`}
-            >
-              <div className="relative">
-                <Waypoints className="w-4 h-4 shrink-0" />
-                {bridgeDeploying ? (
-                  <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_5px_#fbbf24] animate-ping" />
-                ) : (
-                  status.bridge_active &&
-                  (status.connected || status.is_connecting) && (
-                    <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-violet-400 shadow-[0_0_5px_#a78bfa] animate-pulse" />
-                  )
-                )}
-              </div>
-              <span className="text-[9.5px] leading-none truncate">Каскад</span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => setActiveTab("vps")}
               style={
                 activeTab === "vps"
@@ -17835,6 +13625,100 @@ export default function App() {
 
       {/* Mobile Full-Screen Popup Overlay */}
       {isMobilePlatform && popupMode && allPopupModes.includes(popupMode) && renderPopupScreen(true)}
+
+      {/* Full-Screen Blurred App Update Overlay */}
+      {installingUpdate && (() => {
+        const stage = updateProgress?.stage || "connecting";
+        const downloaded = updateProgress?.downloaded ?? 0;
+        const total = (updateProgress?.total && updateProgress.total > 0)
+          ? updateProgress.total
+          : (updateInfo?.asset_size ?? 0);
+        const speedBps = updateProgress?.speed_bps ?? 0;
+        const rawPercent = updateProgress?.percent ?? (total > 0 ? (downloaded / total) * 100 : 0);
+        const clampedPercent = Math.max(0, Math.min(100, rawPercent));
+        const isIndeterminate = stage === "connecting" || (stage === "downloading" && total === 0 && downloaded === 0);
+        const stageLabel =
+          stage === "connecting"
+            ? "Подключение к серверу обновлений..."
+            : stage === "downloading"
+            ? "Скачивание обновления..."
+            : stage === "verifying"
+            ? "Проверка целостности файла..."
+            : stage === "installing"
+            ? "Установка обновления..."
+            : stage === "restarting"
+            ? "Перезапуск NeuroVeil VPN..."
+            : "Обновление приложения...";
+
+        return (
+          <div className="app-update-overlay fixed inset-0 z-[200] flex flex-col items-center justify-center p-6 select-none">
+            <div className="w-full max-w-sm flex flex-col items-center text-center space-y-5">
+              {/* Glowing Logo */}
+              <div className="relative">
+                <div className="absolute -inset-3 rounded-3xl bg-gradient-to-tr from-cyan-500/35 via-sky-400/20 to-indigo-500/35 blur-xl animate-pulse" />
+                <div className="update-overlay-logo-box relative w-24 h-24 rounded-3xl overflow-hidden border-2 p-2.5 shadow-2xl shadow-cyan-500/30 flex items-center justify-center">
+                  <img
+                    src={appIconLogo}
+                    alt="NeuroVeil VPN"
+                    className="w-full h-full object-cover rounded-2xl pointer-events-none"
+                  />
+                </div>
+              </div>
+
+              {/* Title & Version */}
+              <div className="space-y-1.5">
+                <h2 className="update-overlay-title text-lg font-bold tracking-tight">
+                  Обновление NeuroVeil VPN
+                </h2>
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <span className="update-overlay-accent text-[11px] px-2.5 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-500/35 font-mono font-semibold">
+                    v{updateInfo?.latest_version || APP_VERSION}
+                  </span>
+                  {updateInfo?.asset_name && (
+                    <span className="update-overlay-muted text-[11px] font-mono truncate max-w-[220px]">
+                      {updateInfo.asset_name}
+                    </span>
+                  )}
+                </div>
+                <p className="update-overlay-sub text-xs pt-1">{stageLabel}</p>
+              </div>
+
+              {/* Progress Bar */}
+              <div className="w-full space-y-2">
+                <div className="update-overlay-track w-full h-2.5 rounded-full border overflow-hidden shadow-inner">
+                  <div
+                    className={`h-full rounded-full bg-gradient-to-r from-cyan-500 via-sky-400 to-indigo-500 transition-all duration-200 ease-out ${
+                      isIndeterminate ? "animate-pulse" : ""
+                    }`}
+                    style={{
+                      width: isIndeterminate ? "35%" : `${Math.max(2, clampedPercent)}%`,
+                    }}
+                  />
+                </div>
+
+                {/* Size & Speed Stats */}
+                <div className="update-overlay-sub flex items-center justify-between text-[11px] font-mono gap-2">
+                  <span className="truncate">
+                    {total > 0
+                      ? `${formatBytes(downloaded)} / ${formatBytes(total)}`
+                      : downloaded > 0
+                      ? `Скачано: ${formatBytes(downloaded)}`
+                      : "Определение размера..."}
+                  </span>
+                  <span className="update-overlay-accent shrink-0 font-semibold">
+                    {total > 0 || clampedPercent > 0 ? `${Math.round(clampedPercent)}%` : "..."}
+                    {stage === "downloading" && speedBps > 0 ? ` • ${formatBytes(speedBps)}/с` : ""}
+                  </span>
+                </div>
+              </div>
+
+              <p className="update-overlay-muted text-[10px]">
+                Пожалуйста, не закрывайте окно — приложение перезапустится автоматически
+              </p>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

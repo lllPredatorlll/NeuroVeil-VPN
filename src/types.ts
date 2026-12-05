@@ -405,6 +405,14 @@ export interface AppUpdateInfo {
   repo_url: string;
 }
 
+export interface AppUpdateProgressEvent {
+  stage: "connecting" | "downloading" | "verifying" | "installing" | "restarting" | string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  speed_bps: number;
+}
+
 export interface SpeedTestServiceCheck {
   name: string;
   host: string;

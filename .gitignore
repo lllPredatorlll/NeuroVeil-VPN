@@ -94,6 +94,7 @@ NeuroVeil_v*.exe
 NeuroVeil_VPN_v*_Setup.exe
 NeuroVeil_Update*.exe
 *.old.exe
+*.exe.old
 
 # Дубликаты иконок и вспомогательные скрипты вне сборки
 /app-icon.png
