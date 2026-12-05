@@ -31,14 +31,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2280)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2290)"
           body: |
-            ### NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2280)
-            - **Android — исправление порта переключения для Enigma v2 «Hydra» и Enigma v1**:
-              - **Динамический локальный порт (`active_listen_port`) вместо статического `:2053`**: на Android нативный шлюз `HydraClientTunnel` / `EnigmaClientTunnel` (как и на ПК) выбирает случайный локальный UDP-порт `127.0.0.1:0` и пробрасывает его в UI (`NeuroVeilVpnService` -> `VpnStateProvider` -> `VpnBridgePlugin` -> `lib.rs`).
-              - **Реальная смена порта по кнопке «Переподкл.» / «Автоподбор»**: при переподключении предыдущий порт локального шлюза передаётся в `excludePort` (никогда не повторяется подряд), а `NeuroVeilVpnService` принудительно перезапускает микро-потоковый шлюз без пропуска по совпадению `configJson`.
-            - **Включает все возможности v2.2.7**:
-              - Сверхнизкий пинг Hydra v2 (HTTP/1.1 Keep-Alive `< 10.5 КБ`, 2-уровневый пул TLS 1.3 до 5 параллельных прогревов, фикс `pthread_cond_signal` в `hydra_srv.c`), автообход SNI-блокировки DPI (Happy-Eyeballs TLS 1.3 без SNI), `hydra_relay_url`, IPv6, массовая замена IP VPS и QR-сканер CameraX + ZXing на Android.
+            ### NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2290)
+            - **Исправление подключения Enigma v2 «Hydra» на Android и ПК при рассинхроне часов (`HTTP/1.1 404 Not Found`)**:
+              - **Автоматическая синхронизация часов с сервером Hydra v2**: если системное время телефона или ПК отличается от сервера более чем на ±30–59 секунд, сервер отклонял TOTP-токен `_nv_sid` с кодом `HTTP/1.1 404 Not Found`. Теперь клиент (`HydraClientTunnel.kt` и `hydra.rs`) при получении `404`/`403` мгновенно синхронизирует смещение по заголовку `Date` (за 1 RTT) или через параллельный подбор временных слотов без зазоров (работает сразу и со всеми уже развёрнутыми VPS-серверами без их обновления, покрывает сдвиги до ±21.5 мин и часовые/получасовые сдвиги ±30 мин..±12 ч) с точной центровкой `±1` слот.
+              - **Исправление гонки автовыбора TLS 1.3 (`no-SNI` / `with-SNI`)**: в `HydraClientTunnel.kt` и `hydra.rs` фиксация победившего режима переведена на `compareAndSet` / `compare_exchange`, чтобы параллельные прогревы на старте не переключали режим туда-обратно.
+              - **Улучшения серверного демона `hydra_srv.c`**: расширено окно допустимого сдвига токенов с ±1 до ±4 слотов (±2 мин) и добавлен стандартный заголовок `Date` (RFC 7231) в ответы `200 OK` и `404 Not Found` для реалистичной мимикрии nginx и синхронизации за 1 RTT.
+            - **Включает все возможности v2.2.8**:
+              - Динамический локальный порт шлюза Hydra v2 / Enigma на Android и гарантированная смена порта при переподключении, сверхнизкий пинг Hydra v2 (HTTP/1.1 Keep-Alive `< 10.5 КБ`), автообход SNI-блокировки DPI, `hydra_relay_url`, IPv6, массовая замена IP VPS и QR-сканер CameraX + ZXing на Android.
           draft: false
           prerelease: false
           fail_on_unmatched_files: false

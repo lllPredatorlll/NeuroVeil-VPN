@@ -455,18 +455,21 @@ static int parse_hex_bytes(const char *hex, uint8_t *out, size_t out_len) {
 static int hydra_verify_token(const uint8_t token[32], uint64_t now_secs,
                               uint64_t *out_sid, uint64_t *out_slot) {
     uint64_t cur_slot = now_secs / HYDRA_TIME_SLOT;
-    uint64_t slots[3] = { cur_slot, cur_slot > 0 ? cur_slot - 1 : 0, cur_slot + 1 };
+    static const int64_t offsets[9] = { 0, -1, 1, -2, 2, -3, 3, -4, 4 };
     uint8_t msg[13 + 8 + 8 + 8];
     memcpy(msg, "HYDRA_V2_AUTH", 13);
     memcpy(msg + 21, token, 16); /* session_id(8) || req_nonce(8) */
 
-    for (int i = 0; i < 3; i++) {
-        store64_be(msg + 13, slots[i]);
+    for (int i = 0; i < 9; i++) {
+        int64_t cand = (int64_t)cur_slot + offsets[i];
+        if (cand < 0) continue;
+        uint64_t slot = (uint64_t)cand;
+        store64_be(msg + 13, slot);
         uint8_t mac[32];
         hmac_sha256(kb_hint(), 32, msg, sizeof(msg), mac);
         if (ct_memcmp(mac, token + 16, 16) == 0) {
             *out_sid = load64_be(token);
-            *out_slot = slots[i];
+            *out_slot = slot;
             return 0;
         }
     }
@@ -671,6 +674,16 @@ static int ssl_write_all(SSL *ssl, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+static void format_http_date(char *out, size_t cap) {
+    time_t now = time(NULL);
+    struct tm gmt;
+    if (gmtime_r(&now, &gmt) != NULL &&
+        strftime(out, cap, "%a, %d %b %Y %H:%M:%S GMT", &gmt) > 0) {
+        return;
+    }
+    if (cap > 0) out[0] = '\0';
+}
+
 static void send_decoy_response(SSL *ssl, const char *req_path) {
     static const char html_home[] =
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -693,15 +706,20 @@ static void send_decoy_response(SSL *ssl, const char *req_path) {
     const char *body = is_home ? html_home : html_404;
     size_t body_len = strlen(body);
 
+    char date_str[64];
+    format_http_date(date_str, sizeof(date_str));
+
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\n"
         "Server: nginx/1.24.0\r\n"
+        "Date: %s\r\n"
         "Content-Type: text/html; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
         "Cache-Control: public, max-age=300\r\n"
         "Connection: close\r\n\r\n",
         is_home ? "200 OK" : "404 Not Found",
+        date_str,
         body_len);
     if (hlen > 0) {
         ssl_write_all(ssl, (const uint8_t *)hdr, (size_t)hlen);
@@ -1024,14 +1042,18 @@ static void *handle_client_thread(void *arg) {
                      (conn_reqs < HYDRA_KA_MAX_REQS) &&
                      (est_wire + 2600 <= HYDRA_KA_MAX_BYTES);
 
-        char resp_hdr[256];
+        char date_str[64];
+        format_http_date(date_str, sizeof(date_str));
+        char resp_hdr[320];
         int rh_len = snprintf(resp_hdr, sizeof(resp_hdr),
             "HTTP/1.1 200 OK\r\n"
             "Server: nginx/1.24.0\r\n"
+            "Date: %s\r\n"
             "Content-Type: application/octet-stream\r\n"
             "Cache-Control: no-store\r\n"
             "Content-Length: %zu\r\n"
             "Connection: %s\r\n\r\n",
+            date_str,
             ct_total,
             can_ka ? "keep-alive" : "close");
 
