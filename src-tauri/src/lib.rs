@@ -8456,7 +8456,71 @@ async fn download_and_install_update(
         let old_exe = current_exe.with_extension("old.exe");
         let _ = fs::remove_file(&old_exe);
 
-        fs::rename(&current_exe, &old_exe).map_err(|e| {
+        let rename_res = fs::rename(&current_exe, &old_exe);
+        if let Err(ref e) = rename_res {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                // Installed in a protected directory (e.g., C:\Program Files) without elevation:
+                // stop VPN, launch an elevated one-shot helper script to replace the exe and restart.
+                if let Ok(mut rt) = state.lock() {
+                    stop_singbox_internal(&mut rt);
+                    save_persistent_state(&rt.persistent);
+                }
+
+                emit_update_progress(&app, "restarting", final_total, final_total, 0);
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+                let pid = std::process::id();
+                let src_escaped = temp_download_path.to_string_lossy().replace('\'', "''");
+                let dst_escaped = current_exe.to_string_lossy().replace('\'', "''");
+                let ps1_path = temp_dir.join(format!("neuroveil_uac_update_{}.ps1", Uuid::new_v4()));
+                let ps1_body = format!(
+                    "$ErrorActionPreference='Stop'\r\n\
+                     try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+                     Start-Sleep -Milliseconds 400\r\n\
+                     Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force\r\n\
+                     Remove-Item -LiteralPath '{src}' -Force -ErrorAction SilentlyContinue\r\n\
+                     Start-Process -FilePath '{dst}'\r\n\
+                     Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n",
+                    pid = pid,
+                    src = src_escaped,
+                    dst = dst_escaped
+                );
+                fs::write(&ps1_path, ps1_body).map_err(|we| {
+                    let _ = fs::remove_file(&temp_download_path);
+                    format!("Не удалось создать скрипт обновления с правами администратора: {}", we)
+                })?;
+
+                let ps1_escaped = ps1_path.to_string_lossy().replace('\'', "''");
+                let mut elev = Command::new("powershell");
+                elev.args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &format!(
+                        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"'",
+                        ps1_escaped
+                    ),
+                ]);
+                #[cfg(target_os = "windows")]
+                elev.creation_flags(CREATE_NO_WINDOW);
+                let status = elev.status().map_err(|se| {
+                    let _ = fs::remove_file(&ps1_path);
+                    let _ = fs::remove_file(&temp_download_path);
+                    format!("Не удалось запросить права администратора для обновления: {}", se)
+                })?;
+                if !status.success() {
+                    let _ = fs::remove_file(&ps1_path);
+                    let _ = fs::remove_file(&temp_download_path);
+                    return Err("Обновление отменено: требуются права администратора для записи в Program Files.".to_string());
+                }
+
+                app.exit(0);
+                return Ok("Обновление устанавливается с правами администратора, перезапуск...".to_string());
+            }
+        }
+
+        rename_res.map_err(|e| {
             let _ = fs::remove_file(&temp_download_path);
             format!("Не удалось переименовать текущий исполняемый файл для обновления: {}", e)
         })?;
