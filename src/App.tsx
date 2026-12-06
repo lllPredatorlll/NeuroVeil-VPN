@@ -1876,9 +1876,10 @@ export default function App() {
           mode: appState.routing?.mode || baseRouting.mode,
         };
         const shouldSkipRoutingOverwrite =
-          curParams.mode === "routing_rules" && routingLoadedForPidRef.current === initialPid;
+          (curParams.mode === "routing_rules" || curParams.mode === "processes") &&
+          routingLoadedForPidRef.current === initialPid;
         if (!shouldSkipRoutingOverwrite) {
-          if (curParams.mode === "routing_rules") {
+          if (curParams.mode === "routing_rules" || curParams.mode === "processes") {
             routingLoadedForPidRef.current = initialPid || "__default__";
           }
           setRouting(initialRouting);
@@ -3993,7 +3994,10 @@ export default function App() {
     ...override,
   });
 
-  const syncAndApplyRoutingImmediately = async (nextRouting: RoutingConfig) => {
+  const syncAndApplyRoutingImmediately = async (
+    nextRouting: RoutingConfig,
+    deferVpnReload = false
+  ) => {
     const targetPid = routingProfileId || selectedProfileId || profiles[0]?.id;
     setRouting(nextRouting);
     if (targetPid) {
@@ -4001,8 +4005,9 @@ export default function App() {
         prev.map((p) => (p.id === targetPid ? { ...p, routing: nextRouting } : p))
       );
     }
+    const isTunnelActive = Boolean(status.connected || status.is_connecting);
     try {
-      if (status.connected) {
+      if (isTunnelActive && !deferVpnReload) {
         const newStatus = await invoke<VpnStatus>("apply_routing_on_the_fly", {
           routing: nextRouting,
           profileId: targetPid || null,
@@ -4020,7 +4025,11 @@ export default function App() {
     }
   };
 
-  const addProcessItem = (target: "proxy" | "direct", value: string) => {
+  const addProcessItem = (
+    target: "proxy" | "direct",
+    value: string,
+    deferVpnReload = false
+  ) => {
     const trimmed = value.trim();
     if (!trimmed) return;
     const nextProxy =
@@ -4042,13 +4051,17 @@ export default function App() {
       proxy_processes: nextProxy,
       direct_processes: nextDirect,
     });
-    void syncAndApplyRoutingImmediately(nextRouting);
+    void syncAndApplyRoutingImmediately(nextRouting, deferVpnReload);
   };
 
   const addProcessItemRef = useRef(addProcessItem);
   addProcessItemRef.current = addProcessItem;
 
-  const removeProcessItem = (target: "proxy" | "direct", value: string) => {
+  const removeProcessItem = (
+    target: "proxy" | "direct",
+    value: string,
+    deferVpnReload = false
+  ) => {
     const nextProxy =
       target === "proxy"
         ? proxyProcessesList.filter((x) => x !== value)
@@ -4064,7 +4077,84 @@ export default function App() {
       proxy_processes: nextProxy,
       direct_processes: nextDirect,
     });
-    void syncAndApplyRoutingImmediately(nextRouting);
+    void syncAndApplyRoutingImmediately(nextRouting, deferVpnReload);
+  };
+
+  const POPULAR_RU_ANDROID_PACKAGES = [
+    "ru.ozon.app.android",
+    "ru.ozon.fintech.finance",
+    "ru.ozon.fresh",
+    "ru.ozon.ozon_pvz",
+    "com.wildberries.ru",
+    "ru.sberbankmobile",
+    "ru.sberbank.sberbankid",
+    "com.idamob.tinkoff.android",
+    "ru.tinkoff.investing",
+    "ru.alfabank.mobile.android",
+    "ru.vtb24.mobilebanking.android",
+    "ru.gazprombank.android.mobilebank.app",
+    "ru.raiffeisennews",
+    "ru.sovcomcard.halva.v1",
+    "ru.rostel",
+    "ru.gosuslugi.pos",
+    "ru.yandex.searchplugin",
+    "ru.yandex.yandexmaps",
+    "ru.yandex.taxi",
+    "ru.yandex.music",
+    "ru.yandex.mail",
+    "ru.yandex.disk",
+    "ru.beru.android",
+    "ru.kinopoisk",
+    "ru.foodfox.client",
+    "com.vkontakte.android",
+    "com.vk.vkvideo",
+    "com.vk.im",
+    "ru.ok.android",
+    "ru.mail.mailapp",
+    "com.avito.android",
+    "ru.dublgis.dgismobile",
+    "ru.mts.mymts",
+    "ru.megafon.mlk",
+    "ru.beeline.services",
+    "ru.tele2.mytele2",
+    "ru.magnit.app",
+    "ru.pyaterochka.app.browser",
+    "ru.pochta.app",
+    "ru.rzd.pass",
+    "ru.rutube.app",
+    "ru.vk.store",
+  ];
+
+  const handleAddInstalledRuApps = async () => {
+    try {
+      const installed = await invoke<RunningProcessInfo[]>("get_running_processes");
+      const knownSet = new Set(POPULAR_RU_ANDROID_PACKAGES);
+      const matched = installed
+        .map((p) => p.path.trim())
+        .filter((pkg) => knownSet.has(pkg));
+      const toAdd = matched.filter((pkg) => !directProcessesList.includes(pkg));
+      if (toAdd.length === 0) {
+        showNotice(
+          "info",
+          matched.length > 0
+            ? `Все найденные РУ-приложения (${matched.length} шт.) уже в списке мимо VPN`
+            : "Популярные РУ-приложения среди установленных не найдены — выберите их вручную через «+ Выбрать приложение»"
+        );
+        return;
+      }
+      const nextDirect = [...directProcessesList, ...toAdd];
+      const nextProxy = proxyProcessesList.filter((x) => !toAdd.includes(x));
+      setDirectProcessesList(nextDirect);
+      setProxyProcessesList(nextProxy);
+      const nextRouting = buildCurrentRoutingObject({
+        proxy_processes: nextProxy,
+        direct_processes: nextDirect,
+      });
+      await syncAndApplyRoutingImmediately(nextRouting);
+      showNotice("success", `Добавлено РУ-приложений мимо VPN: ${toAdd.length} шт.`);
+    } catch (err: any) {
+      showNotice("error", String(err));
+    }
   };
 
   const handlePickExeFile = async (target: "proxy" | "direct") => {
@@ -4130,7 +4220,12 @@ export default function App() {
           prev.map((p) => (p.id === targetPid ? { ...p, routing: saved } : p))
         );
       }
-      if (status.connected && selectedProfile && selectedProfile.id === targetPid) {
+      const isTunnelActive = Boolean(status.connected || status.is_connecting);
+      const matchesActiveProfile =
+        !targetPid ||
+        status.active_profile_id === targetPid ||
+        selectedProfile?.id === targetPid;
+      if (isTunnelActive && matchesActiveProfile) {
         const st = await invoke<VpnStatus>("apply_routing_on_the_fly", {
           routing: saved,
           profileId: targetPid || null,
@@ -4166,7 +4261,7 @@ export default function App() {
     }
     setIsApplyingPreset(true);
     try {
-      if (status.connected) {
+      if (status.connected || status.is_connecting) {
         const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
           presetId: preset.id,
           profileId: targetPid || null,
@@ -4349,7 +4444,7 @@ export default function App() {
     }
     setIsApplyingPreset(true);
     try {
-      if (status.connected) {
+      if (status.connected || status.is_connecting) {
         const newStatus = await invoke<VpnStatus>("apply_routing_on_the_fly", {
           routing: updatedRouting,
           profileId: targetPid || null,
@@ -7955,7 +8050,22 @@ export default function App() {
                       >
                         <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
                       </button>
+                      {isMobilePlatform && (
+                        <button
+                          type="button"
+                          onClick={() => void handleAddInstalledRuApps()}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                        >
+                          <Sparkles className="w-3 h-3" /> + Все РУ-приложения
+                        </button>
+                      )}
                     </div>
+
+                    {isMobilePlatform && (
+                      <p className="text-[10px] leading-snug text-emerald-300/80 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2.5 py-1.5">
+                        На Android приложения вроде Ozon, Wildberries и банков проверяют наличие VPN-транспорта в системе — добавьте само приложение в этот список (не только домены .ru) и перезапустите его из списка недавних.
+                      </p>
+                    )}
 
                     <div className="flex gap-1.5">
                       <input
@@ -8149,10 +8259,17 @@ export default function App() {
                       !isMobilePlatform && proc.path.includes("\\")
                         ? proc.path.substring(0, proc.path.lastIndexOf("\\"))
                         : "";
+                    const targetList =
+                      popupProcTarget === "proxy" ? proxyProcessesList : directProcessesList;
+                    const isAlreadyAdded = isMobilePlatform && targetList.includes(proc.path);
                     return (
                       <div
                         key={i}
-                        className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800/80 flex items-center justify-between gap-3 hover:border-slate-700"
+                        className={`p-2.5 rounded-xl bg-[#0b101d] border flex items-center justify-between gap-3 transition ${
+                          isAlreadyAdded
+                            ? "border-emerald-500/50 bg-emerald-950/20"
+                            : "border-slate-800/80 hover:border-slate-700"
+                        }`}
                       >
                         <div className="min-w-0 flex-1">
                           <div className="text-xs font-bold text-white">{proc.name}</div>
@@ -8165,8 +8282,13 @@ export default function App() {
                             type="button"
                             onClick={async () => {
                               if (isMobilePlatform) {
-                                addProcessItem(popupProcTarget, proc.path);
-                                showNotice("info", `Добавлено приложение: ${proc.name} (${proc.path})`);
+                                if (isAlreadyAdded) {
+                                  removeProcessItem(popupProcTarget, proc.path, true);
+                                  showNotice("info", `Убрано приложение: ${proc.name}`);
+                                } else {
+                                  addProcessItem(popupProcTarget, proc.path, true);
+                                  showNotice("info", `Добавлено приложение: ${proc.name}`);
+                                }
                               } else {
                                 await invoke("emit_window_event", {
                                   event: "process-picked",
@@ -8175,9 +8297,17 @@ export default function App() {
                                 showNotice("info", `Добавлен процесс: ${proc.name}`);
                               }
                             }}
-                            className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 cursor-pointer"
+                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition ${
+                              isAlreadyAdded
+                                ? "bg-emerald-500/20 hover:bg-rose-500/20 border-emerald-500/40 text-emerald-300"
+                                : "bg-indigo-500/20 hover:bg-indigo-500/30 border-indigo-500/30 text-indigo-300"
+                            }`}
                           >
-                            {isMobilePlatform ? "+ Выбрать" : `+ Имя (${proc.name})`}
+                            {isMobilePlatform
+                              ? isAlreadyAdded
+                                ? "✓ В списке"
+                                : "+ Выбрать"
+                              : `+ Имя (${proc.name})`}
                           </button>
                           {!isMobilePlatform && folderPath && (
                             <button
@@ -8205,10 +8335,15 @@ export default function App() {
             <div className="pt-2 border-t border-slate-800 flex justify-end shrink-0">
               <button
                 type="button"
-                onClick={() => void closePopupWindow()}
+                onClick={async () => {
+                  if (isMobilePlatform && (status.connected || status.is_connecting)) {
+                    await syncAndApplyRoutingImmediately(buildCurrentRoutingObject(), false);
+                  }
+                  await closePopupWindow();
+                }}
                 className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
               >
-                Закрыть окно
+                {isMobilePlatform ? "Готово" : "Закрыть окно"}
               </button>
             </div>
           </div>

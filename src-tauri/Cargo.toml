@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.3"
-description = "NeuroVeil VPN Client 2.3.3 (Clean TUN settings, kernel direct_ips bypass, scoped UDP sniff, auto-rotating singbox.log, IPv4-only WG TUN fix)"
+version = "2.3.4"
+description = "NeuroVeil VPN Client 2.3.4 (Android split-tunneling fixes, RU apps bypass presets, native localDnsTransport, multi-select app picker)"
 authors = ["vlad"]
 edition = "2021"
 

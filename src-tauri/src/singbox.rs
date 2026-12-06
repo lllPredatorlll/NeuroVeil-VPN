@@ -1776,26 +1776,44 @@ pub fn generate_singbox_config_with_bridge(
             route_rules.extend(direct_proc_routes);
             dns_rules.extend(direct_proc_dns);
 
+            let normalize_domain_entry = |raw: &str| -> String {
+                let mut s = raw.trim().to_ascii_lowercase();
+                if let Some(rest) = s.strip_prefix("https://") {
+                    s = rest.to_string();
+                } else if let Some(rest) = s.strip_prefix("http://") {
+                    s = rest.to_string();
+                }
+                if let Some((host, _)) = s.split_once('/') {
+                    s = host.to_string();
+                }
+                if let Some((host, _)) = s.split_once(':') {
+                    s = host.to_string();
+                }
+                s = s.trim_start_matches('*').trim().to_string();
+                s
+            };
+
             let mut domain_suffixes = Vec::new();
             let mut full_domains = Vec::new();
 
             for d in &routing.direct_domains {
-                let trimmed = d.trim();
+                let trimmed = normalize_domain_entry(d);
                 if trimmed.is_empty() {
                     continue;
                 }
                 if trimmed.starts_with('.') {
-                    domain_suffixes.push(trimmed.to_string());
+                    domain_suffixes.push(trimmed);
                 } else {
                     domain_suffixes.push(format!(".{}", trimmed));
-                    full_domains.push(trimmed.to_string());
+                    full_domains.push(trimmed);
                 }
             }
 
             if !routing.proxy_domains.is_empty() {
                 let mut proxy_suffixes = Vec::new();
                 for d in &routing.proxy_domains {
-                    let t = d.trim().trim_start_matches('.');
+                    let norm = normalize_domain_entry(d);
+                    let t = norm.trim_start_matches('.');
                     if !t.is_empty() {
                         proxy_suffixes.push(t.to_string());
                     }
@@ -1813,16 +1831,20 @@ pub fn generate_singbox_config_with_bridge(
             }
 
             if !domain_suffixes.is_empty() || !full_domains.is_empty() {
-                dns_rules.push(json!({
-                    "domain_suffix": domain_suffixes.clone(),
-                    "domain": full_domains.clone(),
-                    "server": "dns-direct"
-                }));
-                route_rules.push(json!({
-                    "domain_suffix": domain_suffixes,
-                    "domain": full_domains,
-                    "outbound": "direct"
-                }));
+                let mut dns_rule = serde_json::Map::new();
+                let mut route_rule = serde_json::Map::new();
+                if !domain_suffixes.is_empty() {
+                    dns_rule.insert("domain_suffix".to_string(), json!(domain_suffixes.clone()));
+                    route_rule.insert("domain_suffix".to_string(), json!(domain_suffixes));
+                }
+                if !full_domains.is_empty() {
+                    dns_rule.insert("domain".to_string(), json!(full_domains.clone()));
+                    route_rule.insert("domain".to_string(), json!(full_domains));
+                }
+                dns_rule.insert("server".to_string(), json!("dns-direct"));
+                route_rule.insert("outbound".to_string(), json!("direct"));
+                dns_rules.push(Value::Object(dns_rule));
+                route_rules.push(Value::Object(route_rule));
             }
 
             if !routing.proxy_ips.is_empty() {
@@ -2174,6 +2196,61 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                 }
             }
         }
+        // Use Android's native physical-network DnsResolver (localDnsTransport) for dns-direct
+        // when direct_dns is default (77.88.8.8 / empty) so mobile carriers blocking UDP/53 cannot break RU DNS.
+        let direct_dns_trimmed = routing.direct_dns.trim();
+        let use_android_local_dns = direct_dns_trimmed.is_empty()
+            || direct_dns_trimmed == "77.88.8.8"
+            || direct_dns_trimmed == "udp://77.88.8.8";
+        if use_android_local_dns {
+            if let Some(servers) = obj
+                .get_mut("dns")
+                .and_then(|d| d.get_mut("servers"))
+                .and_then(|s| s.as_array_mut())
+            {
+                for srv in servers.iter_mut() {
+                    if srv.get("tag").and_then(|t| t.as_str()) == Some("dns-direct") {
+                        *srv = json!({
+                            "type": "local",
+                            "tag": "dns-direct"
+                        });
+                    }
+                }
+            }
+        }
+
+        let android_whitelist_hybrid = routing.split_tunneling
+            && routing.default_outbound == "direct"
+            && !proxy_pkgs.is_empty()
+            && (!routing.proxy_domains.is_empty() || !routing.proxy_ips.is_empty());
+
+        if routing.split_tunneling {
+            if let Some(dns_rules) = obj
+                .get_mut("dns")
+                .and_then(|d| d.get_mut("rules"))
+                .and_then(|r| r.as_array_mut())
+            {
+                if !direct_pkgs.is_empty() {
+                    dns_rules.insert(
+                        0,
+                        json!({
+                            "package_name": direct_pkgs.clone(),
+                            "server": "dns-direct"
+                        }),
+                    );
+                }
+                if android_whitelist_hybrid {
+                    dns_rules.insert(
+                        0,
+                        json!({
+                            "package_name": proxy_pkgs.clone(),
+                            "server": "dns-remote"
+                        }),
+                    );
+                }
+            }
+        }
+
         if let Some(route) = obj.get_mut("route").and_then(|v| v.as_object_mut()) {
             route.insert("override_android_vpn".to_string(), json!(true));
             route.insert("auto_detect_interface".to_string(), json!(true));
@@ -2188,16 +2265,30 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                     }),
                 );
 
-                // In whitelist mode with extra domain/IP rules, also route selected packages by package_name
-                if routing.split_tunneling
-                    && routing.default_outbound == "direct"
-                    && !proxy_pkgs.is_empty()
-                    && (!routing.proxy_domains.is_empty() || !routing.proxy_ips.is_empty())
-                {
-                    rules.push(json!({
-                        "package_name": proxy_pkgs,
-                        "outbound": "proxy"
-                    }));
+                // Place package_name rules right after protocol/hijack-dns/sniff so they take precedence over domain rules
+                let pkg_insert_idx = rules
+                    .iter()
+                    .position(|r| r.get("protocol").and_then(|p| p.as_str()) == Some("dns"))
+                    .map(|idx| idx + 1)
+                    .unwrap_or(rules.len());
+
+                if routing.split_tunneling && !direct_pkgs.is_empty() {
+                    rules.insert(
+                        pkg_insert_idx.min(rules.len()),
+                        json!({
+                            "package_name": direct_pkgs.clone(),
+                            "outbound": "direct"
+                        }),
+                    );
+                }
+                if android_whitelist_hybrid {
+                    rules.insert(
+                        pkg_insert_idx.min(rules.len()),
+                        json!({
+                            "package_name": proxy_pkgs.clone(),
+                            "outbound": "proxy"
+                        }),
+                    );
                 }
             }
         }
@@ -2207,7 +2298,8 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             tun_map.insert("tag".to_string(), json!("tun-in"));
             let outer_profile = entry_profile.unwrap_or(profile);
             let outer_is_v6 = is_ipv6_host(&outer_profile.server);
-            let tun_addrs = if routing.block_ipv6 && !outer_is_v6 {
+            let tun_has_v6 = !(routing.block_ipv6 && !outer_is_v6);
+            let tun_addrs = if !tun_has_v6 {
                 json!(["172.19.0.1/28"])
             } else {
                 json!(["172.19.0.1/28", "fdfe:dcba:9876::1/126"])
@@ -2235,7 +2327,21 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             tun_map.insert("strict_route".to_string(), json!(routing.kill_switch));
             tun_map.insert("stack".to_string(), json!("gvisor"));
             tun_map.insert("endpoint_independent_nat".to_string(), json!(true));
-            let and_excludes = collect_server_exclude_cidrs(outer_profile, false);
+            let mut and_excludes = collect_server_exclude_cidrs(outer_profile, false);
+            if routing.split_tunneling && !routing.direct_ips.is_empty() {
+                let proxy_ip_set: std::collections::HashSet<String> = routing
+                    .proxy_ips
+                    .iter()
+                    .filter_map(|ip| normalize_route_exclude_cidr(ip, true))
+                    .collect();
+                for raw_ip in &routing.direct_ips {
+                    if let Some(cidr) = normalize_route_exclude_cidr(raw_ip, tun_has_v6) {
+                        if !proxy_ip_set.contains(&cidr) && !and_excludes.iter().any(|c| c == &cidr) {
+                            and_excludes.push(cidr);
+                        }
+                    }
+                }
+            }
             if !and_excludes.is_empty() {
                 tun_map.insert("route_exclude_address".to_string(), json!(and_excludes));
             }
@@ -2247,6 +2353,8 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                         && routing.proxy_ips.is_empty()
                     {
                         tun_map.insert("include_package".to_string(), json!(proxy_pkgs));
+                    } else if !direct_pkgs.is_empty() {
+                        tun_map.insert("exclude_package".to_string(), json!(direct_pkgs));
                     }
                 } else if !direct_pkgs.is_empty() {
                     tun_map.insert("exclude_package".to_string(), json!(direct_pkgs));

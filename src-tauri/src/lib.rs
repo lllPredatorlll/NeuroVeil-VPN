@@ -4147,6 +4147,7 @@ async fn apply_routing_preset(
 
             let default_routing = rt.persistent.routing.clone();
             let mut prof_opt = None;
+            let mut resolved_routing = default_routing.clone();
             if let Some(ref pid) = target_pid {
                 if let Some(prof) = rt.persistent.profiles.iter_mut().find(|p| &p.id == pid) {
                     let mut pr = prof.routing.clone().unwrap_or(default_routing);
@@ -4154,15 +4155,21 @@ async fn apply_routing_preset(
                     pr.default_outbound = preset.default_outbound.clone();
                     pr.proxy_processes = preset.proxy_processes.clone();
                     pr.direct_processes = preset.direct_processes.clone();
+                    resolved_routing = pr.clone();
                     prof.routing = Some(pr);
                     prof_opt = Some(prof.clone());
                 }
             }
 
             save_persistent_state(&rt.persistent);
+            sync_android_tile_from_state(&rt);
 
+            #[cfg(target_os = "android")]
+            let is_running = rt.android_connected || rt.android_connecting;
+            #[cfg(not(target_os = "android"))]
             let is_running = is_vpn_running(&rt);
-            let routing_snapshot = rt.persistent.routing.clone();
+
+            let routing_snapshot = resolved_routing;
             let active_profile = prof_opt.or_else(|| {
                 rt.persistent
                     .profiles
@@ -4237,8 +4244,13 @@ async fn apply_routing_on_the_fly(
             }
 
             save_persistent_state(&rt.persistent);
+            sync_android_tile_from_state(&rt);
 
+            #[cfg(target_os = "android")]
+            let is_running = rt.android_connected || rt.android_connecting;
+            #[cfg(not(target_os = "android"))]
             let is_running = is_vpn_running(&rt);
+
             let active_profile = prof_opt.or_else(|| {
                 rt.persistent
                     .profiles
