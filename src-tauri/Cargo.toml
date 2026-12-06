@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.0"
-description = "NeuroVeil VPN Client 2.3.0 (Blurred update overlay with real-time progress, VPS UI fixes, updated About, Cascade & legacy protocols cleanup)"
+version = "2.3.1"
+description = "NeuroVeil VPN Client 2.3.1 (Overhauled Windows TUN virtual adapter: MTU 1500, gVisor stack, 20m UDP NAT timeout, LAN bypass, zero-delay game process routing, Mir Tankov stability fixes)"
 authors = ["vlad"]
 edition = "2021"
 

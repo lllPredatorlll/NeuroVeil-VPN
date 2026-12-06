@@ -98,6 +98,9 @@ export interface RoutingConfig {
   kill_switch?: boolean;
   block_ipv6?: boolean;
   dns_leak_protect?: boolean;
+  tun_stack?: "gvisor" | "mixed" | "system";
+  tun_mtu?: number;
+  udp_timeout_secs?: number;
 }
 
 export interface RunningProcessInfo {

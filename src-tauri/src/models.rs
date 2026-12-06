@@ -232,6 +232,18 @@ fn default_outbound_val() -> String {
     "proxy".to_string()
 }
 
+fn default_tun_stack() -> String {
+    "gvisor".to_string()
+}
+
+fn default_tun_mtu() -> u16 {
+    1500
+}
+
+fn default_udp_timeout_secs() -> u32 {
+    1200
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
     pub mode: String, // "tun" | "system_proxy"
@@ -261,6 +273,12 @@ pub struct RoutingConfig {
     pub block_ipv6: bool,
     #[serde(default = "default_true")]
     pub dns_leak_protect: bool,
+    #[serde(default = "default_tun_stack")]
+    pub tun_stack: String, // "gvisor" | "mixed" | "system"
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16, // 1500 (default/games) | 1400 | 1280 | 9000
+    #[serde(default = "default_udp_timeout_secs")]
+    pub udp_timeout_secs: u32, // UDP NAT idle timeout in seconds (default 1200 = 20m)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,10 +308,16 @@ pub fn default_routing_presets() -> Vec<RoutingPreset> {
         RoutingPreset {
             id: "builtin-games-direct".to_string(),
             name: "Игры мимо VPN (Весь ПК через VPN)".to_string(),
-            description: Some("Весь интернет и программы идут через VPN, а игры (Steam, CS2, Dota 2, Riot, Epic) и торренты работают напрямую без пинга.".to_string()),
+            description: Some("Весь интернет и программы идут через VPN, а игры (Мир Танков, Steam, CS2, Dota 2, Riot, Epic, War Thunder) и торренты работают напрямую без пинга.".to_string()),
             default_outbound: "proxy".to_string(),
             proxy_processes: vec![],
             direct_processes: vec![
+                "Tanki.exe".to_string(),
+                "WorldOfTanks.exe".to_string(),
+                "lgc.exe".to_string(),
+                "wgc.exe".to_string(),
+                "wotlauncher.exe".to_string(),
+                "aces.exe".to_string(),
                 "steam.exe".to_string(),
                 "steamwebhelper.exe".to_string(),
                 "cs2.exe".to_string(),
@@ -415,6 +439,9 @@ impl Default for RoutingConfig {
             kill_switch: false,
             block_ipv6: true,
             dns_leak_protect: true,
+            tun_stack: default_tun_stack(),
+            tun_mtu: default_tun_mtu(),
+            udp_timeout_secs: default_udp_timeout_secs(),
         }
     }
 }

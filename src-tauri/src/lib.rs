@@ -119,9 +119,14 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
             p.uri = build_profile_uri(p);
         }
         state.profiles.retain(|p| p.pinned_on_pc != Some(false));
-        if state.routing_presets.is_empty() {
-            state.routing_presets = default_routing_presets();
-        }
+        let user_presets: Vec<_> = state
+            .routing_presets
+            .into_iter()
+            .filter(|p| !p.is_builtin)
+            .collect();
+        let mut merged_presets = default_routing_presets();
+        merged_presets.extend(user_presets);
+        state.routing_presets = merged_presets;
         return Some(state);
     }
     None
@@ -5058,6 +5063,9 @@ fn save_routing_config(
     for prof in rt.persistent.profiles.iter_mut() {
         if let Some(ref mut r) = prof.routing {
             r.mode = routing.mode.clone();
+            r.tun_stack = routing.tun_stack.clone();
+            r.tun_mtu = routing.tun_mtu;
+            r.udp_timeout_secs = routing.udp_timeout_secs;
         }
     }
     rt.persistent.routing = routing.clone();

@@ -1424,10 +1424,18 @@ pub fn generate_singbox_config_with_bridge(
     override_entry_port: Option<u16>,
     for_mobile: bool,
 ) -> Value {
-    let direct_out = json!({
-        "type": "direct",
-        "tag": "direct"
-    });
+    let direct_out = if for_mobile {
+        json!({
+            "type": "direct",
+            "tag": "direct"
+        })
+    } else {
+        json!({
+            "type": "direct",
+            "tag": "direct",
+            "udp_fragment": true
+        })
+    };
     let block_out = json!({
         "type": "block",
         "tag": "block"
@@ -1508,7 +1516,16 @@ pub fn generate_singbox_config_with_bridge(
     }
 
     if routing.mode == "tun" {
-        let tun_mtu = if entry_profile.is_some() {
+        let tun_mtu: u16 = if !for_mobile {
+            // Desktop TUN is an L4 proxy: WireGuard/AWG endpoints already set their own
+            // tunnel MTU (1280 / 1220), so shrinking neuroveil-tun below 1500 breaks large
+            // UDP datagrams for direct games (e.g. Mir Tankov / BigWorld Mercury).
+            if routing.tun_mtu >= 1280 && routing.tun_mtu <= 9000 {
+                routing.tun_mtu
+            } else {
+                1500
+            }
+        } else if entry_profile.is_some() {
             if is_awg && entry_is_awg {
                 1220
             } else if is_awg || entry_is_awg {
@@ -1520,6 +1537,21 @@ pub fn generate_singbox_config_with_bridge(
             1280
         } else {
             1400
+        };
+        let tun_stack = match routing.tun_stack.trim().to_ascii_lowercase().as_str() {
+            "mixed" => "mixed",
+            "system" => "system",
+            _ => "gvisor",
+        };
+        let udp_secs = if routing.udp_timeout_secs == 0 {
+            1200
+        } else {
+            routing.udp_timeout_secs.clamp(60, 3600)
+        };
+        let udp_timeout = if udp_secs % 60 == 0 {
+            format!("{}m", udp_secs / 60)
+        } else {
+            format!("{}s", udp_secs)
         };
         let outer_profile = entry_profile.unwrap_or(profile);
         let server_is_ipv6 = is_ipv6_host(&outer_profile.server);
@@ -1536,8 +1568,9 @@ pub fn generate_singbox_config_with_bridge(
             "mtu": tun_mtu,
             "auto_route": true,
             "strict_route": routing.kill_switch,
-            "stack": "mixed",
-            "endpoint_independent_nat": true,
+            "stack": tun_stack,
+            "udp_timeout": udp_timeout,
+            "udp_nat_max": 0,
             "udp_mapping": "endpoint_independent",
             "udp_filtering": "endpoint_independent"
         });
@@ -1545,7 +1578,23 @@ pub fn generate_singbox_config_with_bridge(
         let need_dns_exclude = outer_profile.protocol == "enigma"
             || is_hydra_protocol(&outer_profile.protocol)
             || entry_profile.is_some();
-        let exclude_cidrs = collect_server_exclude_cidrs(outer_profile, need_dns_exclude);
+        let mut exclude_cidrs = collect_server_exclude_cidrs(outer_profile, need_dns_exclude);
+        if !for_mobile && routing.bypass_lan {
+            // Keep LAN, link-local, multicast and broadcast traffic on physical NIC in Windows kernel
+            // instead of bouncing through Wintun. (172.16.0.0/12 is intentionally omitted so TUN DNS
+            // 172.19.0.2/30 always routes cleanly through neuroveil-tun.)
+            for lan_cidr in [
+                "10.0.0.0/8",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+                "255.255.255.255/32",
+            ] {
+                if !exclude_cidrs.iter().any(|c| c == lan_cidr) {
+                    exclude_cidrs.push(lan_cidr.to_string());
+                }
+            }
+        }
         if !exclude_cidrs.is_empty() {
             tun_obj["route_exclude_address"] = json!(exclude_cidrs);
         }
@@ -1553,22 +1602,26 @@ pub fn generate_singbox_config_with_bridge(
     }
 
     // 3. Route & DNS rules
-    // CRITICAL: Match port 53 and sniff BEFORE protocol=dns and BEFORE ip_is_private!
-    // Otherwise 172.19.0.2:53 (TUN DNS IP in RFC1918 172.16.0.0/12) gets swallowed by ip_is_private -> direct!
-    let mut route_rules = vec![
-        json!({
-            "port": 53,
-            "action": "hijack-dns"
-        }),
-        json!({
-            "action": "sniff",
-            "timeout": "300ms"
-        }),
-        json!({
-            "protocol": "dns",
-            "action": "hijack-dns"
-        }),
-    ];
+    // CRITICAL: Match port 53 BEFORE TUN self-loop drop and BEFORE ip_is_private!
+    // Otherwise 172.19.0.2:53 (TUN DNS IP) gets dropped or swallowed by ip_is_private -> direct!
+    let mut route_rules = vec![json!({
+        "port": 53,
+        "action": "hijack-dns"
+    })];
+
+    if routing.mode == "tun" {
+        // Prevent Windows TUN gateway UDP self-loop storms (sing-box #4455)
+        let tun_self_v4 = if for_mobile {
+            "172.19.0.0/28"
+        } else {
+            "172.19.0.0/30"
+        };
+        route_rules.push(json!({
+            "ip_cidr": [tun_self_v4, "fdfe:dcba:9876::/126"],
+            "action": "reject",
+            "method": "drop"
+        }));
+    }
 
     let outer_is_ipv6 = is_ipv6_host(&entry_profile.unwrap_or(profile).server);
     if routing.block_ipv6 && !outer_is_ipv6 {
@@ -1589,13 +1642,24 @@ pub fn generate_singbox_config_with_bridge(
         "ip_is_private": true,
         "outbound": "direct"
     }));
-    route_rules.push(json!({
-        "domain_suffix": [
-            "steamcontent.com",
-            "steamserver.net"
-        ],
-        "outbound": "direct"
-    }));
+
+    if for_mobile {
+        route_rules.push(json!({
+            "action": "sniff",
+            "timeout": "100ms"
+        }));
+        route_rules.push(json!({
+            "protocol": "dns",
+            "action": "hijack-dns"
+        }));
+        route_rules.push(json!({
+            "domain_suffix": [
+                "steamcontent.com",
+                "steamserver.net"
+            ],
+            "outbound": "direct"
+        }));
+    }
 
     if profile.protocol == "ssh" {
         // Since SSH only encapsulates TCP, route non-DNS UDP directly
@@ -1736,6 +1800,8 @@ pub fn generate_singbox_config_with_bridge(
         let proxy_path_str = get_rules_proxy_path().to_string_lossy().to_string();
         let proxy_ip_path_str = get_rules_proxy_ip_path().to_string_lossy().to_string();
 
+        // Process rulesets run BEFORE sniff so explicit game/app processes (e.g. Tanki.exe, Discord.exe)
+        // match with 0ms sniff overhead while port 53 DNS hijack still runs first at rule #1.
         route_rules.push(json!({
             "rule_set": "direct-proc-rules",
             "outbound": "direct"
@@ -1747,6 +1813,21 @@ pub fn generate_singbox_config_with_bridge(
         route_rules.push(json!({
             "rule_set": "proxy-proc-ip-rules",
             "outbound": "proxy"
+        }));
+        route_rules.push(json!({
+            "action": "sniff",
+            "timeout": "100ms"
+        }));
+        route_rules.push(json!({
+            "protocol": "dns",
+            "action": "hijack-dns"
+        }));
+        route_rules.push(json!({
+            "domain_suffix": [
+                "steamcontent.com",
+                "steamserver.net"
+            ],
+            "outbound": "direct"
         }));
         route_rules.push(json!({
             "rule_set": "direct-rules",
@@ -6078,7 +6159,10 @@ PersistentKeepalive = 25
             .iter()
             .find(|i| i["tag"] == "tun-in")
             .expect("tun-in must exist");
-        assert_eq!(tun_in["mtu"], json!(1280));
+        assert_eq!(tun_in["mtu"], json!(1500));
+        assert_eq!(tun_in["stack"], json!("gvisor"));
+        assert_eq!(tun_in["udp_timeout"], json!("20m"));
+        assert_eq!(tun_in["udp_nat_max"], json!(0));
 
         let route_rules = cfg["route"]["rules"].as_array().unwrap();
         let pos_tag = |tag: &str| {
@@ -6089,9 +6173,13 @@ PersistentKeepalive = 25
         };
         let i_dproc = pos_tag("direct-proc-rules");
         let i_pproc = pos_tag("proxy-proc-rules");
+        let i_sniff = route_rules
+            .iter()
+            .position(|r| r.get("action").and_then(|v| v.as_str()) == Some("sniff"))
+            .expect("sniff rule must exist");
         let i_ddom = pos_tag("direct-rules");
         let i_pdom = pos_tag("proxy-rules");
-        assert!(i_dproc < i_pproc && i_pproc < i_ddom && i_ddom < i_pdom);
+        assert!(i_dproc < i_pproc && i_pproc < i_sniff && i_sniff < i_ddom && i_ddom < i_pdom);
 
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         let dns_pos = |tag: &str| {
@@ -6147,7 +6235,7 @@ PersistentKeepalive = 25
             .iter()
             .find(|i| i["tag"] == "tun-in")
             .unwrap();
-        assert_eq!(vless_tun["mtu"], json!(1400));
+        assert_eq!(vless_tun["mtu"], json!(1500));
     }
 
     #[test]
@@ -6235,9 +6323,10 @@ PersistentKeepalive = 25
         assert_eq!(ep["peers"][0]["address"], json!("127.0.0.1"));
         assert_eq!(ep["peers"][0]["port"], json!(49152));
         let tun_in = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
-        assert_eq!(tun_in["mtu"], json!(1280));
+        assert_eq!(tun_in["mtu"], json!(1500));
         let excl = tun_in["route_exclude_address"].as_array().unwrap();
         assert!(excl.iter().any(|v| v.as_str() == Some("198.51.100.42/32")));
+        assert!(excl.iter().any(|v| v.as_str() == Some("192.168.0.0/16")));
     }
 
     #[test]
@@ -6396,7 +6485,7 @@ PersistentKeepalive = 25
         assert_eq!(exit_ep1["detour"], json!("bridge-entry"));
         assert_eq!(exit_ep1["mtu"], json!(1220));
         let tun1 = cfg1["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
-        assert_eq!(tun1["mtu"], json!(1220));
+        assert_eq!(tun1["mtu"], json!(1500));
         let excl1 = tun1["route_exclude_address"].as_array().unwrap();
         assert!(excl1.iter().any(|v| v.as_str() == Some("5.129.227.240/32")));
         assert!(!excl1.iter().any(|v| v.as_str() == Some("93.89.223.35/32")));
@@ -6416,7 +6505,7 @@ PersistentKeepalive = 25
         let exit_ep2 = cfg2["endpoints"].as_array().unwrap().iter().find(|e| e["tag"] == "proxy").unwrap();
         assert_eq!(exit_ep2["detour"], json!("bridge-entry"));
         let tun2 = cfg2["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
-        assert_eq!(tun2["mtu"], json!(1280));
+        assert_eq!(tun2["mtu"], json!(1500));
         check_cfg("vless_to_awg", &cfg2);
 
         // Case 3: WG -> AWG+VLESS (composite detour chain: proxy -> vless-reality-detour -> bridge-entry)

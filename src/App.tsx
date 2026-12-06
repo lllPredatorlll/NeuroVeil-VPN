@@ -1011,6 +1011,9 @@ export default function App() {
     direct_dns: "77.88.8.8",
     local_mixed_port: 2080,
     clash_api_port: 9090,
+    tun_stack: "gvisor",
+    tun_mtu: 1500,
+    udp_timeout_secs: 1200,
   });
 
   const [status, setStatus] = useState<VpnStatus>({
@@ -1770,6 +1773,47 @@ export default function App() {
           preserveListenPort: true,
         });
         applyStatusUpdate(st);
+      }
+    } catch (err: any) {
+      showNotice("error", String(err));
+    }
+  };
+
+  const handleUpdateTunSetting = async (
+    patch: Partial<Pick<RoutingConfig, "tun_stack" | "tun_mtu" | "udp_timeout_secs">>,
+    noticeMsg: string
+  ) => {
+    const nextRouting: RoutingConfig = {
+      ...routing,
+      ...patch,
+    };
+    setRouting(nextRouting);
+    setProfiles((prev) =>
+      prev.map((p) =>
+        p.routing ? { ...p, routing: { ...p.routing, ...patch } } : p
+      )
+    );
+    try {
+      await invoke("save_routing_config", {
+        routing: nextRouting,
+        profileId: selectedProfileId || null,
+      });
+      if (status.connected && !connecting && selectedProfile && nextRouting.mode === "tun") {
+        setConnecting(true);
+        try {
+          const st = await invoke<VpnStatus>("connect_vpn", {
+            profileId: selectedProfile.id,
+            mode: nextRouting.mode,
+            splitTunneling: nextRouting.split_tunneling,
+            preserveListenPort: true,
+          });
+          applyStatusUpdate(st);
+          showNotice("success", `${noticeMsg} (адаптер переподключён)`);
+        } finally {
+          setConnecting(false);
+        }
+      } else {
+        showNotice("success", noticeMsg);
       }
     } catch (err: any) {
       showNotice("error", String(err));
@@ -12202,6 +12246,133 @@ export default function App() {
                     </p>
                   </button>
                 </div>
+
+                {routing.mode === "tun" && (
+                  <div className="pt-2.5 mt-1 border-t border-slate-800/80 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11px] font-bold text-white">
+                          Параметры виртуального адаптера (neuroveil-tun)
+                        </div>
+                        <div className="text-[9.5px] text-slate-400">
+                          Full Cone NAT • Без фрагментации UDP-игр • Обход LAN мимо Wintun
+                        </div>
+                      </div>
+                      <span className="text-[9px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                        {(routing.tun_stack || "gvisor").toUpperCase()} · MTU {routing.tun_mtu || 1500} · UDP {Math.round((routing.udp_timeout_secs || 1200) / 60)}m
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {/* TUN Stack */}
+                      <div className="p-2 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                        <div className="text-[10px] font-semibold text-slate-300">Стек TUN</div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(
+                            [
+                              { id: "gvisor", label: "gVisor" },
+                              { id: "mixed", label: "Mixed" },
+                              { id: "system", label: "System" },
+                            ] as const
+                          ).map((opt) => {
+                            const active = (routing.tun_stack || "gvisor") === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateTunSetting(
+                                    { tun_stack: opt.id },
+                                    `Стек TUN: ${opt.label}`
+                                  )
+                                }
+                                className={`px-1.5 py-1 rounded-lg text-[10px] font-semibold transition cursor-pointer border ${
+                                  active
+                                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50"
+                                    : "bg-slate-950/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[9px] text-slate-500 leading-tight">
+                          gVisor стабильнее в Windows 11 и онлайн-играх
+                        </div>
+                      </div>
+
+                      {/* TUN MTU */}
+                      <div className="p-2 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                        <div className="text-[10px] font-semibold text-slate-300">MTU адаптера</div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {[1500, 1400, 1280, 9000].map((mtuVal) => {
+                            const active = (routing.tun_mtu || 1500) === mtuVal;
+                            return (
+                              <button
+                                key={mtuVal}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateTunSetting(
+                                    { tun_mtu: mtuVal },
+                                    `MTU адаптера: ${mtuVal}`
+                                  )
+                                }
+                                className={`px-1 py-1 rounded-lg text-[10px] font-mono font-semibold transition cursor-pointer border ${
+                                  active
+                                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50"
+                                    : "bg-slate-950/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                {mtuVal}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[9px] text-slate-500 leading-tight">
+                          1500 — стандарт Ethernet (не режет UDP-пакеты игр)
+                        </div>
+                      </div>
+
+                      {/* UDP NAT Timeout */}
+                      <div className="p-2 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                        <div className="text-[10px] font-semibold text-slate-300">Таймаут UDP NAT</div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {[
+                            { secs: 300, label: "5м" },
+                            { secs: 900, label: "15м" },
+                            { secs: 1200, label: "20м" },
+                            { secs: 1800, label: "30м" },
+                          ].map((opt) => {
+                            const active = (routing.udp_timeout_secs || 1200) === opt.secs;
+                            return (
+                              <button
+                                key={opt.secs}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateTunSetting(
+                                    { udp_timeout_secs: opt.secs },
+                                    `Таймаут UDP NAT: ${opt.label}`
+                                  )
+                                }
+                                className={`px-1 py-1 rounded-lg text-[10px] font-mono font-semibold transition cursor-pointer border ${
+                                  active
+                                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50"
+                                    : "bg-slate-950/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[9px] text-slate-500 leading-tight">
+                          20м удерживает сессии игр и голоса в долгих боях
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
