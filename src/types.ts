@@ -101,7 +101,6 @@ export interface RoutingConfig {
   tun_stack?: "gvisor" | "mixed" | "system";
   tun_mtu?: number;
   udp_timeout_secs?: number;
-  bypass_game_subnets?: boolean;
 }
 
 export interface RunningProcessInfo {

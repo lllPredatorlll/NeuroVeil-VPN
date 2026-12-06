@@ -1014,7 +1014,6 @@ export default function App() {
     tun_stack: "gvisor",
     tun_mtu: 1500,
     udp_timeout_secs: 1200,
-    bypass_game_subnets: true,
   });
 
   const [status, setStatus] = useState<VpnStatus>({
@@ -1781,7 +1780,7 @@ export default function App() {
   };
 
   const handleUpdateTunSetting = async (
-    patch: Partial<Pick<RoutingConfig, "tun_stack" | "tun_mtu" | "udp_timeout_secs" | "bypass_game_subnets">>,
+    patch: Partial<Pick<RoutingConfig, "tun_stack" | "tun_mtu" | "udp_timeout_secs">>,
     noticeMsg: string
   ) => {
     const nextRouting: RoutingConfig = {
@@ -12371,37 +12370,6 @@ export default function App() {
                           20м удерживает сессии игр и голоса в долгих боях
                         </div>
                       </div>
-                    </div>
-
-                    {/* Kernel-level Game & Direct-IP TUN Bypass */}
-                    <div className="flex items-center justify-between gap-3 px-2.5 py-2 rounded-xl bg-slate-900/60 border border-slate-800/80">
-                      <div className="min-w-0">
-                        <div className="text-[10.5px] font-semibold text-slate-200">
-                          Игровые подсети (Мир Танков / Lesta) и direct-IP мимо TUN
-                        </div>
-                        <div className="text-[9px] text-slate-400 leading-tight mt-0.5">
-                          Исключает серверы игр из таблицы маршрутизации Windows (напрямую через Ethernet, без Wintun/двойного NAT и обрывов при переподключении VPN). Не применяется, если Tanki.exe добавлен в прокси.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextVal = !(routing.bypass_game_subnets ?? true);
-                          handleUpdateTunSetting(
-                            { bypass_game_subnets: nextVal },
-                            nextVal
-                              ? "Обход TUN для игровых подсетей: ВКЛ"
-                              : "Обход TUN для игровых подсетей: ВЫКЛ"
-                          );
-                        }}
-                        className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer border ${
-                          (routing.bypass_game_subnets ?? true)
-                            ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/50"
-                            : "bg-slate-950/60 text-slate-400 border-slate-700 hover:text-slate-200"
-                        }`}
-                      >
-                        {(routing.bypass_game_subnets ?? true) ? "ВКЛ" : "ВЫКЛ"}
-                      </button>
                     </div>
                   </div>
                 )}

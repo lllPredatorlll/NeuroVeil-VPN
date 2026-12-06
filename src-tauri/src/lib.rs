@@ -5140,7 +5140,6 @@ fn save_routing_config(
             r.tun_stack = routing.tun_stack.clone();
             r.tun_mtu = routing.tun_mtu;
             r.udp_timeout_secs = routing.udp_timeout_secs;
-            r.bypass_game_subnets = routing.bypass_game_subnets;
         }
     }
     rt.persistent.routing = routing.clone();

@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.2"
-description = "NeuroVeil VPN Client 2.3.2 (Windows kernel TUN bypass for Mir Tankov/Lesta & direct_ips, scoped UDP sniff, auto-rotating non-blocking singbox.log, IPv4-only WG TUN fix)"
+version = "2.3.3"
+description = "NeuroVeil VPN Client 2.3.3 (Clean TUN settings, kernel direct_ips bypass, scoped UDP sniff, auto-rotating singbox.log, IPv4-only WG TUN fix)"
 authors = ["vlad"]
 edition = "2021"
 

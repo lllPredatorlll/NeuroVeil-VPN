@@ -1416,49 +1416,6 @@ pub fn generate_router_2hop_singbox_json(
     cfg
 }
 
-/// Verified RIPE/EdgeCenter IPv4 prefixes for Lesta Games / Mir Tankov (RU1..RU9, XMPP, ClientGW).
-/// Excluding these from Windows TUN (`route_exclude_address`) routes game UDP directly through the
-/// physical NIC in the Windows kernel — zero Wintun, zero gVisor, zero double NAT, and zero drops
-/// even if the VPN server is switched or sing-box restarts mid-battle.
-const LESTA_GAME_SUBNETS: &[&str] = &[
-    "79.133.127.0/24", // RU3, RU5 (login.p3 / login.p5.tanki.su)
-    "92.223.4.0/22",   // RU2, RU6 (92.223.4.0 - 92.223.7.255)
-    "92.223.14.0/24",  // RU8 (login.p8.tanki.su)
-    "92.223.32.0/24",  // XMPP chat (xmppcs-wotru.lesta.ru)
-    "92.223.36.0/23",  // RU9 (92.223.36.0 - 92.223.37.255)
-    "92.223.38.0/24",  // RU4 (login.p4.tanki.su)
-    "92.223.41.0/24",  // ClientGW / telemetry
-    "92.223.60.0/24",  // ClientGW / IngameShop
-    "92.223.67.0/24",  // ClientGW
-    "95.85.88.0/24",   // RU1 (login.p1.tanki.su)
-];
-
-fn should_exclude_game_subnets(routing: &RoutingConfig) -> bool {
-    if !routing.split_tunneling || !routing.bypass_game_subnets {
-        return false;
-    }
-    let proxy_wants_tanki = routing.proxy_processes.iter().any(|p| {
-        let low = p.trim().to_ascii_lowercase();
-        low.contains("tanki.exe") || low.contains("worldoftanks.exe")
-    }) || routing.proxy_domains.iter().any(|d| {
-        let low = d.trim().trim_start_matches('.').to_ascii_lowercase();
-        low == "tanki.su"
-            || low.ends_with(".tanki.su")
-            || low == "lesta.ru"
-            || low.ends_with(".lesta.ru")
-    });
-    if proxy_wants_tanki {
-        return false;
-    }
-    let direct_wants_tanki = routing.default_outbound == "direct"
-        || routing.bypass_ru
-        || routing.direct_processes.iter().any(|p| {
-            let low = p.trim().to_ascii_lowercase();
-            low.contains("tanki.exe") || low.contains("worldoftanks.exe")
-        });
-    direct_wants_tanki
-}
-
 fn normalize_route_exclude_cidr(raw: &str, allow_ipv6: bool) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -1697,17 +1654,6 @@ pub fn generate_singbox_config_with_bridge(
                 if let Some(cidr) = normalize_route_exclude_cidr(raw_ip, tun_has_ipv6) {
                     if !proxy_ip_set.contains(&cidr) && !exclude_cidrs.iter().any(|c| c == &cidr) {
                         exclude_cidrs.push(cidr);
-                    }
-                }
-            }
-            // Exclude Lesta / Mir Tankov game server subnets at the Windows kernel level
-            // whenever Tanki.exe is not routed through VPN.
-            if should_exclude_game_subnets(routing) {
-                for game_cidr in LESTA_GAME_SUBNETS {
-                    if !proxy_ip_set.contains(*game_cidr)
-                        && !exclude_cidrs.iter().any(|c| c == game_cidr)
-                    {
-                        exclude_cidrs.push((*game_cidr).to_string());
                     }
                 }
             }
@@ -6307,13 +6253,6 @@ PersistentKeepalive = 25
         assert_eq!(tun_in["udp_timeout"], json!("20m"));
         assert_eq!(tun_in["udp_nat_max"], json!(0));
 
-        // Because Tanki.exe is in proxy_processes here, Lesta subnets MUST NOT be excluded from TUN
-        let excl_proxy_tanki = tun_in["route_exclude_address"].as_array().unwrap();
-        assert!(
-            !excl_proxy_tanki.iter().any(|v| v.as_str() == Some("79.133.127.0/24")),
-            "Lesta subnets must NOT be excluded from TUN when Tanki.exe is in proxy_processes"
-        );
-
         let route_rules = cfg["route"]["rules"].as_array().unwrap();
         let pos_tag = |tag: &str| {
             route_rules
@@ -6362,8 +6301,8 @@ PersistentKeepalive = 25
         assert!(!direct_rs["rules"].to_string().contains("lgc.exe"));
         assert!(direct_rs["rules"].to_string().contains(".su"));
 
-        // Now verify normal split-tunneling (Discord/Chrome in proxy, Tanki direct):
-        // direct_ips AND Lesta game subnets must be excluded from TUN at the Windows kernel level!
+        // Verify normal split-tunneling: user-configured direct_ips are excluded from TUN at the Windows kernel level,
+        // and IPv4-only AWG omits IPv6 address from TUN even when block_ipv6 is false.
         let mut direct_game_routing = routing.clone();
         direct_game_routing.proxy_processes = vec!["Discord.exe".to_string()];
         direct_game_routing.direct_ips = vec!["185.12.240.0/22".to_string()];
@@ -6377,9 +6316,6 @@ PersistentKeepalive = 25
             .unwrap();
         assert_eq!(tun_direct_game["address"], json!(["172.19.0.1/30"]));
         let excl_direct_game = tun_direct_game["route_exclude_address"].as_array().unwrap();
-        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("79.133.127.0/24")));
-        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("92.223.4.0/22")));
-        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("95.85.88.0/24")));
         assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("185.12.240.0/22")));
 
         let singbox_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
