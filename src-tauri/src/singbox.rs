@@ -1416,6 +1416,87 @@ pub fn generate_router_2hop_singbox_json(
     cfg
 }
 
+/// Verified RIPE/EdgeCenter IPv4 prefixes for Lesta Games / Mir Tankov (RU1..RU9, XMPP, ClientGW).
+/// Excluding these from Windows TUN (`route_exclude_address`) routes game UDP directly through the
+/// physical NIC in the Windows kernel — zero Wintun, zero gVisor, zero double NAT, and zero drops
+/// even if the VPN server is switched or sing-box restarts mid-battle.
+const LESTA_GAME_SUBNETS: &[&str] = &[
+    "79.133.127.0/24", // RU3, RU5 (login.p3 / login.p5.tanki.su)
+    "92.223.4.0/22",   // RU2, RU6 (92.223.4.0 - 92.223.7.255)
+    "92.223.14.0/24",  // RU8 (login.p8.tanki.su)
+    "92.223.32.0/24",  // XMPP chat (xmppcs-wotru.lesta.ru)
+    "92.223.36.0/23",  // RU9 (92.223.36.0 - 92.223.37.255)
+    "92.223.38.0/24",  // RU4 (login.p4.tanki.su)
+    "92.223.41.0/24",  // ClientGW / telemetry
+    "92.223.60.0/24",  // ClientGW / IngameShop
+    "92.223.67.0/24",  // ClientGW
+    "95.85.88.0/24",   // RU1 (login.p1.tanki.su)
+];
+
+fn should_exclude_game_subnets(routing: &RoutingConfig) -> bool {
+    if !routing.split_tunneling || !routing.bypass_game_subnets {
+        return false;
+    }
+    let proxy_wants_tanki = routing.proxy_processes.iter().any(|p| {
+        let low = p.trim().to_ascii_lowercase();
+        low.contains("tanki.exe") || low.contains("worldoftanks.exe")
+    }) || routing.proxy_domains.iter().any(|d| {
+        let low = d.trim().trim_start_matches('.').to_ascii_lowercase();
+        low == "tanki.su"
+            || low.ends_with(".tanki.su")
+            || low == "lesta.ru"
+            || low.ends_with(".lesta.ru")
+    });
+    if proxy_wants_tanki {
+        return false;
+    }
+    let direct_wants_tanki = routing.default_outbound == "direct"
+        || routing.bypass_ru
+        || routing.direct_processes.iter().any(|p| {
+            let low = p.trim().to_ascii_lowercase();
+            low.contains("tanki.exe") || low.contains("worldoftanks.exe")
+        });
+    direct_wants_tanki
+}
+
+fn normalize_route_exclude_cidr(raw: &str, allow_ipv6: bool) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let cidr = if t.contains('/') {
+        let (addr_part, prefix_part) = t.split_once('/')?;
+        let prefix: u8 = prefix_part.trim().parse().ok()?;
+        let clean_addr = strip_ip_brackets(addr_part.trim());
+        if let Ok(v4) = clean_addr.parse::<std::net::Ipv4Addr>() {
+            if prefix == 0 || prefix > 32 {
+                return None;
+            }
+            format!("{}/{}", v4, prefix)
+        } else if let Ok(v6) = clean_addr.parse::<std::net::Ipv6Addr>() {
+            if !allow_ipv6 || prefix == 0 || prefix > 128 {
+                return None;
+            }
+            format!("{}/{}", v6, prefix)
+        } else {
+            return None;
+        }
+    } else {
+        let clean_addr = strip_ip_brackets(t);
+        if let Ok(v4) = clean_addr.parse::<std::net::Ipv4Addr>() {
+            format!("{}/32", v4)
+        } else if let Ok(v6) = clean_addr.parse::<std::net::Ipv6Addr>() {
+            if !allow_ipv6 {
+                return None;
+            }
+            format!("{}/128", v6)
+        } else {
+            return None;
+        }
+    };
+    Some(cidr)
+}
+
 pub fn generate_singbox_config_with_bridge(
     profile: &VpnProfile,
     entry_profile: Option<&VpnProfile>,
@@ -1515,6 +1596,17 @@ pub fn generate_singbox_config_with_bridge(
         }));
     }
 
+    let outer_profile = entry_profile.unwrap_or(profile);
+    let outer_is_ipv6 = is_ipv6_host(&outer_profile.server);
+    let wg_lacks_ipv6 = !for_mobile
+        && is_awg
+        && !profile
+            .awg_local_address_v6
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+    let tun_has_ipv6 = (!routing.block_ipv6 && !wg_lacks_ipv6) || outer_is_ipv6;
+
     if routing.mode == "tun" {
         let tun_mtu: u16 = if !for_mobile {
             // Desktop TUN is an L4 proxy: WireGuard/AWG endpoints already set their own
@@ -1553,9 +1645,7 @@ pub fn generate_singbox_config_with_bridge(
         } else {
             format!("{}s", udp_secs)
         };
-        let outer_profile = entry_profile.unwrap_or(profile);
-        let server_is_ipv6 = is_ipv6_host(&outer_profile.server);
-        let tun_addrs = if routing.block_ipv6 && !server_is_ipv6 {
+        let tun_addrs = if !tun_has_ipv6 {
             json!(["172.19.0.1/30"])
         } else {
             json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
@@ -1595,6 +1685,33 @@ pub fn generate_singbox_config_with_bridge(
                 }
             }
         }
+        if !for_mobile && routing.split_tunneling {
+            // Exclude explicit direct_ips from Wintun in the Windows kernel so direct traffic
+            // uses native Ethernet sockets with zero Wintun/gVisor/double-NAT overhead.
+            let proxy_ip_set: std::collections::HashSet<String> = routing
+                .proxy_ips
+                .iter()
+                .filter_map(|ip| normalize_route_exclude_cidr(ip, true))
+                .collect();
+            for raw_ip in &routing.direct_ips {
+                if let Some(cidr) = normalize_route_exclude_cidr(raw_ip, tun_has_ipv6) {
+                    if !proxy_ip_set.contains(&cidr) && !exclude_cidrs.iter().any(|c| c == &cidr) {
+                        exclude_cidrs.push(cidr);
+                    }
+                }
+            }
+            // Exclude Lesta / Mir Tankov game server subnets at the Windows kernel level
+            // whenever Tanki.exe is not routed through VPN.
+            if should_exclude_game_subnets(routing) {
+                for game_cidr in LESTA_GAME_SUBNETS {
+                    if !proxy_ip_set.contains(*game_cidr)
+                        && !exclude_cidrs.iter().any(|c| c == game_cidr)
+                    {
+                        exclude_cidrs.push((*game_cidr).to_string());
+                    }
+                }
+            }
+        }
         if !exclude_cidrs.is_empty() {
             tun_obj["route_exclude_address"] = json!(exclude_cidrs);
         }
@@ -1602,12 +1719,25 @@ pub fn generate_singbox_config_with_bridge(
     }
 
     // 3. Route & DNS rules
-    // CRITICAL: Match port 53 BEFORE TUN self-loop drop and BEFORE ip_is_private!
-    // Otherwise 172.19.0.2:53 (TUN DNS IP) gets dropped or swallowed by ip_is_private -> direct!
-    let mut route_rules = vec![json!({
-        "port": 53,
-        "action": "hijack-dns"
-    })];
+    // CRITICAL: On desktop, match TUN DNS gateway (172.19.0.2:53) BEFORE TUN self-loop drop and
+    // BEFORE process rules — and match generic port 53 AFTER process rules — so games reusing
+    // UDP source ports across port 53 and game ports cannot trigger sing-box #4199 hijack-dns locks.
+    let mut route_rules = if for_mobile {
+        vec![json!({
+            "port": 53,
+            "action": "hijack-dns"
+        })]
+    } else {
+        let mut tun_dns_cidrs = vec!["172.19.0.2/32"];
+        if tun_has_ipv6 {
+            tun_dns_cidrs.push("fdfe:dcba:9876::2/128");
+        }
+        vec![json!({
+            "ip_cidr": tun_dns_cidrs,
+            "port": 53,
+            "action": "hijack-dns"
+        })]
+    };
 
     if routing.mode == "tun" {
         // Prevent Windows TUN gateway UDP self-loop storms (sing-box #4455)
@@ -1623,8 +1753,7 @@ pub fn generate_singbox_config_with_bridge(
         }));
     }
 
-    let outer_is_ipv6 = is_ipv6_host(&entry_profile.unwrap_or(profile).server);
-    if routing.block_ipv6 && !outer_is_ipv6 {
+    if !tun_has_ipv6 && !outer_is_ipv6 {
         route_rules.push(json!({
             "ip_version": 6,
             "outbound": "block"
@@ -1800,8 +1929,8 @@ pub fn generate_singbox_config_with_bridge(
         let proxy_path_str = get_rules_proxy_path().to_string_lossy().to_string();
         let proxy_ip_path_str = get_rules_proxy_ip_path().to_string_lossy().to_string();
 
-        // Process rulesets run BEFORE sniff so explicit game/app processes (e.g. Tanki.exe, Discord.exe)
-        // match with 0ms sniff overhead while port 53 DNS hijack still runs first at rule #1.
+        // Process rulesets run BEFORE generic port-53 hijack and sniff so explicit game/app processes
+        // (e.g. Tanki.exe, Discord.exe) match with 0ms overhead and cannot trigger sing-box #4199.
         route_rules.push(json!({
             "rule_set": "direct-proc-rules",
             "outbound": "direct"
@@ -1815,6 +1944,20 @@ pub fn generate_singbox_config_with_bridge(
             "outbound": "proxy"
         }));
         route_rules.push(json!({
+            "port": 53,
+            "action": "hijack-dns"
+        }));
+        // Scope sniff strictly to TCP (HTTP/TLS SNI) and QUIC/DNS UDP ports [443, 8443, 53, 853]
+        // so encrypted game/voice UDP ports (BigWorld 20014 / 32800-32900, CS2, Dota, STUN, etc.)
+        // pass through with 0ms delay and zero risk of false-positive DNS hijack.
+        route_rules.push(json!({
+            "network": "tcp",
+            "action": "sniff",
+            "timeout": "100ms"
+        }));
+        route_rules.push(json!({
+            "network": "udp",
+            "port": [443, 8443, 53, 853],
             "action": "sniff",
             "timeout": "100ms"
         }));
@@ -1979,7 +2122,7 @@ pub fn generate_singbox_config_with_bridge(
             ],
             "rules": dns_rules,
             "final": final_dns,
-            "strategy": if routing.block_ipv6 && !outer_is_ipv6 { "ipv4_only" } else { "prefer_ipv4" },
+            "strategy": if !tun_has_ipv6 && !outer_is_ipv6 { "ipv4_only" } else { "prefer_ipv4" },
             "reverse_mapping": true
         },
         "inbounds": inbounds,
@@ -6164,6 +6307,13 @@ PersistentKeepalive = 25
         assert_eq!(tun_in["udp_timeout"], json!("20m"));
         assert_eq!(tun_in["udp_nat_max"], json!(0));
 
+        // Because Tanki.exe is in proxy_processes here, Lesta subnets MUST NOT be excluded from TUN
+        let excl_proxy_tanki = tun_in["route_exclude_address"].as_array().unwrap();
+        assert!(
+            !excl_proxy_tanki.iter().any(|v| v.as_str() == Some("79.133.127.0/24")),
+            "Lesta subnets must NOT be excluded from TUN when Tanki.exe is in proxy_processes"
+        );
+
         let route_rules = cfg["route"]["rules"].as_array().unwrap();
         let pos_tag = |tag: &str| {
             route_rules
@@ -6180,6 +6330,14 @@ PersistentKeepalive = 25
         let i_ddom = pos_tag("direct-rules");
         let i_pdom = pos_tag("proxy-rules");
         assert!(i_dproc < i_pproc && i_pproc < i_sniff && i_sniff < i_ddom && i_ddom < i_pdom);
+        // Ensure no unscoped catch-all sniff rule runs on game UDP ports
+        assert!(
+            !route_rules
+                .iter()
+                .any(|r| r.get("action").and_then(|v| v.as_str()) == Some("sniff")
+                    && r.get("network").is_none()),
+            "Desktop sniff must be scoped to tcp and QUIC/DNS udp ports"
+        );
 
         let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
         let dns_pos = |tag: &str| {
@@ -6204,6 +6362,26 @@ PersistentKeepalive = 25
         assert!(!direct_rs["rules"].to_string().contains("lgc.exe"));
         assert!(direct_rs["rules"].to_string().contains(".su"));
 
+        // Now verify normal split-tunneling (Discord/Chrome in proxy, Tanki direct):
+        // direct_ips AND Lesta game subnets must be excluded from TUN at the Windows kernel level!
+        let mut direct_game_routing = routing.clone();
+        direct_game_routing.proxy_processes = vec!["Discord.exe".to_string()];
+        direct_game_routing.direct_ips = vec!["185.12.240.0/22".to_string()];
+        direct_game_routing.block_ipv6 = false; // IPv4-only AWG must still omit fdfe::1 from TUN!
+        let cfg_direct_game = generate_singbox_config(&awg_prof, &direct_game_routing);
+        let tun_direct_game = cfg_direct_game["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "tun-in")
+            .unwrap();
+        assert_eq!(tun_direct_game["address"], json!(["172.19.0.1/30"]));
+        let excl_direct_game = tun_direct_game["route_exclude_address"].as_array().unwrap();
+        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("79.133.127.0/24")));
+        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("92.223.4.0/22")));
+        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("95.85.88.0/24")));
+        assert!(excl_direct_game.iter().any(|v| v.as_str() == Some("185.12.240.0/22")));
+
         let singbox_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -6211,19 +6389,25 @@ PersistentKeepalive = 25
             .join("bin")
             .join("sing-box.exe");
         if singbox_bin.exists() {
-            let temp_cfg = std::env::temp_dir().join("test_desktop_4rules_awg.json");
-            std::fs::write(&temp_cfg, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
-            let out = std::process::Command::new(&singbox_bin)
-                .args(["check", "-c", temp_cfg.to_str().unwrap()])
-                .output()
-                .expect("Failed to run sing-box check");
-            let _ = std::fs::remove_file(&temp_cfg);
-            assert!(
-                out.status.success(),
-                "sing-box check failed for 4-ruleset desktop config:\nSTDOUT: {}\nSTDERR: {}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            for (name, sample_cfg) in [
+                ("test_desktop_4rules_awg.json", &cfg),
+                ("test_desktop_kernel_bypass_awg.json", &cfg_direct_game),
+            ] {
+                let temp_cfg = std::env::temp_dir().join(name);
+                std::fs::write(&temp_cfg, serde_json::to_string_pretty(sample_cfg).unwrap()).unwrap();
+                let out = std::process::Command::new(&singbox_bin)
+                    .args(["check", "-c", temp_cfg.to_str().unwrap()])
+                    .output()
+                    .expect("Failed to run sing-box check");
+                let _ = std::fs::remove_file(&temp_cfg);
+                assert!(
+                    out.status.success(),
+                    "sing-box check failed for {}:\nSTDOUT: {}\nSTDERR: {}",
+                    name,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
 
         let mut vless_prof = awg_prof.clone();

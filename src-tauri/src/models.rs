@@ -279,6 +279,8 @@ pub struct RoutingConfig {
     pub tun_mtu: u16, // 1500 (default/games) | 1400 | 1280 | 9000
     #[serde(default = "default_udp_timeout_secs")]
     pub udp_timeout_secs: u32, // UDP NAT idle timeout in seconds (default 1200 = 20m)
+    #[serde(default = "default_true")]
+    pub bypass_game_subnets: bool, // Exclude Lesta / Mir Tankov & direct_ips from Wintun in Windows kernel
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +444,7 @@ impl Default for RoutingConfig {
             tun_stack: default_tun_stack(),
             tun_mtu: default_tun_mtu(),
             udp_timeout_secs: default_udp_timeout_secs(),
+            bypass_game_subnets: true,
         }
     }
 }

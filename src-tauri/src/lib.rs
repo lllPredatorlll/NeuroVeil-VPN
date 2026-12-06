@@ -728,8 +728,71 @@ fn strip_ansi(input: &str) -> String {
 }
 
 const MAX_UI_LOG_LINES: usize = 2000;
+const MAX_SINGBOX_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MB rotation cap (prevents 240MB+ log thrashing)
 
-fn push_log(logs: &mut Vec<String>, line: String) {
+struct LogFileWriter {
+    file: Option<fs::File>,
+    written_bytes: u64,
+}
+
+fn log_file_mutex() -> &'static Mutex<LogFileWriter> {
+    static WRITER: std::sync::OnceLock<Mutex<LogFileWriter>> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        Mutex::new(LogFileWriter {
+            file: None,
+            written_bytes: 0,
+        })
+    })
+}
+
+fn append_log_file_line(formatted: &str) {
+    use std::io::Write;
+    let Ok(mut state) = log_file_mutex().lock() else {
+        return;
+    };
+    let log_path = get_app_data_dir().join("singbox.log");
+    let need_rotate = state.file.is_none()
+        || state.written_bytes >= MAX_SINGBOX_LOG_BYTES;
+    if need_rotate {
+        let cur_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        if cur_len >= MAX_SINGBOX_LOG_BYTES {
+            state.file = None;
+            let backup_path = get_app_data_dir().join("singbox.log.old");
+            let _ = fs::remove_file(&backup_path);
+            if fs::rename(&log_path, &backup_path).is_err() {
+                // If rename fails (e.g. another reader holds it), truncate in place
+                if let Ok(f) = fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path)
+                {
+                    state.file = Some(f);
+                    state.written_bytes = 0;
+                }
+            }
+        }
+        if state.file.is_none() {
+            if let Ok(f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                state.written_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                state.file = Some(f);
+            }
+        }
+    }
+    if let Some(ref mut f) = state.file {
+        if writeln!(f, "{}", formatted).is_ok() {
+            state.written_bytes = state.written_bytes.saturating_add(formatted.len() as u64 + 1);
+        } else {
+            state.file = None;
+        }
+    }
+}
+
+fn push_log_mem(logs: &mut Vec<String>, line: String) -> String {
     let clean = strip_ansi(&line);
     let ts = chrono::Local::now().format("%H:%M:%S").to_string();
     let formatted = format!("[{}] {}", ts, clean);
@@ -738,11 +801,12 @@ fn push_log(logs: &mut Vec<String>, line: String) {
         let excess = logs.len() - MAX_UI_LOG_LINES;
         logs.drain(0..excess);
     }
-    let log_file = get_app_data_dir().join("singbox.log");
-    use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_file) {
-        let _ = writeln!(f, "{}", formatted);
-    }
+    formatted
+}
+
+fn push_log(logs: &mut Vec<String>, line: String) {
+    let formatted = push_log_mem(logs, line);
+    append_log_file_line(&formatted);
 }
 
 fn is_tunneled_clash_connection(conn: &serde_json::Value) -> bool {
@@ -1637,8 +1701,13 @@ fn start_singbox_child(
         thread::spawn(move || {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut guard) = state_for_stdout.lock() {
-                    push_log(&mut guard.logs, line);
+                let formatted = if let Ok(mut guard) = state_for_stdout.lock() {
+                    Some(push_log_mem(&mut guard.logs, line))
+                } else {
+                    None
+                };
+                if let Some(f) = formatted {
+                    append_log_file_line(&f);
                 }
             }
         });
@@ -1649,8 +1718,13 @@ fn start_singbox_child(
         thread::spawn(move || {
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                if let Ok(mut guard) = state_for_stderr.lock() {
-                    push_log(&mut guard.logs, line);
+                let formatted = if let Ok(mut guard) = state_for_stderr.lock() {
+                    Some(push_log_mem(&mut guard.logs, line))
+                } else {
+                    None
+                };
+                if let Some(f) = formatted {
+                    append_log_file_line(&f);
                 }
             }
         });
@@ -5066,6 +5140,7 @@ fn save_routing_config(
             r.tun_stack = routing.tun_stack.clone();
             r.tun_mtu = routing.tun_mtu;
             r.udp_timeout_secs = routing.udp_timeout_secs;
+            r.bypass_game_subnets = routing.bypass_game_subnets;
         }
     }
     rt.persistent.routing = routing.clone();
