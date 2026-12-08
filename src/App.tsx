@@ -100,7 +100,7 @@ import {
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2309";
+const APP_BUILD = "2310";
 
 function isHydraProtocol(protocol?: string | null): boolean {
   const p = (protocol || "").trim().toLowerCase();
@@ -4446,7 +4446,9 @@ export default function App() {
           await handleOpenQrModal(res.created[0]);
         } else {
           const skipSuffix =
-            res.skipped.length > 0 ? ` Пропущено: ${res.skipped.length}` : "";
+            res.skipped.length > 0
+              ? ` Пропущено (${res.skipped.length}): ${res.skipped[0]}`
+              : "";
           showNotice(
             res.skipped.length > 0 ? "info" : "success",
             `Создано ключей: ${res.created.length}.${skipSuffix}`

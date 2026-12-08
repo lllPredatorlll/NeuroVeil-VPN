@@ -4196,19 +4196,57 @@ fn build_container_restart_cmd(target: &ResolvedContainer, start_if_active: bool
     if target.runtime == "docker" {
         if start_if_active {
             format!(
-                "docker restart \"{u}\" >/dev/null 2>&1 || docker start \"{u}\" >/dev/null 2>&1\n\
+                "if ! docker inspect \"{u}\" >/dev/null 2>&1; then\n\
+                   TUN_FLAG=\"\"; if [ -e /dev/net/tun ]; then TUN_FLAG=\"--device=/dev/net/tun\"; fi\n\
+                   docker run -d --name \"{u}\" --restart=always --network=host --cap-add=NET_ADMIN $TUN_FLAG -e ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true -v /usr/local/bin/sing-box:/usr/local/bin/sing-box:ro -v \"{cdir}\":/etc/sing-box debian:bookworm-slim /usr/local/bin/sing-box run -c /etc/sing-box/config.json >/dev/null 2>&1 || true\n\
+                 else\n\
+                   docker restart \"{u}\" >/dev/null 2>&1 || docker start \"{u}\" >/dev/null 2>&1\n\
+                 fi\n\
                  sleep 1\n\
                  if [ \"$(docker inspect -f '{{{{.State.Running}}}}' \"{u}\" 2>/dev/null)\" = \"true\" ]; then echo \"active\"; else echo \"inactive\"; fi",
-                u = target.unit_name
+                u = target.unit_name,
+                cdir = target.cdir
             )
         } else {
             format!("docker stop \"{u}\" >/dev/null 2>&1 || true\necho \"stopped\"", u = target.unit_name)
         }
     } else if start_if_active {
-        format!(
-            "systemctl restart \"{u}\"\nsleep 1\nsystemctl is-active \"{u}\"",
-            u = target.unit_name
-        )
+        if target.id != "legacy-singbox" {
+            format!(
+                "if [ ! -f \"/etc/systemd/system/{u}.service\" ]; then\n\
+cat << 'EOF_AUTOSVC' > \"/etc/systemd/system/{u}.service\"\n\
+[Unit]\n\
+Description=NeuroVeil VPN Container {cid}\n\
+After=network.target nss-lookup.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+Environment=ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true\n\
+ExecStart=/usr/local/bin/sing-box run -c {cdir}/config.json\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+OOMScoreAdjust=-900\n\
+LimitNOFILE=1048576\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n\
+EOF_AUTOSVC\n\
+systemctl daemon-reload >/dev/null 2>&1 || true\n\
+systemctl enable \"{u}\" >/dev/null 2>&1 || true\n\
+fi\n\
+systemctl restart \"{u}\"\n\
+sleep 1\n\
+systemctl is-active \"{u}\"",
+                u = target.unit_name,
+                cid = target.id,
+                cdir = target.cdir
+            )
+        } else {
+            format!(
+                "systemctl restart \"{u}\"\nsleep 1\nsystemctl is-active \"{u}\"",
+                u = target.unit_name
+            )
+        }
     } else {
         format!("systemctl stop \"{u}\" || true\necho \"stopped\"", u = target.unit_name)
     }
@@ -4361,7 +4399,7 @@ fn profile_credential(p: &VpnProfile) -> String {
             .unwrap_or(&p.password)
             .trim()
             .to_string(),
-        "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "enigma" | "wireguard" => p
+        "amneziawg" | "awg_quic" | "awg_vless" | "awg2" | "enigma" | "enigma_v2" | "hydra" | "wireguard" => p
             .awg_private_key
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -4764,6 +4802,8 @@ fn find_wg_endpoint_idx(cfg: &serde_json::Value, variant: WgVariant, target_tag:
                 && tag != "awg2-in"
                 && tag != "wg-in"
                 && tag != "enigma-in"
+                && tag != "hydra-in"
+                && tag != "gw-in"
             {
                 return Some(idx);
             }
@@ -4940,10 +4980,32 @@ async fn ensure_awg_ready(
     }
 
     let ep_idx = find_wg_endpoint_idx(cfg, variant, target_tag, default_port);
-    let json_valid = awg_json_opt
+    let mut json_valid = awg_json_opt
         .as_ref()
         .map(|j| !j["server_public_key"].as_str().unwrap_or("").trim().is_empty())
         .unwrap_or(false);
+
+    if json_valid && ep_idx.is_none() {
+        let recorded_port = awg_json_opt
+            .as_ref()
+            .and_then(|j| j["port"].as_u64())
+            .unwrap_or(0) as u16;
+        let collides_with_other_wg = recorded_port > 0
+            && cfg["endpoints"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter().any(|ep| {
+                        ep["type"].as_str() == Some("wireguard")
+                            && ep["tag"].as_str() != Some(target_tag)
+                            && ep["listen_port"].as_u64() == Some(recorded_port as u64)
+                    })
+                })
+                .unwrap_or(false);
+        if collides_with_other_wg {
+            json_valid = false;
+            *awg_json_opt = None;
+        }
+    }
 
     if json_valid && ep_idx.is_some() {
         return Ok(());
@@ -5932,6 +5994,46 @@ pub async fn create_vps_device_keys(
     let mut cfg: serde_json::Value = serde_json::from_str(&raw_cfg)
         .map_err(|e| format!("Ошибка чтения серверного config.json: {}", e))?;
 
+    let (sb_check_code, _) = run_remote_cmd(&sess, "test -x /usr/local/bin/sing-box").await?;
+    if sb_check_code != 0 {
+        emit_log(app, "На сервере не найден /usr/local/bin/sing-box — выполняется автоматическая установка sing-box-lx...");
+        let (_, arch_raw) = run_remote_cmd(&sess, "uname -m").await?;
+        let sb_arch = if arch_raw.trim().contains("aarch64") || arch_raw.trim().contains("arm64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let install_sb_cmd = format!(
+            r#"
+set -e
+mkdir -p /tmp/sb-install
+SB_TAG=$(curl -fsSL https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest | grep '"tag_name":' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+if [ -z "$SB_TAG" ]; then SB_TAG="v1.14.4-lx.32"; fi
+SB_VER="${{SB_TAG#v}}"
+URL="https://github.com/Leadaxe/sing-box-lx/releases/download/${{SB_TAG}}/sing-box-${{SB_VER}}-linux-{arch}.tar.gz"
+if ! curl -fsSL "$URL" -o /tmp/sb-install/sb.tar.gz; then
+    SB_VER_UP=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
+    if [ -z "$SB_VER_UP" ]; then SB_VER_UP="1.14.4"; fi
+    URL="https://github.com/SagerNet/sing-box/releases/download/v${{SB_VER_UP}}/sing-box-${{SB_VER_UP}}-linux-{arch}.tar.gz"
+    curl -fsSL "$URL" -o /tmp/sb-install/sb.tar.gz
+fi
+tar -xzf /tmp/sb-install/sb.tar.gz -C /tmp/sb-install
+mv -f /tmp/sb-install/sing-box-*/sing-box /usr/local/bin/sing-box.tmp
+chmod +x /usr/local/bin/sing-box.tmp
+mv -f /usr/local/bin/sing-box.tmp /usr/local/bin/sing-box
+rm -rf /tmp/sb-install
+"#,
+            arch = sb_arch
+        );
+        let (inst_code, inst_out) = run_remote_cmd(&sess, &install_sb_cmd).await?;
+        if inst_code != 0 {
+            let _ = sess
+                .disconnect(russh::Disconnect::ByApplication, "err", "en")
+                .await;
+            return Err(format!("Ошибка установки sing-box на сервере: {}", inst_out));
+        }
+    }
+
     let connect_host = resolve_connect_host(creds, detected_v6.as_deref());
     let awg_file = format!("{}/awg.json", target.cdir);
     let awg2_file = format!("{}/awg2.json", target.cdir);
@@ -6496,21 +6598,13 @@ pub async fn create_vps_device_keys(
                 continue;
             };
 
-            let (k_code, k_out) = run_remote_cmd(&sess, "/usr/local/bin/sing-box generate wg-keypair").await?;
-            if k_code != 0 {
-                skipped_reasons.push(format!("Ошибка генерации ключей WireGuard для {}: {}", proto, k_out));
-                continue;
-            }
-            let mut dev_priv = String::new();
-            let mut dev_pub = String::new();
-            for line in k_out.lines() {
-                let l = line.trim();
-                if l.starts_with("PrivateKey:") {
-                    dev_priv = l.trim_start_matches("PrivateKey:").trim().to_string();
-                } else if l.starts_with("PublicKey:") {
-                    dev_pub = l.trim_start_matches("PublicKey:").trim().to_string();
+            let (dev_priv, dev_pub) = match generate_wg_keypair_remote(&sess).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    skipped_reasons.push(format!("Ошибка генерации ключей WireGuard для {}: {}", proto, e));
+                    continue;
                 }
-            }
+            };
 
             let wg_ep = &mut endpoints[wg_idx];
             let subnet_prefix = wg_ep["address"]
@@ -7239,7 +7333,7 @@ pub async fn create_vps_device_keys(
                 build_iptables_persist_cmd()
             ));
         }
-        let needs_restart = cfg_dirty || awg_dirty || awg2_dirty || reality_dirty;
+        let needs_restart = cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || reality_dirty;
         if needs_restart {
             cmd_parts.push(build_container_restart_cmd(&target, true));
         }
@@ -7305,6 +7399,10 @@ pub async fn create_vps_device_keys(
             .await;
     }
 
+    for reason in &skipped_reasons {
+        emit_log(app, &format!("[Пропущен протокол] {}", reason));
+    }
+
     emit_log(
         app,
         &format!(
@@ -7364,6 +7462,18 @@ fn parse_container_profiles(
     } else {
         (None, None)
     };
+
+    let hybrid_vless_uuids: HashSet<String> = serde_json::from_str::<serde_json::Value>(awg_raw)
+        .ok()
+        .and_then(|j| j["devices"].as_array().cloned())
+        .map(|devs| {
+            devs.into_iter()
+                .filter(|d| d["protocol"].as_str() == Some("awg_vless"))
+                .filter_map(|d| d["vless_uuid"].as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let default_inbounds = Vec::new();
     let inbounds = cfg["inbounds"].as_array().unwrap_or(&default_inbounds);
@@ -7518,6 +7628,12 @@ fn parse_container_profiles(
                 if password.is_empty() {
                     continue;
                 }
+                if actual_protocol == "vless"
+                    && user_name.ends_with(" (Hybrid)")
+                    && hybrid_vless_uuids.contains(password.trim())
+                {
+                    continue;
+                }
 
                 let full_label = match actual_protocol {
                     "vless" => "VLESS Reality",
@@ -7610,11 +7726,16 @@ fn parse_container_profiles(
                 let tag = ep["tag"].as_str().unwrap_or("");
                 let ep_port = ep["listen_port"].as_u64().unwrap_or(51820) as u16;
                 let is_hydra = tag == "hydra-in"
-                    || hydra_json
-                        .as_ref()
-                        .and_then(|j| j["wg_port"].as_u64())
-                        .map(|p| p as u16 == ep_port)
-                        .unwrap_or(false);
+                    || (tag != "awg-in"
+                        && tag != "awg2-in"
+                        && tag != "wg-in"
+                        && tag != "enigma-in"
+                        && ep_port > 0
+                        && hydra_json
+                            .as_ref()
+                            .and_then(|j| j["wg_port"].as_u64())
+                            .map(|p| p as u16 == ep_port)
+                            .unwrap_or(false));
                 if is_hydra {
                     let ext_port = hydra_json
                         .as_ref()
@@ -7748,11 +7869,16 @@ fn parse_container_profiles(
                 }
 
                 let is_enigma = tag == "enigma-in"
-                    || enigma_json
-                        .as_ref()
-                        .and_then(|j| j["wg_port"].as_u64())
-                        .map(|p| p as u16 == ep_port)
-                        .unwrap_or(false);
+                    || (tag != "awg-in"
+                        && tag != "awg2-in"
+                        && tag != "wg-in"
+                        && tag != "hydra-in"
+                        && ep_port > 0
+                        && enigma_json
+                            .as_ref()
+                            .and_then(|j| j["wg_port"].as_u64())
+                            .map(|p| p as u16 == ep_port)
+                            .unwrap_or(false));
                 if is_enigma {
                     let ext_port = enigma_json
                         .as_ref()

@@ -39,18 +39,20 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2309)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2310)"
           body: |
-            ### NeuroVeil VPN v2.3.9 (Build 2309)
+            ### NeuroVeil VPN v2.3.10 (Build 2310)
 
-            #### Исправление установки серверного ядра Veil / Obscure на VPS
-            - **Устранена ошибка `/bin/bash: Argument list too long`**: установка `neuroveil-veil-srv` разделена на быстрый этап скачивания готового статического бинарника `neuroveil-veil-srv-linux-amd64` (~0,5 с без передачи исходников) и отдельный резервный этап сборки из исходников.
-            - **Потоковая передача больших SSH-скриптов через `stdin`**: в `run_remote_cmd` все скрипты размером более 32 КБ теперь передаются через `bash -s` / `sh -s` stdin, что полностью исключает превышение системного лимита Linux `MAX_ARG_STRLEN` (128 КБ) при деплое любых протоколов.
+            #### Исправление создания мульти-протокола (VLESS + Amnezia 3.1 + AWG+Reality) в «Управлении сервером»
+            - **Устранена коллизия `awg-in` с `hydra-in`**: в `find_wg_endpoint_idx` при поиске WireGuard-эндпоинта для Amnezia 3.1 не исключался тег `hydra-in`. На контейнерах с Enigma v2 Hydra без предварительного `awg-in` ключи Amnezia 3.1 и гибрида AWG + Reality записывались поверх `hydra-in` без создания эндпоинта `awg-in`, из-за чего при обновлении списка оставался только один VLESS-профиль.
+            - **Автовосстановление `awg.json`**: при обнаружении старой коллизии порта с `hydra-in`/`enigma-in` и отсутствии `awg-in` параметры `awg.json` автоматически пересоздаются чисто с новым свободным UDP-портом и отдельным эндпоинтом `awg-in`.
+            - **Чистый список профилей для гибрида AWG + Reality**: внутренние резервные пользователи `VLESS (Hybrid)` больше не дублируются отдельным несвязанным VLESS-профилем.
+            - **Полная совместимость с Veil/Obscure-контейнерами и Android**: автоустановка `sing-box` и systemd/Docker юнита при добавлении ключей, а также релизная сборка Android ARM64 APK с встроенным фронтендом (`tauri/custom-protocol`, `versionCode 2003011`).
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`
-            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.9-x64-setup.exe`
-            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.9-arm64.apk`
+            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.10-x64-setup.exe`
+            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.10-arm64.apk`
             - **Linux VPS Server (Veil & Obscure)**: `neuroveil-veil-srv-linux-amd64`
           draft: false
           prerelease: false
