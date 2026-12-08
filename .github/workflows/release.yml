@@ -39,19 +39,18 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2308)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2309)"
           body: |
-            ### NeuroVeil VPN v2.3.8 (Build 2308)
+            ### NeuroVeil VPN v2.3.9 (Build 2309)
 
-            #### Исправления развертывания Veil Hybrid и Obscure Stealth (ПК и Android)
-            - **Исправлен Auto-Deploy для Veil и Obscure**: при выборе только **Veil Hybrid** и/или **Obscure Stealth** развертывание больше не откатывается на SSH Tunnel — теперь корректно разворачивается нативный сервер `neuroveil-veil-srv` без лишней установки sing-box/Docker.
-            - **Сохранение и импорт с VPS**: при развертывании сохраняются метаданные `veil.json` и `obscure.json`, благодаря чему панель управления VPS корректно отображает статус контейнера (`running`), восстанавливает профили `veil://` и `obscure://` и поддерживает запуск/перезапуск/остановку/удаление сервисов `neuroveil-veil-*` и `neuroveil-obscure-*`.
-            - **Совместимость с RU-блокировкой на VPS**: безопасная обработка автономных контейнеров Veil/Obscure при применении серверных правил блокировки RU-трафика.
+            #### Исправление установки серверного ядра Veil / Obscure на VPS
+            - **Устранена ошибка `/bin/bash: Argument list too long`**: установка `neuroveil-veil-srv` разделена на быстрый этап скачивания готового статического бинарника `neuroveil-veil-srv-linux-amd64` (~0,5 с без передачи исходников) и отдельный резервный этап сборки из исходников.
+            - **Потоковая передача больших SSH-скриптов через `stdin`**: в `run_remote_cmd` все скрипты размером более 32 КБ теперь передаются через `bash -s` / `sh -s` stdin, что полностью исключает превышение системного лимита Linux `MAX_ARG_STRLEN` (128 КБ) при деплое любых протоколов.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`
-            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.8-x64-setup.exe`
-            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.8-arm64.apk`
+            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.9-x64-setup.exe`
+            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.9-arm64.apk`
             - **Linux VPS Server (Veil & Obscure)**: `neuroveil-veil-srv-linux-amd64`
           draft: false
           prerelease: false

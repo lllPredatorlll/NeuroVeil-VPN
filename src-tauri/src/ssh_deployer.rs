@@ -208,9 +208,8 @@ const VEIL_PROTO_VEIL_RS: &str = include_str!("../veil-proto/src/veil.rs");
 const VEIL_PROTO_SERVER_RS: &str = include_str!("../veil-proto/src/veil_server.rs");
 const VEIL_PROTO_BIN_RS: &str = include_str!("../veil-proto/src/bin/neuroveil_veil_srv.rs");
 
-fn build_veil_server_install_cmd() -> String {
-    format!(
-        r#"set -e
+fn build_veil_server_quick_install_cmd() -> &'static str {
+    r#"set -e
 if [ -x /usr/local/bin/neuroveil-veil-srv ] && /usr/local/bin/neuroveil-veil-srv --help >/dev/null 2>&1; then
     echo "VEIL_SRV_READY"
     exit 0
@@ -236,6 +235,13 @@ if [ -n "$BIN_NAME" ]; then
     fi
 fi
 
+echo "VEIL_SRV_NEED_BUILD"
+"#
+}
+
+fn build_veil_server_source_build_cmd() -> String {
+    format!(
+        r#"set -e
 # Fallback: compile from embedded pure-Rust source via Docker rust image or host cargo
 SRC_DIR="/usr/local/src/neuroveil-veil-proto"
 mkdir -p "$SRC_DIR/src/bin"
@@ -1044,34 +1050,79 @@ async fn run_remote_cmd(
     session: &Handle<SshClientHandler>,
     cmd: &str,
 ) -> Result<(u32, String), String> {
-    let mut channel = session
+    let channel = session
         .channel_open_session()
         .await
         .map_err(|e| format!("Ошибка открытия SSH-канала: {}", e))?;
 
-    channel
-        .exec(true, cmd)
-        .await
-        .map_err(|e| format!("Ошибка отправки SSH-команды: {}", e))?;
+    // Linux MAX_ARG_STRLEN is 128 KiB per argv element; sshd runs `bash -c <cmd>`.
+    // Stream large scripts over stdin so we never hit `/bin/bash: Argument list too long`.
+    let use_stdin_stream = cmd.len() > 32_768;
+    if use_stdin_stream {
+        channel
+            .exec(true, "command -v bash >/dev/null 2>&1 && exec bash -s || exec sh -s")
+            .await
+            .map_err(|e| format!("Ошибка отправки SSH-команды: {}", e))?;
+    } else {
+        channel
+            .exec(true, cmd)
+            .await
+            .map_err(|e| format!("Ошибка отправки SSH-команды: {}", e))?;
+    }
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut exit_code = 0u32;
+    let (mut read_half, write_half) = channel.split();
+    let script_bytes = if use_stdin_stream {
+        let mut b = cmd.as_bytes().to_vec();
+        if !b.ends_with(b"\n") {
+            b.push(b'\n');
+        }
+        Some(b)
+    } else {
+        None
+    };
 
-    while let Some(msg) = channel.wait().await {
-        match msg {
-            ChannelMsg::Data { ref data } => {
-                stdout.extend_from_slice(data);
-            }
-            ChannelMsg::ExtendedData { ref data, ext } => {
-                if ext == 1 {
-                    stderr.extend_from_slice(data);
+    let write_fut = async move {
+        if let Some(bytes) = script_bytes {
+            write_half
+                .data(std::io::Cursor::new(bytes))
+                .await
+                .map_err(|e| format!("Ошибка передачи SSH-скрипта в stdin: {}", e))?;
+            write_half
+                .eof()
+                .await
+                .map_err(|e| format!("Ошибка закрытия SSH stdin: {}", e))?;
+        }
+        Ok::<(), String>(())
+    };
+
+    let read_fut = async move {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut exit_code = 0u32;
+
+        while let Some(msg) = read_half.wait().await {
+            match msg {
+                ChannelMsg::Data { ref data } => {
+                    stdout.extend_from_slice(data);
                 }
+                ChannelMsg::ExtendedData { ref data, ext } => {
+                    if ext == 1 {
+                        stderr.extend_from_slice(data);
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = exit_status;
+                }
+                _ => {}
             }
-            ChannelMsg::ExitStatus { exit_status } => {
-                exit_code = exit_status;
-            }
-            _ => {}
+        }
+        (exit_code, stdout, stderr)
+    };
+
+    let (write_res, (exit_code, stdout, stderr)) = tokio::join!(write_fut, read_fut);
+    if let Err(e) = write_res {
+        if exit_code == 0 {
+            return Err(e);
         }
     }
 
@@ -3305,15 +3356,27 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             app,
             "Установка серверного ядра NeuroVeil Veil / Obscure (neuroveil-veil-srv)...",
         );
-        let install_cmd = build_veil_server_install_cmd();
-        let (v_inst_code, v_inst_out) = run_remote_cmd(&sess, &install_cmd).await?;
-        if v_inst_code != 0 || !v_inst_out.contains("VEIL_SRV_READY") {
+        let (v_quick_code, v_quick_out) =
+            run_remote_cmd(&sess, build_veil_server_quick_install_cmd()).await?;
+        let mut ready = v_quick_code == 0 && v_quick_out.contains("VEIL_SRV_READY");
+        let mut last_out = v_quick_out;
+        if !ready {
+            emit_log(
+                app,
+                "Готовый бинарник для архитектуры VPS недоступен — выполняется сборка neuroveil-veil-srv из исходников...",
+            );
+            let build_cmd = build_veil_server_source_build_cmd();
+            let (v_build_code, v_build_out) = run_remote_cmd(&sess, &build_cmd).await?;
+            ready = v_build_code == 0 && v_build_out.contains("VEIL_SRV_READY");
+            last_out = v_build_out;
+        }
+        if !ready {
             let _ = sess
                 .disconnect(russh::Disconnect::ByApplication, "error", "en")
                 .await;
             return Err(format!(
                 "Не удалось установить сервер neuroveil-veil-srv: {}",
-                v_inst_out
+                last_out
             ));
         }
     }
