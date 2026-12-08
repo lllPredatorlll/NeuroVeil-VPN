@@ -1,10 +1,10 @@
 use crate::veil_core::{
-    build_auth_header_value, build_client_tls_config, decode_udp_frame_payload, decode_veil_secret,
-    encode_udp_frame_payload, parse_server_name, push_log, spawn_local_socks5_gateway,
-    FrameDecoder, SmartPadder, TargetAddr, UdpTunnelRelay, VeilMetrics, VeilTelemetry,
-    VeilTransport, AUTH_HEADER_NAME, CMD_TCP_CONNECT, CMD_UDP_RELAY, DECOY_H2_PATHS, FRAME_CLOSE,
-    FRAME_DATA, FRAME_KEEPALIVE, FRAME_UDP, MODE_OBSCURE_H2, MODE_OBSCURE_SPLIT, STATUS_OK,
-    VEIL_PROTO_VERSION,
+    build_auth_header_value, build_client_tls_config_with_sni, decode_udp_frame_payload,
+    decode_veil_secret, encode_udp_frame_payload, parse_no_sni_server_name, parse_server_name,
+    push_log, spawn_local_socks5_gateway, FrameDecoder, SmartPadder, TargetAddr, UdpTunnelRelay,
+    VeilMetrics, VeilTelemetry, VeilTransport, AUTH_HEADER_NAME, CMD_TCP_CONNECT, CMD_UDP_RELAY,
+    DECOY_H2_PATHS, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE, FRAME_UDP, MODE_OBSCURE_H2,
+    MODE_OBSCURE_SPLIT, STATUS_OK, VEIL_PROTO_VERSION,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::{Bytes, BytesMut};
@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -23,6 +23,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tokio_rustls::TlsConnector;
+
+const TLS_MODE_AUTO: u8 = 0;
+const TLS_MODE_NO_SNI: u8 = 1;
+const TLS_MODE_WITH_SNI: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObscureMode {
@@ -95,6 +99,16 @@ struct DialTarget {
     sni: String,
     authority: String,
     path_prefix: String,
+    force_sni: bool,
+}
+
+fn format_authority_host(host: &str) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.contains(':') {
+        format!("[{}]", clean)
+    } else {
+        clean.to_string()
+    }
 }
 
 fn resolve_dial_target(
@@ -108,40 +122,49 @@ fn resolve_dial_target(
         if !trimmed.is_empty() {
             if let Ok(parsed) = url::Url::parse(trimmed) {
                 if let Some(host) = parsed.host_str() {
+                    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
                     let port = parsed.port().unwrap_or(443);
                     let prefix = parsed.path().trim_end_matches('/').to_string();
+                    let auth_host = format_authority_host(clean_host);
                     let authority = if port == 443 {
-                        host.to_string()
+                        auth_host
                     } else {
-                        format!("{}:{}", host, port)
+                        format!("{}:{}", auth_host, port)
                     };
                     return DialTarget {
-                        connect_host: host.to_string(),
+                        connect_host: clean_host.to_string(),
                         connect_port: port,
-                        sni: host.to_string(),
+                        sni: clean_host.to_string(),
                         authority,
                         path_prefix: prefix,
+                        force_sni: true,
                     };
                 }
             }
         }
     }
+    let clean_server = server_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     let effective_sni = if !sni.trim().is_empty() {
         sni.trim().to_string()
     } else {
-        server_host.trim().to_string()
+        clean_server.to_string()
     };
+    let auth_host = format_authority_host(&effective_sni);
     let authority = if server_port == 443 {
-        effective_sni.clone()
+        auth_host
     } else {
-        format!("{}:{}", effective_sni, server_port)
+        format!("{}:{}", auth_host, server_port)
     };
     DialTarget {
-        connect_host: server_host.trim().to_string(),
+        connect_host: clean_server.to_string(),
         connect_port: server_port,
         sni: effective_sni,
         authority,
         path_prefix: String::new(),
+        force_sni: false,
     }
 }
 
@@ -184,7 +207,10 @@ pub(crate) struct H2StealthClient {
     padding: bool,
     split_mode: bool,
     split_chunk_bytes: usize,
-    tls_connector: TlsConnector,
+    tls_sni: TlsConnector,
+    tls_no_sni: TlsConnector,
+    tls_mode: AtomicU8,
+    consec_tls_fails: AtomicU32,
     slots: Vec<AsyncMutex<Option<SendRequest<Bytes>>>>,
     rr_idx: AtomicUsize,
     path_idx: AtomicUsize,
@@ -209,8 +235,14 @@ impl H2StealthClient {
         metrics: VeilMetrics,
         logs: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Self, String> {
-        let tls_cfg = build_client_tls_config(&[b"h2"], cert_sha256)?;
+        let tls_sni_cfg = build_client_tls_config_with_sni(&[b"h2"], cert_sha256, true)?;
+        let tls_no_sni_cfg = build_client_tls_config_with_sni(&[b"h2"], cert_sha256, false)?;
         let dial = resolve_dial_target(server_host, server_port, sni, relay_url);
+        let initial_mode = if dial.force_sni {
+            TLS_MODE_WITH_SNI
+        } else {
+            TLS_MODE_AUTO
+        };
         let n = pool_size.clamp(1, 8);
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {
@@ -223,7 +255,10 @@ impl H2StealthClient {
             padding,
             split_mode,
             split_chunk_bytes: split_chunk_kb.clamp(4, 64) * 1024,
-            tls_connector: TlsConnector::from(Arc::new(tls_cfg)),
+            tls_sni: TlsConnector::from(Arc::new(tls_sni_cfg)),
+            tls_no_sni: TlsConnector::from(Arc::new(tls_no_sni_cfg)),
+            tls_mode: AtomicU8::new(initial_mode),
+            consec_tls_fails: AtomicU32::new(0),
             slots,
             rr_idx: AtomicUsize::new(0),
             path_idx: AtomicUsize::new(0),
@@ -232,23 +267,58 @@ impl H2StealthClient {
         })
     }
 
-    async fn dial_h2_connection(&self) -> Result<SendRequest<Bytes>, String> {
+    async fn dial_h2_single(&self, use_sni: bool) -> Result<SendRequest<Bytes>, String> {
         let t0 = Instant::now();
-        let addr = format!("{}:{}", self.dial.connect_host, self.dial.connect_port);
-        let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
-            .await
-            .map_err(|_| format!("TCP connect timeout to {}", addr))?
-            .map_err(|e| format!("TCP connect to {} failed: {}", addr, e))?;
-        let _ = tcp.set_nodelay(true);
-
-        let server_name = parse_server_name(&self.dial.sni, &self.dial.connect_host)?;
-        let tls = tokio::time::timeout(
-            Duration::from_secs(8),
-            self.tls_connector.connect(server_name, tcp),
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpStream::connect((self.dial.connect_host.as_str(), self.dial.connect_port)),
         )
         .await
-        .map_err(|_| format!("TLS handshake timeout to {}", addr))?
-        .map_err(|e| format!("TLS handshake failed: {}", e))?;
+        .map_err(|_| {
+            format!(
+                "TCP connect timeout to {}:{}",
+                self.dial.connect_host, self.dial.connect_port
+            )
+        })?
+        .map_err(|e| {
+            format!(
+                "TCP connect to {}:{} failed: {}",
+                self.dial.connect_host, self.dial.connect_port, e
+            )
+        })?;
+        let _ = tcp.set_nodelay(true);
+
+        let (connector, server_name) = if use_sni {
+            (
+                &self.tls_sni,
+                parse_server_name(&self.dial.sni, &self.dial.connect_host)?,
+            )
+        } else {
+            (
+                &self.tls_no_sni,
+                parse_no_sni_server_name(&self.dial.connect_host)?,
+            )
+        };
+
+        let tls = tokio::time::timeout(
+            Duration::from_secs(5),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| {
+            if use_sni {
+                format!("TLS handshake timeout (SNI={})", self.dial.sni)
+            } else {
+                "TLS handshake timeout (no-SNI)".to_string()
+            }
+        })?
+        .map_err(|e| {
+            if use_sni {
+                format!("TLS handshake failed (SNI={}): {}", self.dial.sni, e)
+            } else {
+                format!("TLS handshake failed (no-SNI): {}", e)
+            }
+        })?;
 
         let mut builder = client::Builder::new();
         builder
@@ -256,9 +326,9 @@ impl H2StealthClient {
             .initial_connection_window_size(4 * 1024 * 1024)
             .max_frame_size(16384);
 
-        let (send_req, conn) = builder
-            .handshake(tls)
+        let (send_req, conn) = tokio::time::timeout(Duration::from_secs(5), builder.handshake(tls))
             .await
+            .map_err(|_| "HTTP/2 handshake timeout".to_string())?
             .map_err(|e| format!("HTTP/2 handshake failed: {}", e))?;
 
         let rtt = t0.elapsed().as_millis().max(1) as u64;
@@ -277,22 +347,109 @@ impl H2StealthClient {
         Ok(send_req)
     }
 
-    async fn get_ready_handle(&self) -> Result<SendRequest<Bytes>, String> {
+    async fn dial_h2_connection(&self) -> Result<SendRequest<Bytes>, String> {
+        if self.dial.force_sni {
+            return self.dial_h2_single(true).await;
+        }
+
+        let cur = self.tls_mode.load(Ordering::Relaxed);
+        if cur == TLS_MODE_AUTO {
+            // Happy-Eyeballs race: try SNI-less IP-literal TLS 1.3 and domain-SNI TLS 1.3 concurrently.
+            // Anti-SNI-spoofing DPI/TSPU drops foreign VPS ClientHello carrying famous SNIs (e.g. cloudflare/microsoft),
+            // while SNI-less TLS 1.3 passes cleanly (and vice versa on SNI-whitelisting networks).
+            let fut_no_sni = self.dial_h2_single(false);
+            let fut_with_sni = self.dial_h2_single(true);
+            tokio::pin!(fut_no_sni);
+            tokio::pin!(fut_with_sni);
+
+            let res: Result<(SendRequest<Bytes>, u8), String> = tokio::select! {
+                r_no = &mut fut_no_sni => {
+                    match r_no {
+                        Ok(s) => Ok((s, TLS_MODE_NO_SNI)),
+                        Err(e_no) => match fut_with_sni.await {
+                            Ok(s) => Ok((s, TLS_MODE_WITH_SNI)),
+                            Err(e_sni) => Err(format!("{} | {}", e_no, e_sni)),
+                        },
+                    }
+                }
+                r_sni = &mut fut_with_sni => {
+                    match r_sni {
+                        Ok(s) => Ok((s, TLS_MODE_WITH_SNI)),
+                        Err(e_sni) => match fut_no_sni.await {
+                            Ok(s) => Ok((s, TLS_MODE_NO_SNI)),
+                            Err(e_no) => Err(format!("{} | {}", e_sni, e_no)),
+                        },
+                    }
+                }
+            };
+
+            return match res {
+                Ok((req, chosen)) => {
+                    let locked = self
+                        .tls_mode
+                        .compare_exchange(TLS_MODE_AUTO, chosen, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok();
+                    self.consec_tls_fails.store(0, Ordering::Relaxed);
+                    if locked {
+                        if chosen == TLS_MODE_NO_SNI {
+                            push_log(
+                                &self.logs,
+                                "[Obscure/H2] Автовыбор TLS 1.3: без SNI (IP-literal, обход SNI-блокировки DPI)".to_string(),
+                            );
+                        } else {
+                            push_log(
+                                &self.logs,
+                                format!("[Obscure/H2] Автовыбор TLS 1.3: SNI={}", self.dial.sni),
+                            );
+                        }
+                    }
+                    Ok(req)
+                }
+                Err(e) => Err(e),
+            };
+        }
+
+        let use_sni = cur == TLS_MODE_WITH_SNI;
+        match self.dial_h2_single(use_sni).await {
+            Ok(req) => {
+                self.consec_tls_fails.store(0, Ordering::Relaxed);
+                Ok(req)
+            }
+            Err(e) => {
+                let fails = self.consec_tls_fails.fetch_add(1, Ordering::Relaxed) + 1;
+                if fails >= 2 {
+                    self.tls_mode.store(TLS_MODE_AUTO, Ordering::SeqCst);
+                    self.consec_tls_fails.store(0, Ordering::Relaxed);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn get_ready_handle(&self) -> Result<(usize, SendRequest<Bytes>), String> {
         let slot_idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let mut guard = self.slots[slot_idx].lock().await;
         if let Some(existing) = guard.as_ref() {
             let cloned = existing.clone();
             if let Ok(ready) = cloned.ready().await {
-                return Ok(ready);
+                return Ok((slot_idx, ready));
             }
             *guard = None;
         }
         let fresh = self.dial_h2_connection().await?;
         *guard = Some(fresh.clone());
-        fresh
+        let ready = fresh
             .ready()
             .await
-            .map_err(|e| format!("H2 handle ready error: {}", e))
+            .map_err(|e| format!("H2 handle ready error: {}", e))?;
+        Ok((slot_idx, ready))
+    }
+
+    async fn invalidate_slot(&self, slot_idx: usize) {
+        if let Some(slot) = self.slots.get(slot_idx) {
+            let mut guard = slot.lock().await;
+            *guard = None;
+        }
     }
 
     fn next_decoy_path(&self, suffix: &str) -> String {
@@ -336,61 +493,103 @@ impl H2StealthClient {
         cmd: u8,
         target: Option<&TargetAddr>,
     ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream), String> {
-        let mut handle = self.get_ready_handle().await?;
-        let path = self.next_decoy_path("");
-        let req = self.build_request(Method::POST, &path, self.auth_mode)?;
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (slot_idx, mut handle) = self.get_ready_handle().await?;
+            let path = self.next_decoy_path("");
+            let req = self.build_request(Method::POST, &path, self.auth_mode)?;
 
-        let (resp_fut, mut send_stream) = handle
-            .send_request(req, false)
-            .map_err(|e| format!("H2 send_request failed: {}", e))?;
+            let (resp_fut, mut send_stream) = match handle.send_request(req, false) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.invalidate_slot(slot_idx).await;
+                    last_err = format!("H2 send_request failed: {}", e);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
 
-        // Send initial open header inside our SmartPadder frame so even the target header is padded
-        let mut init_payload = Vec::with_capacity(64);
-        init_payload.push(VEIL_PROTO_VERSION);
-        init_payload.push(cmd);
-        if let Some(t) = target {
-            t.encode(&mut init_payload);
-        }
-        let mut padder = SmartPadder::new(self.padding);
-        let mut framed = BytesMut::with_capacity(init_payload.len() + 256);
-        padder.encode_data(FRAME_DATA, &init_payload, &mut framed);
-        h2_send_all(&mut send_stream, framed.freeze(), false).await?;
+            // Send initial open header inside our SmartPadder frame so even the target header is padded
+            let mut init_payload = Vec::with_capacity(64);
+            init_payload.push(VEIL_PROTO_VERSION);
+            init_payload.push(cmd);
+            if let Some(t) = target {
+                t.encode(&mut init_payload);
+            }
+            let mut padder = SmartPadder::new(self.padding);
+            let mut framed = BytesMut::with_capacity(init_payload.len() + 256);
+            padder.encode_data(FRAME_DATA, &init_payload, &mut framed);
+            if let Err(e) = h2_send_all(&mut send_stream, framed.freeze(), false).await {
+                self.invalidate_slot(slot_idx).await;
+                last_err = e;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(last_err);
+            }
 
-        let resp = tokio::time::timeout(Duration::from_secs(10), resp_fut)
-            .await
-            .map_err(|_| "H2 tunnel response timeout".to_string())?
-            .map_err(|e| format!("H2 tunnel response error: {}", e))?;
+            let resp = match tokio::time::timeout(Duration::from_secs(10), resp_fut).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    self.invalidate_slot(slot_idx).await;
+                    last_err = format!("H2 tunnel response error: {}", e);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(_) => {
+                    self.invalidate_slot(slot_idx).await;
+                    return Err("H2 tunnel response timeout".to_string());
+                }
+            };
 
-        if !resp.status().is_success() {
-            return Err(format!("H2 server returned HTTP {}", resp.status()));
-        }
+            if !resp.status().is_success() {
+                return Err(format!("H2 server returned HTTP {}", resp.status()));
+            }
 
-        let mut recv_body = resp.into_body();
-        // Wait for 1-frame status ACK ([STATUS_OK])
-        let mut dec = FrameDecoder::new();
-        loop {
-            let chunk = tokio::time::timeout(Duration::from_secs(10), recv_body.data())
-                .await
-                .map_err(|_| "H2 tunnel status timeout".to_string())?;
-            match chunk {
-                Some(Ok(data)) => {
-                    let _ = recv_body.flow_control().release_capacity(data.len());
-                    dec.push(&data);
-                    if let Some((flags, payload)) = dec.next_frame()? {
-                        if flags == FRAME_DATA && !payload.is_empty() {
-                            if payload[0] == STATUS_OK {
-                                break;
+            let mut recv_body = resp.into_body();
+            // Wait for 1-frame status ACK ([STATUS_OK])
+            let mut dec = FrameDecoder::new();
+            loop {
+                let chunk = tokio::time::timeout(Duration::from_secs(10), recv_body.data())
+                    .await
+                    .map_err(|_| "H2 tunnel status timeout".to_string())?;
+                match chunk {
+                    Some(Ok(data)) => {
+                        let _ = recv_body.flow_control().release_capacity(data.len());
+                        dec.push(&data);
+                        if let Some((flags, payload)) = dec.next_frame()? {
+                            if flags == FRAME_DATA && !payload.is_empty() {
+                                if payload[0] == STATUS_OK {
+                                    return Ok((send_stream, recv_body));
+                                }
+                                return Err(format!("Remote rejected target (status={})", payload[0]));
                             }
-                            return Err(format!("Remote rejected target (status={})", payload[0]));
                         }
                     }
+                    Some(Err(e)) => {
+                        self.invalidate_slot(slot_idx).await;
+                        last_err = format!("H2 status recv error: {}", e);
+                        if attempt == 0 {
+                            break;
+                        }
+                        return Err(last_err);
+                    }
+                    None => {
+                        self.invalidate_slot(slot_idx).await;
+                        last_err = "H2 tunnel closed before status ACK".to_string();
+                        if attempt == 0 {
+                            break;
+                        }
+                        return Err(last_err);
+                    }
                 }
-                Some(Err(e)) => return Err(format!("H2 status recv error: {}", e)),
-                None => return Err("H2 tunnel closed before status ACK".to_string()),
             }
         }
-
-        Ok((send_stream, recv_body))
+        Err(last_err)
     }
 
     /// Opens a TCP tunnel over either H2 Multiplex or Split-HTTP (decoupled GET + chunked POST).
@@ -489,12 +688,16 @@ impl H2StealthClient {
         let sid = URL_SAFE_NO_PAD.encode(sid_raw);
 
         // 1. Open Download GET stream
-        let mut get_handle = self.get_ready_handle().await?;
+        let (get_slot, mut get_handle) = self.get_ready_handle().await?;
         let get_path = format!("{}/cdn/v1/feed/{}", self.dial.path_prefix, sid);
         let get_req = self.build_request(Method::GET, &get_path, MODE_OBSCURE_SPLIT)?;
-        let (get_resp_fut, _empty_send) = get_handle
-            .send_request(get_req, true)
-            .map_err(|e| format!("Split-HTTP GET failed: {}", e))?;
+        let (get_resp_fut, _empty_send) = match get_handle.send_request(get_req, true) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.invalidate_slot(get_slot).await;
+                return Err(format!("Split-HTTP GET failed: {}", e));
+            }
+        };
 
         // 2. Send Seq=0 POST carrying target header (initiates remote dial on server)
         let mut init_payload = Vec::with_capacity(64);
@@ -646,21 +849,51 @@ impl H2StealthClient {
     }
 
     async fn send_split_post(&self, sid: &str, seq: u64, body: Bytes) -> Result<(), String> {
-        let mut handle = self.get_ready_handle().await?;
-        let path = format!("{}/api/v2/events/{}/{}", self.dial.path_prefix, sid, seq);
-        let req = self.build_request(Method::POST, &path, MODE_OBSCURE_SPLIT)?;
-        let (resp_fut, mut send) = handle
-            .send_request(req, false)
-            .map_err(|e| format!("Split-HTTP POST send_request failed: {}", e))?;
-        h2_send_all(&mut send, body, true).await?;
-        let resp = tokio::time::timeout(Duration::from_secs(10), resp_fut)
-            .await
-            .map_err(|_| "Split-HTTP POST timeout".to_string())?
-            .map_err(|e| format!("Split-HTTP POST response error: {}", e))?;
-        if !resp.status().is_success() {
-            return Err(format!("Split-HTTP POST HTTP {}", resp.status()));
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            let (slot_idx, mut handle) = self.get_ready_handle().await?;
+            let path = format!("{}/api/v2/events/{}/{}", self.dial.path_prefix, sid, seq);
+            let req = self.build_request(Method::POST, &path, MODE_OBSCURE_SPLIT)?;
+            let (resp_fut, mut send) = match handle.send_request(req, false) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.invalidate_slot(slot_idx).await;
+                    last_err = format!("Split-HTTP POST send_request failed: {}", e);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+            if let Err(e) = h2_send_all(&mut send, body.clone(), true).await {
+                self.invalidate_slot(slot_idx).await;
+                last_err = e;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(last_err);
+            }
+            let resp = match tokio::time::timeout(Duration::from_secs(10), resp_fut).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    self.invalidate_slot(slot_idx).await;
+                    last_err = format!("Split-HTTP POST response error: {}", e);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(_) => {
+                    self.invalidate_slot(slot_idx).await;
+                    return Err("Split-HTTP POST timeout".to_string());
+                }
+            };
+            if !resp.status().is_success() {
+                return Err(format!("Split-HTTP POST HTTP {}", resp.status()));
+            }
+            return Ok(());
         }
-        Ok(())
+        Err(last_err)
     }
 
     /// Opens a Full-Cone UDP relay over an H2 stream (works for both Obscure and Veil Stealth Fallback).

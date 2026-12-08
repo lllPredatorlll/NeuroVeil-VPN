@@ -819,6 +819,14 @@ pub fn build_client_tls_config(
     alpn: &[&[u8]],
     cert_sha256: Option<&str>,
 ) -> Result<ClientConfig, String> {
+    build_client_tls_config_with_sni(alpn, cert_sha256, true)
+}
+
+pub fn build_client_tls_config_with_sni(
+    alpn: &[&[u8]],
+    cert_sha256: Option<&str>,
+    enable_sni: bool,
+) -> Result<ClientConfig, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let pinned = cert_sha256
@@ -834,6 +842,7 @@ pub fn build_client_tls_config(
         }))
         .with_no_client_auth();
 
+    cfg.enable_sni = enable_sni;
     cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     cfg.enable_early_data = true;
     Ok(cfg)
@@ -894,6 +903,19 @@ pub fn parse_server_name(sni: &str, fallback_host: &str) -> Result<ServerName<'s
     ServerName::try_from(candidate.to_string())
         .or_else(|_| ServerName::try_from("www.cloudflare.com".to_string()))
         .map_err(|e| format!("invalid SNI '{}': {}", candidate, e))
+}
+
+pub fn parse_no_sni_server_name(connect_host: &str) -> Result<ServerName<'static>, String> {
+    let clean = connect_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(clean.to_string())
+        .or_else(|_| ServerName::try_from("localhost".to_string()))
+        .map_err(|e| format!("invalid host '{}': {}", clean, e))
 }
 
 // ---------------------------------------------------------------------------

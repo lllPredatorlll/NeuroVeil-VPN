@@ -1,10 +1,10 @@
 use crate::obscure::H2StealthClient;
 use crate::veil_core::{
-    build_auth_token, build_client_tls_config, decode_quic_udp_datagram, decode_veil_secret,
-    encode_quic_udp_datagram, push_log, read_frame_async, spawn_local_socks5_gateway,
-    write_framed_async, SmartPadder, TargetAddr, UdpTunnelRelay, VeilMetrics, VeilTelemetry,
-    VeilTransport, CMD_TCP_CONNECT, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE, MODE_VEIL_QUIC,
-    MODE_VEIL_STEALTH_H2, STATUS_OK, VEIL_PROTO_VERSION,
+    build_auth_token, build_client_tls_config_with_sni, decode_quic_udp_datagram,
+    decode_veil_secret, encode_quic_udp_datagram, push_log, read_frame_async,
+    spawn_local_socks5_gateway, write_framed_async, SmartPadder, TargetAddr, UdpTunnelRelay,
+    VeilMetrics, VeilTelemetry, VeilTransport, CMD_TCP_CONNECT, FRAME_CLOSE, FRAME_DATA,
+    FRAME_KEEPALIVE, MODE_VEIL_QUIC, MODE_VEIL_STEALTH_H2, STATUS_OK, VEIL_PROTO_VERSION,
 };
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
@@ -14,12 +14,16 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
+
+const QUIC_SNI_AUTO: u8 = 0;
+const QUIC_SNI_DISABLED: u8 = 1;
+const QUIC_SNI_ENABLED: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub struct VeilConfig {
@@ -89,6 +93,7 @@ struct VeilHybridTransport {
     quic_timeout: Duration,
     recovery_interval: Duration,
     quic_session: AsyncMutex<Option<Arc<ActiveQuicSession>>>,
+    quic_sni_mode: AtomicU8,
     in_fallback: AtomicBool,
     last_fallback_at_ms: AtomicU64,
     next_udp_flow_id: AtomicU32,
@@ -106,24 +111,33 @@ impl VeilHybridTransport {
     }
 
     async fn resolve_server_socket(&self) -> Result<SocketAddr, String> {
-        let mut addrs = tokio::net::lookup_host((self.server_host.as_str(), self.server_port))
+        let clean_host = self
+            .server_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let mut addrs = tokio::net::lookup_host((clean_host, self.server_port))
             .await
             .map_err(|e| {
                 format!(
                     "DNS lookup failed for {}:{}: {}",
-                    self.server_host, self.server_port, e
+                    clean_host, self.server_port, e
                 )
             })?;
         addrs.next().ok_or_else(|| {
             format!(
                 "No IP addresses found for {}:{}",
-                self.server_host, self.server_port
+                clean_host, self.server_port
             )
         })
     }
 
-    fn build_quinn_client_config(&self) -> Result<QuinnClientConfig, String> {
-        let tls = build_client_tls_config(&[b"h3"], self.cert_sha256.as_deref())?;
+    fn build_quinn_client_config(&self, enable_sni: bool) -> Result<QuinnClientConfig, String> {
+        let tls = build_client_tls_config_with_sni(
+            &[b"h3"],
+            self.cert_sha256.as_deref(),
+            enable_sni,
+        )?;
         let quic_crypto = QuicClientConfig::try_from(tls)
             .map_err(|e| format!("QUIC TLS config error: {}", e))?;
 
@@ -143,7 +157,7 @@ impl VeilHybridTransport {
         Ok(client_cfg)
     }
 
-    async fn dial_quic(&self) -> Result<Arc<ActiveQuicSession>, String> {
+    async fn dial_quic_single(&self, enable_sni: bool) -> Result<Arc<ActiveQuicSession>, String> {
         let t0 = Instant::now();
         let remote = self.resolve_server_socket().await?;
         let bind_addr = match remote {
@@ -153,12 +167,14 @@ impl VeilHybridTransport {
 
         let mut endpoint = Endpoint::client(bind_addr)
             .map_err(|e| format!("QUIC client bind error: {}", e))?;
-        endpoint.set_default_client_config(self.build_quinn_client_config()?);
+        endpoint.set_default_client_config(self.build_quinn_client_config(enable_sni)?);
 
-        let sni_host = if !self.sni.trim().is_empty() {
+        let sni_host = if !enable_sni {
+            "localhost"
+        } else if !self.sni.trim().is_empty() {
             self.sni.trim()
         } else {
-            self.server_host.trim()
+            "localhost"
         };
 
         let connecting = endpoint
@@ -169,8 +185,9 @@ impl VeilHybridTransport {
             .await
             .map_err(|_| {
                 format!(
-                    "QUIC UDP handshake timeout ({} ms)",
-                    self.quic_timeout.as_millis()
+                    "QUIC UDP handshake timeout ({} ms, {})",
+                    self.quic_timeout.as_millis(),
+                    if enable_sni { "SNI" } else { "no-SNI" }
                 )
             })?
             .map_err(|e| format!("QUIC handshake failed: {}", e))?;
@@ -234,7 +251,8 @@ impl VeilHybridTransport {
         push_log(
             &self.logs,
             format!(
-                "[Veil] QUIC/H3 (BBR) session ready to {} (RTT {} ms, dgram_max={:?})",
+                "[Veil] QUIC/H3 (BBR, {}) session ready to {} (RTT {} ms, dgram_max={:?})",
+                if enable_sni { "SNI" } else { "no-SNI" },
                 remote,
                 rtt,
                 conn.max_datagram_size()
@@ -246,6 +264,59 @@ impl VeilHybridTransport {
             endpoint,
             udp_flows,
         }))
+    }
+
+    async fn dial_quic(&self) -> Result<Arc<ActiveQuicSession>, String> {
+        let cur = self.quic_sni_mode.load(Ordering::Relaxed);
+        if cur == QUIC_SNI_AUTO {
+            let fut_no_sni = self.dial_quic_single(false);
+            let fut_with_sni = self.dial_quic_single(true);
+            tokio::pin!(fut_no_sni);
+            tokio::pin!(fut_with_sni);
+
+            let res: Result<(Arc<ActiveQuicSession>, u8), String> = tokio::select! {
+                r_no = &mut fut_no_sni => {
+                    match r_no {
+                        Ok(s) => Ok((s, QUIC_SNI_DISABLED)),
+                        Err(e_no) => match fut_with_sni.await {
+                            Ok(s) => Ok((s, QUIC_SNI_ENABLED)),
+                            Err(e_sni) => Err(format!("{} | {}", e_no, e_sni)),
+                        },
+                    }
+                }
+                r_sni = &mut fut_with_sni => {
+                    match r_sni {
+                        Ok(s) => Ok((s, QUIC_SNI_ENABLED)),
+                        Err(e_sni) => match fut_no_sni.await {
+                            Ok(s) => Ok((s, QUIC_SNI_DISABLED)),
+                            Err(e_no) => Err(format!("{} | {}", e_sni, e_no)),
+                        },
+                    }
+                }
+            };
+
+            return match res {
+                Ok((sess, chosen)) => {
+                    let _ = self.quic_sni_mode.compare_exchange(
+                        QUIC_SNI_AUTO,
+                        chosen,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    Ok(sess)
+                }
+                Err(e) => Err(e),
+            };
+        }
+
+        let enable_sni = cur == QUIC_SNI_ENABLED;
+        match self.dial_quic_single(enable_sni).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                self.quic_sni_mode.store(QUIC_SNI_AUTO, Ordering::SeqCst);
+                Err(e)
+            }
+        }
     }
 
     async fn get_quic_session(&self) -> Result<Arc<ActiveQuicSession>, String> {
@@ -512,6 +583,7 @@ pub fn start_veil_client_tunnel(
         quic_timeout: Duration::from_millis(cfg.quic_timeout_ms.clamp(400, 10_000)),
         recovery_interval: Duration::from_secs(cfg.fallback_recovery_secs.max(5)),
         quic_session: AsyncMutex::new(None),
+        quic_sni_mode: AtomicU8::new(QUIC_SNI_AUTO),
         in_fallback: AtomicBool::new(false),
         last_fallback_at_ms: AtomicU64::new(0),
         next_udp_flow_id: AtomicU32::new(1),
@@ -524,10 +596,23 @@ pub fn start_veil_client_tunnel(
     let warm_t = transport.clone();
     tokio::spawn(async move {
         if warm_t.get_quic_session().await.is_err() && warm_t.auto_fallback {
-            if let Ok(rtt) = warm_t.h2_fallback.probe_connectivity().await {
-                warm_t
-                    .metrics
-                    .set_status(format!("Stealth TLS/H2 active ({} ms)", rtt));
+            match warm_t.h2_fallback.probe_connectivity().await {
+                Ok(rtt) => {
+                    warm_t
+                        .metrics
+                        .set_status(format!("Stealth TLS/H2 active ({} ms)", rtt));
+                    push_log(
+                        &warm_t.logs,
+                        format!("[Veil] Stealth TLS/H2 fallback connected (RTT {} ms)", rtt),
+                    );
+                }
+                Err(e) => {
+                    warm_t.metrics.set_status(format!("Fallback dial error: {}", e));
+                    push_log(
+                        &warm_t.logs,
+                        format!("[Veil] Stealth TLS/H2 fallback warning: {}", e),
+                    );
+                }
             }
         }
     });

@@ -2160,6 +2160,8 @@ fn spawn_and_monitor_singbox(
         (None, false)
     };
 
+    let veil_logs_buf = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+
     let (veil_handle, veil_is_entry) = if let Some((vp_prof, vp_port, is_entry)) = veil_target {
         let _rt_guard = tauri::async_runtime::handle().inner().enter();
         let secret = vp_prof
@@ -2188,9 +2190,8 @@ fn spawn_and_monitor_singbox(
             quic_timeout_ms: 1800,
             fallback_recovery_secs: 45,
         };
-        let v_logs = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-        let h = crate::veil::start_veil_client_tunnel(cfg, v_logs.clone())?;
-        if let (Ok(mut src), Ok(mut dst)) = (v_logs.lock(), enigma_logs_buf.lock()) {
+        let h = crate::veil::start_veil_client_tunnel(cfg, veil_logs_buf.clone())?;
+        if let (Ok(mut src), Ok(mut dst)) = (veil_logs_buf.lock(), enigma_logs_buf.lock()) {
             for line in src.drain(..) {
                 dst.push(line);
             }
@@ -2230,9 +2231,8 @@ fn spawn_and_monitor_singbox(
                 pool_size: op_prof.obscure_pool_size.unwrap_or(3).clamp(1, 8) as usize,
                 split_chunk_kb: op_prof.obscure_chunk_kb.unwrap_or(10).clamp(4, 64) as usize,
             };
-            let o_logs = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-            let h = crate::obscure::start_obscure_client_tunnel(cfg, o_logs.clone())?;
-            if let (Ok(mut src), Ok(mut dst)) = (o_logs.lock(), enigma_logs_buf.lock()) {
+            let h = crate::obscure::start_obscure_client_tunnel(cfg, veil_logs_buf.clone())?;
+            if let (Ok(mut src), Ok(mut dst)) = (veil_logs_buf.lock(), enigma_logs_buf.lock()) {
                 for line in src.drain(..) {
                     dst.push(line);
                 }
@@ -2548,6 +2548,15 @@ fn spawn_and_monitor_singbox(
     } else {
         None
     };
+    let is_veil_or_obscure_proto = matches!(profile.protocol.as_str(), "veil" | "obscure")
+        || bridge_entry
+            .map(|e| matches!(e.protocol.as_str(), "veil" | "obscure"))
+            .unwrap_or(false);
+    let veil_logs_for_loop = if is_veil_or_obscure_proto {
+        Some(veil_logs_buf)
+    } else {
+        None
+    };
 
     // Active handshake probe for WireGuard / AmneziaWG / Enigma / Hydra:
     // Proactively triggers WireGuard Handshake Initiation via local proxy (127.0.0.1:2081)
@@ -2604,6 +2613,13 @@ fn spawn_and_monitor_singbox(
                     if let Some(ref elogs_arc) = enigma_logs_for_loop {
                         if let Ok(mut elogs) = elogs_arc.lock() {
                             for line in elogs.drain(..) {
+                                push_log(&mut guard.logs, line);
+                            }
+                        }
+                    }
+                    if let Some(ref vlogs_arc) = veil_logs_for_loop {
+                        if let Ok(mut vlogs) = vlogs_arc.lock() {
+                            for line in vlogs.drain(..) {
                                 push_log(&mut guard.logs, line);
                             }
                         }
