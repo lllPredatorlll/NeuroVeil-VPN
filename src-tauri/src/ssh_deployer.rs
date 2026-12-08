@@ -1,10 +1,12 @@
 use crate::models::{
     format_host_port, is_hydra_protocol, strip_ip_brackets, BridgeClientConfig,
-    CreateBridgeClientRequest, DeployResult, VpnProfile, VpsAdminState, VpsContainerInfo,
-    VpsCredentials, VpsMultiProtocolGroup,
+    CreateBridgeClientRequest, DeployResult, GeneratedSshKeyPair, VpnProfile, VpsAdminState,
+    VpsContainerInfo, VpsCredentials, VpsMultiProtocolGroup, VpsSshKeyInfo,
 };
 use crate::singbox::{build_awg_conf, build_bridge_exit_nodes, build_profile_uri, urlencoding};
+use base64::Engine as _;
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
+use russh::keys::{self as russh_keys, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{ChannelMsg, Preferred};
 use serde_json::json;
 use std::collections::HashSet;
@@ -195,6 +197,215 @@ fi
         cdir = cdir,
         ext_p = ext_port,
         wg_p = wg_port
+    )
+}
+
+const VEIL_PROTO_CARGO_TOML: &str = include_str!("../veil-proto/Cargo.toml");
+const VEIL_PROTO_LIB_RS: &str = include_str!("../veil-proto/src/lib.rs");
+const VEIL_PROTO_CORE_RS: &str = include_str!("../veil-proto/src/veil_core.rs");
+const VEIL_PROTO_OBSCURE_RS: &str = include_str!("../veil-proto/src/obscure.rs");
+const VEIL_PROTO_VEIL_RS: &str = include_str!("../veil-proto/src/veil.rs");
+const VEIL_PROTO_SERVER_RS: &str = include_str!("../veil-proto/src/veil_server.rs");
+const VEIL_PROTO_BIN_RS: &str = include_str!("../veil-proto/src/bin/neuroveil_veil_srv.rs");
+
+fn build_veil_server_install_cmd() -> String {
+    format!(
+        r#"set -e
+if [ -x /usr/local/bin/neuroveil-veil-srv ] && /usr/local/bin/neuroveil-veil-srv --help >/dev/null 2>&1; then
+    echo "VEIL_SRV_READY"
+    exit 0
+fi
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|amd64) BIN_NAME="neuroveil-veil-srv-linux-amd64" ;;
+    aarch64|arm64) BIN_NAME="neuroveil-veil-srv-linux-arm64" ;;
+    *) BIN_NAME="" ;;
+esac
+
+if [ -n "$BIN_NAME" ]; then
+    DL_URL="https://github.com/lllPredatorlll/NeuroVeil-VPN/releases/latest/download/$BIN_NAME"
+    if curl -fsSL --connect-timeout 10 --max-time 60 "$DL_URL" -o /usr/local/bin/neuroveil-veil-srv.tmp 2>/dev/null; then
+        chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
+        if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
+            mv -f /usr/local/bin/neuroveil-veil-srv.tmp /usr/local/bin/neuroveil-veil-srv
+            echo "VEIL_SRV_READY"
+            exit 0
+        fi
+        rm -f /usr/local/bin/neuroveil-veil-srv.tmp
+    fi
+fi
+
+# Fallback: compile from embedded pure-Rust source via Docker rust image or host cargo
+SRC_DIR="/usr/local/src/neuroveil-veil-proto"
+mkdir -p "$SRC_DIR/src/bin"
+cat << 'EOF_VP_CARGO' > "$SRC_DIR/Cargo.toml"
+{cargo_toml}
+EOF_VP_CARGO
+cat << 'EOF_VP_LIB' > "$SRC_DIR/src/lib.rs"
+{lib_rs}
+EOF_VP_LIB
+cat << 'EOF_VP_CORE' > "$SRC_DIR/src/veil_core.rs"
+{core_rs}
+EOF_VP_CORE
+cat << 'EOF_VP_OBS' > "$SRC_DIR/src/obscure.rs"
+{obscure_rs}
+EOF_VP_OBS
+cat << 'EOF_VP_VEIL' > "$SRC_DIR/src/veil.rs"
+{veil_rs}
+EOF_VP_VEIL
+cat << 'EOF_VP_SRV' > "$SRC_DIR/src/veil_server.rs"
+{server_rs}
+EOF_VP_SRV
+cat << 'EOF_VP_BIN' > "$SRC_DIR/src/bin/neuroveil_veil_srv.rs"
+{bin_rs}
+EOF_VP_BIN
+
+BUILT=0
+if command -v docker >/dev/null 2>&1; then
+    if docker run --rm -v "$SRC_DIR":/work -w /work rust:1.85-alpine \
+        sh -c "apk add --no-cache musl-dev gcc >/dev/null 2>&1 && RUSTFLAGS='-C target-feature=+crt-static' CARGO_BUILD_JOBS=2 cargo build --release --bin neuroveil-veil-srv"; then
+        cp -f "$SRC_DIR/target/release/neuroveil-veil-srv" /usr/local/bin/neuroveil-veil-srv.tmp
+        chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
+        if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
+            BUILT=1
+        fi
+    fi
+fi
+
+if [ "$BUILT" -ne 1 ] && command -v cargo >/dev/null 2>&1; then
+    if (cd "$SRC_DIR" && CARGO_BUILD_JOBS=2 cargo build --release --bin neuroveil-veil-srv); then
+        cp -f "$SRC_DIR/target/release/neuroveil-veil-srv" /usr/local/bin/neuroveil-veil-srv.tmp
+        chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
+        if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
+            BUILT=1
+        fi
+    fi
+fi
+
+if [ "$BUILT" -ne 1 ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config >/dev/null 2>&1 || true
+    fi
+    if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
+    fi
+    export PATH="$HOME/.cargo/bin:$PATH"
+    (cd "$SRC_DIR" && CARGO_BUILD_JOBS=2 cargo build --release --bin neuroveil-veil-srv)
+    cp -f "$SRC_DIR/target/release/neuroveil-veil-srv" /usr/local/bin/neuroveil-veil-srv.tmp
+    chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
+    if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
+        BUILT=1
+    fi
+fi
+
+if [ "$BUILT" -ne 1 ]; then
+    echo "Failed to build or verify neuroveil-veil-srv" >&2
+    exit 1
+fi
+mv -f /usr/local/bin/neuroveil-veil-srv.tmp /usr/local/bin/neuroveil-veil-srv
+rm -rf "$SRC_DIR/target" >/dev/null 2>&1 || true
+echo "VEIL_SRV_READY"
+"#,
+        cargo_toml = VEIL_PROTO_CARGO_TOML,
+        lib_rs = VEIL_PROTO_LIB_RS,
+        core_rs = VEIL_PROTO_CORE_RS,
+        obscure_rs = VEIL_PROTO_OBSCURE_RS,
+        veil_rs = VEIL_PROTO_VEIL_RS,
+        server_rs = VEIL_PROTO_SERVER_RS,
+        bin_rs = VEIL_PROTO_BIN_RS,
+    )
+}
+
+fn build_veil_service_start_cmd(
+    unit_prefix: &str, // "veil" or "obscure"
+    cid: &str,
+    cdir: &str,
+    port: u16,
+    secret: &str,
+    sni: &str,
+    mode: &str, // "veil" or "obscure"
+    block_ru: bool,
+) -> String {
+    let ru_flag = if block_ru { " --block-ru" } else { "" };
+    let quic_flag = if mode == "obscure" { " --no-quic" } else { "" };
+    let svc_name = format!("neuroveil-{}-{}", unit_prefix, cid);
+    let cert_file = format!("{}/{}-cert.pem", cdir, unit_prefix);
+    let key_file = format!("{}/{}-key.pem", cdir, unit_prefix);
+    let env_file = format!("{}/{}.env", cdir, unit_prefix);
+
+    format!(
+        r#"set -e
+mkdir -p "{cdir}"
+if [ ! -f "{cert_file}" ] || [ ! -f "{key_file}" ]; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "{key_file}" >/dev/null 2>&1 || openssl genrsa -out "{key_file}" 2048 >/dev/null 2>&1
+    openssl req -new -x509 -key "{key_file}" -out "{cert_file}" -days 3650 -subj "/CN={sni}" -addext "subjectAltName=DNS:{sni},DNS:localhost" >/dev/null 2>&1 || \
+    openssl req -new -x509 -key "{key_file}" -out "{cert_file}" -days 3650 -subj "/CN={sni}" >/dev/null 2>&1
+    chmod 600 "{key_file}"
+fi
+CERT_FP="$(openssl x509 -in "{cert_file}" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//;s/://g' | tr 'A-F' 'a-f')"
+cat << 'EOF_V_ENV' > "{env_file}"
+VEIL_SECRET={secret}
+EOF_V_ENV
+chmod 600 "{env_file}"
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    cat << 'EOF_V_SVC' > "/etc/systemd/system/{svc_name}.service"
+[Unit]
+Description=NeuroVeil {unit_prefix} Protocol Server ({cid})
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile={env_file}
+ExecStart=/usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert {cert_file} --key {key_file}{quic_flag}{ru_flag}
+Restart=always
+RestartSec=2
+OOMScoreAdjust=-900
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF_V_SVC
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable "{svc_name}" >/dev/null 2>&1 || true
+    systemctl restart "{svc_name}"
+    sleep 1
+    if systemctl is-active --quiet "{svc_name}"; then
+        echo "VEIL_SVC_ACTIVE FP=$CERT_FP"
+    else
+        journalctl -u "{svc_name}" -n 15 --no-pager || true
+        exit 1
+    fi
+else
+    if [ -f "{cdir}/{unit_prefix}.pid" ]; then
+        kill "$(cat "{cdir}/{unit_prefix}.pid")" >/dev/null 2>&1 || true
+    fi
+    VEIL_SECRET="{secret}" nohup /usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert "{cert_file}" --key "{key_file}"{quic_flag}{ru_flag} >/var/log/{svc_name}.log 2>&1 &
+    echo $! > "{cdir}/{unit_prefix}.pid"
+    sleep 1
+    if kill -0 "$(cat "{cdir}/{unit_prefix}.pid")" 2>/dev/null; then
+        echo "VEIL_SVC_ACTIVE FP=$CERT_FP"
+    else
+        cat /var/log/{svc_name}.log 2>/dev/null || true
+        exit 1
+    fi
+fi
+"#,
+        cdir = cdir,
+        cert_file = cert_file,
+        key_file = key_file,
+        env_file = env_file,
+        sni = sni,
+        secret = secret,
+        svc_name = svc_name,
+        unit_prefix = unit_prefix,
+        cid = cid,
+        port = port,
+        mode = mode,
+        quic_flag = quic_flag,
+        ru_flag = ru_flag,
     )
 }
 
@@ -503,14 +714,66 @@ async fn detect_active_tunnel_proxy() -> Option<String> {
     None
 }
 
-async fn connect_ssh_endpoint_single(
+#[derive(Clone, Copy)]
+enum SshAuthMethod<'a> {
+    Password(&'a str),
+    PublicKey {
+        private_key: &'a str,
+        passphrase: Option<&'a str>,
+    },
+}
+
+fn decode_ssh_private_key(
+    private_key_pem: &str,
+    passphrase: Option<&str>,
+) -> Result<PrivateKey, String> {
+    let trimmed = private_key_pem.trim();
+    if trimmed.is_empty() {
+        return Err("Приватный SSH-ключ не указан.".to_string());
+    }
+    let pass_opt = passphrase.map(|s| s.trim()).filter(|s| !s.is_empty());
+    russh_keys::decode_secret_key(trimmed, pass_opt).map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_lowercase().contains("encrypted") || matches!(e, russh_keys::Error::KeyIsEncrypted) {
+            "Приватный SSH-ключ защищён кодовой фразой (passphrase). Введите её и повторите.".to_string()
+        } else if pass_opt.is_some()
+            && (msg.to_lowercase().contains("decrypt")
+                || msg.to_lowercase().contains("corrupt")
+                || msg.to_lowercase().contains("mac")
+                || msg.to_lowercase().contains("padding"))
+        {
+            "Неверная кодовая фраза (passphrase) для SSH-ключа или повреждённый ключ.".to_string()
+        } else {
+            format!("Некорректный формат приватного SSH-ключа: {}", msg)
+        }
+    })
+}
+
+fn is_ssh_auth_failure(err: &str) -> bool {
+    err.contains("Неверный логин или пароль SSH")
+        || err.contains("Сервер отклонил SSH-ключ")
+        || err.contains("Некорректный формат приватного SSH-ключа")
+        || err.contains("Приватный SSH-ключ")
+        || err.contains("Неверная кодовая фраза")
+}
+
+async fn connect_ssh_endpoint_single_with_auth(
     app: &AppHandle,
     host: &str,
     port: u16,
     username: &str,
-    password: &str,
+    auth: SshAuthMethod<'_>,
     proxy_raw: &str,
 ) -> Result<Handle<SshClientHandler>, String> {
+    // Validate key up front before opening TCP connection
+    let decoded_key = match auth {
+        SshAuthMethod::PublicKey {
+            private_key,
+            passphrase,
+        } => Some(Arc::new(decode_ssh_private_key(private_key, passphrase)?)),
+        SshAuthMethod::Password(_) => None,
+    };
+
     let clean_host = strip_ip_brackets(host);
     let proxy_raw = proxy_raw.trim();
 
@@ -590,48 +853,76 @@ async fn connect_ssh_endpoint_single(
     })?
     .map_err(|e| format!("Ошибка SSH-рукопожатия с {}: {}", clean_host, e))?;
 
-    let auth_res = session
-        .authenticate_password(username.trim(), password)
-        .await
-        .map_err(|e| format!("Ошибка авторизации SSH: {}", e))?;
+    match auth {
+        SshAuthMethod::PublicKey { .. } => {
+            let key = decoded_key.ok_or_else(|| "Приватный SSH-ключ не загружен.".to_string())?;
+            let hash_alg = if key.algorithm().is_rsa() {
+                session
+                    .best_supported_rsa_hash()
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .or(Some(HashAlg::Sha256))
+            } else {
+                None
+            };
+            let auth_res = session
+                .authenticate_publickey(username.trim(), PrivateKeyWithHashAlg::new(key, hash_alg))
+                .await
+                .map_err(|e| format!("Ошибка авторизации по SSH-ключу: {}", e))?;
+            if !auth_res.success() {
+                return Err(
+                    "Сервер отклонил SSH-ключ. Убедитесь, что публичный ключ добавлен в ~/.ssh/authorized_keys на VPS."
+                        .to_string(),
+                );
+            }
+        }
+        SshAuthMethod::Password(password) => {
+            let auth_res = session
+                .authenticate_password(username.trim(), password)
+                .await
+                .map_err(|e| format!("Ошибка авторизации SSH: {}", e))?;
 
-    if !auth_res.success() {
-        let ki = session
-            .authenticate_keyboard_interactive_start(username.trim(), None::<String>)
-            .await
-            .map_err(|e| format!("Ошибка авторизации SSH: {}", e))?;
-
-        match ki {
-            KeyboardInteractiveAuthResponse::Success => {}
-            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let responses = vec![password.to_string(); prompts.len()];
-                let ki2 = session
-                    .authenticate_keyboard_interactive_respond(responses)
+            if !auth_res.success() {
+                let ki = session
+                    .authenticate_keyboard_interactive_start(username.trim(), None::<String>)
                     .await
                     .map_err(|e| format!("Ошибка авторизации SSH: {}", e))?;
-                if !matches!(ki2, KeyboardInteractiveAuthResponse::Success) {
-                    return Err("Неверный логин или пароль SSH".to_string());
+
+                match ki {
+                    KeyboardInteractiveAuthResponse::Success => {}
+                    KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let responses = vec![password.to_string(); prompts.len()];
+                        let ki2 = session
+                            .authenticate_keyboard_interactive_respond(responses)
+                            .await
+                            .map_err(|e| format!("Ошибка авторизации SSH: {}", e))?;
+                        if !matches!(ki2, KeyboardInteractiveAuthResponse::Success) {
+                            return Err("Неверный логин или пароль SSH".to_string());
+                        }
+                    }
+                    _ => return Err("Неверный логин или пароль SSH".to_string()),
                 }
             }
-            _ => return Err("Неверный логин или пароль SSH".to_string()),
         }
     }
 
     Ok(session)
 }
 
-async fn connect_ssh_endpoint(
+async fn connect_ssh_endpoint_with_auth(
     app: &AppHandle,
     host: &str,
     port: u16,
     username: &str,
-    password: &str,
+    auth: SshAuthMethod<'_>,
     proxy_raw: &str,
 ) -> Result<Handle<SshClientHandler>, String> {
-    match connect_ssh_endpoint_single(app, host, port, username, password, proxy_raw).await {
+    match connect_ssh_endpoint_single_with_auth(app, host, port, username, auth, proxy_raw).await {
         Ok(sess) => Ok(sess),
         Err(first_err) => {
-            if first_err.contains("Неверный логин или пароль SSH") {
+            if is_ssh_auth_failure(&first_err) {
                 return Err(first_err);
             }
             if let Some(tunnel_proxy) = detect_active_tunnel_proxy().await {
@@ -643,12 +934,12 @@ async fn connect_ssh_endpoint(
                             first_err
                         ),
                     );
-                    match connect_ssh_endpoint_single(
+                    match connect_ssh_endpoint_single_with_auth(
                         app,
                         host,
                         port,
                         username,
-                        password,
+                        auth,
                         &tunnel_proxy,
                     )
                     .await
@@ -666,12 +957,12 @@ async fn connect_ssh_endpoint(
                         }
                         Err(tunnel_err) => {
                             if tunnel_proxy == "socks5://127.0.0.1:2081" {
-                                if let Ok(sess2) = connect_ssh_endpoint_single(
+                                if let Ok(sess2) = connect_ssh_endpoint_single_with_auth(
                                     app,
                                     host,
                                     port,
                                     username,
-                                    password,
+                                    auth,
                                     "socks5://127.0.0.1:2080",
                                 )
                                 .await
@@ -703,6 +994,25 @@ async fn connect_ssh_endpoint(
     }
 }
 
+async fn connect_ssh_endpoint(
+    app: &AppHandle,
+    host: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    proxy_raw: &str,
+) -> Result<Handle<SshClientHandler>, String> {
+    connect_ssh_endpoint_with_auth(
+        app,
+        host,
+        port,
+        username,
+        SshAuthMethod::Password(password),
+        proxy_raw,
+    )
+    .await
+}
+
 async fn connect_ssh(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -711,7 +1021,23 @@ async fn connect_ssh(
     let port = creds.ssh_port;
     let proxy_raw = creds.ssh_proxy.trim();
 
-    connect_ssh_endpoint(app, host, port, &creds.username, &creds.password, proxy_raw).await
+    let use_key = creds.ssh_auth_mode.trim().eq_ignore_ascii_case("key")
+        || (creds.password.trim().is_empty() && !creds.ssh_private_key.trim().is_empty());
+
+    let auth = if use_key {
+        SshAuthMethod::PublicKey {
+            private_key: creds.ssh_private_key.trim(),
+            passphrase: if creds.ssh_key_passphrase.trim().is_empty() {
+                None
+            } else {
+                Some(creds.ssh_key_passphrase.trim())
+            },
+        }
+    } else {
+        SshAuthMethod::Password(&creds.password)
+    };
+
+    connect_ssh_endpoint_with_auth(app, host, port, &creds.username, auth, proxy_raw).await
 }
 
 async fn run_remote_cmd(
@@ -903,10 +1229,12 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_wg
         || creds.deploy_enigma
         || creds.deploy_hydra
+        || creds.deploy_veil
+        || creds.deploy_obscure
         || creds.deploy_shadowtls;
 
     if !any_proto {
-        return Err("Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS Reality, Enigma v1, Amnezia 3.1, Гибрид AWG + Reality, WireGuard или Hysteria 2)".to_string());
+        return Err("Выберите хотя бы один протокол для развертывания (Veil, Obscure, Enigma v2 Hydra, VLESS Reality, Enigma v1, Amnezia 3.1, Гибрид AWG + Reality, WireGuard или Hysteria 2)".to_string());
     }
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;
@@ -937,6 +1265,12 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
     }
     if creds.deploy_hydra && creds.hydra_port == 0 {
         creds.hydra_port = 2053;
+    }
+    if creds.deploy_veil && creds.veil_port == 0 {
+        creds.veil_port = 2083;
+    }
+    if creds.deploy_obscure && creds.obscure_port == 0 {
+        creds.obscure_port = 2087;
     }
     if need_vless_server && creds.vless_port == 0 {
         creds.vless_port = 443;
@@ -1297,6 +1631,28 @@ ls -1d /opt/neuroveil/containers/*/meta.json /etc/sing-box/config.json 2>/dev/nu
             &format!(
                 "Enigma v2 Hydra в контейнере {}: внешний TLS TCP {} -> локальный WG UDP {} | подсеть 10.8.{}.0/24",
                 container_id, creds.hydra_port, hydra_wg_port, hydra_octet
+            ),
+        );
+    }
+    if creds.deploy_veil {
+        let orig = creds.veil_port;
+        creds.veil_port = allocate_free_port(orig, &mut used_ports, false);
+        emit_log(
+            app,
+            &format!(
+                "Veil (QUIC/H3 + Stealth Fallback) в контейнере {}: порт UDP+TCP {}",
+                container_id, creds.veil_port
+            ),
+        );
+    }
+    if creds.deploy_obscure {
+        let orig = creds.obscure_port;
+        creds.obscure_port = allocate_free_port(orig, &mut used_ports, false);
+        emit_log(
+            app,
+            &format!(
+                "Obscure (Stealth TLS 1.3 H2 / Split-HTTP) в контейнере {}: порт TCP {}",
+                container_id, creds.obscure_port
             ),
         );
     }
@@ -2281,6 +2637,27 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
             p = creds.webrtc_port
         ));
     }
+    if creds.deploy_veil && creds.veil_port > 0 {
+        proto_labels.push("Veil".to_string());
+        proto_ports.push(creds.veil_port);
+        fw_rules.push_str(&format!(
+            "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/udp >/dev/null 2>&1 || true; ufw allow {p}/tcp >/dev/null 2>&1 || true; fi\n\
+             if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true; fi\n\
+             iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
+             iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
+            p = creds.veil_port
+        ));
+    }
+    if creds.deploy_obscure && creds.obscure_port > 0 {
+        proto_labels.push("Obscure".to_string());
+        proto_ports.push(creds.obscure_port);
+        fw_rules.push_str(&format!(
+            "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/tcp >/dev/null 2>&1 || true; fi\n\
+             if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true; fi\n\
+             iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
+            p = creds.obscure_port
+        ));
+    }
 
     let mut endpoints = Vec::new();
     let mut route_rules = Vec::new();
@@ -2291,6 +2668,8 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
     if creds.deploy_vless_ws && creds.vless_ws_port > 0 { active_tcp_ports.push(creds.vless_ws_port); }
     if creds.deploy_webrtc && creds.webrtc_port > 0 { active_tcp_ports.push(creds.webrtc_port); }
     if creds.deploy_hydra && creds.hydra_port > 0 { active_tcp_ports.push(creds.hydra_port); }
+    if creds.deploy_veil && creds.veil_port > 0 { active_tcp_ports.push(creds.veil_port); }
+    if creds.deploy_obscure && creds.obscure_port > 0 { active_tcp_ports.push(creds.obscure_port); }
 
     let awg1_client_ip6_64 = format!("fd00:10:8:{}::2/64", awg1_octet);
     let awg2_client_ip6_64 = format!("fd00:10:8:{}::2/64", awg2_octet);
@@ -2712,11 +3091,21 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
         "enigma_wg_port": enigma_wg_port,
         "has_hydra": creds.deploy_hydra,
         "hydra_port": creds.hydra_port,
-        "hydra_wg_port": hydra_wg_port
+        "hydra_wg_port": hydra_wg_port,
+        "has_veil": creds.deploy_veil,
+        "veil_port": creds.veil_port,
+        "has_obscure": creds.deploy_obscure,
+        "obscure_port": creds.obscure_port
     });
     let meta_str = serde_json::to_string_pretty(&meta_json).unwrap();
 
-    let start_container_block = if use_docker {
+    let start_container_block = if !need_container {
+        if use_docker {
+            "echo \"true\"\n".to_string()
+        } else {
+            "echo \"active\"\n".to_string()
+        }
+    } else if use_docker {
         format!(
             r#"
 docker rm -f "neuroveil-{cid}" >/dev/null 2>&1 || true
@@ -2880,6 +3269,149 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
                 "Шлюз Enigma v2 Hydra (neuroveil-hydra-{}) не запустился: {}",
                 container_id, h_out
             ));
+        }
+    }
+
+    let mut deployed_veil_secret = String::new();
+    let mut deployed_veil_fp: Option<String> = None;
+    let mut deployed_obscure_secret = String::new();
+    let mut deployed_obscure_fp: Option<String> = None;
+
+    if creds.deploy_veil || creds.deploy_obscure {
+        emit_log(
+            app,
+            "Установка серверного ядра NeuroVeil Veil / Obscure (neuroveil-veil-srv)...",
+        );
+        let install_cmd = build_veil_server_install_cmd();
+        let (v_inst_code, v_inst_out) = run_remote_cmd(&sess, &install_cmd).await?;
+        if v_inst_code != 0 || !v_inst_out.contains("VEIL_SRV_READY") {
+            let _ = sess
+                .disconnect(russh::Disconnect::ByApplication, "error", "en")
+                .await;
+            return Err(format!(
+                "Не удалось установить сервер neuroveil-veil-srv: {}",
+                v_inst_out
+            ));
+        }
+    }
+
+    if creds.deploy_veil {
+        let veil_sni_eff = if creds.veil_sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
+        } else {
+            creds.veil_sni.trim().to_string()
+        };
+        deployed_veil_secret = crate::veil_core::generate_veil_secret()?;
+        emit_log(
+            app,
+            &format!(
+                "Запуск сервера Veil (QUIC/H3 BBR + Stealth Fallback) на UDP+TCP {} (SNI: {})...",
+                creds.veil_port, veil_sni_eff
+            ),
+        );
+        let v_cmd = build_veil_service_start_cmd(
+            "veil",
+            &container_id,
+            &container_dir,
+            creds.veil_port,
+            &deployed_veil_secret,
+            &veil_sni_eff,
+            "veil",
+            creds.block_ru_on_vps,
+        );
+        let (v_code, v_out) = run_remote_cmd(&sess, &v_cmd).await?;
+        if v_code != 0 || !v_out.contains("VEIL_SVC_ACTIVE") {
+            let _ = sess
+                .disconnect(russh::Disconnect::ByApplication, "error", "en")
+                .await;
+            return Err(format!(
+                "Сервер Veil (neuroveil-veil-{}) не запустился: {}",
+                container_id, v_out
+            ));
+        }
+        deployed_veil_fp = v_out
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("FP="))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    if creds.deploy_obscure {
+        let obscure_sni_eff = if creds.obscure_sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
+        } else {
+            creds.obscure_sni.trim().to_string()
+        };
+        deployed_obscure_secret = crate::veil_core::generate_veil_secret()?;
+        emit_log(
+            app,
+            &format!(
+                "Запуск сервера Obscure (Stealth TLS 1.3 H2 + Split-HTTP) на TCP {} (SNI: {})...",
+                creds.obscure_port, obscure_sni_eff
+            ),
+        );
+        let o_cmd = build_veil_service_start_cmd(
+            "obscure",
+            &container_id,
+            &container_dir,
+            creds.obscure_port,
+            &deployed_obscure_secret,
+            &obscure_sni_eff,
+            "obscure",
+            creds.block_ru_on_vps,
+        );
+        let (o_code, o_out) = run_remote_cmd(&sess, &o_cmd).await?;
+        if o_code != 0 || !o_out.contains("VEIL_SVC_ACTIVE") {
+            let _ = sess
+                .disconnect(russh::Disconnect::ByApplication, "error", "en")
+                .await;
+            return Err(format!(
+                "Сервер Obscure (neuroveil-obscure-{}) не запустился: {}",
+                container_id, o_out
+            ));
+        }
+        deployed_obscure_fp = o_out
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("FP="))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    if creds.block_ru_on_vps {
+        emit_log(app, "Применение серверного правила блокировки RU-трафика (geoip:ru + .ru / .рф / .su)...");
+        apply_vps_block_ru_on_session(app, &sess, true).await?;
+    }
+
+    if creds.enable_ufw {
+        emit_log(app, "Настройка автоматического фаервола UFW (закрытие всех портов, кроме SSH и VPN)...");
+        apply_vps_ufw_on_session(app, &sess, ssh_port, true).await?;
+    } else if is_additional_container {
+        let (_, ufw_chk) = run_remote_cmd(
+            &sess,
+            "if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | head -n 1 | grep -qi \"active\"; then echo active; else echo inactive; fi",
+        )
+        .await
+        .unwrap_or((1, "inactive".to_string()));
+        if ufw_chk.lines().any(|l| l.trim() == "active") {
+            emit_log(app, "Обнаружен активный UFW — обновление правил для портов нового контейнера...");
+            let _ = apply_vps_ufw_on_session(app, &sess, ssh_port, true).await;
+        }
+    }
+
+    if creds.setup_ssh_key_on_deploy && !creds.ssh_private_key.trim().is_empty() {
+        let pass_opt = if creds.ssh_key_passphrase.trim().is_empty() {
+            None
+        } else {
+            Some(creds.ssh_key_passphrase.trim())
+        };
+        emit_log(app, "Установка SSH-ключа в ~/.ssh/authorized_keys на VPS...");
+        let key_info = inspect_ssh_private_key(creds.ssh_private_key.trim(), pass_opt)?;
+        let norm_pub = validate_and_normalize_public_key(&key_info.public_key)?;
+        install_vps_ssh_key_on_session(app, &sess, &norm_pub).await?;
+        verify_ssh_key_login(app, &creds, creds.ssh_private_key.trim(), pass_opt).await?;
+        if creds.disable_ssh_password_auth {
+            emit_log(app, "Отключение входа по SSH-паролю (ключ подтверждён)...");
+            apply_vps_ssh_password_auth_on_session(app, &sess, false).await?;
         }
     }
 
@@ -3295,6 +3827,78 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         created_profiles.push(hydra_profile);
     }
 
+    if creds.deploy_veil {
+        let veil_sni_eff = if creds.veil_sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
+        } else {
+            creds.veil_sni.trim().to_string()
+        };
+        let mut veil_profile = VpnProfile {
+            id: Uuid::new_v4().to_string(),
+            name: format_prof_name("Veil QUIC", creds.veil_port),
+            protocol: "veil".to_string(),
+            server: connect_host.clone(),
+            port: creds.veil_port,
+            sni: veil_sni_eff,
+            password: deployed_veil_secret.clone(),
+            veil_secret: Some(deployed_veil_secret),
+            veil_cert_sha256: deployed_veil_fp,
+            veil_padding: Some(true),
+            veil_auto_fallback: Some(true),
+            up_mbps: 100,
+            down_mbps: 100,
+            pinned_on_pc: Some(true),
+            container_id: Some(container_id.clone()),
+            ..Default::default()
+        };
+        veil_profile.uri = build_profile_uri(&veil_profile);
+        created_profiles.push(veil_profile);
+    }
+
+    if creds.deploy_obscure {
+        let obscure_sni_eff = if creds.obscure_sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
+        } else {
+            creds.obscure_sni.trim().to_string()
+        };
+        let obs_mode = if creds.obscure_mode.trim().eq_ignore_ascii_case("split") {
+            "split".to_string()
+        } else {
+            "h2".to_string()
+        };
+        let obs_label = if obs_mode == "split" {
+            "Obscure Split-HTTP"
+        } else {
+            "Obscure Stealth H2"
+        };
+        let mut obscure_profile = VpnProfile {
+            id: Uuid::new_v4().to_string(),
+            name: format_prof_name(obs_label, creds.obscure_port),
+            protocol: "obscure".to_string(),
+            server: connect_host.clone(),
+            port: creds.obscure_port,
+            sni: obscure_sni_eff,
+            password: deployed_obscure_secret.clone(),
+            veil_secret: Some(deployed_obscure_secret),
+            veil_cert_sha256: deployed_obscure_fp,
+            veil_padding: Some(true),
+            obscure_mode: Some(obs_mode),
+            obscure_relay_url: creds
+                .obscure_relay_url
+                .clone()
+                .filter(|s| !s.trim().is_empty()),
+            obscure_chunk_kb: Some(10),
+            obscure_pool_size: Some(3),
+            up_mbps: 100,
+            down_mbps: 100,
+            pinned_on_pc: Some(true),
+            container_id: Some(container_id.clone()),
+            ..Default::default()
+        };
+        obscure_profile.uri = build_profile_uri(&obscure_profile);
+        created_profiles.push(obscure_profile);
+    }
+
     emit_log(
         app,
         &format!(
@@ -3533,6 +4137,17 @@ rm -f /var/log/neuroveil-enigma-*.log
 rm -f /usr/local/bin/neuroveil-hydra-srv
 rm -f /usr/local/src/neuroveil-hydra-srv.c
 rm -f /var/log/neuroveil-hydra-*.log
+for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
+    [ -f "$svc" ] || continue
+    bn="$(basename "$svc" .service)"
+    systemctl stop "$bn" >/dev/null 2>&1 || true
+    systemctl disable "$bn" >/dev/null 2>&1 || true
+    rm -f "$svc"
+done
+pkill -f neuroveil-veil-srv >/dev/null 2>&1 || true
+rm -f /usr/local/bin/neuroveil-veil-srv
+rm -rf /usr/local/src/neuroveil-veil-proto
+rm -f /var/log/neuroveil-veil-*.log /var/log/neuroveil-obscure-*.log
 rm -f /usr/local/bin/neuroveil-antisleep.sh
 rm -f /var/run/neuroveil-antisleep.pid
 rm -f /etc/sysctl.d/99-neuroveil-vpn.conf
@@ -7487,6 +8102,1208 @@ pub async fn set_vps_antisleep(
     }
 }
 
+fn patch_singbox_config_block_ru(
+    cfg: &mut serde_json::Value,
+    enable: bool,
+    srs_path: Option<&str>,
+) {
+    let Some(root) = cfg.as_object_mut() else {
+        return;
+    };
+
+    let route_val = root
+        .entry("route".to_string())
+        .or_insert_with(|| json!({ "rules": [], "final": "direct" }));
+    let Some(route_obj) = route_val.as_object_mut() else {
+        return;
+    };
+
+    if !route_obj.contains_key("final") {
+        route_obj.insert("final".to_string(), json!("direct"));
+    }
+
+    // 1. Clean any previously injected NeuroVeil RU-block rules (idempotent)
+    let mut existing_rules: Vec<serde_json::Value> = route_obj
+        .get("rules")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    existing_rules.retain(|r| {
+        let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        if action == "reject" {
+            let is_ru_domain = r
+                .get("domain_suffix")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|x| x.as_str() == Some(".xn--p1ai")))
+                .unwrap_or(false);
+            let is_ru_geoip = r
+                .get("rule_set")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|x| x.as_str() == Some("geoip-ru")))
+                .unwrap_or(false);
+            if is_ru_domain || is_ru_geoip {
+                return false;
+            }
+        }
+        if action == "sniff" && r.get("timeout").and_then(|v| v.as_str()) == Some("100ms") {
+            return false;
+        }
+        true
+    });
+
+    // 2. Clean any previously injected geoip-ru rule_set
+    let mut existing_sets: Vec<serde_json::Value> = route_obj
+        .get("rule_set")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    existing_sets.retain(|rs| rs.get("tag").and_then(|v| v.as_str()) != Some("geoip-ru"));
+
+    if enable {
+        let mut prefix_rules: Vec<serde_json::Value> = vec![
+            json!({
+                "action": "sniff",
+                "timeout": "100ms"
+            }),
+            json!({
+                "domain_suffix": [".ru", ".xn--p1ai", ".su"],
+                "action": "reject"
+            }),
+        ];
+        if let Some(p) = srs_path {
+            prefix_rules.push(json!({
+                "rule_set": ["geoip-ru"],
+                "action": "reject"
+            }));
+            existing_sets.push(json!({
+                "type": "local",
+                "tag": "geoip-ru",
+                "format": "binary",
+                "path": p
+            }));
+        }
+        prefix_rules.extend(existing_rules);
+        route_obj.insert("rules".to_string(), serde_json::Value::Array(prefix_rules));
+        if !existing_sets.is_empty() {
+            route_obj.insert("rule_set".to_string(), serde_json::Value::Array(existing_sets));
+        }
+    } else {
+        route_obj.insert("rules".to_string(), serde_json::Value::Array(existing_rules));
+        if existing_sets.is_empty() {
+            route_obj.remove("rule_set");
+        } else {
+            route_obj.insert("rule_set".to_string(), serde_json::Value::Array(existing_sets));
+        }
+    }
+}
+
+async fn apply_vps_ufw_on_session(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    ssh_port: u16,
+    enable: bool,
+) -> Result<bool, String> {
+    if !enable {
+        let (_, out) = run_remote_cmd(
+            sess,
+            "if command -v ufw >/dev/null 2>&1; then ufw --force disable >/dev/null 2>&1 || true; fi; echo UFW_DISABLED",
+        )
+        .await?;
+        let _ = out;
+        emit_log(app, "Фаервол UFW на VPS отключён.");
+        return Ok(false);
+    }
+
+    let mut ssh_ports: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    ssh_ports.insert(if ssh_port == 0 { 22 } else { ssh_port });
+    let mut tcp_ports: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    let mut udp_ports: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    let mut has_hopping = false;
+    let mut has_dns_hop = false;
+
+    // Detect live sshd & hydra_srv listening ports + NAT port-hopping redirects
+    let (_, probe_out) = run_remote_cmd(
+        sess,
+        r#"
+echo "===SSHD==="
+ss -tlpnH 2>/dev/null | grep -iE 'sshd|dropbear' | awk '{print $4}' | rev | cut -d: -f1 | rev | grep -E '^[0-9]+$' | sort -un || true
+echo "===HYDRA==="
+ss -tlpnH 2>/dev/null | grep -i 'hydra' | awk '{print $4}' | rev | cut -d: -f1 | rev | grep -E '^[0-9]+$' | sort -un || true
+echo "===NAT==="
+iptables -t nat -S PREROUTING 2>/dev/null || true
+echo "===DIRS==="
+[ -f /etc/sing-box/config.json ] && echo "/etc/sing-box"
+for d in /opt/neuroveil/containers/*; do [ -f "$d/config.json" ] && echo "$d"; done 2>/dev/null || true
+"#,
+    )
+    .await
+    .unwrap_or((0, String::new()));
+
+    let mut section = "";
+    let mut cfg_dirs: Vec<String> = Vec::new();
+    for line in probe_out.lines() {
+        let t = line.trim();
+        if t == "===SSHD===" || t == "===HYDRA===" || t == "===NAT===" || t == "===DIRS===" {
+            section = t;
+            continue;
+        }
+        if t.is_empty() {
+            continue;
+        }
+        match section {
+            "===SSHD===" => {
+                if let Ok(p) = t.parse::<u16>() {
+                    if p > 0 {
+                        ssh_ports.insert(p);
+                    }
+                }
+            }
+            "===HYDRA===" => {
+                if let Ok(p) = t.parse::<u16>() {
+                    if p > 0 {
+                        tcp_ports.insert(p);
+                    }
+                }
+            }
+            "===NAT===" => {
+                if t.contains("20000:65000") {
+                    has_hopping = true;
+                }
+                if t.contains("--dport 53 ") || t.ends_with("--dport 53") {
+                    has_dns_hop = true;
+                }
+            }
+            "===DIRS===" => {
+                cfg_dirs.push(t.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    // Parse every NeuroVeil container config & metadata to collect exact VPN ports
+    for dir in &cfg_dirs {
+        let (_, cfg_raw) = run_remote_cmd(sess, &format!("cat \"{}/config.json\" 2>/dev/null || true", dir))
+            .await
+            .unwrap_or((1, String::new()));
+        let (_, meta_raw) = run_remote_cmd(sess, &format!("cat \"{}/meta.json\" 2>/dev/null || true", dir))
+            .await
+            .unwrap_or((1, String::new()));
+        let (_, enigma_raw) = run_remote_cmd(sess, &format!("cat \"{}/enigma.json\" 2>/dev/null || true", dir))
+            .await
+            .unwrap_or((1, String::new()));
+        let (_, hydra_raw) = run_remote_cmd(sess, &format!("cat \"{}/hydra.json\" 2>/dev/null || true", dir))
+            .await
+            .unwrap_or((1, String::new()));
+
+        if let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&cfg_raw) {
+            if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+                for ib in inbounds {
+                    let typ = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let port = ib.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    if port == 0 {
+                        continue;
+                    }
+                    match typ {
+                        "hysteria2" | "tuic" => {
+                            udp_ports.insert(port);
+                        }
+                        "shadowsocks" => {
+                            tcp_ports.insert(port);
+                            udp_ports.insert(port);
+                        }
+                        _ => {
+                            tcp_ports.insert(port);
+                        }
+                    }
+                }
+            }
+            if let Some(endpoints) = cfg.get("endpoints").and_then(|v| v.as_array()) {
+                for ep in endpoints {
+                    let tag = ep.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                    // Internal loopback WG endpoints for Enigma/Hydra must NOT be exposed externally
+                    if tag == "enigma-in" || tag == "hydra-in" {
+                        continue;
+                    }
+                    let port = ep.get("listen_port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    if port > 0 {
+                        udp_ports.insert(port);
+                    }
+                }
+            }
+        }
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw) {
+            if meta.get("enable_port_hopping").and_then(|v| v.as_bool()).unwrap_or(false) {
+                has_hopping = true;
+            }
+            if let Some(ep) = meta.get("enigma_port").and_then(|v| v.as_u64()) {
+                if ep > 0 && meta.get("has_enigma").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    udp_ports.insert(ep as u16);
+                }
+            }
+            if let Some(hp) = meta.get("hydra_port").and_then(|v| v.as_u64()) {
+                if hp > 0 && meta.get("has_hydra").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    tcp_ports.insert(hp as u16);
+                }
+            }
+            if let Some(vp) = meta.get("veil_port").and_then(|v| v.as_u64()) {
+                if vp > 0 && meta.get("has_veil").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    tcp_ports.insert(vp as u16);
+                    udp_ports.insert(vp as u16);
+                }
+            }
+            if let Some(op) = meta.get("obscure_port").and_then(|v| v.as_u64()) {
+                if op > 0 && meta.get("has_obscure").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    tcp_ports.insert(op as u16);
+                }
+            }
+        }
+        if let Ok(ej) = serde_json::from_str::<serde_json::Value>(&enigma_raw) {
+            if let Some(p) = ej.get("external_port").and_then(|v| v.as_u64()) {
+                if p > 0 {
+                    udp_ports.insert(p as u16);
+                }
+            }
+        }
+        if let Ok(hj) = serde_json::from_str::<serde_json::Value>(&hydra_raw) {
+            if let Some(p) = hj.get("external_port").and_then(|v| v.as_u64()) {
+                if p > 0 {
+                    tcp_ports.insert(p as u16);
+                }
+            }
+        }
+    }
+
+    let mut rules_script = String::new();
+    for p in &ssh_ports {
+        rules_script.push_str(&format!("ufw allow {}/tcp comment 'NeuroVeil SSH' >/dev/null 2>&1\n", p));
+    }
+    for p in &tcp_ports {
+        if !ssh_ports.contains(p) {
+            rules_script.push_str(&format!("ufw allow {}/tcp comment 'NeuroVeil VPN' >/dev/null 2>&1\n", p));
+        }
+    }
+    for p in &udp_ports {
+        rules_script.push_str(&format!("ufw allow {}/udp comment 'NeuroVeil VPN' >/dev/null 2>&1\n", p));
+    }
+    if has_hopping {
+        rules_script.push_str("ufw allow 20000:65000/udp comment 'NeuroVeil Hopping' >/dev/null 2>&1\n");
+    }
+    if has_dns_hop {
+        rules_script.push_str("ufw allow 53/udp comment 'NeuroVeil Hopping DNS' >/dev/null 2>&1\n");
+    }
+
+    let apply_cmd = format!(
+        r#"set -e
+if ! command -v ufw >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq ufw >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q ufw >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q ufw >/dev/null 2>&1 || true
+    fi
+fi
+if ! command -v ufw >/dev/null 2>&1; then
+    echo "ERR_NO_UFW"
+    exit 1
+fi
+
+if [ -f /etc/default/ufw ]; then
+    sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw || true
+    sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw || true
+fi
+
+ufw --force reset >/dev/null 2>&1 || true
+ufw default deny incoming >/dev/null 2>&1
+ufw default allow outgoing >/dev/null 2>&1
+ufw default allow routed >/dev/null 2>&1 || true
+{rules_script}
+ufw --force enable >/dev/null 2>&1
+if ufw status 2>/dev/null | head -n 1 | grep -qi "active"; then
+    echo "UFW_ACTIVE"
+else
+    echo "ERR_UFW_INACTIVE"
+    ufw status 2>&1 || true
+    exit 1
+fi
+"#,
+        rules_script = rules_script
+    );
+
+    let (code, out) = run_remote_cmd(sess, &apply_cmd).await?;
+    if code != 0 || !out.contains("UFW_ACTIVE") {
+        return Err(format!("Не удалось включить фаервол UFW на VPS (code {}): {}", code, out.trim()));
+    }
+
+    let ssh_list: Vec<String> = ssh_ports.iter().map(|p| p.to_string()).collect();
+    let tcp_list: Vec<String> = tcp_ports.iter().map(|p| p.to_string()).collect();
+    let udp_list: Vec<String> = udp_ports.iter().map(|p| p.to_string()).collect();
+    emit_log(
+        app,
+        &format!(
+            "Фаервол UFW активирован (default deny incoming). Открыто: SSH [{}], TCP [{}], UDP [{}]{}.",
+            ssh_list.join(", "),
+            if tcp_list.is_empty() { "—".to_string() } else { tcp_list.join(", ") },
+            if udp_list.is_empty() { "—".to_string() } else { udp_list.join(", ") },
+            if has_hopping { " + Port Hopping 20000:65000/udp" } else { "" }
+        ),
+    );
+    Ok(true)
+}
+
+pub async fn set_vps_ufw(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    enable: bool,
+) -> Result<bool, String> {
+    emit_log(
+        app,
+        if enable {
+            "Настройка и включение автоматического фаервола UFW на VPS..."
+        } else {
+            "Отключение фаервола UFW на VPS..."
+        },
+    );
+    let sess = connect_ssh(app, creds).await?;
+    let res = apply_vps_ufw_on_session(app, &sess, creds.ssh_port, enable).await;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    res
+}
+
+async fn apply_vps_block_ru_on_session(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    enable: bool,
+) -> Result<bool, String> {
+    let mut has_srs = false;
+    if enable {
+        let (_, dl_out) = run_remote_cmd(
+            sess,
+            r#"
+mkdir -p /opt/neuroveil
+NEED_DL=1
+if [ -f /opt/neuroveil/geoip-ru.srs ]; then
+    SZ=$(wc -c < /opt/neuroveil/geoip-ru.srs 2>/dev/null | tr -d ' ')
+    if [ "${SZ:-0}" -ge 1000 ]; then NEED_DL=0; fi
+fi
+if [ "$NEED_DL" = "1" ]; then
+    curl -fsSL --connect-timeout 10 --max-time 25 "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs" -o /opt/neuroveil/geoip-ru.srs.tmp 2>/dev/null \
+      || curl -fsSL --connect-timeout 10 --max-time 25 "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-ru.srs" -o /opt/neuroveil/geoip-ru.srs.tmp 2>/dev/null \
+      || true
+    if [ -f /opt/neuroveil/geoip-ru.srs.tmp ]; then
+        SZ=$(wc -c < /opt/neuroveil/geoip-ru.srs.tmp 2>/dev/null | tr -d ' ')
+        if [ "${SZ:-0}" -ge 1000 ]; then
+            mv -f /opt/neuroveil/geoip-ru.srs.tmp /opt/neuroveil/geoip-ru.srs
+        else
+            rm -f /opt/neuroveil/geoip-ru.srs.tmp
+        fi
+    fi
+fi
+if [ -f /opt/neuroveil/geoip-ru.srs ] && [ "$(wc -c < /opt/neuroveil/geoip-ru.srs | tr -d ' ')" -ge 1000 ]; then
+    echo "SRS_OK"
+else
+    echo "SRS_MISSING"
+fi
+"#,
+        )
+        .await
+        .unwrap_or((1, String::new()));
+        has_srs = dl_out.lines().any(|l| l.trim() == "SRS_OK");
+        if !has_srs {
+            emit_log(
+                app,
+                "Предупреждение: не удалось скачать базу geoip-ru.srs — будет применена блокировка доменов .ru / .рф / .su.",
+            );
+        }
+    }
+
+    let (_, dirs_out) = run_remote_cmd(
+        sess,
+        r#"
+[ -f /etc/sing-box/config.json ] && echo "legacy|/etc/sing-box"
+for d in /opt/neuroveil/containers/*; do
+    if [ -f "$d/config.json" ]; then
+        cid=$(basename "$d")
+        echo "$cid|$d"
+    fi
+done 2>/dev/null || true
+"#,
+    )
+    .await
+    .unwrap_or((0, String::new()));
+
+    let mut updated_count: usize = 0;
+
+    for line in dirs_out.lines() {
+        let t = line.trim();
+        let Some((cid, dir)) = t.split_once('|') else {
+            continue;
+        };
+        let is_legacy = cid == "legacy";
+
+        let (_, cfg_raw) = run_remote_cmd(sess, &format!("cat \"{}/config.json\" 2>/dev/null || true", dir))
+            .await
+            .unwrap_or((1, String::new()));
+        let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&cfg_raw) else {
+            continue;
+        };
+
+        let is_docker = if is_legacy {
+            false
+        } else {
+            let (_, meta_raw) = run_remote_cmd(sess, &format!("cat \"{}/meta.json\" 2>/dev/null || true", dir))
+                .await
+                .unwrap_or((1, String::new()));
+            let meta_docker = serde_json::from_str::<serde_json::Value>(&meta_raw)
+                .ok()
+                .and_then(|m| m.get("runtime").and_then(|v| v.as_str()).map(|s| s == "docker"))
+                .unwrap_or(false);
+            if meta_docker {
+                true
+            } else {
+                let (dc, _) = run_remote_cmd(
+                    sess,
+                    &format!("command -v docker >/dev/null 2>&1 && docker inspect \"neuroveil-{}\" >/dev/null 2>&1", cid),
+                )
+                .await
+                .unwrap_or((1, String::new()));
+                dc == 0
+            }
+        };
+
+        let srs_path_owned = if enable && has_srs {
+            Some(if is_docker {
+                "/etc/sing-box/geoip-ru.srs".to_string()
+            } else {
+                format!("{}/geoip-ru.srs", dir)
+            })
+        } else {
+            None
+        };
+
+        patch_singbox_config_block_ru(&mut cfg, enable, srs_path_owned.as_deref());
+        let new_cfg_str = serde_json::to_string_pretty(&cfg)
+            .map_err(|e| format!("Ошибка сериализации config.json: {}", e))?;
+
+        let copy_srs_cmd = if enable && has_srs {
+            format!("cp -f /opt/neuroveil/geoip-ru.srs \"{}/geoip-ru.srs\"", dir)
+        } else {
+            String::new()
+        };
+
+        let check_and_restart = if is_docker {
+            format!(
+                r#"docker run --rm -v /usr/local/bin/sing-box:/usr/local/bin/sing-box:ro -v "{dir}":/etc/sing-box debian:bookworm-slim /usr/local/bin/sing-box check -c /etc/sing-box/config.json.tmp >/dev/null 2>&1
+mv -f "{dir}/config.json.tmp" "{dir}/config.json"
+docker restart "neuroveil-{cid}" >/dev/null 2>&1 || true"#,
+                dir = dir,
+                cid = cid
+            )
+        } else if is_legacy {
+            format!(
+                r#"/usr/local/bin/sing-box check -c "{dir}/config.json.tmp" >/dev/null 2>&1
+mv -f "{dir}/config.json.tmp" "{dir}/config.json"
+systemctl restart sing-box >/dev/null 2>&1 || true"#,
+                dir = dir
+            )
+        } else {
+            format!(
+                r#"/usr/local/bin/sing-box check -c "{dir}/config.json.tmp" >/dev/null 2>&1
+mv -f "{dir}/config.json.tmp" "{dir}/config.json"
+systemctl restart "neuroveil-{cid}" >/dev/null 2>&1 || true"#,
+                dir = dir,
+                cid = cid
+            )
+        };
+
+        let update_cmd = format!(
+            r#"set -e
+{copy_srs_cmd}
+cat << 'EOF_RU_CFG' > "{dir}/config.json.tmp"
+{new_cfg_str}
+EOF_RU_CFG
+{check_and_restart}
+echo "CONTAINER_RU_OK"
+"#,
+            copy_srs_cmd = copy_srs_cmd,
+            dir = dir,
+            new_cfg_str = new_cfg_str,
+            check_and_restart = check_and_restart
+        );
+
+        let (uc, uo) = run_remote_cmd(sess, &update_cmd).await?;
+        if uc != 0 || !uo.contains("CONTAINER_RU_OK") {
+            let _ = run_remote_cmd(sess, &format!("rm -f \"{}/config.json.tmp\"", dir)).await;
+            return Err(format!(
+                "Ошибка применения правила блокировки RU в контейнере {}: {}",
+                cid,
+                uo.trim()
+            ));
+        }
+        updated_count += 1;
+    }
+
+    let marker_cmd = if enable {
+        "mkdir -p /opt/neuroveil && touch /opt/neuroveil/block_ru.enabled"
+    } else {
+        "rm -f /opt/neuroveil/block_ru.enabled"
+    };
+    let _ = run_remote_cmd(sess, marker_cmd).await;
+
+    if enable {
+        emit_log(
+            app,
+            &format!(
+                "Блокировка RU-трафика на VPS включена ({}, обновлено контейнеров: {}).",
+                if has_srs { "geoip:ru + .ru/.рф/.su" } else { ".ru/.рф/.su" },
+                updated_count
+            ),
+        );
+        Ok(true)
+    } else {
+        emit_log(
+            app,
+            &format!(
+                "Блокировка RU-трафика на VPS отключена (обновлено контейнеров: {}).",
+                updated_count
+            ),
+        );
+        Ok(false)
+    }
+}
+
+pub async fn set_vps_block_ru(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    enable: bool,
+) -> Result<bool, String> {
+    emit_log(
+        app,
+        if enable {
+            "Включение серверной блокировки RU-трафика (geoip:ru + .ru/.рф/.su) на VPS..."
+        } else {
+            "Отключение серверной блокировки RU-трафика на VPS..."
+        },
+    );
+    let sess = connect_ssh(app, creds).await?;
+    let res = apply_vps_block_ru_on_session(app, &sess, enable).await;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    res
+}
+
+struct RingCryptoRng(ring::rand::SystemRandom);
+
+#[derive(Debug)]
+struct RingRngErr;
+
+impl std::fmt::Display for RingRngErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "system RNG failure")
+    }
+}
+
+impl std::error::Error for RingRngErr {}
+
+impl russh_keys::ssh_key::rand_core::TryRng for RingCryptoRng {
+    type Error = RingRngErr;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut buf = [0u8; 8];
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        use ring::rand::SecureRandom;
+        self.0.fill(dst).map_err(|_| RingRngErr)
+    }
+}
+
+impl russh_keys::ssh_key::rand_core::TryCryptoRng for RingCryptoRng {}
+
+fn key_algorithm_label(key: &PrivateKey) -> String {
+    match key.algorithm() {
+        russh_keys::Algorithm::Ed25519 => "Ed25519".to_string(),
+        russh_keys::Algorithm::Rsa { .. } => "RSA".to_string(),
+        russh_keys::Algorithm::Ecdsa { .. } => "ECDSA".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn generate_ssh_keypair(
+    comment: Option<&str>,
+    passphrase: Option<&str>,
+) -> Result<GeneratedSshKeyPair, String> {
+    use ring::rand::SecureRandom;
+    let rng = ring::rand::SystemRandom::new();
+    let mut seed = [0u8; 32];
+    rng.fill(&mut seed)
+        .map_err(|_| "Не удалось сгенерировать случайные байты для SSH-ключа.".to_string())?;
+
+    let clean_comment = comment
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "neuroveil-vpn".to_string());
+
+    let kp = russh_keys::ssh_key::private::Ed25519Keypair::from_seed(&seed);
+    let mut priv_key = PrivateKey::new(
+        russh_keys::ssh_key::private::KeypairData::Ed25519(kp),
+        clean_comment.clone(),
+    )
+    .map_err(|e| format!("Ошибка создания Ed25519 SSH-ключа: {}", e))?;
+
+    let public_key = priv_key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| format!("Ошибка форматирования публичного SSH-ключа: {}", e))?;
+    let fingerprint = priv_key.fingerprint(HashAlg::Sha256).to_string();
+
+    let clean_pass = passphrase.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let encrypted = if let Some(pass) = clean_pass {
+        let mut crypto_rng = RingCryptoRng(ring::rand::SystemRandom::new());
+        priv_key = priv_key
+            .encrypt(&mut crypto_rng, pass)
+            .map_err(|e| format!("Ошибка шифрования SSH-ключа кодовой фразой: {}", e))?;
+        true
+    } else {
+        false
+    };
+
+    let private_key = priv_key
+        .to_openssh(russh_keys::ssh_key::LineEnding::LF)
+        .map_err(|e| format!("Ошибка экспорта приватного SSH-ключа: {}", e))?
+        .to_string();
+
+    Ok(GeneratedSshKeyPair {
+        private_key,
+        public_key,
+        fingerprint,
+        key_type: "Ed25519".to_string(),
+        comment: clean_comment,
+        encrypted,
+    })
+}
+
+pub fn inspect_ssh_private_key(
+    private_key_pem: &str,
+    passphrase: Option<&str>,
+) -> Result<GeneratedSshKeyPair, String> {
+    let key = decode_ssh_private_key(private_key_pem, passphrase)?;
+    let public_key = key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| format!("Ошибка извлечения публичного ключа: {}", e))?;
+    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    let key_type = key_algorithm_label(&key);
+    let comment = key.comment().to_string();
+    let encrypted = passphrase.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || private_key_pem.contains("ENCRYPTED")
+        || key.is_encrypted();
+
+    Ok(GeneratedSshKeyPair {
+        private_key: private_key_pem.trim().to_string(),
+        public_key,
+        fingerprint,
+        key_type,
+        comment,
+        encrypted,
+    })
+}
+
+fn validate_and_normalize_public_key(pub_key: &str) -> Result<String, String> {
+    let line = pub_key.trim();
+    if line.is_empty() {
+        return Err("Публичный SSH-ключ не указан.".to_string());
+    }
+    if line.contains('\n') || line.contains('\r') {
+        return Err("Публичный SSH-ключ должен быть одной строкой (например: ssh-ed25519 AAAA... comment).".to_string());
+    }
+    let parsed = PublicKey::from_openssh(line)
+        .map_err(|e| format!("Некорректный формат публичного SSH-ключа: {}", e))?;
+    parsed
+        .to_openssh()
+        .map_err(|e| format!("Ошибка нормализации публичного SSH-ключа: {}", e))
+}
+
+fn parse_authorized_keys_output(raw: &str) -> Vec<VpsSshKeyInfo> {
+    let mut keys = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Handle standard OpenSSH key line (and optional leading options before key type)
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let type_idx = parts.iter().position(|p| {
+            p.starts_with("ssh-")
+                || p.starts_with("ecdsa-sha2-")
+                || p.starts_with("sk-ssh-")
+                || p.starts_with("sk-ecdsa-")
+        });
+        let Some(idx) = type_idx else {
+            continue;
+        };
+        if idx + 1 >= parts.len() {
+            continue;
+        }
+        let key_type = parts[idx].to_string();
+        let blob = parts[idx + 1];
+        let comment = if idx + 2 < parts.len() {
+            parts[idx + 2..].join(" ")
+        } else {
+            String::new()
+        };
+        let preview = if blob.len() > 26 {
+            format!("{}…{}", &blob[..14], &blob[blob.len() - 10..])
+        } else {
+            blob.to_string()
+        };
+        keys.push(VpsSshKeyInfo {
+            key_type,
+            comment,
+            preview,
+            public_key: line.to_string(),
+        });
+    }
+    keys
+}
+
+async fn probe_vps_ssh_state(sess: &Handle<SshClientHandler>) -> (bool, Vec<VpsSshKeyInfo>) {
+    let (_, pass_out) = run_remote_cmd(
+        sess,
+        r#"
+if command -v sshd >/dev/null 2>&1; then
+    VAL="$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print tolower($2); exit}')"
+    if [ "$VAL" = "no" ]; then echo "no"; exit 0; fi
+    if [ "$VAL" = "yes" ]; then echo "yes"; exit 0; fi
+fi
+CFG_VAL="$(grep -hiE '^\s*PasswordAuthentication\s+(yes|no)' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null | head -n 1 | awk '{print tolower($2)}')"
+if [ "$CFG_VAL" = "no" ]; then echo "no"; else echo "yes"; fi
+"#,
+    )
+    .await
+    .unwrap_or((1, "yes".to_string()));
+    let ssh_password_auth_enabled = !pass_out.lines().any(|l| l.trim().eq_ignore_ascii_case("no"));
+
+    let (_, ak_out) = run_remote_cmd(
+        sess,
+        "cat ~/.ssh/authorized_keys 2>/dev/null || true",
+    )
+    .await
+    .unwrap_or((1, String::new()));
+    let ssh_authorized_keys = parse_authorized_keys_output(&ak_out);
+
+    (ssh_password_auth_enabled, ssh_authorized_keys)
+}
+
+async fn install_vps_ssh_key_on_session(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    normalized_public_key: &str,
+) -> Result<(), String> {
+    let key_b64 = base64::engine::general_purpose::STANDARD.encode(normalized_public_key.as_bytes());
+    let key_blob = normalized_public_key
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+
+    let script = format!(
+        r#"
+set -e
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+touch "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+NEW_KEY="$(printf '%s' '{key_b64}' | base64 -d)"
+if [ -n '{key_blob}' ] && grep -Fq '{key_blob}' "$HOME/.ssh/authorized_keys" 2>/dev/null; then
+    echo "NV_SSH_KEY_EXISTS"
+else
+    # Ensure trailing newline before appending
+    if [ -s "$HOME/.ssh/authorized_keys" ]; then
+        LAST_CHAR="$(tail -c 1 "$HOME/.ssh/authorized_keys" | wc -l)"
+        [ "$LAST_CHAR" -eq 0 ] && printf '\n' >> "$HOME/.ssh/authorized_keys"
+    fi
+    printf '%s\n' "$NEW_KEY" >> "$HOME/.ssh/authorized_keys"
+    chmod 600 "$HOME/.ssh/authorized_keys"
+    echo "NV_SSH_KEY_ADDED"
+fi
+# Make sure PubkeyAuthentication is not explicitly disabled in sshd
+if command -v sshd >/dev/null 2>&1; then
+    PK_VAL="$(sshd -T 2>/dev/null | awk '/^pubkeyauthentication /{{print tolower($2); exit}}')"
+    if [ "$PK_VAL" = "no" ]; then
+        if [ -d /etc/ssh/sshd_config.d ] && grep -qiE '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+            printf 'PubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/01-neuroveil-pubkey.conf
+        else
+            sed -i -E 's/^\s*#?\s*PubkeyAuthentication\s+.*/PubkeyAuthentication yes/I' /etc/ssh/sshd_config 2>/dev/null || true
+            grep -qiE '^\s*PubkeyAuthentication\s+' /etc/ssh/sshd_config 2>/dev/null || printf '\nPubkeyAuthentication yes\n' >> /etc/ssh/sshd_config
+        fi
+        if sshd -t 2>/dev/null; then
+            (systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || true)
+        fi
+    fi
+fi
+"#,
+        key_b64 = key_b64,
+        key_blob = key_blob
+    );
+
+    let (code, out) = run_remote_cmd(sess, &script).await?;
+    if code != 0 {
+        return Err(format!("Ошибка добавления SSH-ключа на VPS: {}", out.trim()));
+    }
+    if out.contains("NV_SSH_KEY_EXISTS") {
+        emit_log(app, "Публичный SSH-ключ уже присутствует в ~/.ssh/authorized_keys на VPS.");
+    } else {
+        emit_log(app, "Публичный SSH-ключ успешно добавлен в ~/.ssh/authorized_keys на VPS.");
+    }
+    Ok(())
+}
+
+async fn apply_vps_ssh_password_auth_on_session(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    allow_password: bool,
+) -> Result<bool, String> {
+    if !allow_password {
+        let (_, keys) = probe_vps_ssh_state(sess).await;
+        if keys.is_empty() {
+            return Err(
+                "Отмена: в ~/.ssh/authorized_keys нет ни одного SSH-ключа. Сначала добавьте ключ, чтобы не потерять доступ к VPS."
+                    .to_string(),
+            );
+        }
+    }
+
+    let script = if allow_password {
+        r#"
+set -e
+cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.nv.bak 2>/dev/null || true
+if [ -d /etc/ssh/sshd_config.d ] && grep -qiE '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+    cat << 'EOF_NV_SSH' > /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf
+# Managed by NeuroVeil VPN
+PubkeyAuthentication yes
+PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+PermitRootLogin yes
+EOF_NV_SSH
+else
+    rm -f /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf 2>/dev/null || true
+    sed -i -E '/^# BEGIN NEUROVEIL SSH$/,/^# END NEUROVEIL SSH$/d' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*PasswordAuthentication\s+.*/PasswordAuthentication yes/I' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*PubkeyAuthentication\s+.*/PubkeyAuthentication yes/I' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*PermitRootLogin\s+.*/PermitRootLogin yes/I' /etc/ssh/sshd_config 2>/dev/null || true
+fi
+if command -v sshd >/dev/null 2>&1; then
+    if ! sshd -t 2>/tmp/nv_sshd_err.log; then
+        rm -f /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf 2>/dev/null || true
+        [ -f /etc/ssh/sshd_config.nv.bak ] && mv -f /etc/ssh/sshd_config.nv.bak /etc/ssh/sshd_config || true
+        cat /tmp/nv_sshd_err.log 2>/dev/null || true
+        exit 1
+    fi
+fi
+rm -f /etc/ssh/sshd_config.nv.bak 2>/dev/null || true
+(systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true)
+echo "NV_SSH_PASS_ENABLED"
+"#
+    } else {
+        r#"
+set -e
+cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.nv.bak 2>/dev/null || true
+if [ -d /etc/ssh/sshd_config.d ] && grep -qiE '^\s*Include\s+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+    # OpenSSH uses first-match-wins, so 01-neuroveil-ssh.conf overrides 50-cloud-init.conf
+    cat << 'EOF_NV_SSH' > /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf
+# Managed by NeuroVeil VPN
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+EOF_NV_SSH
+else
+    rm -f /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*PasswordAuthentication\s+.*/PasswordAuthentication no/I' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*KbdInteractiveAuthentication\s+.*/KbdInteractiveAuthentication no/I' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*ChallengeResponseAuthentication\s+.*/ChallengeResponseAuthentication no/I' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*PubkeyAuthentication\s+.*/PubkeyAuthentication yes/I' /etc/ssh/sshd_config 2>/dev/null || true
+    sed -i -E 's/^\s*#?\s*PermitRootLogin\s+.*/PermitRootLogin prohibit-password/I' /etc/ssh/sshd_config 2>/dev/null || true
+    grep -qiE '^\s*PasswordAuthentication\s+' /etc/ssh/sshd_config 2>/dev/null || printf '\nPasswordAuthentication no\n' >> /etc/ssh/sshd_config
+    grep -qiE '^\s*PubkeyAuthentication\s+' /etc/ssh/sshd_config 2>/dev/null || printf 'PubkeyAuthentication yes\n' >> /etc/ssh/sshd_config
+fi
+if command -v sshd >/dev/null 2>&1; then
+    if ! sshd -t 2>/tmp/nv_sshd_err.log; then
+        # Compatibility fallback for older OpenSSH without KbdInteractiveAuthentication
+        if [ -f /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf ]; then
+            sed -i -E '/^KbdInteractiveAuthentication/d' /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf 2>/dev/null || true
+        fi
+        if ! sshd -t 2>/tmp/nv_sshd_err.log; then
+            rm -f /etc/ssh/sshd_config.d/01-neuroveil-ssh.conf 2>/dev/null || true
+            [ -f /etc/ssh/sshd_config.nv.bak ] && mv -f /etc/ssh/sshd_config.nv.bak /etc/ssh/sshd_config || true
+            cat /tmp/nv_sshd_err.log 2>/dev/null || true
+            exit 1
+        fi
+    fi
+fi
+rm -f /etc/ssh/sshd_config.nv.bak 2>/dev/null || true
+(systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true)
+echo "NV_SSH_PASS_DISABLED"
+"#
+    };
+
+    let (code, out) = run_remote_cmd(sess, script).await?;
+    if code != 0 {
+        return Err(format!(
+            "Ошибка применения настроек SSH (конфигурация безопасно откачена): {}",
+            out.trim()
+        ));
+    }
+
+    if allow_password {
+        emit_log(app, "Вход по SSH-паролю на VPS снова включён.");
+        Ok(true)
+    } else {
+        emit_log(
+            app,
+            "Вход по SSH-паролю на VPS отключён (разрешён только вход по SSH-ключу, sshd -t пройден).",
+        );
+        Ok(false)
+    }
+}
+
+async fn verify_ssh_key_login(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    private_key: &str,
+    passphrase: Option<&str>,
+) -> Result<(), String> {
+    emit_log(
+        app,
+        "Контрольная проверка: открытие отдельной SSH-сессии строго по новому SSH-ключу...",
+    );
+    let verify_sess = connect_ssh_endpoint_with_auth(
+        app,
+        creds.host.trim(),
+        creds.ssh_port,
+        &creds.username,
+        SshAuthMethod::PublicKey {
+            private_key: private_key.trim(),
+            passphrase: passphrase.map(|s| s.trim()).filter(|s| !s.is_empty()),
+        },
+        creds.ssh_proxy.trim(),
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "Контрольный вход по SSH-ключу не удался (пароль на сервере НЕ отключался): {}",
+            e
+        )
+    })?;
+
+    let (v_code, v_out) = run_remote_cmd(&verify_sess, "echo NV_SSH_KEY_VERIFY_OK").await?;
+    let _ = verify_sess
+        .disconnect(russh::Disconnect::ByApplication, "verify done", "en")
+        .await;
+
+    if v_code != 0 || !v_out.contains("NV_SSH_KEY_VERIFY_OK") {
+        return Err(
+            "Контрольная команда по SSH-ключу не выполнилась (пароль на сервере НЕ отключался)."
+                .to_string(),
+        );
+    }
+
+    emit_log(app, "Контрольный вход по SSH-ключу успешно подтверждён!");
+    Ok(())
+}
+
+pub async fn install_vps_ssh_key(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    public_key_override: Option<&str>,
+    verify_private_key: Option<&str>,
+    verify_passphrase: Option<&str>,
+    disable_password_auth: bool,
+) -> Result<String, String> {
+    let effective_priv = verify_private_key
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let k = creds.ssh_private_key.trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some(k)
+            }
+        });
+    let effective_pass = verify_passphrase
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let p = creds.ssh_key_passphrase.trim();
+            if p.is_empty() {
+                None
+            } else {
+                Some(p)
+            }
+        });
+
+    let normalized_pub = if let Some(raw_pub) = public_key_override.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        validate_and_normalize_public_key(raw_pub)?
+    } else if let Some(priv_pem) = effective_priv {
+        let info = inspect_ssh_private_key(priv_pem, effective_pass)?;
+        validate_and_normalize_public_key(&info.public_key)?
+    } else {
+        return Err("Укажите публичный SSH-ключ или выберите/создайте приватный SSH-ключ.".to_string());
+    };
+
+    if disable_password_auth && effective_priv.is_none() {
+        return Err(
+            "Для безопасного отключения входа по паролю нужен приватный SSH-ключ для контрольной проверки входа."
+                .to_string(),
+        );
+    }
+
+    emit_log(app, &format!("Подключение к VPS {} для установки SSH-ключа...", creds.host));
+    let sess = connect_ssh(app, creds).await?;
+
+    if let Err(e) = install_vps_ssh_key_on_session(app, &sess, &normalized_pub).await {
+        let _ = sess.disconnect(russh::Disconnect::ByApplication, "err", "en").await;
+        return Err(e);
+    }
+
+    if let Some(priv_pem) = effective_priv {
+        if let Err(e) = verify_ssh_key_login(app, creds, priv_pem, effective_pass).await {
+            let _ = sess.disconnect(russh::Disconnect::ByApplication, "verify err", "en").await;
+            return Err(e);
+        }
+    }
+
+    let result_msg = if disable_password_auth {
+        apply_vps_ssh_password_auth_on_session(app, &sess, false).await?;
+        "SSH-ключ установлен, контрольный вход по ключу подтверждён, вход по паролю на VPS отключён."
+            .to_string()
+    } else if effective_priv.is_some() {
+        "SSH-ключ установлен на VPS и контрольный вход по ключу успешно подтверждён.".to_string()
+    } else {
+        "Публичный SSH-ключ успешно добавлен в ~/.ssh/authorized_keys на VPS.".to_string()
+    };
+
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    Ok(result_msg)
+}
+
+pub async fn set_vps_ssh_password_auth(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    allow_password: bool,
+) -> Result<bool, String> {
+    emit_log(
+        app,
+        if allow_password {
+            "Включение входа по SSH-паролю на VPS..."
+        } else {
+            "Отключение входа по SSH-паролю на VPS (режим только по SSH-ключу)..."
+        },
+    );
+
+    if !allow_password && !creds.ssh_private_key.trim().is_empty() {
+        verify_ssh_key_login(
+            app,
+            creds,
+            creds.ssh_private_key.trim(),
+            if creds.ssh_key_passphrase.trim().is_empty() {
+                None
+            } else {
+                Some(creds.ssh_key_passphrase.trim())
+            },
+        )
+        .await?;
+    }
+
+    let sess = connect_ssh(app, creds).await?;
+    let res = apply_vps_ssh_password_auth_on_session(app, &sess, allow_password).await;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    res
+}
+
+pub async fn remove_vps_ssh_key(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    public_key: &str,
+) -> Result<String, String> {
+    let key_blob = public_key
+        .split_whitespace()
+        .find(|part| part.len() > 24 && !part.starts_with("ssh-") && !part.starts_with("ecdsa-") && !part.starts_with("sk-"))
+        .unwrap_or("")
+        .to_string();
+    if key_blob.is_empty() {
+        return Err("Не удалось определить ключ для удаления.".to_string());
+    }
+
+    let sess = connect_ssh(app, creds).await?;
+    let (pass_enabled, keys) = probe_vps_ssh_state(&sess).await;
+    if !pass_enabled && keys.len() <= 1 {
+        let _ = sess
+            .disconnect(russh::Disconnect::ByApplication, "guard", "en")
+            .await;
+        return Err(
+            "Нельзя удалить последний SSH-ключ при отключённом входе по паролю — иначе вы потеряете доступ к VPS. Сначала добавьте другой ключ или включите вход по паролю."
+                .to_string(),
+        );
+    }
+
+    let blob_b64 = base64::engine::general_purpose::STANDARD.encode(key_blob.as_bytes());
+    let script = format!(
+        r#"
+set -e
+if [ ! -f "$HOME/.ssh/authorized_keys" ]; then
+    echo "NV_SSH_KEY_NOT_FOUND"
+    exit 0
+fi
+BLOB="$(printf '%s' '{blob_b64}' | base64 -d)"
+grep -Fv -- "$BLOB" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" || true
+mv -f "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
+echo "NV_SSH_KEY_REMOVED"
+"#,
+        blob_b64 = blob_b64
+    );
+
+    let (code, out) = run_remote_cmd(&sess, &script).await?;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+
+    if code != 0 {
+        return Err(format!("Ошибка удаления SSH-ключа с VPS: {}", out.trim()));
+    }
+    emit_log(app, "SSH-ключ удалён из ~/.ssh/authorized_keys на VPS.");
+    Ok("SSH-ключ удалён с VPS.".to_string())
+}
+
 pub async fn fetch_vps_admin_state(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -7786,6 +9603,24 @@ pub async fn fetch_vps_admin_state(
     .unwrap_or((1, "inactive".to_string()));
     let anti_sleep_enabled = antisleep_out.lines().any(|l| l.trim() == "active");
 
+    let (_, ufw_out) = run_remote_cmd(
+        &sess,
+        "if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | head -n 1 | grep -qi \"active\"; then echo active; else echo inactive; fi",
+    )
+    .await
+    .unwrap_or((1, "inactive".to_string()));
+    let ufw_enabled = ufw_out.lines().any(|l| l.trim() == "active");
+
+    let (_, block_ru_out) = run_remote_cmd(
+        &sess,
+        "if [ -f /opt/neuroveil/block_ru.enabled ] || grep -qE '\"geoip-ru\"|\"\\.xn--p1ai\"' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json 2>/dev/null; then echo active; else echo inactive; fi",
+    )
+    .await
+    .unwrap_or((1, "inactive".to_string()));
+    let block_ru_enabled = block_ru_out.lines().any(|l| l.trim() == "active");
+
+    let (ssh_password_auth_enabled, ssh_authorized_keys) = probe_vps_ssh_state(&sess).await;
+
     let _ = sess
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
@@ -7805,6 +9640,10 @@ pub async fn fetch_vps_admin_state(
         profiles: all_profiles,
         multi_groups: all_multi_groups,
         anti_sleep_enabled,
+        ufw_enabled,
+        block_ru_enabled,
+        ssh_password_auth_enabled,
+        ssh_authorized_keys,
         detected_ipv4,
         detected_ipv6,
     })

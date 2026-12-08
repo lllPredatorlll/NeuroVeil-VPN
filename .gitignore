@@ -29,7 +29,7 @@ CrashDumps/
 # (ВАЖНО: никогда не выгружать личные профили, ключи, бэкапы и состояние!)
 data/
 **/data/
-bin/
+/bin/
 state.json
 state.json.*
 active_config.json

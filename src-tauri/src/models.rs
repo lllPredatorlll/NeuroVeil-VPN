@@ -142,6 +142,22 @@ pub struct VpnProfile {
     pub hydra_pool_size: Option<u16>,
     #[serde(default)]
     pub awg_local_address_v6: Option<String>,
+    #[serde(default)]
+    pub veil_secret: Option<String>,
+    #[serde(default)]
+    pub veil_cert_sha256: Option<String>,
+    #[serde(default)]
+    pub veil_padding: Option<bool>,
+    #[serde(default)]
+    pub veil_auto_fallback: Option<bool>,
+    #[serde(default)]
+    pub obscure_mode: Option<String>,
+    #[serde(default)]
+    pub obscure_relay_url: Option<String>,
+    #[serde(default)]
+    pub obscure_chunk_kb: Option<u16>,
+    #[serde(default)]
+    pub obscure_pool_size: Option<u16>,
 }
 
 impl Default for VpnProfile {
@@ -224,6 +240,14 @@ impl Default for VpnProfile {
             hydra_max_chunk_kb: None,
             hydra_pool_size: None,
             awg_local_address_v6: None,
+            veil_secret: None,
+            veil_cert_sha256: None,
+            veil_padding: None,
+            veil_auto_fallback: None,
+            obscure_mode: None,
+            obscure_relay_url: None,
+            obscure_chunk_kb: None,
+            obscure_pool_size: None,
         }
     }
 }
@@ -732,10 +756,16 @@ pub struct AppPersistentState {
     pub window_height: Option<f64>,
     #[serde(default)]
     pub window_maximized: Option<bool>,
+    #[serde(default = "default_window_scale")]
+    pub window_scale: f64,
     #[serde(default = "default_true")]
     pub passive_telemetry_enabled: bool,
     #[serde(default)]
     pub bridge: BridgeConfig,
+}
+
+fn default_window_scale() -> f64 {
+    1.0
 }
 
 impl Default for AppPersistentState {
@@ -756,6 +786,7 @@ impl Default for AppPersistentState {
             window_width: None,
             window_height: None,
             window_maximized: None,
+            window_scale: 1.0,
             passive_telemetry_enabled: true,
             bridge: BridgeConfig::default(),
         }
@@ -809,6 +840,20 @@ fn default_wg_port() -> u16 {
 pub fn is_hydra_protocol(proto: &str) -> bool {
     let p = proto.trim().to_lowercase();
     p == "enigma_v2" || p == "hydra" || p == "enigma2"
+}
+
+pub fn is_veil_protocol(proto: &str) -> bool {
+    let p = proto.trim().to_lowercase();
+    p == "veil" || p == "veil_quic"
+}
+
+pub fn is_obscure_protocol(proto: &str) -> bool {
+    let p = proto.trim().to_lowercase();
+    p == "obscure" || p == "obscure_h2" || p == "obscure_split"
+}
+
+pub fn is_veil_family_protocol(proto: &str) -> bool {
+    is_veil_protocol(proto) || is_obscure_protocol(proto)
 }
 
 pub fn is_awg_protocol(proto: &str) -> bool {
@@ -1009,6 +1054,22 @@ pub struct VpsCredentials {
     #[serde(default)]
     pub hydra_relay_url: Option<String>,
     #[serde(default)]
+    pub deploy_veil: bool,
+    #[serde(default = "default_veil_port")]
+    pub veil_port: u16,
+    #[serde(default = "default_veil_sni")]
+    pub veil_sni: String,
+    #[serde(default)]
+    pub deploy_obscure: bool,
+    #[serde(default = "default_obscure_port")]
+    pub obscure_port: u16,
+    #[serde(default = "default_veil_sni")]
+    pub obscure_sni: String,
+    #[serde(default = "default_obscure_mode")]
+    pub obscure_mode: String,
+    #[serde(default)]
+    pub obscure_relay_url: Option<String>,
+    #[serde(default)]
     pub use_ipv6: bool,
     #[serde(default)]
     pub ipv6_host: Option<String>,
@@ -1018,7 +1079,25 @@ pub struct VpsCredentials {
     #[serde(default)]
     pub enable_port_hopping: bool,
     #[serde(default)]
+    pub enable_ufw: bool,
+    #[serde(default)]
+    pub block_ru_on_vps: bool,
+    #[serde(default = "default_ssh_auth_mode")]
+    pub ssh_auth_mode: String,
+    #[serde(default)]
+    pub ssh_private_key: String,
+    #[serde(default)]
+    pub ssh_key_passphrase: String,
+    #[serde(default)]
+    pub setup_ssh_key_on_deploy: bool,
+    #[serde(default)]
+    pub disable_ssh_password_auth: bool,
+    #[serde(default)]
     pub ssh_proxy: String, // Optional local SOCKS5/HTTP proxy e.g. "127.0.0.1:10808"
+}
+
+fn default_ssh_auth_mode() -> String {
+    "password".to_string()
 }
 
 fn default_enigma_port() -> u16 {
@@ -1027,6 +1106,22 @@ fn default_enigma_port() -> u16 {
 
 fn default_hydra_port() -> u16 {
     2053
+}
+
+fn default_veil_port() -> u16 {
+    2083
+}
+
+fn default_obscure_port() -> u16 {
+    2087
+}
+
+fn default_veil_sni() -> String {
+    "www.cloudflare.com".to_string()
+}
+
+fn default_obscure_mode() -> String {
+    "h2".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1059,6 +1154,8 @@ pub struct VpnStatus {
     pub is_connecting: bool,
     #[serde(default)]
     pub enigma_rotor_info: Option<String>,
+    #[serde(default)]
+    pub veil_transport_info: Option<String>,
     #[serde(default)]
     pub bridge_active: bool,
     #[serde(default)]
@@ -1119,6 +1216,24 @@ pub struct VpsMultiProtocolGroup {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpsSshKeyInfo {
+    pub key_type: String,
+    pub comment: String,
+    pub preview: String,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneratedSshKeyPair {
+    pub private_key: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub key_type: String,
+    pub comment: String,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VpsAdminState {
     pub containers: Vec<VpsContainerInfo>,
     pub profiles: Vec<VpnProfile>,
@@ -1126,6 +1241,14 @@ pub struct VpsAdminState {
     pub multi_groups: Vec<VpsMultiProtocolGroup>,
     #[serde(default)]
     pub anti_sleep_enabled: bool,
+    #[serde(default)]
+    pub ufw_enabled: bool,
+    #[serde(default)]
+    pub block_ru_enabled: bool,
+    #[serde(default = "default_true")]
+    pub ssh_password_auth_enabled: bool,
+    #[serde(default)]
+    pub ssh_authorized_keys: Vec<VpsSshKeyInfo>,
     #[serde(default)]
     pub detected_ipv4: Option<String>,
     #[serde(default)]

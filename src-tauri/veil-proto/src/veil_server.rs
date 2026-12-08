@@ -1,0 +1,1442 @@
+use crate::obscure::h2_send_all;
+use crate::veil_core::{
+    build_server_tls_config, decode_quic_udp_datagram, decode_udp_frame_payload,
+    decode_veil_secret, encode_quic_udp_datagram, encode_udp_frame_payload,
+    generate_self_signed_tls_material, read_frame_async, write_framed_async, FrameDecoder,
+    ReplayCache, SmartPadder, TargetAddr, AUTH_HEADER_NAME, CMD_TCP_CONNECT, CMD_UDP_RELAY,
+    DECOY_HTML_PAGE, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE, FRAME_UDP, MODE_OBSCURE_H2,
+    MODE_OBSCURE_SPLIT, MODE_VEIL_QUIC, MODE_VEIL_STEALTH_H2, STATUS_BLOCKED, STATUS_ERR,
+    STATUS_OK, VEIL_PROTO_VERSION,
+};
+use bytes::{Bytes, BytesMut};
+use h2::server;
+use http::{Method, Response, StatusCode};
+use quinn::crypto::rustls::QuicServerConfig;
+use quinn::{Endpoint, ServerConfig as QuinnServerConfig, TransportConfig};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Notify};
+use tokio_rustls::TlsAcceptor;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VeilServerMode {
+    Dual,
+    VeilOnly,
+    ObscureOnly,
+}
+
+impl VeilServerMode {
+    pub fn from_str_opt(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "veil" | "veil_only" => VeilServerMode::VeilOnly,
+            "obscure" | "obscure_only" => VeilServerMode::ObscureOnly,
+            _ => VeilServerMode::Dual,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VeilServerConfig {
+    pub listen_addr: SocketAddr,
+    pub secret: String,
+    pub sni: String,
+    pub cert_pem_path: Option<String>,
+    pub key_pem_path: Option<String>,
+    pub mode: VeilServerMode,
+    pub enable_udp_quic: bool,
+    pub block_ru: bool,
+    pub padding: bool,
+}
+
+pub struct RunningVeilServer {
+    pub tcp_addr: SocketAddr,
+    pub udp_addr: Option<SocketAddr>,
+    pub cert_sha256: String,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl RunningVeilServer {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+}
+
+struct SplitSession {
+    created_at: Instant,
+    next_expected_seq: u64,
+    pending_chunks: BTreeMap<u64, Bytes>,
+    up_tx: mpsc::Sender<Bytes>,
+    notify_ready: Arc<Notify>,
+    down_rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
+}
+
+struct ServerShared {
+    secret: [u8; 32],
+    mode: VeilServerMode,
+    block_ru: bool,
+    padding: bool,
+    replay: ReplayCache,
+    split_sessions: Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>,
+}
+
+impl ServerShared {
+    fn allowed_h2_modes(&self) -> Vec<u8> {
+        match self.mode {
+            VeilServerMode::Dual => {
+                vec![MODE_VEIL_STEALTH_H2, MODE_OBSCURE_H2, MODE_OBSCURE_SPLIT]
+            }
+            VeilServerMode::VeilOnly => vec![MODE_VEIL_STEALTH_H2],
+            VeilServerMode::ObscureOnly => vec![MODE_OBSCURE_H2, MODE_OBSCURE_SPLIT],
+        }
+    }
+
+    fn get_or_create_split_session(&self, sid: &str) -> Arc<Mutex<SplitSession>> {
+        let mut map = self.split_sessions.lock().unwrap();
+        if map.len() > 256 {
+            let now = Instant::now();
+            map.retain(|_, s| {
+                s.lock()
+                    .map(|g| now.duration_since(g.created_at) < Duration::from_secs(600))
+                    .unwrap_or(false)
+            });
+        }
+        if let Some(existing) = map.get(sid) {
+            return existing.clone();
+        }
+
+        let (up_tx, mut up_rx) = mpsc::channel::<Bytes>(128);
+        let (down_tx, down_rx) = mpsc::channel::<Bytes>(128);
+        let notify_ready = Arc::new(Notify::new());
+        let block_ru = self.block_ru;
+        let padding_enabled = self.padding;
+        let sid_owned = sid.to_string();
+
+        // Spawn session worker that decodes Seq=0 target header, dials TCP, and bridges up_rx <-> down_tx
+        tokio::spawn(async move {
+            let mut dec = FrameDecoder::new();
+            let mut target_opt: Option<TargetAddr> = None;
+
+            // 1. Wait for opening frame containing [VERSION][CMD_TCP_CONNECT][TargetAddr]
+            'wait_open: while let Some(chunk) = up_rx.recv().await {
+                dec.push(&chunk);
+                while let Ok(Some((flags, payload))) = dec.next_frame() {
+                    if flags == FRAME_DATA && payload.len() >= 2 {
+                        if payload[0] == VEIL_PROTO_VERSION && payload[1] == CMD_TCP_CONNECT {
+                            if let Ok((target, _)) = TargetAddr::decode(&payload[2..]) {
+                                target_opt = Some(target);
+                                break 'wait_open;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(target) = target_opt else {
+                return;
+            };
+
+            let mut down_padder = SmartPadder::new(padding_enabled);
+            if block_ru && target.is_ru_domain() {
+                let mut out = BytesMut::new();
+                down_padder.encode_data(FRAME_DATA, &[STATUS_BLOCKED], &mut out);
+                let _ = down_tx.send(out.freeze()).await;
+                return;
+            }
+
+            let remote = match tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect(target.to_host_port()),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    let mut out = BytesMut::new();
+                    down_padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                    let _ = down_tx.send(out.freeze()).await;
+                    return;
+                }
+            };
+            let _ = remote.set_nodelay(true);
+
+            // Send STATUS_OK
+            {
+                let mut out = BytesMut::new();
+                down_padder.encode_data(FRAME_DATA, &[STATUS_OK], &mut out);
+                if down_tx.send(out.freeze()).await.is_err() {
+                    return;
+                }
+            }
+
+            let (mut rem_r, mut rem_w) = remote.into_split();
+
+            // Drain any leftover frames already in `dec`
+            let mut already_closed = false;
+            while let Ok(Some((flags, payload))) = dec.next_frame() {
+                match flags {
+                    FRAME_DATA => {
+                        if !payload.is_empty() && rem_w.write_all(&payload).await.is_err() {
+                            already_closed = true;
+                            break;
+                        }
+                    }
+                    FRAME_CLOSE => {
+                        already_closed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            let up_pump = tokio::spawn(async move {
+                if already_closed {
+                    let _ = rem_w.shutdown().await;
+                    return;
+                }
+                while let Some(chunk) = up_rx.recv().await {
+                    dec.push(&chunk);
+                    loop {
+                        match dec.next_frame() {
+                            Ok(Some((FRAME_DATA, payload))) => {
+                                if !payload.is_empty() && rem_w.write_all(&payload).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(Some((FRAME_CLOSE, _))) => {
+                                let _ = rem_w.shutdown().await;
+                                return;
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+                }
+                let _ = rem_w.shutdown().await;
+            });
+
+            // Remote TCP -> down_tx (to Split-HTTP GET response body)
+            let mut buf = vec![0u8; 16384];
+            let mut out = BytesMut::with_capacity(32768);
+            loop {
+                match rem_r.read(&mut buf).await {
+                    Ok(0) => {
+                        out.clear();
+                        down_padder.encode_data(FRAME_CLOSE, &[], &mut out);
+                        let _ = down_tx.send(out.split().freeze()).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        out.clear();
+                        down_padder.encode_data(FRAME_DATA, &buf[..n], &mut out);
+                        if down_tx.send(out.split().freeze()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            up_pump.abort();
+            let _ = sid_owned;
+        });
+
+        let sess = Arc::new(Mutex::new(SplitSession {
+            created_at: Instant::now(),
+            next_expected_seq: 0,
+            pending_chunks: BTreeMap::new(),
+            up_tx,
+            notify_ready,
+            down_rx: Mutex::new(Some(down_rx)),
+        }));
+        map.insert(sid.to_string(), sess.clone());
+        sess
+    }
+
+    fn remove_split_session(&self, sid: &str) {
+        if let Ok(mut map) = self.split_sessions.lock() {
+            map.remove(sid);
+        }
+    }
+}
+
+fn load_or_generate_tls(
+    cfg: &VeilServerConfig,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String), String> {
+    if let (Some(cert_path), Some(key_path)) = (&cfg.cert_pem_path, &cfg.key_pem_path) {
+        if !cert_path.trim().is_empty() && !key_path.trim().is_empty() {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+                .map_err(|e| format!("Failed reading cert PEM '{}': {}", cert_path, e))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Invalid cert PEM '{}': {}", cert_path, e))?;
+            if certs.is_empty() {
+                return Err(format!("No certificates found in '{}'", cert_path));
+            }
+            let key = PrivateKeyDer::from_pem_file(key_path)
+                .map_err(|e| format!("Failed reading key PEM '{}': {}", key_path, e))?;
+            let fp = crate::veil_core::cert_sha256_hex(&certs[0]);
+            return Ok((certs, key, fp));
+        }
+    }
+    generate_self_signed_tls_material(&cfg.sni)
+}
+
+/// Starts the unified Veil (QUIC/H3 + Stealth H2) & Obscure (H2 + Split-HTTP) server.
+pub async fn start_veil_server(cfg: VeilServerConfig) -> Result<RunningVeilServer, String> {
+    let secret = decode_veil_secret(&cfg.secret)?;
+    let (certs, key, cert_sha256) = load_or_generate_tls(&cfg)?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let shared = Arc::new(ServerShared {
+        secret,
+        mode: cfg.mode,
+        block_ru: cfg.block_ru,
+        padding: cfg.padding,
+        replay: ReplayCache::new(),
+        split_sessions: Mutex::new(HashMap::new()),
+    });
+
+    // 1. Bind TCP listener (TLS 1.3 + HTTP/2 + HTTP/1.1 Web Facade)
+    let tcp_listener = TcpListener::bind(cfg.listen_addr)
+        .await
+        .map_err(|e| format!("TCP bind {} failed: {}", cfg.listen_addr, e))?;
+    let tcp_addr = tcp_listener
+        .local_addr()
+        .map_err(|e| format!("TCP local_addr failed: {}", e))?;
+
+    let h2_tls_cfg = build_server_tls_config(
+        certs.clone(),
+        key.clone_key(),
+        &[b"h2", b"http/1.1"],
+    )?;
+    let tls_acceptor = TlsAcceptor::from(Arc::new(h2_tls_cfg));
+
+    // Spawn TCP accept loop
+    let tcp_shared = shared.clone();
+    let tcp_stop = stop_flag.clone();
+    tokio::spawn(async move {
+        loop {
+            if tcp_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let accepted =
+                tokio::time::timeout(Duration::from_millis(250), tcp_listener.accept()).await;
+            let (stream, _peer) = match accepted {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(_)) => continue,
+                Err(_) => continue,
+            };
+            let _ = stream.set_nodelay(true);
+            let acc = tls_acceptor.clone();
+            let sh = tcp_shared.clone();
+            tokio::spawn(async move {
+                let tls_stream = match tokio::time::timeout(Duration::from_secs(10), acc.accept(stream)).await {
+                    Ok(Ok(s)) => s,
+                    _ => return,
+                };
+                let alpn = tls_stream
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .map(|p| p.to_vec())
+                    .unwrap_or_default();
+
+                if alpn.as_slice() == b"h2" {
+                    handle_h2_connection(tls_stream, sh).await;
+                } else {
+                    serve_http1_decoy(tls_stream).await;
+                }
+            });
+        }
+    });
+
+    // 2. Bind UDP QUIC listener (if enabled and mode != ObscureOnly)
+    let udp_addr = if cfg.enable_udp_quic && cfg.mode != VeilServerMode::ObscureOnly {
+        // Bind to exact same port as TCP so Veil runs on a single unified port (e.g. 443 UDP+TCP)
+        let udp_bind = SocketAddr::new(tcp_addr.ip(), tcp_addr.port());
+        let quic_tls_cfg = build_server_tls_config(certs, key, &[b"h3"])?;
+        let quic_crypto = QuicServerConfig::try_from(quic_tls_cfg)
+            .map_err(|e| format!("QUIC server TLS error: {}", e))?;
+
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.max_concurrent_bidi_streams(256u32.into());
+        transport.max_concurrent_uni_streams(64u32.into());
+        if let Ok(idle) = Duration::from_secs(60).try_into() {
+            transport.max_idle_timeout(Some(idle));
+        }
+
+        let mut server_cfg = QuinnServerConfig::with_crypto(Arc::new(quic_crypto));
+        server_cfg.transport_config(Arc::new(transport));
+
+        let endpoint = Endpoint::server(server_cfg, udp_bind)
+            .map_err(|e| format!("QUIC UDP bind {} failed: {}", udp_bind, e))?;
+        let bound_udp = endpoint
+            .local_addr()
+            .map_err(|e| format!("QUIC local_addr error: {}", e))?;
+
+        let q_shared = shared.clone();
+        let q_stop = stop_flag.clone();
+        tokio::spawn(async move {
+            loop {
+                if q_stop.load(Ordering::Relaxed) {
+                    endpoint.close(0u32.into(), b"shutdown");
+                    break;
+                }
+                let incoming_opt =
+                    tokio::time::timeout(Duration::from_millis(250), endpoint.accept()).await;
+                let incoming = match incoming_opt {
+                    Ok(Some(inc)) => inc,
+                    Ok(None) => break,
+                    Err(_) => continue,
+                };
+                let sh = q_shared.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        handle_quic_connection(conn, sh).await;
+                    }
+                });
+            }
+        });
+
+        Some(bound_udp)
+    } else {
+        None
+    };
+
+    Ok(RunningVeilServer {
+        tcp_addr,
+        udp_addr,
+        cert_sha256,
+        stop_flag,
+    })
+}
+
+async fn serve_http1_decoy(mut tls: tokio_rustls::server::TlsStream<TcpStream>) {
+    let mut req_buf = [0u8; 2048];
+    let _ = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut req_buf)).await;
+    let body = DECOY_HTML_PAGE.as_bytes();
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nServer: nginx/1.26.2\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: public, max-age=300\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tls.write_all(resp.as_bytes()).await;
+    let _ = tls.write_all(body).await;
+    let _ = tls.shutdown().await;
+}
+
+async fn send_h2_decoy(mut respond: server::SendResponse<Bytes>) {
+    let body = Bytes::from_static(DECOY_HTML_PAGE.as_bytes());
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("server", "nginx/1.26.2")
+        .header("content-type", "text/html; charset=utf-8")
+        .header("cache-control", "public, max-age=300")
+        .body(())
+        .unwrap();
+    if let Ok(mut send) = respond.send_response(resp, false) {
+        let _ = h2_send_all(&mut send, body, true).await;
+    }
+}
+
+async fn handle_h2_connection(
+    tls: tokio_rustls::server::TlsStream<TcpStream>,
+    shared: Arc<ServerShared>,
+) {
+    let mut builder = server::Builder::new();
+    builder
+        .initial_window_size(1024 * 1024)
+        .initial_connection_window_size(4 * 1024 * 1024)
+        .max_frame_size(16384);
+
+    let mut conn = match builder.handshake(tls).await {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+
+    while let Some(stream_res) = conn.accept().await {
+        let (req, respond) = match stream_res {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        let sh = shared.clone();
+        tokio::spawn(async move {
+            handle_h2_request(req, respond, sh).await;
+        });
+    }
+}
+
+async fn handle_h2_request(
+    req: http::Request<h2::RecvStream>,
+    mut respond: server::SendResponse<Bytes>,
+    shared: Arc<ServerShared>,
+) {
+    let allowed = shared.allowed_h2_modes();
+    let token_val = req
+        .headers()
+        .get(AUTH_HEADER_NAME)
+        .and_then(|v| v.to_str().ok());
+
+    let matched_mode = match token_val {
+        Some(val) => match shared.replay.verify_header_value(&shared.secret, &allowed, val) {
+            Ok(m) => m,
+            Err(_) => {
+                // Invalid or replayed auth -> silently serve genuine HTTPS web decoy!
+                send_h2_decoy(respond).await;
+                return;
+            }
+        },
+        None => {
+            send_h2_decoy(respond).await;
+            return;
+        }
+    };
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    if matched_mode == MODE_OBSCURE_SPLIT {
+        handle_split_http_request(method, &path, req.into_body(), respond, shared).await;
+        return;
+    }
+
+    // Standard full-duplex H2 tunnel stream (Veil Stealth Fallback or Obscure H2)
+    let mut recv_body = req.into_body();
+    let mut dec = FrameDecoder::new();
+
+    // 1. Read opening frame carrying [VERSION][CMD][TargetAddr?]
+    let open_payload = loop {
+        match tokio::time::timeout(Duration::from_secs(10), recv_body.data()).await {
+            Ok(Some(Ok(data))) => {
+                let _ = recv_body.flow_control().release_capacity(data.len());
+                dec.push(&data);
+                if let Ok(Some((FRAME_DATA, payload))) = dec.next_frame() {
+                    break payload;
+                }
+            }
+            _ => {
+                send_h2_decoy(respond).await;
+                return;
+            }
+        }
+    };
+
+    if open_payload.len() < 2 || open_payload[0] != VEIL_PROTO_VERSION {
+        send_h2_decoy(respond).await;
+        return;
+    }
+
+    let cmd = open_payload[1];
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("cache-control", "no-store")
+        .body(())
+        .unwrap();
+    let mut send_stream = match respond.send_response(resp, false) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    let mut padder = SmartPadder::new(shared.padding);
+
+    match cmd {
+        CMD_TCP_CONNECT => {
+            let Ok((target, _)) = TargetAddr::decode(&open_payload[2..]) else {
+                let mut out = BytesMut::new();
+                padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
+                return;
+            };
+            if shared.block_ru && target.is_ru_domain() {
+                let mut out = BytesMut::new();
+                padder.encode_data(FRAME_DATA, &[STATUS_BLOCKED], &mut out);
+                let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
+                return;
+            }
+            let remote = match tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect(target.to_host_port()),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                _ => {
+                    let mut out = BytesMut::new();
+                    padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                    let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
+                    return;
+                }
+            };
+            let _ = remote.set_nodelay(true);
+
+            // Send STATUS_OK
+            {
+                let mut out = BytesMut::new();
+                padder.encode_data(FRAME_DATA, &[STATUS_OK], &mut out);
+                if h2_send_all(&mut send_stream, out.freeze(), false)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            let (mut rem_r, mut rem_w) = remote.into_split();
+
+            // Drain any leftover client frames already decoded
+            while let Ok(Some((flags, payload))) = dec.next_frame() {
+                if flags == FRAME_DATA && !payload.is_empty() {
+                    if rem_w.write_all(&payload).await.is_err() {
+                        return;
+                    }
+                } else if flags == FRAME_CLOSE {
+                    let _ = rem_w.shutdown().await;
+                    return;
+                }
+            }
+
+            let up_task = tokio::spawn(async move {
+                while let Some(chunk_res) = recv_body.data().await {
+                    let data = match chunk_res {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    };
+                    let _ = recv_body.flow_control().release_capacity(data.len());
+                    dec.push(&data);
+                    loop {
+                        match dec.next_frame() {
+                            Ok(Some((FRAME_DATA, payload))) => {
+                                if !payload.is_empty() && rem_w.write_all(&payload).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(Some((FRAME_CLOSE, _))) => {
+                                let _ = rem_w.shutdown().await;
+                                return;
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+                }
+                let _ = rem_w.shutdown().await;
+            });
+
+            let mut buf = vec![0u8; 16384];
+            let mut out = BytesMut::with_capacity(32768);
+            loop {
+                match rem_r.read(&mut buf).await {
+                    Ok(0) => {
+                        out.clear();
+                        padder.encode_data(FRAME_CLOSE, &[], &mut out);
+                        let _ = h2_send_all(&mut send_stream, out.split().freeze(), true).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        out.clear();
+                        padder.encode_data(FRAME_DATA, &buf[..n], &mut out);
+                        if h2_send_all(&mut send_stream, out.split().freeze(), false)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            up_task.abort();
+        }
+        CMD_UDP_RELAY => {
+            let udp_sock = match UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await {
+                Ok(s) => Arc::new(s),
+                Err(_) => {
+                    let mut out = BytesMut::new();
+                    padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                    let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
+                    return;
+                }
+            };
+
+            {
+                let mut out = BytesMut::new();
+                padder.encode_data(FRAME_DATA, &[STATUS_OK], &mut out);
+                if h2_send_all(&mut send_stream, out.freeze(), false)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            let sock_up = udp_sock.clone();
+            let block_ru = shared.block_ru;
+            let up_task = tokio::spawn(async move {
+                while let Some(chunk_res) = recv_body.data().await {
+                    let data = match chunk_res {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    };
+                    let _ = recv_body.flow_control().release_capacity(data.len());
+                    dec.push(&data);
+                    loop {
+                        match dec.next_frame() {
+                            Ok(Some((FRAME_UDP, payload))) => {
+                                if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
+                                    if block_ru && target.is_ru_domain() {
+                                        continue;
+                                    }
+                                    if let Ok(dst_sa) = target.resolve_socket_addr().await {
+                                        let _ = sock_up.send_to(&udp_data, dst_sa).await;
+                                    }
+                                }
+                            }
+                            Ok(Some((FRAME_CLOSE, _))) => return,
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => return,
+                        }
+                    }
+                }
+            });
+
+            let mut buf = vec![0u8; 65535];
+            let mut out = BytesMut::with_capacity(4096);
+            loop {
+                match tokio::time::timeout(Duration::from_secs(90), udp_sock.recv_from(&mut buf))
+                    .await
+                {
+                    Ok(Ok((n, src_sa))) => {
+                        let src_target = match src_sa {
+                            SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+                            SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+                        };
+                        let encoded = encode_udp_frame_payload(&src_target, &buf[..n]);
+                        out.clear();
+                        padder.encode_data(FRAME_UDP, &encoded, &mut out);
+                        if h2_send_all(&mut send_stream, out.split().freeze(), false)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            up_task.abort();
+        }
+        _ => {
+            let mut out = BytesMut::new();
+            padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+            let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
+        }
+    }
+}
+
+async fn handle_split_http_request(
+    method: Method,
+    path: &str,
+    mut recv_body: h2::RecvStream,
+    mut respond: server::SendResponse<Bytes>,
+    shared: Arc<ServerShared>,
+) {
+    // Parse /cdn/v1/feed/<sid> (GET) or /api/v2/events/<sid>/<seq> (POST)
+    if method == Method::GET {
+        let Some(sid) = path.rsplit('/').next().filter(|s| !s.is_empty()) else {
+            send_h2_decoy(respond).await;
+            return;
+        };
+        let sess = shared.get_or_create_split_session(sid);
+        let down_rx_opt = {
+            let g = sess.lock().unwrap();
+            let mut rx_g = g.down_rx.lock().unwrap();
+            rx_g.take()
+        };
+        let Some(mut down_rx) = down_rx_opt else {
+            send_h2_decoy(respond).await;
+            return;
+        };
+
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .header("cache-control", "no-store")
+            .body(())
+            .unwrap();
+        let mut send_stream = match respond.send_response(resp, false) {
+            Ok(s) => s,
+            Err(_) => {
+                shared.remove_split_session(sid);
+                return;
+            }
+        };
+
+        while let Some(chunk) = down_rx.recv().await {
+            if h2_send_all(&mut send_stream, chunk, false).await.is_err() {
+                break;
+            }
+        }
+        let _ = h2_send_all(&mut send_stream, Bytes::new(), true).await;
+        shared.remove_split_session(sid);
+    } else if method == Method::POST {
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() < 2 {
+            send_h2_decoy(respond).await;
+            return;
+        }
+        let seq_str = parts[parts.len() - 1];
+        let sid = parts[parts.len() - 2];
+        let Ok(seq) = seq_str.parse::<u64>() else {
+            send_h2_decoy(respond).await;
+            return;
+        };
+
+        let mut body = BytesMut::new();
+        while let Some(chunk_res) = recv_body.data().await {
+            let data = match chunk_res {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+            let _ = recv_body.flow_control().release_capacity(data.len());
+            body.extend_from_slice(&data);
+            if body.len() > 256 * 1024 {
+                return;
+            }
+        }
+
+        let sess = shared.get_or_create_split_session(sid);
+        let (to_flush, up_tx) = {
+            let mut g = sess.lock().unwrap();
+            g.pending_chunks.insert(seq, body.freeze());
+            let mut ready_list = Vec::new();
+            loop {
+                let next_seq = g.next_expected_seq;
+                let Some(chunk) = g.pending_chunks.remove(&next_seq) else {
+                    break;
+                };
+                g.next_expected_seq += 1;
+                ready_list.push(chunk);
+            }
+            g.notify_ready.notify_waiters();
+            (ready_list, g.up_tx.clone())
+        };
+
+        for chunk in to_flush {
+            let _ = up_tx.send(chunk).await;
+        }
+
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        if let Ok(mut send) = respond.send_response(resp, false) {
+            let _ = h2_send_all(&mut send, Bytes::from_static(b"{\"ok\":true}"), true).await;
+        }
+    } else {
+        send_h2_decoy(respond).await;
+    }
+}
+
+async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShared>) {
+    // 1. First bidirectional stream MUST authenticate the QUIC session
+    let (mut auth_send, mut auth_recv) =
+        match tokio::time::timeout(Duration::from_secs(6), conn.accept_bi()).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                conn.close(0u32.into(), b"idle");
+                return;
+            }
+        };
+
+    let mut token = [0u8; crate::veil_core::AUTH_TOKEN_LEN];
+    if tokio::time::timeout(Duration::from_secs(5), auth_recv.read_exact(&mut token))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+    {
+        conn.close(0x0100u32.into(), b"h3");
+        return;
+    }
+
+    if shared
+        .replay
+        .verify_token(&shared.secret, &[MODE_VEIL_QUIC], &token)
+        .is_err()
+    {
+        let _ = auth_send.write_all(&[STATUS_ERR]).await;
+        let _ = auth_send.finish();
+        conn.close(0x0100u32.into(), b"h3");
+        return;
+    }
+
+    if auth_send.write_all(&[STATUS_OK]).await.is_err() {
+        return;
+    }
+    let _ = auth_send.finish();
+
+    // 2. Spawn QUIC RFC 9221 DATAGRAM UDP relay handler for this connection
+    let dgram_conn = conn.clone();
+    let dgram_shared = shared.clone();
+    let dgram_task = tokio::spawn(async move {
+        let mut sockets: HashMap<u32, Arc<UdpSocket>> = HashMap::new();
+        loop {
+            let pkt = match dgram_conn.read_datagram().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let Ok((flow_id, target, payload)) = decode_quic_udp_datagram(&pkt) else {
+                continue;
+            };
+            if dgram_shared.block_ru && target.is_ru_domain() {
+                continue;
+            }
+            let sock = if let Some(existing) = sockets.get(&flow_id) {
+                existing.clone()
+            } else {
+                let Ok(bound) =
+                    UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await
+                else {
+                    continue;
+                };
+                let arc_sock = Arc::new(bound);
+                sockets.insert(flow_id, arc_sock.clone());
+
+                // Spawn return path reader for this UDP flow
+                let ret_sock = arc_sock.clone();
+                let ret_conn = dgram_conn.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(
+                            Duration::from_secs(60),
+                            ret_sock.recv_from(&mut buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok((n, src_sa))) => {
+                                let src_target = match src_sa {
+                                    SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+                                    SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+                                };
+                                let dgram =
+                                    encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
+                                if ret_conn.send_datagram(dgram).is_err() {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+
+                arc_sock
+            };
+
+            if let Ok(dst_sa) = target.resolve_socket_addr().await {
+                let _ = sock.send_to(&payload, dst_sa).await;
+            }
+        }
+    });
+
+    // 3. Accept multiplexed bidirectional TCP streams
+    while let Ok((q_send, q_recv)) = conn.accept_bi().await {
+        let sh = shared.clone();
+        tokio::spawn(async move {
+            handle_quic_tcp_stream(q_send, q_recv, sh).await;
+        });
+    }
+    dgram_task.abort();
+}
+
+async fn handle_quic_tcp_stream(
+    mut q_send: quinn::SendStream,
+    mut q_recv: quinn::RecvStream,
+    shared: Arc<ServerShared>,
+) {
+    let mut padder = SmartPadder::new(shared.padding);
+    let open = match tokio::time::timeout(Duration::from_secs(10), read_frame_async(&mut q_recv))
+        .await
+    {
+        Ok(Ok(Some((FRAME_DATA, payload)))) => payload,
+        _ => return,
+    };
+
+    if open.len() < 2 || open[0] != VEIL_PROTO_VERSION || open[1] != CMD_TCP_CONNECT {
+        let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
+        let _ = q_send.finish();
+        return;
+    }
+
+    let Ok((target, _)) = TargetAddr::decode(&open[2..]) else {
+        let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
+        let _ = q_send.finish();
+        return;
+    };
+
+    if shared.block_ru && target.is_ru_domain() {
+        let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_BLOCKED]).await;
+        let _ = q_send.finish();
+        return;
+    }
+
+    let remote = match tokio::time::timeout(
+        Duration::from_secs(10),
+        TcpStream::connect(target.to_host_port()),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        _ => {
+            let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
+            let _ = q_send.finish();
+            return;
+        }
+    };
+    let _ = remote.set_nodelay(true);
+
+    if write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_OK])
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let (mut rem_r, mut rem_w) = remote.into_split();
+
+    let up_task = tokio::spawn(async move {
+        loop {
+            match read_frame_async(&mut q_recv).await {
+                Ok(Some((FRAME_DATA, payload))) => {
+                    if !payload.is_empty() && rem_w.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some((FRAME_CLOSE, _))) | Ok(None) => break,
+                Ok(Some((FRAME_KEEPALIVE, _))) | Ok(Some(_)) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = rem_w.shutdown().await;
+    });
+
+    let mut buf = vec![0u8; 32768];
+    loop {
+        match rem_r.read(&mut buf).await {
+            Ok(0) => {
+                let _ = write_framed_async(&mut q_send, &mut padder, FRAME_CLOSE, &[]).await;
+                let _ = q_send.finish();
+                break;
+            }
+            Ok(n) => {
+                if write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &buf[..n])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    up_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// End-to-End Verification Tests (Veil QUIC + Fallback + Obscure H2 + Split-HTTP + Facade)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obscure::{start_obscure_client_tunnel, ObscureConfig, ObscureMode};
+    use crate::veil::{start_veil_client_tunnel, VeilConfig};
+    use crate::veil_core::{
+        build_auth_header_value, build_client_tls_config, generate_veil_secret, parse_server_name,
+    };
+    use std::collections::VecDeque;
+
+    async fn spawn_tcp_echo_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn spawn_udp_echo_server() -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let _ = sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        addr
+    }
+
+    async fn socks5_tcp_roundtrip(socks_port: u16, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let mut s = TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut resp = [0u8; 2];
+        s.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x05, 0x00]);
+
+        let mut req = vec![0x05, 0x01, 0x00, 0x01];
+        if let SocketAddr::V4(v4) = target {
+            req.extend_from_slice(&v4.ip().octets());
+            req.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        s.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00, "SOCKS5 CONNECT failed: {:?}", reply);
+
+        let payload_copy = payload.to_vec();
+        let (mut r, mut w) = s.into_split();
+        let writer = tokio::spawn(async move {
+            w.write_all(&payload_copy).await.unwrap();
+            w.shutdown().await.unwrap();
+        });
+        let mut received = vec![0u8; payload.len()];
+        r.read_exact(&mut received).await.unwrap();
+        writer.await.unwrap();
+        received
+    }
+
+    async fn socks5_udp_roundtrip(socks_port: u16, target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let mut ctrl = TcpStream::connect(("127.0.0.1", socks_port))
+            .await
+            .unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut resp = [0u8; 2];
+        ctrl.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x05, 0x00]);
+
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        ctrl.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00);
+        let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut pkt = vec![0x00, 0x00, 0x00, 0x01];
+        if let SocketAddr::V4(v4) = target {
+            pkt.extend_from_slice(&v4.ip().octets());
+            pkt.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        pkt.extend_from_slice(payload);
+        cli_udp.send_to(&pkt, ("127.0.0.1", relay_port)).await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), cli_udp.recv_from(&mut buf))
+            .await
+            .expect("UDP echo timeout")
+            .unwrap();
+        drop(ctrl);
+        buf[10..n].to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_veil_quic_tcp_and_udp_end_to_end() {
+        let secret = generate_veil_secret().unwrap();
+        let srv = start_veil_server(VeilServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: secret.clone(),
+            sni: "edge.neuroveil.local".to_string(),
+            cert_pem_path: None,
+            key_pem_path: None,
+            mode: VeilServerMode::Dual,
+            enable_udp_quic: true,
+            block_ru: true,
+            padding: true,
+        })
+        .await
+        .unwrap();
+
+        let tcp_echo = spawn_tcp_echo_server().await;
+        let udp_echo = spawn_udp_echo_server().await;
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+
+        let client = start_veil_client_tunnel(
+            VeilConfig {
+                server_host: "127.0.0.1".to_string(),
+                server_port: srv.tcp_addr.port(),
+                sni: "edge.neuroveil.local".to_string(),
+                secret,
+                cert_sha256: Some(srv.cert_sha256.clone()),
+                padding: true,
+                auto_fallback: true,
+                quic_timeout_ms: 2000,
+                fallback_recovery_secs: 30,
+            },
+            logs,
+        )
+        .unwrap();
+
+        // 256 KB TCP roundtrip over QUIC/H3 with Smart Padding
+        let test_data: Vec<u8> = (0..262_144).map(|i| (i % 251) as u8).collect();
+        let got_tcp = socks5_tcp_roundtrip(client.local_socks_port, tcp_echo, &test_data).await;
+        assert_eq!(got_tcp, test_data);
+
+        // UDP roundtrip over QUIC RFC 9221 DATAGRAM
+        let udp_msg = b"VEIL-QUIC-DATAGRAM-PING-12345";
+        let got_udp = socks5_udp_roundtrip(client.local_socks_port, udp_echo, udp_msg).await;
+        assert_eq!(got_udp.as_slice(), udp_msg);
+
+        let snap = client.snapshot();
+        assert_eq!(snap.active_transport, "Veil QUIC/H3 (BBR)");
+        assert_eq!(snap.fallback_count, 0);
+
+        client.stop();
+        srv.stop();
+    }
+
+    #[tokio::test]
+    async fn test_veil_auto_stealth_fallback_when_udp_blocked() {
+        let secret = generate_veil_secret().unwrap();
+        // Server with UDP disabled simulates ISP/TSPU blocking UDP completely
+        let srv = start_veil_server(VeilServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: secret.clone(),
+            sni: "edge.neuroveil.local".to_string(),
+            cert_pem_path: None,
+            key_pem_path: None,
+            mode: VeilServerMode::Dual,
+            enable_udp_quic: false,
+            block_ru: false,
+            padding: true,
+        })
+        .await
+        .unwrap();
+
+        let tcp_echo = spawn_tcp_echo_server().await;
+        let udp_echo = spawn_udp_echo_server().await;
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+
+        let client = start_veil_client_tunnel(
+            VeilConfig {
+                server_host: "127.0.0.1".to_string(),
+                server_port: srv.tcp_addr.port(),
+                sni: "edge.neuroveil.local".to_string(),
+                secret,
+                cert_sha256: Some(srv.cert_sha256.clone()),
+                padding: true,
+                auto_fallback: true,
+                quic_timeout_ms: 500,
+                fallback_recovery_secs: 60,
+            },
+            logs,
+        )
+        .unwrap();
+
+        let test_data: Vec<u8> = (0..65_536).map(|i| ((i * 7) % 253) as u8).collect();
+        let got_tcp = socks5_tcp_roundtrip(client.local_socks_port, tcp_echo, &test_data).await;
+        assert_eq!(got_tcp, test_data);
+
+        let udp_msg = b"VEIL-FALLBACK-UDP-OVER-H2";
+        let got_udp = socks5_udp_roundtrip(client.local_socks_port, udp_echo, udp_msg).await;
+        assert_eq!(got_udp.as_slice(), udp_msg);
+
+        let snap = client.snapshot();
+        assert_eq!(snap.active_transport, "Veil Stealth Fallback (TLS/H2)");
+        assert!(snap.fallback_count >= 1);
+
+        client.stop();
+        srv.stop();
+    }
+
+    #[tokio::test]
+    async fn test_obscure_h2_and_split_http_end_to_end() {
+        let secret = generate_veil_secret().unwrap();
+        let srv = start_veil_server(VeilServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: secret.clone(),
+            sni: "cdn.neuroveil.local".to_string(),
+            cert_pem_path: None,
+            key_pem_path: None,
+            mode: VeilServerMode::Dual,
+            enable_udp_quic: false,
+            block_ru: false,
+            padding: true,
+        })
+        .await
+        .unwrap();
+
+        let tcp_echo = spawn_tcp_echo_server().await;
+        let udp_echo = spawn_udp_echo_server().await;
+
+        // 1. Obscure H2 Multiplex mode
+        let h2_client = start_obscure_client_tunnel(
+            ObscureConfig {
+                server_host: "127.0.0.1".to_string(),
+                server_port: srv.tcp_addr.port(),
+                sni: "cdn.neuroveil.local".to_string(),
+                secret: secret.clone(),
+                cert_sha256: Some(srv.cert_sha256.clone()),
+                mode: ObscureMode::H2Multiplex,
+                relay_url: None,
+                padding: true,
+                pool_size: 3,
+                split_chunk_kb: 10,
+            },
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .unwrap();
+
+        let payload_h2: Vec<u8> = (0..131_072).map(|i| ((i * 13) % 241) as u8).collect();
+        let got_h2 = socks5_tcp_roundtrip(h2_client.local_socks_port, tcp_echo, &payload_h2).await;
+        assert_eq!(got_h2, payload_h2);
+
+        let got_udp =
+            socks5_udp_roundtrip(h2_client.local_socks_port, udp_echo, b"OBSCURE-H2-UDP").await;
+        assert_eq!(got_udp.as_slice(), b"OBSCURE-H2-UDP");
+        h2_client.stop();
+
+        // 2. Obscure Split-HTTP mode (chunked < 10KB POST + GET stream)
+        let split_client = start_obscure_client_tunnel(
+            ObscureConfig {
+                server_host: "127.0.0.1".to_string(),
+                server_port: srv.tcp_addr.port(),
+                sni: "cdn.neuroveil.local".to_string(),
+                secret,
+                cert_sha256: Some(srv.cert_sha256.clone()),
+                mode: ObscureMode::SplitHttp,
+                relay_url: None,
+                padding: true,
+                pool_size: 4,
+                split_chunk_kb: 10,
+            },
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .unwrap();
+
+        let payload_split: Vec<u8> = (0..98_304).map(|i| ((i * 17) % 239) as u8).collect();
+        let got_split =
+            socks5_tcp_roundtrip(split_client.local_socks_port, tcp_echo, &payload_split).await;
+        assert_eq!(got_split, payload_split);
+        split_client.stop();
+
+        srv.stop();
+    }
+
+    #[tokio::test]
+    async fn test_active_probing_facade_and_replay_rejection() {
+        let secret = generate_veil_secret().unwrap();
+        let srv = start_veil_server(VeilServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: secret.clone(),
+            sni: "edge.neuroveil.local".to_string(),
+            cert_pem_path: None,
+            key_pem_path: None,
+            mode: VeilServerMode::Dual,
+            enable_udp_quic: false,
+            block_ru: false,
+            padding: true,
+        })
+        .await
+        .unwrap();
+
+        let tls_cfg = build_client_tls_config(&[b"h2"], Some(&srv.cert_sha256)).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let tcp = TcpStream::connect(srv.tcp_addr).await.unwrap();
+        let tls = connector
+            .connect(
+                parse_server_name("edge.neuroveil.local", "127.0.0.1").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (mut send_req, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 1. Unauthenticated probe -> must receive normal 200 OK HTML facade
+        send_req = send_req.ready().await.unwrap();
+        let req = http::Request::builder()
+            .method(Method::GET)
+            .uri("https://edge.neuroveil.local/")
+            .body(())
+            .unwrap();
+        let (resp_fut, _) = send_req.send_request(req, true).unwrap();
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let mut html = Vec::new();
+        while let Some(Ok(chunk)) = body.data().await {
+            html.extend_from_slice(&chunk);
+        }
+        let html_str = String::from_utf8_lossy(&html);
+        assert!(html_str.contains("Edge Content Delivery Node"));
+
+        // 2. Replay attack test: send the exact same valid auth token twice
+        let sec_raw = decode_veil_secret(&secret).unwrap();
+        let token = build_auth_header_value(&sec_raw, MODE_OBSCURE_H2).unwrap();
+
+        // First use (valid auth, closes immediately without open frame -> decoy)
+        send_req = send_req.ready().await.unwrap();
+        let r1 = http::Request::builder()
+            .method(Method::POST)
+            .uri("https://edge.neuroveil.local/api/v2/sync/stream")
+            .header(AUTH_HEADER_NAME, token.as_str())
+            .body(())
+            .unwrap();
+        let (f1, _) = send_req.send_request(r1, true).unwrap();
+        let _ = f1.await;
+
+        // Second use of SAME token -> must be rejected as replay into HTML decoy!
+        send_req = send_req.ready().await.unwrap();
+        let r2 = http::Request::builder()
+            .method(Method::POST)
+            .uri("https://edge.neuroveil.local/api/v2/sync/stream")
+            .header(AUTH_HEADER_NAME, token.as_str())
+            .body(())
+            .unwrap();
+        let (f2, _) = send_req.send_request(r2, true).unwrap();
+        let resp2 = f2.await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let ct = resp2
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/html"), "Replayed token was not routed to HTML facade!");
+
+        srv.stop();
+    }
+}

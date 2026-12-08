@@ -1,6 +1,6 @@
 use crate::models::{
-    format_host_port, is_awg_protocol, is_hydra_protocol, is_ipv6_host, strip_ip_brackets,
-    RoutingConfig, VpnProfile,
+    format_host_port, is_awg_protocol, is_hydra_protocol, is_ipv6_host, is_obscure_protocol,
+    is_veil_family_protocol, is_veil_protocol, strip_ip_brackets, RoutingConfig, VpnProfile,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -29,6 +29,16 @@ fn collect_server_exclude_cidrs(profile: &VpnProfile, resolve_dns: bool) -> Vec<
     let mut hosts_to_check: Vec<(String, u16)> = vec![(strip_ip_brackets(&profile.server), profile.port)];
     if is_hydra_protocol(&profile.protocol) {
         if let Some(ref relay) = profile.hydra_relay_url {
+            if let Ok(u) = Url::parse(relay.trim()) {
+                if let Some(h) = u.host_str() {
+                    let p = u.port_or_known_default().unwrap_or(443);
+                    hosts_to_check.push((strip_ip_brackets(h), p));
+                }
+            }
+        }
+    }
+    if is_obscure_protocol(&profile.protocol) {
+        if let Some(ref relay) = profile.obscure_relay_url {
             if let Ok(u) = Url::parse(relay.trim()) {
                 if let Some(h) = u.host_str() {
                     let p = u.port_or_known_default().unwrap_or(443);
@@ -969,6 +979,15 @@ fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str
             }
         }
         ssh_out
+    } else if is_veil_family_protocol(&profile.protocol) {
+        json!({
+            "type": "socks",
+            "tag": tag,
+            "server": "127.0.0.1",
+            "server_port": effective_port,
+            "version": "5",
+            "udp_over_tcp": false
+        })
     } else {
         let tls_frag = profile.tls_fragment.unwrap_or(true);
         let mut tls_obj = json!({
@@ -1624,6 +1643,7 @@ pub fn generate_singbox_config_with_bridge(
         // Exclude the outer hop (Entry Bridge in 2-Hop mode, or Exit profile in direct mode) from TUN (IPv4 + IPv6)
         let need_dns_exclude = outer_profile.protocol == "enigma"
             || is_hydra_protocol(&outer_profile.protocol)
+            || is_veil_family_protocol(&outer_profile.protocol)
             || entry_profile.is_some();
         let mut exclude_cidrs = collect_server_exclude_cidrs(outer_profile, need_dns_exclude);
         if !for_mobile && routing.bypass_lan {
@@ -2429,12 +2449,55 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                 }
             }
         }
+
+        let veil_meta_target = if let Some(entry) = entry_profile {
+            if is_veil_family_protocol(&entry.protocol) {
+                Some((entry, "bridge-entry"))
+            } else {
+                None
+            }
+        } else if is_veil_family_protocol(&profile.protocol) {
+            Some((profile, "proxy"))
+        } else {
+            None
+        };
+
+        if let Some((v_prof, target_tag)) = veil_meta_target {
+            let secret = v_prof
+                .veil_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| v_prof.password.trim());
+            if !secret.is_empty() {
+                obj.insert(
+                    "_neuroveil_veil".to_string(),
+                    json!({
+                        "target_tag": target_tag,
+                        "protocol": v_prof.protocol.to_ascii_lowercase(),
+                        "server": strip_ip_brackets(&v_prof.server),
+                        "port": v_prof.port,
+                        "sni": if !v_prof.sni.trim().is_empty() { v_prof.sni.trim() } else { "www.cloudflare.com" },
+                        "secret": secret,
+                        "cert_sha256": v_prof.veil_cert_sha256.as_deref().unwrap_or(""),
+                        "padding": v_prof.veil_padding.unwrap_or(true),
+                        "auto_fallback": v_prof.veil_auto_fallback.unwrap_or(true),
+                        "obscure_mode": v_prof.obscure_mode.as_deref().unwrap_or("h2"),
+                        "relay_url": v_prof.obscure_relay_url.as_deref().unwrap_or(""),
+                        "chunk_kb": v_prof.obscure_chunk_kb.unwrap_or(10),
+                        "pool_size": v_prof.obscure_pool_size.unwrap_or(3)
+                    }),
+                );
+            }
+        }
     }
     cfg
 }
 
 fn multi_protocol_short_label(protocol: &str) -> &'static str {
     match protocol {
+        "veil" => "Veil",
+        "obscure" => "Obscure",
         "vless" => "VLESS",
         "vless_ws" => "CDN-WS",
         "webrtc" => "WebRTC",
@@ -3165,7 +3228,72 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
     let encoded_name = urlencoding::encode(&profile.name).replace('+', "%20");
     let insecure_val = if profile.insecure { "1" } else { "0" };
     let host_port = format_host_port(&profile.server, profile.port);
-    if profile.protocol == "vless" {
+    if is_veil_protocol(&profile.protocol) {
+        let secret = profile
+            .veil_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&profile.password);
+        let mut params = Vec::new();
+        if !profile.sni.trim().is_empty() {
+            params.push(format!("sni={}", urlencoding::encode(profile.sni.trim())));
+        }
+        if let Some(ref fp) = profile.veil_cert_sha256 {
+            if !fp.trim().is_empty() {
+                params.push(format!("fp={}", urlencoding::encode(fp.trim())));
+            }
+        }
+        params.push(format!(
+            "pad={}",
+            if profile.veil_padding.unwrap_or(true) { "1" } else { "0" }
+        ));
+        params.push(format!(
+            "fb={}",
+            if profile.veil_auto_fallback.unwrap_or(true) { "1" } else { "0" }
+        ));
+        format!(
+            "veil://{}@{}?{}#{}",
+            urlencoding::encode(secret),
+            host_port,
+            params.join("&"),
+            encoded_name
+        )
+    } else if is_obscure_protocol(&profile.protocol) {
+        let secret = profile
+            .veil_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&profile.password);
+        let mut params = Vec::new();
+        if !profile.sni.trim().is_empty() {
+            params.push(format!("sni={}", urlencoding::encode(profile.sni.trim())));
+        }
+        if let Some(ref fp) = profile.veil_cert_sha256 {
+            if !fp.trim().is_empty() {
+                params.push(format!("fp={}", urlencoding::encode(fp.trim())));
+            }
+        }
+        let mode = profile.obscure_mode.as_deref().unwrap_or("h2");
+        params.push(format!("mode={}", urlencoding::encode(mode)));
+        params.push(format!(
+            "pad={}",
+            if profile.veil_padding.unwrap_or(true) { "1" } else { "0" }
+        ));
+        params.push(format!("chunk={}", profile.obscure_chunk_kb.unwrap_or(10)));
+        params.push(format!("pool={}", profile.obscure_pool_size.unwrap_or(3)));
+        if let Some(ref relay) = profile.obscure_relay_url {
+            if !relay.trim().is_empty() {
+                params.push(format!("relay={}", urlencoding::encode(relay.trim())));
+            }
+        }
+        format!(
+            "obscure://{}@{}?{}#{}",
+            urlencoding::encode(secret),
+            host_port,
+            params.join("&"),
+            encoded_name
+        )
+    } else if profile.protocol == "vless" {
         let uuid = profile.uuid.clone().unwrap_or_else(|| profile.password.clone());
         let pbk = profile.reality_public_key.as_deref().unwrap_or_default();
         let sid = profile.reality_short_id.as_deref().unwrap_or_default();
@@ -4180,6 +4308,81 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             insecure,
             password,
             uuid: Some(uuid),
+            ..Default::default()
+        };
+        prof.uri = build_profile_uri(&prof);
+        Ok(prof)
+    } else if scheme == "veil" || scheme == "obscure" {
+        let secret = urlencoding::decode(parsed.username())
+            .unwrap_or_else(|_| parsed.username().to_string());
+        if secret.trim().is_empty() {
+            return Err(format!("В ссылке {}:// отсутствует секретный ключ", scheme));
+        }
+        let mut qmap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (k, v) in parsed.query_pairs() {
+            qmap.insert(k.to_lowercase(), v.to_string());
+        }
+        let cert_fp = qmap
+            .get("fp")
+            .or_else(|| qmap.get("cert_sha256"))
+            .or_else(|| qmap.get("pin"))
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
+        let padding = qmap
+            .get("pad")
+            .or_else(|| qmap.get("padding"))
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let auto_fallback = qmap
+            .get("fb")
+            .or_else(|| qmap.get("fallback"))
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let obs_mode = qmap
+            .get("mode")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if scheme == "obscure" {
+                    Some("h2".to_string())
+                } else {
+                    None
+                }
+            });
+        let obs_chunk = qmap
+            .get("chunk")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(|v| v.clamp(4, 64));
+        let obs_pool = qmap
+            .get("pool")
+            .and_then(|v| v.parse::<u16>().ok())
+            .map(|v| v.clamp(1, 8));
+        let obs_relay = qmap
+            .get("relay")
+            .cloned()
+            .filter(|s| !s.trim().is_empty());
+        let effective_sni = if sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
+        } else {
+            sni
+        };
+        let mut prof = VpnProfile {
+            id: Uuid::new_v4().to_string(),
+            name,
+            protocol: scheme.clone(),
+            server,
+            port,
+            sni: effective_sni,
+            insecure: false,
+            password: secret.clone(),
+            veil_secret: Some(secret),
+            veil_cert_sha256: cert_fp,
+            veil_padding: Some(padding),
+            veil_auto_fallback: Some(auto_fallback),
+            obscure_mode: obs_mode,
+            obscure_relay_url: obs_relay,
+            obscure_chunk_kb: obs_chunk,
+            obscure_pool_size: obs_pool,
             ..Default::default()
         };
         prof.uri = build_profile_uri(&prof);
@@ -5451,9 +5654,11 @@ pub fn parse_multi_profiles_input(content: &str) -> Result<Vec<VpnProfile>, Stri
         "awgvless://",
         "enigmav2://",
         "awgquic://",
+        "obscure://",
         "enigma://",
         "hydra://",
         "vless://",
+        "veil://",
         "awg2://",
         "tuic://",
         "ssh://",

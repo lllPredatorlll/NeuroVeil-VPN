@@ -1,7 +1,7 @@
 export interface VpnProfile {
   id: string;
   name: string;
-  protocol: "hysteria2" | "tuic" | "vless" | "shadowsocks" | "amneziawg" | "awg2" | "awg_quic" | "awg_vless" | "enigma" | "enigma_v2" | "wireguard" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
+  protocol: "hysteria2" | "tuic" | "vless" | "shadowsocks" | "amneziawg" | "awg2" | "awg_quic" | "awg_vless" | "enigma" | "enigma_v2" | "veil" | "obscure" | "wireguard" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
   server: string;
   port: number;
   vless_port?: number | null;
@@ -76,6 +76,14 @@ export interface VpnProfile {
   hydra_max_chunk_kb?: number | null;
   hydra_pool_size?: number | null;
   awg_local_address_v6?: string | null;
+  veil_secret?: string | null;
+  veil_cert_sha256?: string | null;
+  veil_padding?: boolean | null;
+  veil_auto_fallback?: boolean | null;
+  obscure_mode?: "h2" | "split" | string | null;
+  obscure_relay_url?: string | null;
+  obscure_chunk_kb?: number | null;
+  obscure_pool_size?: number | null;
 }
 
 export interface RoutingConfig {
@@ -194,11 +202,26 @@ export interface VpsCredentials {
   hydra_port?: number;
   hydra_sni?: string;
   hydra_relay_url?: string;
+  deploy_veil?: boolean;
+  veil_port?: number;
+  veil_sni?: string;
+  deploy_obscure?: boolean;
+  obscure_port?: number;
+  obscure_sni?: string;
+  obscure_mode?: "h2" | "split" | string;
+  obscure_relay_url?: string;
   use_ipv6?: boolean;
   ipv6_host?: string;
   enable_ipv6_tunnel?: boolean;
   enable_salamander: boolean;
   enable_port_hopping?: boolean;
+  enable_ufw?: boolean;
+  block_ru_on_vps?: boolean;
+  ssh_auth_mode?: "password" | "key" | string;
+  ssh_private_key?: string;
+  ssh_key_passphrase?: string;
+  setup_ssh_key_on_deploy?: boolean;
+  disable_ssh_password_auth?: boolean;
   ssh_proxy: string;
 }
 
@@ -306,6 +329,7 @@ export interface AppPersistentState {
   window_width?: number | null;
   window_height?: number | null;
   window_maximized?: boolean | null;
+  window_scale?: number;
   passive_telemetry_enabled?: boolean;
   bridge?: BridgeConfig;
 }
@@ -332,6 +356,7 @@ export interface VpnStatus {
   handshake_status?: string | null;
   is_connecting?: boolean;
   enigma_rotor_info?: string | null;
+  veil_transport_info?: string | null;
   bridge_active?: boolean;
   bridge_entry_profile_id?: string | null;
   bridge_entry_name?: string | null;
@@ -376,11 +401,31 @@ export interface VpsMultiProtocolGroup {
   profile_ids: string[];
 }
 
+export interface VpsSshKeyInfo {
+  key_type: string;
+  comment: string;
+  preview: string;
+  public_key: string;
+}
+
+export interface GeneratedSshKeyPair {
+  private_key: string;
+  public_key: string;
+  fingerprint: string;
+  key_type: string;
+  comment: string;
+  encrypted: boolean;
+}
+
 export interface VpsAdminState {
   containers: VpsContainerInfo[];
   profiles: VpnProfile[];
   multi_groups?: VpsMultiProtocolGroup[];
   anti_sleep_enabled?: boolean;
+  ufw_enabled?: boolean;
+  block_ru_enabled?: boolean;
+  ssh_password_auth_enabled?: boolean;
+  ssh_authorized_keys?: VpsSshKeyInfo[];
   detected_ipv4?: string | null;
   detected_ipv6?: string | null;
 }

@@ -27,25 +27,38 @@ jobs:
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "tag=v$VERSION" >> $GITHUB_OUTPUT
 
+      - name: Build Veil & Obscure Linux Server Binary (static musl amd64)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl --manifest-path src-tauri/veil-proto/Cargo.toml --bin neuroveil-veil-srv
+          cp src-tauri/veil-proto/target/x86_64-unknown-linux-musl/release/neuroveil-veil-srv ./neuroveil-veil-srv-linux-amd64
+          strip ./neuroveil-veil-srv-linux-amd64 || true
+
       - name: Publish Release to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2306)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2307)"
           body: |
-            ### NeuroVeil VPN v2.3.6 (Build 2306)
+            ### NeuroVeil VPN v2.3.7 (Build 2307)
 
-            #### Обновлённый раздел «Раздельное туннелирование» (ПК и Android)
-            - **Выключатель в самом верху на фоне (без блока)**: заголовок, статус `ВКЛ/ВЫКЛ`, переключатель раздельного туннелирования и кнопка «Сохранить» вынесены в чистую верхнюю строку без лишней рамки.
-            - **Единая плитка режимов**: режимы «Только выбранное через VPN» (слева) и «Весь трафик через VPN» (справа) объединены в одну сегментированную плитку; убраны иконки и бейджи «Белый список» / «Черный список», а счётчики и кнопка «Настроить списки» аккуратно собраны в нижней части плитки.
-            - **Выбор профиля маршрутизации через выпадающий список**: блок перенесён ниже режимов, показывает только один текущий выбранный профиль и позволяет переключать любой другой профиль из компактного выпадающего меню.
-            - **Обновлённая панель предустановок**: блок размещён ниже профиля, а кнопки управления выстроены в один ряд — `+` слева от иконки обновления (`↻` без текста) и кнопка «Применить» справа от неё.
-            - **Улучшена читаемость и визуальная иерархия** плиток во всех тёмных, AMOLED и светлых темах.
+            #### Новые собственные протоколы нового поколения (Windows, Android и Linux VPS)
+            - **Veil Hybrid (`veil://`, порт 2083 UDP+TCP)**: сверхбыстрый гибридный протокол на базе QUIC/H3 (BBR) + RFC 9221 DATAGRAM UDP с автоматическим скрытым откатом на TLS 1.3 HTTP/2 (`< 1.8 с`) при блокировке UDP, защитой от активного зондирования (HTTPS decoy-фасад), HMAC-SHA256 anti-replay, Anti-TLS-in-TLS умным паддингом и SHA-256 cert pinning.
+            - **Obscure Stealth (`obscure://`, порт 2087 TCP)**: маскировочный TCP-протокол с мультиплексированием HTTP/2 и режимом Split-HTTP (фрагментация запросов `< 10 КБ` + потоковый GET), поддержкой CDN/Relay-ретрансляторов и HTTPS-фасадом.
+            - **Полная поддержка на всех платформах**: нативный Rust-движок `veil-proto` встроен в **Windows** (Portable и установщик), в **Android ARM64** (через JNI-мост `VeilNativeBridge` внутри `:vpn`-процесса без петель маршрутизации) и в серверный статический бинарник **Linux VPS** (`neuroveil-veil-srv-linux-amd64`), который автоматически разворачивается через Auto-Deploy.
+            - **UI и обмен профилями**: добавлены карточки Veil и Obscure в Автонастройку VPS, ручное создание/редактирование профилей, импорт и QR-шеринг ссылок `veil://` и `obscure://`, живая телеметрия активного транспорта (`QUIC` / `H2 Fallback` / `Split-HTTP`) и RTT.
+
+            #### Новые возможности и улучшения
+            - **Менеджер SSH-ключей VPS**: генерация пары Ed25519 прямо в клиенте, скачивание приватного/публичного ключа, установка ключа на сервер в 1 клик и опциональное отключение входа по паролю.
+            - **Улучшенные тёмные темы**: поверхности карточек и блоков во всех тёмных темах стали глубже и контрастнее (убран светло-серый оттенок).
+            - **Интеграция и автообновление**: автосохранение изменений в Раздельном туннелировании, фоновая проверка обновлений каждые 3 часа и масштабирование окна на ПК.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`
-            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.6-x64-setup.exe`
-            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.6-arm64.apk`
+            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.7-x64-setup.exe`
+            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.7-arm64.apk`
+            - **Linux VPS Server (Veil & Obscure)**: `neuroveil-veil-srv-linux-amd64`
           draft: false
           prerelease: false
           fail_on_unmatched_files: false
@@ -53,5 +66,6 @@ jobs:
             NeuroVeil.exe
             NeuroVeil-VPN-*.apk
             NeuroVeil-VPN-*-setup.exe
+            neuroveil-veil-srv-linux-amd64
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -81,6 +81,7 @@ import {
   AppUpdateInfo,
   AppUpdateProgressEvent,
   DeployResult,
+  GeneratedSshKeyPair,
   PortProbeResult,
   ReplaceVpsIpResult,
   RoutingConfig,
@@ -94,11 +95,12 @@ import {
   VpsContainerInfo,
   VpsCredentials,
   VpsMultiProtocolGroup,
+  VpsSshKeyInfo,
 } from "./types";
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2300";
+const APP_BUILD = "2307";
 
 function isHydraProtocol(protocol?: string | null): boolean {
   const p = (protocol || "").trim().toLowerCase();
@@ -169,6 +171,38 @@ interface ProtocolMeta {
 }
 
 const PROTOCOL_CATALOG: Record<string, ProtocolMeta> = {
+  veil: {
+    id: "veil",
+    label: "Veil Hybrid",
+    shortBadge: "QUIC/H3 • Авто-H2",
+    description:
+      "Фирменный скоростной гибрид NeuroVeil: QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с авто-фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS паддингом и HTTPS-фасадом.",
+    accent: "#10b981",
+    accentTo: "#06b6d4",
+    bg: "rgba(16, 185, 129, 0.16)",
+    border: "rgba(52, 211, 153, 0.62)",
+    text: "#6ee7b7",
+    gradient:
+      "linear-gradient(135deg, rgba(16, 185, 129, 0.30), rgba(6, 182, 212, 0.28), rgba(59, 130, 246, 0.30))",
+    gradientLine: "linear-gradient(180deg, #34d399 0%, #06b6d4 52%, #3b82f6 100%)",
+    isHybrid: true,
+  },
+  obscure: {
+    id: "obscure",
+    label: "Obscure Stealth",
+    shortBadge: "TLS 1.3 • H2/Split",
+    description:
+      "Анти-DPI стелс-протокол против 16 КБ отсечки и блокировки UDP: TLS 1.3 HTTP/2 или Split-HTTP (<10 КБ POST + GET), умный паддинг, CDN/Relay и HTTPS-фасад.",
+    accent: "#a855f7",
+    accentTo: "#ec4899",
+    bg: "rgba(168, 85, 247, 0.16)",
+    border: "rgba(192, 132, 252, 0.62)",
+    text: "#e9d5ff",
+    gradient:
+      "linear-gradient(135deg, rgba(139, 92, 246, 0.30), rgba(168, 85, 247, 0.28), rgba(236, 72, 153, 0.30))",
+    gradientLine: "linear-gradient(180deg, #8b5cf6 0%, #c084fc 52%, #ec4899 100%)",
+    isHybrid: true,
+  },
   enigma_v2: {
     id: "enigma_v2",
     label: "Enigma v2 Hydra",
@@ -358,6 +392,8 @@ const PROTOCOL_CATALOG: Record<string, ProtocolMeta> = {
 function getProtocolMeta(protocol: string, version?: string | null): ProtocolMeta {
   const p = (protocol || "").toLowerCase();
   if (p === "wg") return PROTOCOL_CATALOG.wireguard;
+  if (p === "veil" || p === "veil_hybrid") return PROTOCOL_CATALOG.veil;
+  if (p === "obscure" || p === "obscure_stealth") return PROTOCOL_CATALOG.obscure;
   if (p === "hydra" || p === "enigma2" || p === "enigma_v2") return PROTOCOL_CATALOG.enigma_v2;
   if (p === "awg2" || (p === "amneziawg" && version === "2.0")) return PROTOCOL_CATALOG.awg2;
   if (PROTOCOL_CATALOG[p]) return PROTOCOL_CATALOG[p];
@@ -374,6 +410,20 @@ function getProtocolMeta(protocol: string, version?: string | null): ProtocolMet
 }
 
 const LIGHT_PROTOCOL_COLORS: Record<string, { text: string; border: string; bg: string; gradient?: string }> = {
+  veil: {
+    text: "#047857",
+    border: "rgba(5, 150, 105, 0.48)",
+    bg: "rgba(16, 185, 129, 0.16)",
+    gradient:
+      "linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 182, 212, 0.20), rgba(59, 130, 246, 0.20))",
+  },
+  obscure: {
+    text: "#7e22ce",
+    border: "rgba(147, 51, 234, 0.48)",
+    bg: "rgba(168, 85, 247, 0.16)",
+    gradient:
+      "linear-gradient(135deg, rgba(139, 92, 246, 0.22), rgba(168, 85, 247, 0.20), rgba(236, 72, 153, 0.20))",
+  },
   enigma_v2: {
     text: "#0369a1",
     border: "rgba(2, 132, 199, 0.48)",
@@ -450,6 +500,30 @@ interface ProtocolPowerTheme {
 }
 
 const PROTOCOL_POWER_THEMES: Record<string, ProtocolPowerTheme> = {
+  veil: {
+    idleBg: "linear-gradient(135deg, #041f1c 0%, #063d3f 52%, #0c2b4e 100%)",
+    idleBorder: "rgba(52, 211, 153, 0.65)",
+    idleGlow: "0 4px 18px -4px rgba(16, 185, 129, 0.38)",
+    idleIconBg: "linear-gradient(135deg, rgba(16, 185, 129, 0.38), rgba(6, 182, 212, 0.38))",
+    connectedBg: "linear-gradient(135deg, #047857 0%, #0891b2 52%, #1d4ed8 100%)",
+    connectedBorder: "rgba(110, 231, 183, 0.72)",
+    connectedGlow: "0 6px 22px -4px rgba(16, 185, 129, 0.52)",
+    connectedIconBg: "linear-gradient(135deg, #10b981, #06b6d4)",
+    pulseOverlay: "rgba(52, 211, 153, 0.16)",
+    dotColor: "#6ee7b7",
+  },
+  obscure: {
+    idleBg: "linear-gradient(135deg, #1b0c2e 0%, #3b1354 52%, #4c113a 100%)",
+    idleBorder: "rgba(192, 132, 252, 0.65)",
+    idleGlow: "0 4px 18px -4px rgba(168, 85, 247, 0.38)",
+    idleIconBg: "linear-gradient(135deg, rgba(139, 92, 246, 0.38), rgba(236, 72, 153, 0.38))",
+    connectedBg: "linear-gradient(135deg, #6d28d9 0%, #9333ea 52%, #db2777 100%)",
+    connectedBorder: "rgba(233, 213, 255, 0.72)",
+    connectedGlow: "0 6px 22px -4px rgba(168, 85, 247, 0.52)",
+    connectedIconBg: "linear-gradient(135deg, #8b5cf6, #ec4899)",
+    pulseOverlay: "rgba(192, 132, 252, 0.16)",
+    dotColor: "#e9d5ff",
+  },
   enigma_v2: {
     idleBg: "linear-gradient(135deg, #071b2e 0%, #0e3a5c 52%, #1e1b4b 100%)",
     idleBorder: "rgba(56, 189, 248, 0.65)",
@@ -894,6 +968,18 @@ export default function App() {
   const [startMinimized, setStartMinimized] = useState(false);
   const [closeToTray, setCloseToTray] = useState(true);
   const [autoConnect, setAutoConnect] = useState(false);
+  const [windowScale, setWindowScale] = useState<number>(1.0);
+
+  const handleSetWindowScale = async (nextScale: number) => {
+    const clamped = Math.round(Math.max(0.65, Math.min(1.25, nextScale)) * 100) / 100;
+    setWindowScale(clamped);
+    try {
+      const applied = await invoke<number>("set_window_scale", { scale: clamped });
+      setWindowScale(applied);
+    } catch (err: any) {
+      showNotice("error", String(err));
+    }
+  };
 
   const handleUpdateSystemSettings = async (
     updates: Partial<{
@@ -1099,9 +1185,24 @@ export default function App() {
       hydra_port: 2053,
       hydra_sni: "www.microsoft.com",
       hydra_relay_url: "",
+      deploy_veil: true,
+      veil_port: 2083,
+      veil_sni: "www.cloudflare.com",
+      deploy_obscure: true,
+      obscure_port: 2087,
+      obscure_sni: "www.cloudflare.com",
+      obscure_mode: "h2",
+      obscure_relay_url: "",
       use_ipv6: false,
       ipv6_host: "",
       enable_ipv6_tunnel: true,
+      enable_ufw: true,
+      block_ru_on_vps: false,
+      ssh_auth_mode: "password",
+      ssh_private_key: "",
+      ssh_key_passphrase: "",
+      setup_ssh_key_on_deploy: false,
+      disable_ssh_password_auth: false,
       deploy_ssh: false,
       deploy_shadowtls: false,
       shadowtls_port: 8443,
@@ -1154,6 +1255,20 @@ export default function App() {
   const [confirmDeleteContainerId, setConfirmDeleteContainerId] = useState<string | null>(null);
   const [vpsAntiSleepEnabled, setVpsAntiSleepEnabled] = useState(false);
   const [vpsAntiSleepBusy, setVpsAntiSleepBusy] = useState(false);
+  const [vpsUfwEnabled, setVpsUfwEnabled] = useState(false);
+  const [vpsUfwBusy, setVpsUfwBusy] = useState(false);
+  const [vpsBlockRuEnabled, setVpsBlockRuEnabled] = useState(false);
+  const [vpsBlockRuBusy, setVpsBlockRuBusy] = useState(false);
+  const [showSshKeysPanel, setShowSshKeysPanel] = useState(false);
+  const [vpsSshPasswordAuthEnabled, setVpsSshPasswordAuthEnabled] = useState(true);
+  const [vpsSshAuthorizedKeys, setVpsSshAuthorizedKeys] = useState<VpsSshKeyInfo[]>([]);
+  const [vpsSshKeysBusy, setVpsSshKeysBusy] = useState(false);
+  const [sshKeyComment, setSshKeyComment] = useState("neuroveil-vpn");
+  const [sshKeyGenPassphrase, setSshKeyGenPassphrase] = useState("");
+  const [generatedSshKey, setGeneratedSshKey] = useState<GeneratedSshKeyPair | null>(null);
+  const [customSshPubKeyInput, setCustomSshPubKeyInput] = useState("");
+  const [sshDisablePassOnInstall, setSshDisablePassOnInstall] = useState(false);
+  const [showSshPassphrase, setShowSshPassphrase] = useState(false);
 
   // App Update Center State (GitHub: lllPredatorlll/NeuroVeil-VPN)
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -1161,34 +1276,73 @@ export default function App() {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
   const [lastUpdateCheck, setLastUpdateCheck] = useState<string | null>(null);
+  const checkingUpdateRef = useRef(false);
+  const lastNotifiedUpdateVersionRef = useRef<string | null>(null);
 
   const handleCheckUpdate = async (silent = false) => {
+    if (checkingUpdateRef.current) return;
+    checkingUpdateRef.current = true;
     setCheckingUpdate(true);
     try {
       const info = await invoke<AppUpdateInfo>("check_app_update");
       setUpdateInfo(info);
       setLastUpdateCheck(new Date().toLocaleTimeString("ru-RU"));
-      if (!silent) {
-        if (info.has_update) {
+      if (info.has_update) {
+        if (!silent) {
+          lastNotifiedUpdateVersionRef.current = info.latest_version;
           showNotice(
             "info",
             `Доступна новая версия NeuroVeil VPN v${info.latest_version} на GitHub!`
           );
-        } else {
+        } else if (
+          info.latest_version &&
+          lastNotifiedUpdateVersionRef.current !== info.latest_version
+        ) {
+          lastNotifiedUpdateVersionRef.current = info.latest_version;
           showNotice(
-            "success",
-            `Проверка завершена: установлена актуальная версия NeuroVeil VPN v${info.current_version} (Build ${APP_BUILD})`
+            "info",
+            `Доступно обновление NeuroVeil VPN v${info.latest_version} — установить можно в разделе «О программе»`
           );
         }
+      } else if (!silent) {
+        showNotice(
+          "success",
+          `Проверка завершена: установлена актуальная версия NeuroVeil VPN v${info.current_version} (Build ${APP_BUILD})`
+        );
       }
     } catch (err: any) {
       if (!silent) {
         showNotice("error", `Ошибка проверки обновлений: ${String(err)}`);
       }
     } finally {
+      checkingUpdateRef.current = false;
       setCheckingUpdate(false);
     }
   };
+
+  const handleCheckUpdateRef = useRef(handleCheckUpdate);
+  handleCheckUpdateRef.current = handleCheckUpdate;
+
+  // Автопроверка обновлений: один раз после запуска (с задержкой 4 сек) и далее раз в 3 часа
+  useEffect(() => {
+    const isDesktopPopupWindow =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).has("popup");
+    if (isDesktopPopupWindow) return;
+
+    const THREE_HOURS_MS = 3 * 60 * 60 * 1000;
+    const initialTimer = setTimeout(() => {
+      void handleCheckUpdateRef.current(true);
+    }, 4000);
+    const periodicTimer = setInterval(() => {
+      void handleCheckUpdateRef.current(true);
+    }, THREE_HOURS_MS);
+
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(periodicTimer);
+    };
+  }, []);
 
   const handleInstallUpdate = async () => {
     if (!updateInfo?.download_url) {
@@ -1930,6 +2084,32 @@ export default function App() {
             ss_port: appState.saved_vps!.ss_port || 8388,
             ss_method: appState.saved_vps!.ss_method || "2022-blake3-aes-128-gcm",
             reality_sni: appState.saved_vps!.reality_sni || "www.microsoft.com",
+            deploy_veil:
+              appState.saved_vps!.deploy_veil !== undefined
+                ? Boolean(appState.saved_vps!.deploy_veil)
+                : true,
+            veil_port: appState.saved_vps!.veil_port || 2083,
+            veil_sni: appState.saved_vps!.veil_sni || "www.cloudflare.com",
+            deploy_obscure:
+              appState.saved_vps!.deploy_obscure !== undefined
+                ? Boolean(appState.saved_vps!.deploy_obscure)
+                : true,
+            obscure_port: appState.saved_vps!.obscure_port || 2087,
+            obscure_sni: appState.saved_vps!.obscure_sni || "www.cloudflare.com",
+            obscure_mode: appState.saved_vps!.obscure_mode || "h2",
+            obscure_relay_url: appState.saved_vps!.obscure_relay_url || "",
+            enable_ufw:
+              appState.saved_vps!.enable_ufw !== undefined
+                ? Boolean(appState.saved_vps!.enable_ufw)
+                : true,
+            block_ru_on_vps: Boolean(appState.saved_vps!.block_ru_on_vps),
+            ssh_auth_mode:
+              appState.saved_vps!.ssh_auth_mode === "key" ? "key" : "password",
+            ssh_private_key:
+              appState.saved_vps!.ssh_private_key || prev.ssh_private_key || "",
+            ssh_key_passphrase: prev.ssh_key_passphrase || "",
+            setup_ssh_key_on_deploy: Boolean(appState.saved_vps!.setup_ssh_key_on_deploy),
+            disable_ssh_password_auth: Boolean(appState.saved_vps!.disable_ssh_password_auth),
             password: prev.password,
           }));
         }
@@ -1938,6 +2118,9 @@ export default function App() {
         if (appState.start_minimized !== undefined) setStartMinimized(appState.start_minimized);
         if (appState.close_to_tray !== undefined) setCloseToTray(appState.close_to_tray);
         if (appState.auto_connect !== undefined) setAutoConnect(appState.auto_connect);
+        if (typeof appState.window_scale === "number" && Number.isFinite(appState.window_scale)) {
+          setWindowScale(Math.max(0.65, Math.min(1.25, appState.window_scale)));
+        }
         if (appState.language) {
           setLanguage(appState.language as Language);
           localStorage.setItem("neuroveil_lang", appState.language);
@@ -2965,20 +3148,36 @@ export default function App() {
     }
   };
 
+  const hasVpsSshAuth = (creds: VpsCredentials): boolean => {
+    if (creds.ssh_auth_mode === "key") {
+      return Boolean(creds.ssh_private_key && creds.ssh_private_key.trim().length > 0);
+    }
+    return Boolean(
+      (creds.password && creds.password.trim().length > 0) ||
+        (creds.ssh_private_key && creds.ssh_private_key.trim().length > 0)
+    );
+  };
+
+  const downloadTextFile = (filename: string, content: string) => {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const handleTestMainServer = async () => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password) {
-      showNotice("error", "Укажите IP-адрес основного сервера и пароль SSH");
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Укажите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
     setMainCheckStatus({ busy: true });
     try {
-      const res = await invoke<string>("test_single_vps_ssh", {
-        host: vpsCreds.host.trim(),
-        port: vpsCreds.ssh_port,
-        username: vpsCreds.username.trim(),
-        password: vpsCreds.password,
-        proxy: vpsCreds.ssh_proxy.trim() || null,
-      });
+      const res = await invoke<string>("test_vps_ssh", { creds: vpsCreds });
       setMainCheckStatus({ busy: false, result: res });
       showNotice("success", `Основной VPS доступен (${res})`);
     } catch (err: any) {
@@ -2989,8 +3188,8 @@ export default function App() {
   };
 
   const handleTestSsh = async () => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password) {
-      showNotice("error", "Укажите IP-адрес сервера и пароль SSH");
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Укажите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
     setVpsBusy("testing");
@@ -3006,8 +3205,12 @@ export default function App() {
   };
 
   const handleDeployVps = async () => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password) {
-      showNotice("error", "Укажите IP-адрес сервера и пароль SSH");
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Укажите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    if (vpsCreds.setup_ssh_key_on_deploy && !(vpsCreds.ssh_private_key || "").trim()) {
+      showNotice("error", "Создайте или загрузите SSH-ключ перед установкой его на сервер");
       return;
     }
     const hasAnyProtocol =
@@ -3017,12 +3220,14 @@ export default function App() {
       vpsCreds.deploy_awg_vless ||
       vpsCreds.deploy_wg ||
       vpsCreds.deploy_enigma ||
-      vpsCreds.deploy_hydra;
+      vpsCreds.deploy_hydra ||
+      vpsCreds.deploy_veil ||
+      vpsCreds.deploy_obscure;
 
     if (!hasAnyProtocol) {
       showNotice(
         "error",
-        "Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS, Enigma v1, Hysteria 2, Amnezia 3.1, Гибрид AWG + Reality или WireGuard)"
+        "Выберите хотя бы один протокол для развертывания (Veil, Obscure, Enigma v2 Hydra, VLESS, Enigma v1, Amnezia 3.1, Гибрид AWG + Reality или WireGuard)"
       );
       return;
     }
@@ -3039,6 +3244,10 @@ export default function App() {
         : getRandomInt(21000, 55000);
     const autoHydraPort =
       vpsCreds.hydra_port && vpsCreds.hydra_port > 0 ? vpsCreds.hydra_port : 2053;
+    const autoVeilPort =
+      vpsCreds.veil_port && vpsCreds.veil_port > 0 ? vpsCreds.veil_port : 2083;
+    const autoObscurePort =
+      vpsCreds.obscure_port && vpsCreds.obscure_port > 0 ? vpsCreds.obscure_port : 2087;
 
     const deployedCreds: VpsCredentials = {
       ...vpsCreds,
@@ -3054,15 +3263,30 @@ export default function App() {
       deploy_wg: vpsCreds.deploy_wg ?? false,
       deploy_enigma: vpsCreds.deploy_enigma ?? true,
       deploy_hydra: vpsCreds.deploy_hydra ?? true,
+      deploy_veil: vpsCreds.deploy_veil ?? true,
+      deploy_obscure: vpsCreds.deploy_obscure ?? true,
       wg_port: autoWgPort,
       enigma_port: autoEnigmaPort,
       enigma_hop_ports: vpsCreds.enigma_hop_ports || vpsCreds.awg_hop_ports || "20000:65000",
       hydra_port: autoHydraPort,
       hydra_sni: (vpsCreds.hydra_sni || vpsCreds.reality_sni || "www.microsoft.com").trim(),
       hydra_relay_url: (vpsCreds.hydra_relay_url || "").trim(),
+      veil_port: autoVeilPort,
+      veil_sni: (vpsCreds.veil_sni || "www.cloudflare.com").trim(),
+      obscure_port: autoObscurePort,
+      obscure_sni: (vpsCreds.obscure_sni || "www.cloudflare.com").trim(),
+      obscure_mode: vpsCreds.obscure_mode === "split" ? "split" : "h2",
+      obscure_relay_url: (vpsCreds.obscure_relay_url || "").trim(),
       use_ipv6: Boolean(vpsCreds.use_ipv6),
       ipv6_host: (vpsCreds.ipv6_host || "").trim(),
       enable_ipv6_tunnel: vpsCreds.enable_ipv6_tunnel ?? true,
+      enable_ufw: vpsCreds.enable_ufw ?? true,
+      block_ru_on_vps: Boolean(vpsCreds.block_ru_on_vps),
+      ssh_auth_mode: vpsCreds.ssh_auth_mode === "key" ? "key" : "password",
+      ssh_private_key: (vpsCreds.ssh_private_key || "").trim(),
+      ssh_key_passphrase: vpsCreds.ssh_key_passphrase || "",
+      setup_ssh_key_on_deploy: Boolean(vpsCreds.setup_ssh_key_on_deploy),
+      disable_ssh_password_auth: Boolean(vpsCreds.setup_ssh_key_on_deploy && vpsCreds.disable_ssh_password_auth),
       ...r31,
       awg_port: autoAwgPort,
       awg_disable_cookies: vpsCreds.awg_disable_cookies ?? true,
@@ -3084,8 +3308,27 @@ export default function App() {
     if (deployedCreds.deploy_hydra) {
       logMessages.push(`[Enigma v2 Hydra] Выбран TLS 1.3 порт TCP ${autoHydraPort} (SNI: ${deployedCreds.hydra_sni}, анти-отсечка 16 КБ + книга .nvkey).`);
     }
+    if (deployedCreds.deploy_veil) {
+      logMessages.push(`[Veil Hybrid] Выбран порт UDP+TCP ${autoVeilPort} (QUIC/H3 BBR + авто-фоллбэк TLS 1.3 HTTP/2, SNI: ${deployedCreds.veil_sni}, HTTPS-фасад).`);
+    }
+    if (deployedCreds.deploy_obscure) {
+      logMessages.push(`[Obscure Stealth] Выбран порт TCP ${autoObscurePort} (режим: ${deployedCreds.obscure_mode === "split" ? "Split-HTTP <10 КБ" : "TLS/H2 Multiplex"}, SNI: ${deployedCreds.obscure_sni}).`);
+    }
     if (deployedCreds.use_ipv6) {
       logMessages.push(`[IPv6] Конфиги будут создаваться с IPv6 адресом сервера${deployedCreds.ipv6_host ? ` (${deployedCreds.ipv6_host})` : " (автоопределение на VPS)"}.`);
+    }
+    if (deployedCreds.enable_ufw) {
+      logMessages.push(`[UFW] Автоматический фаервол закроет все входящие порты, кроме SSH и активных портов VPN.`);
+    }
+    if (deployedCreds.block_ru_on_vps) {
+      logMessages.push(`[Анти-утечка RU] На VPS будет включена жёсткая блокировка исходящего RU-трафика (geoip:ru + .ru / .рф / .su).`);
+    }
+    if (deployedCreds.setup_ssh_key_on_deploy) {
+      logMessages.push(
+        deployedCreds.disable_ssh_password_auth
+          ? `[SSH-ключ] На VPS будет установлен SSH-ключ, выполнен контрольный вход и отключён вход по паролю.`
+          : `[SSH-ключ] На VPS будет установлен SSH-ключ и выполнен контрольный вход.`
+      );
     }
     setVpsLogs((prev) => [
       ...prev,
@@ -3093,12 +3336,14 @@ export default function App() {
     ]);
     try {
       const res = await invoke<DeployResult>("deploy_vps_server", { creds: deployedCreds });
-      if (res.new_ssh_port) {
-        setVpsCreds((prev) => ({
-          ...prev,
-          ssh_port: res.new_ssh_port!,
-        }));
-      }
+      setVpsCreds((prev) => ({
+        ...prev,
+        ssh_port: res.new_ssh_port ?? prev.ssh_port,
+        ssh_auth_mode:
+          deployedCreds.setup_ssh_key_on_deploy && deployedCreds.disable_ssh_password_auth
+            ? "key"
+            : prev.ssh_auth_mode,
+      }));
       const appState = await invoke<AppPersistentState>("get_app_state");
       setProfiles(appState.profiles);
       if (appState.selected_profile_id) {
@@ -3114,8 +3359,8 @@ export default function App() {
   };
 
   const handleCleanVps = async () => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password) {
-      showNotice("error", "Укажите IP-адрес сервера и пароль SSH для очистки");
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Укажите IP-адрес сервера и пароль или SSH-ключ для очистки");
       return;
     }
     setVpsBusy("cleaning");
@@ -3233,12 +3478,18 @@ export default function App() {
       const isWg = newProfile.protocol === "wireguard";
       const isEnigma = newProfile.protocol === "enigma";
       const isHydra = isHydraProtocol(newProfile.protocol);
+      const isVeil = newProfile.protocol === "veil";
+      const isObscure = newProfile.protocol === "obscure";
       const isProfileAwg = isAwg31 || isAwg20 || isWg || isEnigma || isHydra;
       const isUuidProto = newProfile.protocol === "vless";
       const profToSave: VpnProfile = {
         ...newProfile,
         pinned_on_pc: true,
         uuid: isUuidProto ? newProfile.uuid || newProfile.password : newProfile.uuid,
+        veil_secret: isVeil || isObscure ? (newProfile.veil_secret || newProfile.password) : newProfile.veil_secret,
+        veil_padding: isVeil || isObscure ? (newProfile.veil_padding ?? true) : newProfile.veil_padding,
+        veil_auto_fallback: isVeil ? (newProfile.veil_auto_fallback ?? true) : newProfile.veil_auto_fallback,
+        obscure_mode: isObscure ? (newProfile.obscure_mode || "h2") : newProfile.obscure_mode,
         awg_version: isAwg20 ? "2.0" : isAwg31 ? "3.1" : isWg ? undefined : newProfile.awg_version,
         awg_private_key: isProfileAwg ? (newProfile.awg_private_key || newProfile.password) : newProfile.awg_private_key,
         awg_local_address: isHydra
@@ -3251,9 +3502,9 @@ export default function App() {
           ? (newProfile.awg_local_address || "10.8.2.2/32")
           : newProfile.awg_local_address,
         awg_hop_ports: isAwg31 || isEnigma ? newProfile.awg_hop_ports : undefined,
-        hop_ports: isAwg31 || isEnigma ? (newProfile.hop_ports || newProfile.awg_hop_ports) : isAwg20 || isWg || isHydra ? undefined : newProfile.hop_ports,
+        hop_ports: isAwg31 || isEnigma ? (newProfile.hop_ports || newProfile.awg_hop_ports) : isAwg20 || isWg || isHydra || isVeil || isObscure ? undefined : newProfile.hop_ports,
         enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
-        sni: isHydra ? (newProfile.sni || "www.microsoft.com") : newProfile.sni,
+        sni: isHydra ? (newProfile.sni || "www.microsoft.com") : isVeil || isObscure ? (newProfile.sni || "www.cloudflare.com") : newProfile.sni,
         hydra_max_chunk_kb: isHydra ? (newProfile.hydra_max_chunk_kb || 11) : newProfile.hydra_max_chunk_kb,
         hydra_pool_size: isHydra ? (newProfile.hydra_pool_size || 6) : newProfile.hydra_pool_size,
         awg_jc: isAwg20 || isWg || isEnigma || isHydra ? undefined : newProfile.awg_jc,
@@ -3399,7 +3650,7 @@ export default function App() {
         prof &&
         isVpsAdmin &&
         vpsCreds.host.trim() &&
-        vpsCreds.password.trim() &&
+        hasVpsSshAuth(vpsCreds) &&
         (fromServerBlock || prof.server === vpsCreds.host.trim());
 
       let updated: VpnProfile[];
@@ -3573,7 +3824,7 @@ export default function App() {
     setDeletingMultiGroupId(keyId);
     try {
       const shouldDeleteFromVps =
-        isVpsAdmin && vpsCreds.host.trim().length > 0 && vpsCreds.password.trim().length > 0;
+        isVpsAdmin && vpsCreds.host.trim().length > 0 && hasVpsSshAuth(vpsCreds);
       let updated: VpnProfile[];
       if (shouldDeleteFromVps) {
         showNotice(
@@ -3694,15 +3945,16 @@ export default function App() {
             lp.password === p.password))
     );
 
-  const handleLoginVpsAdmin = async (silent = false) => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password.trim()) {
-      showNotice("error", "Введите IP-адрес сервера и пароль SSH (root)");
+  const handleLoginVpsAdmin = async (silent = false, credsOverride?: VpsCredentials) => {
+    const activeCreds = credsOverride || vpsCreds;
+    if (!activeCreds.host.trim() || !hasVpsSshAuth(activeCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
     setAdminLoginLoading(true);
     try {
       const adminState = await invoke<VpsAdminState>("get_vps_admin_state", {
-        creds: vpsCreds,
+        creds: activeCreds,
       });
       const appState = await invoke<AppPersistentState>("get_app_state");
       setProfiles(appState.profiles);
@@ -3710,6 +3962,10 @@ export default function App() {
       setSyncedServerProfiles(adminState.profiles);
       setVpsMultiGroups(adminState.multi_groups || []);
       setVpsAntiSleepEnabled(Boolean(adminState.anti_sleep_enabled));
+      setVpsUfwEnabled(Boolean(adminState.ufw_enabled));
+      setVpsBlockRuEnabled(Boolean(adminState.block_ru_enabled));
+      setVpsSshPasswordAuthEnabled(adminState.ssh_password_auth_enabled ?? true);
+      setVpsSshAuthorizedKeys(adminState.ssh_authorized_keys || []);
       setVpsDetectedIpv4(adminState.detected_ipv4 || null);
       setVpsDetectedIpv6(adminState.detected_ipv6 || null);
       if (adminState.detected_ipv6 && !newKeyIpv6Host.trim()) {
@@ -3758,14 +4014,19 @@ export default function App() {
     setVpsDetectedIpv4(null);
     setVpsDetectedIpv6(null);
     setShowReplaceIpPanel(false);
+    setShowSshKeysPanel(false);
     setReplaceIpResult(null);
     setVpsAntiSleepEnabled(false);
+    setVpsUfwEnabled(false);
+    setVpsBlockRuEnabled(false);
+    setVpsSshPasswordAuthEnabled(true);
+    setVpsSshAuthorizedKeys([]);
     setExpandedMultiGroupIds([]);
     setSelectedAdminContainerId("");
     setConfigsFilterContainerId("all");
     setConfirmDeleteContainerId(null);
     setLastCreatedKeys(null);
-    setVpsCreds((prev) => ({ ...prev, password: "" }));
+    setVpsCreds((prev) => ({ ...prev, password: "", ssh_key_passphrase: "" }));
     showNotice("info", "Вы вышли из режима управления VPS");
   };
 
@@ -3813,8 +4074,8 @@ export default function App() {
   };
 
   const handleToggleVpsAntiSleep = async () => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password.trim()) {
-      showNotice("error", "Введите IP-адрес сервера и пароль SSH (root)");
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
     const nextEnable = !vpsAntiSleepEnabled;
@@ -3838,12 +4099,270 @@ export default function App() {
     }
   };
 
+  const handleToggleVpsUfw = async () => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    const nextEnable = !vpsUfwEnabled;
+    setVpsUfwBusy(true);
+    try {
+      const result = await invoke<boolean>("toggle_vps_ufw_cmd", {
+        creds: vpsCreds,
+        enable: nextEnable,
+      });
+      setVpsUfwEnabled(result);
+      showNotice(
+        result ? "success" : "info",
+        result
+          ? "Фаервол UFW включён: открыты только SSH и активные порты VPN"
+          : "Фаервол UFW на VPS отключён"
+      );
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsUfwBusy(false);
+    }
+  };
+
+  const handleToggleVpsBlockRu = async () => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    const nextEnable = !vpsBlockRuEnabled;
+    setVpsBlockRuBusy(true);
+    try {
+      const result = await invoke<boolean>("toggle_vps_block_ru_cmd", {
+        creds: vpsCreds,
+        enable: nextEnable,
+      });
+      setVpsBlockRuEnabled(result);
+      showNotice(
+        result ? "success" : "info",
+        result
+          ? "Блокировка RU-трафика на VPS включена (geoip:ru + .ru / .рф / .su)"
+          : "Блокировка RU-трафика на VPS отключена"
+      );
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsBlockRuBusy(false);
+    }
+  };
+
+  const handleGenerateSshKey = async (options?: {
+    applyToCreds?: boolean;
+    switchAuthMode?: boolean;
+    enableDeployInstall?: boolean;
+  }) => {
+    setVpsSshKeysBusy(true);
+    try {
+      const pair = await invoke<GeneratedSshKeyPair>("generate_ssh_keypair_cmd", {
+        comment: sshKeyComment.trim() || "neuroveil-vpn",
+        passphrase: sshKeyGenPassphrase.trim() || null,
+      });
+      setGeneratedSshKey(pair);
+      if (options?.applyToCreds) {
+        setVpsCreds((prev) => ({
+          ...prev,
+          ssh_private_key: pair.private_key,
+          ssh_key_passphrase: sshKeyGenPassphrase.trim(),
+          ssh_auth_mode: options.switchAuthMode ? "key" : prev.ssh_auth_mode,
+          setup_ssh_key_on_deploy: options.enableDeployInstall
+            ? true
+            : prev.setup_ssh_key_on_deploy,
+        }));
+      }
+      showNotice(
+        "success",
+        `Создан новый SSH-ключ ${pair.key_type} (${pair.fingerprint.slice(0, 22)}…). Обязательно скачайте приватный ключ!`
+      );
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsSshKeysBusy(false);
+    }
+  };
+
+  const handleImportSshKeyFile = async (
+    file: File | null,
+    options?: { applyToCreds?: boolean; switchAuthMode?: boolean }
+  ) => {
+    if (!file) return;
+    try {
+      const text = (await file.text()).trim();
+      if (!text) {
+        showNotice("error", "Выбранный файл пуст.");
+        return;
+      }
+      if (
+        text.startsWith("ssh-") ||
+        text.startsWith("ecdsa-sha2-") ||
+        text.startsWith("sk-ssh-") ||
+        text.startsWith("sk-ecdsa-")
+      ) {
+        setCustomSshPubKeyInput(text.split(/\r?\n/)[0].trim());
+        showNotice("info", "Публичный SSH-ключ (.pub) загружен. Нажмите «Добавить публичный ключ на VPS».");
+        return;
+      }
+      if (options?.applyToCreds) {
+        setVpsCreds((prev) => ({
+          ...prev,
+          ssh_private_key: text,
+          ssh_auth_mode: options.switchAuthMode ? "key" : prev.ssh_auth_mode,
+        }));
+      }
+      try {
+        const info = await invoke<GeneratedSshKeyPair>("inspect_ssh_private_key_cmd", {
+          privateKey: text,
+          passphrase:
+            (options?.applyToCreds
+              ? vpsCreds.ssh_key_passphrase
+              : sshKeyGenPassphrase
+            )?.trim() || null,
+        });
+        setGeneratedSshKey(info);
+        showNotice(
+          "success",
+          `Загружен приватный ключ ${info.key_type} (${info.fingerprint.slice(0, 22)}…)`
+        );
+      } catch (inspectErr: any) {
+        // Key may be encrypted and require passphrase input
+        setGeneratedSshKey({
+          private_key: text,
+          public_key: "",
+          fingerprint: "",
+          key_type: "Encrypted",
+          comment: file.name,
+          encrypted: true,
+        });
+        showNotice("info", String(inspectErr));
+      }
+    } catch (err: any) {
+      showNotice("error", `Не удалось прочитать файл ключа: ${String(err)}`);
+    }
+  };
+
+  const handleInstallSshKeyToVps = async (mode: "generated" | "custom_pub") => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    const disablePass = mode === "generated" && sshDisablePassOnInstall;
+    if (mode === "generated" && !generatedSshKey?.private_key?.trim()) {
+      showNotice("error", "Сначала создайте или загрузите приватный SSH-ключ");
+      return;
+    }
+    if (mode === "custom_pub" && !customSshPubKeyInput.trim()) {
+      showNotice("error", "Вставьте публичный ключ (строка ssh-ed25519 ... или ssh-rsa ...)");
+      return;
+    }
+
+    setVpsSshKeysBusy(true);
+    try {
+      const verifyPriv = mode === "generated" ? generatedSshKey!.private_key : null;
+      const verifyPass =
+        mode === "generated"
+          ? sshKeyGenPassphrase.trim() || vpsCreds.ssh_key_passphrase?.trim() || null
+          : null;
+      const msg = await invoke<string>("install_vps_ssh_key_cmd", {
+        creds: vpsCreds,
+        publicKey: mode === "custom_pub" ? customSshPubKeyInput.trim() : null,
+        verifyPrivateKey: verifyPriv,
+        verifyPassphrase: verifyPass,
+        disablePasswordAuth: disablePass,
+      });
+
+      let nextCreds = vpsCreds;
+      if (mode === "generated" && verifyPriv) {
+        nextCreds = {
+          ...vpsCreds,
+          ssh_private_key: verifyPriv,
+          ssh_key_passphrase: verifyPass || "",
+          ssh_auth_mode: disablePass ? "key" : vpsCreds.ssh_auth_mode || "password",
+        };
+        setVpsCreds(nextCreds);
+      } else if (mode === "custom_pub") {
+        setCustomSshPubKeyInput("");
+      }
+      if (disablePass) {
+        setVpsSshPasswordAuthEnabled(false);
+      }
+      showNotice("success", msg);
+      await handleLoginVpsAdmin(true, nextCreds);
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsSshKeysBusy(false);
+    }
+  };
+
+  const handleToggleVpsSshPasswordAuth = async () => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    const nextAllow = !vpsSshPasswordAuthEnabled;
+    if (!nextAllow && vpsSshAuthorizedKeys.length === 0) {
+      showNotice(
+        "error",
+        "Сначала добавьте хотя бы один SSH-ключ на VPS, иначе после отключения пароля вы потеряете доступ."
+      );
+      return;
+    }
+    setVpsSshKeysBusy(true);
+    try {
+      const result = await invoke<boolean>("toggle_vps_ssh_password_auth_cmd", {
+        creds: vpsCreds,
+        allowPassword: nextAllow,
+      });
+      setVpsSshPasswordAuthEnabled(result);
+      let nextCreds = vpsCreds;
+      if (!result && (vpsCreds.ssh_private_key || "").trim()) {
+        nextCreds = { ...vpsCreds, ssh_auth_mode: "key" };
+        setVpsCreds(nextCreds);
+      }
+      showNotice(
+        result ? "info" : "success",
+        result
+          ? "Вход по SSH-паролю на VPS снова включён"
+          : "Вход по паролю отключён — VPS теперь защищён и принимает только SSH-ключи"
+      );
+      await handleLoginVpsAdmin(true, nextCreds);
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsSshKeysBusy(false);
+    }
+  };
+
+  const handleRemoveVpsSshKey = async (publicKey: string) => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    setVpsSshKeysBusy(true);
+    try {
+      const msg = await invoke<string>("remove_vps_ssh_key_cmd", {
+        creds: vpsCreds,
+        publicKey,
+      });
+      showNotice("info", msg);
+      await handleLoginVpsAdmin(true);
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsSshKeysBusy(false);
+    }
+  };
+
   const handleManageContainer = async (
     containerId: string,
     action: "start" | "stop" | "restart" | "delete"
   ) => {
-    if (!vpsCreds.host.trim() || !vpsCreds.password.trim()) {
-      showNotice("error", "Введите IP-адрес сервера и пароль SSH (root)");
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
     setContainerBusyId(containerId);
@@ -3896,10 +4415,10 @@ export default function App() {
       );
       return;
     }
-    if (!vpsCreds.password.trim()) {
+    if (!hasVpsSshAuth(vpsCreds)) {
       showNotice(
         "error",
-        "Для выпуска ключа на сервере требуется ввести SSH-пароль root. Доступ разрешен только владельцу сервера."
+        "Для выпуска ключа на сервере требуется пароль или SSH-ключ. Доступ разрешен только владельцу сервера."
       );
       return;
     }
@@ -3973,20 +4492,30 @@ export default function App() {
     ...override,
   });
 
+  const [routingAutoSaveState, setRoutingAutoSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const routingTextSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const routingSavedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingRoutingSaveRef = useRef<RoutingConfig | null>(null);
+
   const syncAndApplyRoutingImmediately = async (
     nextRouting: RoutingConfig,
     deferVpnReload = false
   ) => {
     const targetPid = routingProfileId || selectedProfileId || profiles[0]?.id;
     setRouting(nextRouting);
+    setRoutingAutoSaveState("saving");
     if (targetPid) {
       setProfiles((prev) =>
         prev.map((p) => (p.id === targetPid ? { ...p, routing: nextRouting } : p))
       );
     }
     const isTunnelActive = Boolean(status.connected || status.is_connecting);
+    const matchesActiveProfile =
+      !targetPid ||
+      !status.active_profile_id ||
+      status.active_profile_id === targetPid;
     try {
-      if (isTunnelActive && !deferVpnReload) {
+      if (isTunnelActive && matchesActiveProfile && !deferVpnReload) {
         const newStatus = await invoke<VpnStatus>("apply_routing_on_the_fly", {
           routing: nextRouting,
           profileId: targetPid || null,
@@ -3999,8 +4528,47 @@ export default function App() {
           profileId: targetPid || null,
         });
       }
+      setRoutingAutoSaveState("saved");
+      if (routingSavedBadgeTimerRef.current) {
+        clearTimeout(routingSavedBadgeTimerRef.current);
+      }
+      routingSavedBadgeTimerRef.current = setTimeout(() => {
+        setRoutingAutoSaveState("idle");
+      }, 2200);
     } catch (err) {
       console.error("Auto-apply routing error:", err);
+      setRoutingAutoSaveState("idle");
+    }
+  };
+
+  const syncRoutingRef = useRef(syncAndApplyRoutingImmediately);
+  syncRoutingRef.current = syncAndApplyRoutingImmediately;
+
+  const scheduleRoutingTextAutoSave = (nextRouting: RoutingConfig) => {
+    pendingRoutingSaveRef.current = nextRouting;
+    setRoutingAutoSaveState("saving");
+    if (routingTextSaveTimerRef.current) {
+      clearTimeout(routingTextSaveTimerRef.current);
+    }
+    routingTextSaveTimerRef.current = setTimeout(() => {
+      const toSave = pendingRoutingSaveRef.current;
+      pendingRoutingSaveRef.current = null;
+      routingTextSaveTimerRef.current = null;
+      if (toSave) {
+        void syncRoutingRef.current(toSave);
+      }
+    }, 450);
+  };
+
+  const flushPendingRoutingTextSave = async () => {
+    if (routingTextSaveTimerRef.current) {
+      clearTimeout(routingTextSaveTimerRef.current);
+      routingTextSaveTimerRef.current = null;
+    }
+    const toSave = pendingRoutingSaveRef.current;
+    pendingRoutingSaveRef.current = null;
+    if (toSave) {
+      await syncRoutingRef.current(toSave);
     }
   };
 
@@ -4180,41 +4748,6 @@ export default function App() {
         routingProfileId || popupParamsRef.current.profileId || selectedProfileId || null,
         target
       );
-    } catch (err: any) {
-      showNotice("error", String(err));
-    }
-  };
-
-  const handleSaveRouting = async () => {
-    const targetPid = routingProfileId || selectedProfileId || profiles[0]?.id;
-    const updatedRouting = buildCurrentRoutingObject();
-    try {
-      const saved = await invoke<RoutingConfig>("save_routing_config", {
-        routing: updatedRouting,
-        profileId: targetPid || null,
-      });
-      setRouting(saved);
-      if (targetPid) {
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === targetPid ? { ...p, routing: saved } : p))
-        );
-      }
-      const isTunnelActive = Boolean(status.connected || status.is_connecting);
-      const matchesActiveProfile =
-        !targetPid ||
-        status.active_profile_id === targetPid ||
-        selectedProfile?.id === targetPid;
-      if (isTunnelActive && matchesActiveProfile) {
-        const st = await invoke<VpnStatus>("apply_routing_on_the_fly", {
-          routing: saved,
-          profileId: targetPid || null,
-          presetId: activePresetId || null,
-        });
-        setStatus(st);
-        showNotice("success", "Правила сохранены и мгновенно применены к активному туннелю!");
-      } else {
-        showNotice("success", "Правила раздельного туннелирования для профиля сохранены");
-      }
     } catch (err: any) {
       showNotice("error", String(err));
     }
@@ -4456,7 +4989,11 @@ export default function App() {
   const renderProtocolBadge = (protocol: string, version?: string | null) => {
     const meta = getProtocolMeta(protocol, version);
     const shortLabel =
-      meta.id === "enigma_v2"
+      meta.id === "veil"
+        ? "VEIL"
+        : meta.id === "obscure"
+        ? "OBSCURE"
+        : meta.id === "enigma_v2"
         ? "HYDRA v2"
         : meta.id === "enigma"
         ? "ENIGMA v1"
@@ -4774,7 +5311,7 @@ export default function App() {
                 <div>
                   <h2 className="text-sm font-bold text-white">Вставить ключ или текст конфига</h2>
                   <p className="text-[11px] text-slate-400">
-                    Поддерживаются ключи <code>hydra://</code>, <code>enigma://</code>, <code>vless://</code>, <code>awg://</code>, <code>hy2://</code> или текст <code>[Interface]</code>
+                    Поддерживаются ключи <code>veil://</code>, <code>obscure://</code>, <code>hydra://</code>, <code>enigma://</code>, <code>vless://</code>, <code>awg://</code>, <code>hy2://</code> или текст <code>[Interface]</code>
                   </p>
                 </div>
               </div>
@@ -4782,7 +5319,7 @@ export default function App() {
               <div className="space-y-2">
                 <textarea
                   rows={5}
-                  placeholder="Вставьте сюда ссылку-ключ (hydra://..., enigma://..., vless://..., awg://..., hy2://...) или полный текст .conf / .json"
+                  placeholder="Вставьте сюда ссылку-ключ (veil://..., obscure://..., hydra://..., enigma://..., vless://..., awg://..., hy2://...) или полный текст .conf / .json"
                   value={uriInput}
                   onChange={(e) => setUriInput(e.target.value)}
                   className="w-full p-3 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-cyan-200 focus:border-cyan-500 focus:outline-none select-text resize-none"
@@ -4840,6 +5377,8 @@ export default function App() {
                         <div className="grid grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1 custom-scrollbar">
                           {(
                             [
+                              "veil",
+                              "obscure",
                               "enigma_v2",
                               "vless",
                               "enigma",
@@ -4862,11 +5401,20 @@ export default function App() {
                                   const isWg = protoKey === "wireguard";
                                   const isEnigma = protoKey === "enigma";
                                   const isHydra = protoKey === "enigma_v2";
+                                  const isVeil = protoKey === "veil";
+                                  const isObscure = protoKey === "obscure";
                                   setNewProfile({
                                     ...newProfile,
                                     protocol: protoKey as any,
                                     enigma_mimic: isEnigma ? (newProfile.enigma_mimic || "auto") : newProfile.enigma_mimic,
-                                    sni: isHydra ? (newProfile.sni || "www.microsoft.com") : newProfile.sni,
+                                    sni: isHydra
+                                      ? (newProfile.sni || "www.microsoft.com")
+                                      : isVeil || isObscure
+                                      ? (newProfile.sni || "www.cloudflare.com")
+                                      : newProfile.sni,
+                                    veil_padding: isVeil || isObscure ? true : newProfile.veil_padding,
+                                    veil_auto_fallback: isVeil ? true : newProfile.veil_auto_fallback,
+                                    obscure_mode: isObscure ? (newProfile.obscure_mode || "h2") : newProfile.obscure_mode,
                                     hydra_max_chunk_kb: isHydra ? (newProfile.hydra_max_chunk_kb || 11) : newProfile.hydra_max_chunk_kb,
                                     hydra_pool_size: isHydra ? (newProfile.hydra_pool_size || 6) : newProfile.hydra_pool_size,
                                     awg_local_address: isHydra
@@ -4879,6 +5427,10 @@ export default function App() {
                                     port:
                                       protoKey === "vless"
                                         ? 443
+                                        : isVeil
+                                        ? 2083
+                                        : isObscure
+                                        ? 2087
                                         : isHydra
                                         ? 2053
                                         : isWg
@@ -5102,35 +5654,285 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Логин SSH</label>
-                    <input
-                      type="text"
-                      value={vpsCreds.username}
-                      onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
-                      className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
-                    />
+                {/* VPS Hardening & Anti-DPI Controls */}
+                <div className="p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-300">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>Защита VPS и анти-утечка RU</span>
                   </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Пароль root / SSH</label>
-                    <div className="relative">
+                  <div className="space-y-1.5">
+                    <label className="flex items-start gap-2 cursor-pointer">
                       <input
-                        type={showVpsPassword ? "text" : "password"}
-                        placeholder="••••••••••••"
-                        value={vpsCreds.password}
-                        onChange={(e) => setVpsCreds({ ...vpsCreds, password: e.target.value })}
-                        className="w-full pl-3 pr-8 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={vpsCreds.enable_ufw ?? true}
+                        onChange={(e) => setVpsCreds({ ...vpsCreds, enable_ufw: e.target.checked })}
                       />
+                      <span className="text-[11px] text-slate-200 leading-snug">
+                        <b className="text-emerald-300">Автоматический фаервол UFW</b> — закрывает все входящие порты, кроме SSH и выбранных портов VPN (с поддержкой Docker/NAT и IPv6).
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={Boolean(vpsCreds.block_ru_on_vps)}
+                        onChange={(e) => setVpsCreds({ ...vpsCreds, block_ru_on_vps: e.target.checked })}
+                      />
+                      <span className="text-[11px] text-slate-200 leading-snug">
+                        <b className="text-amber-300">Блокировать RU-трафик на VPS</b> (<code className="text-[10px] text-slate-300">geoip:ru</code> + <code className="text-[10px] text-slate-300">.ru / .рф / .su</code>) — серверная страховка, чтобы российские ресурсы гарантированно не утекли через IP сервера.
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={Boolean(vpsCreds.setup_ssh_key_on_deploy)}
+                        onChange={(e) =>
+                          setVpsCreds({
+                            ...vpsCreds,
+                            setup_ssh_key_on_deploy: e.target.checked,
+                            disable_ssh_password_auth: e.target.checked
+                              ? Boolean(vpsCreds.disable_ssh_password_auth)
+                              : false,
+                          })
+                        }
+                      />
+                      <span className="text-[11px] text-slate-200 leading-snug">
+                        <b className="text-cyan-300">Настроить вход по SSH-ключу (Ed25519)</b> — установит публичный ключ на сервер и выполнит контрольную проверку входа по ключу.
+                      </span>
+                    </label>
+                    {Boolean(vpsCreds.setup_ssh_key_on_deploy) && (
+                      <div className="ml-5 p-2.5 rounded-xl bg-[#0b101d] border border-cyan-500/30 space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleGenerateSshKey({
+                                applyToCreds: true,
+                                enableDeployInstall: true,
+                              })
+                            }
+                            disabled={vpsSshKeysBusy}
+                            className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                          >
+                            <Key className="w-3 h-3" />
+                            <span>Создать ключ Ed25519</span>
+                          </button>
+                          <label className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer">
+                            <Upload className="w-3 h-3" />
+                            <span>Загрузить файл</span>
+                            <input
+                              type="file"
+                              className="hidden"
+                              onChange={(e) => {
+                                const f = e.target.files?.[0] || null;
+                                e.target.value = "";
+                                void handleImportSshKeyFile(f, { applyToCreds: true });
+                              }}
+                            />
+                          </label>
+                          {generatedSshKey && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  downloadTextFile("id_ed25519", generatedSshKey.private_key)
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 flex items-center gap-1 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>id_ed25519</span>
+                              </button>
+                              {generatedSshKey.public_key && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadTextFile("id_ed25519.pub", `${generatedSshKey.public_key}\n`)
+                                  }
+                                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>.pub</span>
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                        {(vpsCreds.ssh_private_key || "").trim() ? (
+                          <div className="text-[10.5px] text-emerald-300 flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              Ключ готов к установке{generatedSshKey?.fingerprint ? ` (${generatedSshKey.fingerprint})` : ""} — обязательно сохраните приватный файл!
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="text-[10.5px] text-amber-300">
+                            Нажмите «Создать ключ Ed25519» или загрузите существующий приватный ключ.
+                          </div>
+                        )}
+                        <label className="flex items-start gap-2 cursor-pointer pt-0.5">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={Boolean(vpsCreds.disable_ssh_password_auth)}
+                            onChange={(e) =>
+                              setVpsCreds({ ...vpsCreds, disable_ssh_password_auth: e.target.checked })
+                            }
+                          />
+                          <span className="text-[10.5px] text-slate-300 leading-snug">
+                            <b className="text-rose-300">Отключить вход по паролю после проверки ключа</b> (максимальная защита от брутфорса; клиент автоматически переключится на вход по ключу).
+                          </span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* SSH Auth Mode Switcher */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-slate-400">Способ авторизации SSH</span>
+                    <div className="inline-flex p-0.5 rounded-xl bg-[#0b101d] border border-slate-800">
                       <button
                         type="button"
-                        onClick={() => setShowVpsPassword(!showVpsPassword)}
-                        className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200"
+                        onClick={() => setVpsCreds({ ...vpsCreds, ssh_auth_mode: "password" })}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                          vpsCreds.ssh_auth_mode !== "key"
+                            ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/40"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
                       >
-                        {showVpsPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        По паролю
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVpsCreds({ ...vpsCreds, ssh_auth_mode: "key" })}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 ${
+                          vpsCreds.ssh_auth_mode === "key"
+                            ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/40"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <Key className="w-3 h-3" />
+                        <span>По SSH-ключу</span>
                       </button>
                     </div>
                   </div>
+
+                  {vpsCreds.ssh_auth_mode !== "key" ? (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Логин SSH</label>
+                        <input
+                          type="text"
+                          value={vpsCreds.username}
+                          onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
+                          className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Пароль root / SSH</label>
+                        <div className="relative">
+                          <input
+                            type={showVpsPassword ? "text" : "password"}
+                            placeholder="••••••••••••"
+                            value={vpsCreds.password}
+                            onChange={(e) => setVpsCreds({ ...vpsCreds, password: e.target.value })}
+                            className="w-full pl-3 pr-8 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowVpsPassword(!showVpsPassword)}
+                            className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200"
+                          >
+                            {showVpsPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">Логин SSH</label>
+                          <input
+                            type="text"
+                            value={vpsCreds.username}
+                            onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
+                            className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">Passphrase (если ключ зашифрован)</label>
+                          <div className="relative">
+                            <input
+                              type={showSshPassphrase ? "text" : "password"}
+                              placeholder="Опционально"
+                              value={vpsCreds.ssh_key_passphrase || ""}
+                              onChange={(e) =>
+                                setVpsCreds({ ...vpsCreds, ssh_key_passphrase: e.target.value })
+                              }
+                              className="w-full pl-3 pr-8 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowSshPassphrase(!showSshPassphrase)}
+                              className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200"
+                            >
+                              {showSshPassphrase ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <label className="text-xs text-slate-400">Приватный SSH-ключ (OpenSSH / PEM)</label>
+                          <div className="flex items-center gap-1.5">
+                            <label className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer">
+                              <Upload className="w-3 h-3" />
+                              <span>Из файла</span>
+                              <input
+                                type="file"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] || null;
+                                  e.target.value = "";
+                                  void handleImportSshKeyFile(f, {
+                                    applyToCreds: true,
+                                    switchAuthMode: true,
+                                  });
+                                }}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleGenerateSshKey({
+                                  applyToCreds: true,
+                                  switchAuthMode: true,
+                                })
+                              }
+                              disabled={vpsSshKeysBusy}
+                              className="px-2 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-[10.5px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer"
+                            >
+                              <Key className="w-3 h-3" />
+                              <span>Создать Ed25519</span>
+                            </button>
+                          </div>
+                        </div>
+                        <textarea
+                          rows={3}
+                          placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                          value={vpsCreds.ssh_private_key || ""}
+                          onChange={(e) =>
+                            setVpsCreds({ ...vpsCreds, ssh_private_key: e.target.value })
+                          }
+                          className="w-full p-2.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-[11px] font-mono text-cyan-200 focus:border-cyan-500 focus:outline-none select-text resize-none"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {mainCheckStatus.result && (
@@ -5193,6 +5995,8 @@ export default function App() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {(
                     [
+                      { key: "veil", field: "deploy_veil", defaultChecked: true },
+                      { key: "obscure", field: "deploy_obscure", defaultChecked: true },
                       { key: "enigma_v2", field: "deploy_hydra", defaultChecked: true },
                       { key: "vless", field: "deploy_vless", defaultChecked: true },
                       { key: "enigma", field: "deploy_enigma", defaultChecked: true },
@@ -5255,6 +6059,137 @@ export default function App() {
                     );
                   })}
                 </div>
+                {(vpsCreds.deploy_veil ?? true) && (
+                  <div className="p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/35 space-y-2.5">
+                    <div>
+                      <div className="text-[11px] font-bold text-emerald-300">
+                        Параметры Veil Hybrid (QUIC/H3 BBR + авто-фоллбэк TLS 1.3 HTTP/2)
+                      </div>
+                      <div className="text-[10px] text-slate-400 leading-snug">
+                        На VPS автоматически развернётся демон <code>neuroveil-veil-srv</code> (UDP+TCP, единый порт): QUIC/HTTP3 с RFC 9221 UDP Datagram + мгновенный фоллбэк в TLS/H2, Anti-TLS-in-TLS паддинг и HTTPS-фасад при активном сканировании.
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Порт Veil (UDP + TCP)
+                        </label>
+                        <input
+                          type="number"
+                          value={vpsCreds.veil_port ?? 2083}
+                          placeholder="2083"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              veil_port: e.target.value ? Number(e.target.value) || 2083 : 2083,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          TLS SNI (маскировка)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.veil_sni ?? "www.cloudflare.com"}
+                          placeholder="www.cloudflare.com"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              veil_sni: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {(vpsCreds.deploy_obscure ?? true) && (
+                  <div className="p-2.5 rounded-xl bg-purple-950/20 border border-purple-500/35 space-y-2.5">
+                    <div>
+                      <div className="text-[11px] font-bold text-purple-300">
+                        Параметры Obscure Stealth (TLS 1.3 HTTP/2 / Split-HTTP &lt;10 КБ + Relay)
+                      </div>
+                      <div className="text-[10px] text-slate-400 leading-snug">
+                        Работает поверх чистого TCP TLS 1.3 с браузерной мимикрией HTTP/2 или раздельными потоками Split-HTTP (POST &lt;10 КБ + GET) против 16 КБ отсечки и блокировки UDP.
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Порт Obscure (TCP/TLS)
+                        </label>
+                        <input
+                          type="number"
+                          value={vpsCreds.obscure_port ?? 2087}
+                          placeholder="2087"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              obscure_port: e.target.value ? Number(e.target.value) || 2087 : 2087,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Режим транспорта
+                        </label>
+                        <select
+                          value={vpsCreds.obscure_mode === "split" ? "split" : "h2"}
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              obscure_mode: e.target.value === "split" ? "split" : "h2",
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-purple-500 focus:outline-none"
+                        >
+                          <option value="h2">TLS 1.3 HTTP/2 Multiplex (быстрый)</option>
+                          <option value="split">Split-HTTP (&lt;10 КБ, анти-16КБ / CDN)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          TLS SNI (маскировка)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.obscure_sni ?? "www.cloudflare.com"}
+                          placeholder="www.cloudflare.com"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              obscure_sni: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          CDN / Relay URL (если IP VPS в бане)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.obscure_relay_url ?? ""}
+                          placeholder="https://cdn.example.com (опц.)"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              obscure_relay_url: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
                 {(vpsCreds.deploy_hydra ?? true) && (
                   <div className="p-2.5 rounded-xl bg-cyan-950/20 border border-cyan-500/35 space-y-2.5">
                     <div>
@@ -6601,7 +7536,11 @@ export default function App() {
                     <Copy className="w-4 h-4 shrink-0" />
                     <span className="truncate">
                       Ссылка{" "}
-                      {isHydraProtocol(qrModalProfile.protocol)
+                      {qrModalProfile.protocol === "veil"
+                        ? "veil://"
+                        : qrModalProfile.protocol === "obscure"
+                        ? "obscure://"
+                        : isHydraProtocol(qrModalProfile.protocol)
                         ? "hydra://"
                         : qrModalProfile.protocol === "enigma"
                         ? "enigma://"
@@ -6708,7 +7647,11 @@ export default function App() {
                       </h3>
                       <p className="text-[11px] text-slate-400 truncate">
                         Протокол:{" "}
-                        {isHydraProtocol(editingProfile.protocol)
+                        {editingProfile.protocol === "veil"
+                          ? "VEIL HYBRID (QUIC/H3 + H2)"
+                          : editingProfile.protocol === "obscure"
+                          ? "OBSCURE STEALTH (TLS/H2 • SPLIT)"
+                          : isHydraProtocol(editingProfile.protocol)
                           ? "ENIGMA v2 HYDRA (TLS 1.3)"
                           : editingProfile.protocol === "enigma"
                           ? "ENIGMA v1 (ПРОТОТИП)"
@@ -7284,6 +8227,145 @@ export default function App() {
                                 </div>
                               </div>
                             </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {(editingProfile.protocol === "veil" || editingProfile.protocol === "obscure") && (
+                        <div
+                          className={`p-3.5 rounded-xl border space-y-3 ${
+                            editingProfile.protocol === "obscure"
+                              ? "bg-purple-950/20 border-purple-500/35"
+                              : "bg-emerald-950/20 border-emerald-500/35"
+                          }`}
+                        >
+                          <div>
+                            <div
+                              className={`text-xs font-bold ${
+                                editingProfile.protocol === "obscure" ? "text-purple-300" : "text-emerald-300"
+                              }`}
+                            >
+                              {editingProfile.protocol === "obscure"
+                                ? "Параметры NeuroVeil Obscure Stealth (TLS 1.3 HTTP/2 • Split-HTTP)"
+                                : "Параметры NeuroVeil Veil Hybrid (QUIC/H3 BBR + авто-фоллбэк H2)"}
+                            </div>
+                            <span className="text-[10px] text-slate-400">
+                              {editingProfile.protocol === "obscure"
+                                ? "Чистый TLS 1.3 стелс против 16 КБ отсечки и блокировки UDP: H2 Multiplex или Split-HTTP (<10 КБ POST + GET), Anti-TLS-in-TLS паддинг и опциональный CDN/Relay."
+                                : "Высокоскоростной QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с мгновенным авто-фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS умным паддингом и HTTPS-фасадом."}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="sm:col-span-2">
+                              <label className="block text-[10px] text-slate-400 mb-0.5">
+                                Мастер-секрет (HMAC-SHA256, 32 байта Base64URL/Hex)
+                              </label>
+                              <input
+                                type="text"
+                                value={editForm.veil_secret || editForm.password || ""}
+                                onChange={(e) =>
+                                  setEditForm({
+                                    ...editForm,
+                                    veil_secret: e.target.value,
+                                    password: e.target.value,
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="block text-[10px] text-slate-400 mb-0.5">
+                                SHA-256 отпечаток сертификата VPS (Pinning, опц.)
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="64 hex-символа SHA-256 (защита от MITM)"
+                                value={editForm.veil_cert_sha256 || ""}
+                                onChange={(e) =>
+                                  setEditForm({ ...editForm, veil_cert_sha256: e.target.value.trim() })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
+                              />
+                            </div>
+
+                            {editingProfile.protocol === "obscure" && (
+                              <>
+                                <div>
+                                  <label className="block text-[10px] text-slate-400 mb-0.5">
+                                    Режим Obscure
+                                  </label>
+                                  <select
+                                    value={editForm.obscure_mode === "split" ? "split" : "h2"}
+                                    onChange={(e) =>
+                                      setEditForm({
+                                        ...editForm,
+                                        obscure_mode: e.target.value === "split" ? "split" : "h2",
+                                      })
+                                    }
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-purple-500 focus:outline-none"
+                                  >
+                                    <option value="h2">TLS 1.3 HTTP/2 Multiplex</option>
+                                    <option value="split">Split-HTTP (&lt;10 КБ / анти-16КБ)</option>
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-slate-400 mb-0.5">
+                                    Размер чанка Split-HTTP (КБ)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={2}
+                                    max={15}
+                                    value={editForm.obscure_chunk_kb ?? 10}
+                                    onChange={(e) =>
+                                      setEditForm({
+                                        ...editForm,
+                                        obscure_chunk_kb: Math.max(2, Math.min(15, Number(e.target.value) || 10)),
+                                      })
+                                    }
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
+                                  />
+                                </div>
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[10px] text-slate-400 mb-0.5">
+                                    CDN / Relay URL (если IP VPS заблокирован)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder="https://cdn.example.com (опц.)"
+                                    value={editForm.obscure_relay_url || ""}
+                                    onChange={(e) =>
+                                      setEditForm({ ...editForm, obscure_relay_url: e.target.value.trim() })
+                                    }
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
+                                  />
+                                </div>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap gap-4 pt-1">
+                            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editForm.veil_padding ?? true}
+                                onChange={(e) => setEditForm({ ...editForm, veil_padding: e.target.checked })}
+                              />
+                              <span>Anti-TLS-in-TLS Smart Padding</span>
+                            </label>
+                            {editingProfile.protocol === "veil" && (
+                              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={editForm.veil_auto_fallback ?? true}
+                                  onChange={(e) =>
+                                    setEditForm({ ...editForm, veil_auto_fallback: e.target.checked })
+                                  }
+                                />
+                                <span>Авто-фоллбэк в TLS/H2 при блоке UDP</span>
+                              </label>
+                            )}
                           </div>
                         </div>
                       )}
@@ -7960,7 +9042,19 @@ export default function App() {
                       rows={3}
                       value={proxyDomainsText}
                       placeholder="youtube.com&#10;discord.com&#10;openai.com"
-                      onChange={(e) => setProxyDomainsText(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setProxyDomainsText(val);
+                        scheduleRoutingTextAutoSave(
+                          buildCurrentRoutingObject({
+                            proxy_domains: val
+                              .split("\n")
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        );
+                      }}
+                      onBlur={() => void flushPendingRoutingTextSave()}
                       className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
                     />
                   </div>
@@ -7974,7 +9068,19 @@ export default function App() {
                       rows={3}
                       value={proxyIpsText}
                       placeholder="1.1.1.1&#10;8.8.8.8&#10;149.154.160.0/20"
-                      onChange={(e) => setProxyIpsText(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setProxyIpsText(val);
+                        scheduleRoutingTextAutoSave(
+                          buildCurrentRoutingObject({
+                            proxy_ips: val
+                              .split("\n")
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        );
+                      }}
+                      onBlur={() => void flushPendingRoutingTextSave()}
                       className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
                     />
                   </div>
@@ -8116,7 +9222,19 @@ export default function App() {
                       rows={3}
                       value={directDomainsText}
                       placeholder=".ru&#10;vk.com&#10;yandex.ru"
-                      onChange={(e) => setDirectDomainsText(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDirectDomainsText(val);
+                        scheduleRoutingTextAutoSave(
+                          buildCurrentRoutingObject({
+                            direct_domains: val
+                              .split("\n")
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        );
+                      }}
+                      onBlur={() => void flushPendingRoutingTextSave()}
                       className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
                     />
                   </div>
@@ -8130,7 +9248,19 @@ export default function App() {
                       rows={3}
                       value={directIpsText}
                       placeholder="192.168.0.0/16&#10;10.0.0.0/8"
-                      onChange={(e) => setDirectIpsText(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDirectIpsText(val);
+                        scheduleRoutingTextAutoSave(
+                          buildCurrentRoutingObject({
+                            direct_ips: val
+                              .split("\n")
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        );
+                      }}
+                      onBlur={() => void flushPendingRoutingTextSave()}
                       className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
                     />
                   </div>
@@ -8139,28 +9269,32 @@ export default function App() {
             </div>
 
             <div className="flex items-center justify-between px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] shrink-0">
-              <span className="text-[10px] text-slate-400">
-                Изменения применяются к текущему профилю
+              <span className="text-[10.5px] text-slate-400 flex items-center gap-1.5">
+                <CheckCircle2
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    routingAutoSaveState === "saving"
+                      ? "text-amber-400 animate-pulse"
+                      : "text-emerald-400"
+                  }`}
+                />
+                <span>
+                  {routingAutoSaveState === "saving"
+                    ? "Сохранение изменений..."
+                    : routingAutoSaveState === "saved"
+                      ? "Изменения сохранены автоматически"
+                      : "Автосохранение активно"}
+                </span>
               </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void closePopupWindow()}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer"
-                >
-                  Закрыть
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await handleSaveRouting();
-                    await closePopupWindow();
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-bold text-white shadow-md shadow-cyan-600/20 cursor-pointer keep-white"
-                >
-                  Сохранить и закрыть
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  await flushPendingRoutingTextSave();
+                  await closePopupWindow();
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer transition"
+              >
+                Готово
+              </button>
             </div>
           </div>
         )}
@@ -8488,41 +9622,159 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">Логин SSH</label>
-                      <input
-                        type="text"
-                        value={vpsCreds.username}
-                        onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">Пароль root / SSH</label>
-                      <div className="relative">
-                        <input
-                          type={showVpsPassword ? "text" : "password"}
-                          placeholder="••••••••••••"
-                          value={vpsCreds.password}
-                          onChange={(e) => setVpsCreds({ ...vpsCreds, password: e.target.value })}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !adminLoginLoading) {
-                              void handleLoginVpsAdmin();
-                            }
-                          }}
-                          autoFocus
-                          className="w-full pl-3 pr-8 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
-                        />
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400">Способ входа SSH</span>
+                      <div className="inline-flex p-0.5 rounded-xl bg-[#0b101d] border border-slate-800">
                         <button
                           type="button"
-                          onClick={() => setShowVpsPassword(!showVpsPassword)}
-                          className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                          onClick={() => setVpsCreds({ ...vpsCreds, ssh_auth_mode: "password" })}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
+                            vpsCreds.ssh_auth_mode !== "key"
+                              ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/40"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
                         >
-                          {showVpsPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          По паролю
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVpsCreds({ ...vpsCreds, ssh_auth_mode: "key" })}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 ${
+                            vpsCreds.ssh_auth_mode === "key"
+                              ? "bg-cyan-500/20 text-cyan-200 border border-cyan-500/40"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          <Key className="w-3 h-3" />
+                          <span>По SSH-ключу</span>
                         </button>
                       </div>
                     </div>
+
+                    {vpsCreds.ssh_auth_mode !== "key" ? (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Логин SSH</label>
+                          <input
+                            type="text"
+                            value={vpsCreds.username}
+                            onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
+                            className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-400 mb-1">Пароль root / SSH</label>
+                          <div className="relative">
+                            <input
+                              type={showVpsPassword ? "text" : "password"}
+                              placeholder="••••••••••••"
+                              value={vpsCreds.password}
+                              onChange={(e) => setVpsCreds({ ...vpsCreds, password: e.target.value })}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !adminLoginLoading) {
+                                  void handleLoginVpsAdmin();
+                                }
+                              }}
+                              autoFocus
+                              className="w-full pl-3 pr-8 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowVpsPassword(!showVpsPassword)}
+                              className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                            >
+                              {showVpsPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Логин SSH</label>
+                            <input
+                              type="text"
+                              value={vpsCreds.username}
+                              onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
+                              className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">Passphrase (опционально)</label>
+                            <div className="relative">
+                              <input
+                                type={showSshPassphrase ? "text" : "password"}
+                                placeholder="Если ключ зашифрован"
+                                value={vpsCreds.ssh_key_passphrase || ""}
+                                onChange={(e) =>
+                                  setVpsCreds({ ...vpsCreds, ssh_key_passphrase: e.target.value })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !adminLoginLoading) {
+                                    void handleLoginVpsAdmin();
+                                  }
+                                }}
+                                className="w-full pl-3 pr-8 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowSshPassphrase(!showSshPassphrase)}
+                                className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200 cursor-pointer"
+                              >
+                                {showSshPassphrase ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <label className="text-[11px] text-slate-400">Приватный SSH-ключ</label>
+                            <div className="flex items-center gap-1.5">
+                              <label className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer">
+                                <Upload className="w-3 h-3" />
+                                <span>Загрузить файл</span>
+                                <input
+                                  type="file"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = "";
+                                    void handleImportSshKeyFile(f, {
+                                      applyToCreds: true,
+                                      switchAuthMode: true,
+                                    });
+                                  }}
+                                />
+                              </label>
+                              {Boolean((vpsCreds.ssh_private_key || "").trim()) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadTextFile("id_ed25519", vpsCreds.ssh_private_key || "")
+                                  }
+                                  className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 cursor-pointer"
+                                  title="Скачать текущий приватный ключ"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>Скачать</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <textarea
+                            rows={3}
+                            placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                            value={vpsCreds.ssh_private_key || ""}
+                            onChange={(e) =>
+                              setVpsCreds({ ...vpsCreds, ssh_private_key: e.target.value })
+                            }
+                            className="w-full p-2.5 rounded-xl bg-[#0b101d] border text-[11px] font-mono text-cyan-200 focus:border-cyan-500 focus:outline-none select-text resize-none"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 pt-1">
@@ -8730,6 +9982,76 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => void handleToggleVpsUfw()}
+                      disabled={vpsUfwBusy}
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                        vpsUfwEnabled
+                          ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
+                          : "bg-slate-800/80 hover:bg-slate-700/80 border-slate-600/50 text-slate-300"
+                      }`}
+                      title={
+                        vpsUfwEnabled
+                          ? "Фаервол UFW активен: открыты только SSH и порты контейнеров VPN. Нажмите для отключения."
+                          : "Включить автоматический фаервол UFW (закроет все входящие порты, кроме SSH и активных портов VPN)."
+                      }
+                    >
+                      <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${vpsUfwBusy ? "animate-pulse" : ""}`} />
+                      <span>
+                        {vpsUfwBusy
+                          ? "UFW..."
+                          : vpsUfwEnabled
+                            ? "UFW: ВКЛ"
+                            : "UFW: ВЫКЛ"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleVpsBlockRu()}
+                      disabled={vpsBlockRuBusy}
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                        vpsBlockRuEnabled
+                          ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
+                          : "bg-slate-800/80 hover:bg-slate-700/80 border-slate-600/50 text-slate-300"
+                      }`}
+                      title={
+                        vpsBlockRuEnabled
+                          ? "Серверная блокировка RU-трафика активна (geoip:ru + .ru / .рф / .su). Нажмите для отключения."
+                          : "Включить жёсткую серверную блокировку RU-трафика (geoip:ru + .ru / .рф / .su) на всех контейнерах VPS."
+                      }
+                    >
+                      <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${vpsBlockRuBusy ? "animate-pulse" : ""}`} />
+                      <span>
+                        {vpsBlockRuBusy
+                          ? "Блок RU..."
+                          : vpsBlockRuEnabled
+                            ? "Блок RU: ВКЛ"
+                            : "Блок RU: ВЫКЛ"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSshKeysPanel((v) => !v)}
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
+                        showSshKeysPanel
+                          ? "bg-cyan-500/25 border-cyan-400/55 text-cyan-200"
+                          : !vpsSshPasswordAuthEnabled
+                            ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
+                            : "bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/35 text-cyan-300"
+                      }`}
+                      title={
+                        !vpsSshPasswordAuthEnabled
+                          ? `SSH-ключи (${vpsSshAuthorizedKeys.length}): вход по паролю отключён, работает только вход по ключу`
+                          : `Управление SSH-ключами на VPS (установлено: ${vpsSshAuthorizedKeys.length}, вход по паролю включён)`
+                      }
+                    >
+                      <Key className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        SSH-ключи ({vpsSshAuthorizedKeys.length})
+                        {!vpsSshPasswordAuthEnabled ? " • Ключ" : ""}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void openPopupWindow("vps")}
                       className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                       title="Развернуть новый изолированный контейнер на этом или другом VPS"
@@ -8758,6 +10080,300 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Inline SSH Key Manager Panel */}
+                {showSshKeysPanel && (
+                  <div className="p-3.5 rounded-2xl bg-[#111827] border border-cyan-500/35 space-y-3 shrink-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-cyan-200 flex items-center gap-1.5">
+                          <Key className="w-4 h-4 text-cyan-400 shrink-0" />
+                          <span>Управление SSH-ключами и защитой входа на VPS</span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                          Создайте пару ключей Ed25519, скачайте её и установите на сервер. Перед отключением пароля клиент автоматически проверяет вход по новому ключу, чтобы исключить потерю доступа.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowSshKeysPanel(false)}
+                        className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded-lg bg-slate-800/80 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    {/* Server SSH Auth Policy Bar */}
+                    <div className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span
+                          className={`px-2 py-0.5 rounded-full border font-semibold ${
+                            !vpsSshPasswordAuthEnabled
+                              ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                              : "bg-amber-500/15 border-amber-500/35 text-amber-300"
+                          }`}
+                        >
+                          {!vpsSshPasswordAuthEnabled
+                            ? "Только SSH-ключи (пароль отключён)"
+                            : "Вход по паролю разрешён"}
+                        </span>
+                        <span className="text-slate-400">
+                          Ключей в <code className="text-slate-300">authorized_keys</code>:{" "}
+                          <b className="text-slate-200">{vpsSshAuthorizedKeys.length}</b>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleVpsSshPasswordAuth()}
+                        disabled={vpsSshKeysBusy}
+                        className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
+                          vpsSshPasswordAuthEnabled
+                            ? "bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200"
+                            : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200"
+                        }`}
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>
+                          {vpsSshKeysBusy
+                            ? "Применение..."
+                            : vpsSshPasswordAuthEnabled
+                              ? "Отключить вход по паролю"
+                              : "Включить вход по паролю обратно"}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Step 1: Generate or Load Keypair */}
+                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2.5">
+                      <div className="text-[11px] font-bold text-slate-200">
+                        1. Создать новый SSH-ключ (Ed25519) или загрузить существующий
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10.5px] text-slate-400 mb-1">
+                            Комментарий ключа (метка)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="neuroveil-vpn"
+                            value={sshKeyComment}
+                            onChange={(e) => setSshKeyComment(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-xl bg-[#111827] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10.5px] text-slate-400 mb-1">
+                            Кодовая фраза / Passphrase (опционально)
+                          </label>
+                          <div className="relative">
+                            <input
+                              type={showSshPassphrase ? "text" : "password"}
+                              placeholder="Оставить пустым — вход без ввода фразы"
+                              value={sshKeyGenPassphrase}
+                              onChange={(e) => setSshKeyGenPassphrase(e.target.value)}
+                              className="w-full pl-2.5 pr-8 py-1.5 rounded-xl bg-[#111827] border border-slate-700 text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowSshPassphrase(!showSshPassphrase)}
+                              className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                            >
+                              {showSshPassphrase ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateSshKey({ applyToCreds: false })}
+                          disabled={vpsSshKeysBusy}
+                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white"
+                        >
+                          <Key className="w-3.5 h-3.5" />
+                          <span>Создать ключ Ed25519</span>
+                        </button>
+                        <label className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Загрузить из файла</span>
+                          <input
+                            type="file"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0] || null;
+                              e.target.value = "";
+                              void handleImportSshKeyFile(f, { applyToCreds: false });
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      {generatedSshKey && (
+                        <div className="p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/35 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-[11px] text-emerald-300 font-semibold flex items-center gap-1.5">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Ключ {generatedSshKey.key_type}
+                                {generatedSshKey.encrypted ? " (с passphrase)" : ""}
+                              </span>
+                            </div>
+                            {generatedSshKey.fingerprint && (
+                              <span className="text-[10px] font-mono text-slate-300 truncate max-w-full">
+                                {generatedSshKey.fingerprint}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadTextFile("id_ed25519", generatedSshKey.private_key)
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[11px] font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Скачать приватный (id_ed25519)</span>
+                            </button>
+                            {generatedSshKey.public_key && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadTextFile("id_ed25519.pub", `${generatedSshKey.public_key}\n`)
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Скачать публичный (.pub)</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard
+                                      .writeText(generatedSshKey.public_key)
+                                      .catch(() => {});
+                                    showNotice("info", "Публичный SSH-ключ скопирован в буфер");
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Копировать .pub</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          <label className="flex items-start gap-2 cursor-pointer pt-0.5">
+                            <input
+                              type="checkbox"
+                              className="mt-0.5"
+                              checked={sshDisablePassOnInstall}
+                              onChange={(e) => setSshDisablePassOnInstall(e.target.checked)}
+                            />
+                            <span className="text-[11px] text-slate-200 leading-snug">
+                              <b className="text-rose-300">Отключить вход по паролю после контрольной проверки ключа</b> — сначала скачайте приватный файл <code className="text-[10px] text-slate-300">id_ed25519</code> и сохраните его в надёжном месте!
+                            </span>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleInstallSshKeyToVps("generated")}
+                            disabled={vpsSshKeysBusy}
+                            className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white"
+                          >
+                            <ShieldCheck className="w-4 h-4" />
+                            <span>
+                              {vpsSshKeysBusy
+                                ? "Установка и проверка ключа..."
+                                : sshDisablePassOnInstall
+                                  ? "Установить ключ, проверить вход и отключить пароль"
+                                  : "Установить ключ на VPS и проверить вход"}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Step 2: Add Existing Public Key Manually */}
+                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
+                      <div className="text-[11px] font-bold text-slate-200">
+                        2. Добавить готовый публичный ключ (.pub) вручную
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... my-pc"
+                          value={customSshPubKeyInput}
+                          onChange={(e) => setCustomSshPubKeyInput(e.target.value)}
+                          className="flex-1 px-2.5 py-1.5 rounded-xl bg-[#111827] border border-slate-700 text-[11px] text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleInstallSshKeyToVps("custom_pub")}
+                          disabled={vpsSshKeysBusy || !customSshPubKeyInput.trim()}
+                          className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 disabled:opacity-50 text-xs font-semibold text-cyan-200 whitespace-nowrap cursor-pointer"
+                        >
+                          Добавить на VPS
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Step 3: Installed Authorized Keys List */}
+                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
+                      <div className="text-[11px] font-bold text-slate-200">
+                        3. Установленные ключи на сервере (~/.ssh/authorized_keys)
+                      </div>
+                      {vpsSshAuthorizedKeys.length === 0 ? (
+                        <div className="text-[11px] text-slate-400">
+                          На этом VPS пока не добавлено ни одного SSH-ключа.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                          {vpsSshAuthorizedKeys.map((k, idx) => {
+                            const isLastLocked =
+                              !vpsSshPasswordAuthEnabled && vpsSshAuthorizedKeys.length <= 1;
+                            return (
+                              <div
+                                key={`${k.preview}-${idx}`}
+                                className="px-2.5 py-2 rounded-xl bg-[#111827] border border-slate-800 flex items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-[10px] font-mono text-cyan-300">
+                                      {k.key_type}
+                                    </span>
+                                    <span className="text-[11px] font-semibold text-slate-200 truncate">
+                                      {k.comment || "Без комментария"}
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
+                                    {k.preview}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRemoveVpsSshKey(k.public_key)}
+                                  disabled={vpsSshKeysBusy || isLastLocked}
+                                  title={
+                                    isLastLocked
+                                      ? "Нельзя удалить последний ключ, пока отключён вход по паролю"
+                                      : "Удалить этот ключ с VPS"
+                                  }
+                                  className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 border border-rose-500/30 text-rose-300 disabled:opacity-35 cursor-pointer shrink-0"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Inline Bulk VPS IP Replacement Panel */}
                 {showReplaceIpPanel && (() => {
@@ -10782,6 +12398,41 @@ export default function App() {
                 </div>
               )}
 
+            {/* Live Veil / Obscure Transport Telemetry Pill */}
+            {(status.connected || Boolean(status.is_connecting) || connecting || reconnectingBusy) &&
+              status.veil_transport_info && (() => {
+                const isObscureActive = (status.active_protocol || "").toLowerCase() === "obscure";
+                return (
+                  <div
+                    className={`px-2.5 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-[10.5px] font-mono ${
+                      isObscureActive
+                        ? "bg-purple-950/30 border-purple-500/35 text-purple-200"
+                        : "bg-emerald-950/30 border-emerald-500/35 text-emerald-200"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0 truncate">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          isObscureActive
+                            ? "bg-purple-400 shadow-[0_0_8px_#a855f7]"
+                            : "bg-emerald-400 shadow-[0_0_8px_#10b981]"
+                        }`}
+                      />
+                      <span className="truncate">{status.veil_transport_info}</span>
+                    </span>
+                    <span
+                      className={`text-[9px] px-1.5 py-0.2 rounded border font-bold shrink-0 ${
+                        isObscureActive
+                          ? "bg-purple-500/20 border-purple-400/35 text-purple-300"
+                          : "bg-emerald-500/20 border-emerald-400/35 text-emerald-300"
+                      }`}
+                    >
+                      {isObscureActive ? "OBSCURE" : "VEIL"}
+                    </span>
+                  </div>
+                );
+              })()}
+
             {/* Quick Reconnect & Auto Port Hunt bar when connected or connecting */}
             {(status.connected || connecting || reconnectingBusy || Boolean(status.is_connecting) || autoPortHunting) && (
               <div className="grid grid-cols-2 gap-1.5">
@@ -11280,7 +12931,7 @@ export default function App() {
                         Вставить ключ
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Вставить ключ-ссылку (hydra://, enigma://, vless://, awg://, hy2://) или текст конфига
+                        Вставить ключ-ссылку (veil://, obscure://, hydra://, enigma://, vless://, awg://, hy2://) или текст конфига
                       </div>
                     </div>
                   </div>
@@ -11713,6 +13364,8 @@ export default function App() {
           const canUpdatePreset = Boolean(currentActivePreset && !currentActivePreset.is_builtin);
           const formatRoutingProto = (proto?: string) => {
             if (!proto) return "";
+            if (proto === "veil") return "VEIL";
+            if (proto === "obscure") return "OBSCURE";
             if (proto === "enigma_v2") return "HYDRA V2";
             if (proto === "enigma") return "ENIGMA V1";
             if (proto === "awg_vless") return "AWG + REALITY";
@@ -11754,15 +13407,26 @@ export default function App() {
                     >
                       {routing.split_tunneling ? "ВКЛ" : "ВЫКЛ"}
                     </span>
+                    {routingAutoSaveState !== "idle" && (
+                      <span
+                        className={`text-[9.5px] px-2 py-0.5 rounded-full font-semibold border shrink-0 ${
+                          routingAutoSaveState === "saving"
+                            ? "bg-amber-500/15 border-amber-500/35 text-amber-300"
+                            : "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                        }`}
+                      >
+                        {routingAutoSaveState === "saving" ? "Сохраняю..." : "Сохранено"}
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] text-slate-400 mt-0.5 truncate">
                     {routing.split_tunneling
-                      ? `Активно для «${selectedProfileObj?.name || "По умолчанию"}»`
+                      ? `Активно для «${selectedProfileObj?.name || "По умолчанию"}» · автосохранение`
                       : "Выключено — весь трафик идёт через VPN без исключений"}
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2.5 shrink-0">
+                <div className="flex items-center shrink-0">
                   <button
                     type="button"
                     onClick={handleToggleSplitForProfile}
@@ -11785,14 +13449,6 @@ export default function App() {
                         routing.split_tunneling ? "translate-x-5" : "translate-x-0"
                       }`}
                     />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleSaveRouting}
-                    className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white shadow-md shadow-cyan-600/20 shrink-0 cursor-pointer transition keep-white"
-                  >
-                    Сохранить
                   </button>
                 </div>
               </div>
@@ -12903,6 +14559,100 @@ export default function App() {
               </div>
             </div>
 
+            {/* DESKTOP WINDOW SCALING SECTION (PC ONLY) */}
+            {!isMobilePlatform && (
+              <div
+                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5 ${currentTheme.styles.cardBorder}`}
+                style={{ backgroundColor: currentTheme.styles.cardBg }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sliders className={`w-3.5 h-3.5 shrink-0 ${currentTheme.styles.accentText}`} />
+                    <div className="min-w-0">
+                      <h3 className="text-[11px] font-bold text-white">
+                        {language === "en" ? "Window scale" : "Масштаб окна приложения"}
+                      </h3>
+                      <p className="text-[9.5px] text-slate-400">
+                        {language === "en"
+                          ? "Shrink or enlarge the desktop client window (65% – 120%)"
+                          : "Уменьшите или увеличьте размер окна клиента на ПК (65% – 120%)"}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 font-mono font-bold">
+                      {Math.round(windowScale * 100)}%
+                    </span>
+                    {Math.round(windowScale * 100) !== 100 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSetWindowScale(1.0)}
+                        className="p-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition cursor-pointer"
+                        title={language === "en" ? "Reset to 100%" : "Сбросить до 100%"}
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSetWindowScale(windowScale - 0.05)}
+                    disabled={windowScale <= 0.65}
+                    className="w-7 h-7 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                    title={language === "en" ? "Decrease (-5%)" : "Уменьшить (-5%)"}
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <input
+                    type="range"
+                    min={65}
+                    max={120}
+                    step={5}
+                    value={Math.round(windowScale * 100)}
+                    onChange={(e) => {
+                      const pct = Number(e.target.value);
+                      if (Number.isFinite(pct)) {
+                        void handleSetWindowScale(pct / 100);
+                      }
+                    }}
+                    className="flex-1 accent-cyan-400 cursor-pointer h-1.5"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSetWindowScale(windowScale + 0.05)}
+                    disabled={windowScale >= 1.2}
+                    className="w-7 h-7 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                    title={language === "en" ? "Increase (+5%)" : "Увеличить (+5%)"}
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-5 gap-1.5">
+                  {[70, 80, 90, 100, 110].map((pct) => {
+                    const isActive = Math.round(windowScale * 100) === pct;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        onClick={() => void handleSetWindowScale(pct / 100)}
+                        className={`py-1 rounded-lg text-[10.5px] font-mono font-semibold border transition cursor-pointer ${
+                          isActive
+                            ? "bg-cyan-500/20 text-cyan-200 border-cyan-400/60"
+                            : "bg-slate-900/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* INTERFACE LANGUAGE SECTION (Compact) */}
             <div
               className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2 ${currentTheme.styles.cardBorder}`}
@@ -13325,9 +15075,6 @@ export default function App() {
                   Архитектура безопасности, специальные протоколы защиты соединения, функционал клиента и центр обновлений
                 </p>
               </div>
-              <span className="text-xs px-3 py-1 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 font-mono font-bold">
-                v{APP_VERSION} • Build {APP_BUILD}
-              </span>
             </div>
 
             {/* Brand Hero Banner */}
@@ -13352,6 +15099,12 @@ export default function App() {
                     <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-mono">
                       sing-box-lx 1.14+ Core
                     </span>
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono">
+                      Veil Hybrid (QUIC/H3)
+                    </span>
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30 font-mono">
+                      Obscure Stealth
+                    </span>
                     <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/30 font-mono">
                       Enigma v2 Hydra
                     </span>
@@ -13360,7 +15113,7 @@ export default function App() {
                     </span>
                   </div>
                   <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-                    NeuroVeil VPN — кроссплатформенный защищенный клиент нового поколения для Windows и Android. Объединяет 8 проверенных криптографических протоколов (включая многопортовый <b>Enigma v2 «Hydra»</b> и роторный <b>Enigma v1</b>), гибридные схемы защиты заголовков и рукопожатия WireGuard / Amnezia, интеллектуальный автоподбор портов, развертывание изолированных контейнеров на VPS в 1 клик, массовую смену IP и раздельное туннелирование на лету.
+                    NeuroVeil VPN — кроссплатформенный защищённый клиент нового поколения для Windows и Android. Объединяет 9 актуальных криптографических протоколов — включая фирменные <b>Veil Hybrid</b> (QUIC/H3 BBR + авто-фоллбэк TLS/H2) и <b>Obscure Stealth</b> (TLS/H2 + Split-HTTP &lt;10 КБ + CDN/Relay), многопортовый <b>Enigma v2 «Hydra»</b>, роторный <b>Enigma v1</b> и гибрид <b>AWG + VLESS Reality</b> — поддержку IPv4/IPv6 (NAT6), развёртывание на VPS в 1 клик с авто-фаерволом <b>UFW</b>, SSH-ключами и фильтром RU-утечек, раздельное туннелирование с автосохранением и фоновую проверку обновлений.
                   </p>
                 </div>
               </div>
@@ -13383,27 +15136,27 @@ export default function App() {
                     Автоподбор и ротация портов
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Динамическая смена портов для <b>Hydra v2</b>, циклический перебор <code>ListenPort</code> и пула <code>20000:65000</code> для AWG / Enigma с контролем рукопожатия в реальном времени.
+                    Динамическая смена портов для <b>Hydra v2</b>, циклический перебор <code>ListenPort</code> и пула <code>20000:65000</code> для <b>Amnezia 3.1 / Enigma v1</b> с контролем рукопожатия в реальном времени.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-cyan-400 font-bold text-xs">
                     <Server className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                    Автодеплой VPS и изолированные контейнеры
+                    Автодеплой VPS, UFW и анти-утечка RU
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Настройка Linux-сервера по SSH в 1 клик: <code>sing-box-lx</code>, Google BBR, генерация X25519 / WireGuard / Enigma, управление Docker/systemd контейнерами и массовая смена IP сервера.
+                    Настройка Linux VPS по SSH в 1 клик: <code>sing-box-lx</code>, Google BBR, Dual-Stack IPv6/NAT6, автоматический фаервол <b>UFW</b>, серверная блокировка RU-трафика (<code>geoip:ru</code> + <code>.ru/.рф/.su</code>), управление контейнерами и массовая смена IP.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-indigo-400 font-bold text-xs">
                     <Bookmark className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    Маршрутизация «На лету» и Пресеты
+                    Раздельное туннелирование и Пресеты
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Мгновенное переключение списков программ (<code>.exe</code> / Android-приложений), папок с играми, доменов и IP-подсетей (Белый или Черный список) без разрыва соединения.
+                    Два режима («Только выбранное через VPN» / «Весь трафик через VPN»), автосохранение всех правил и мгновенное применение списков программ (<code>.exe</code> / Android-приложений), папок, доменов и IP «на лету» без обрыва связи.
                   </p>
                 </div>
 
@@ -13413,27 +15166,27 @@ export default function App() {
                     Менеджер устройств, QR-сканер и экспорт
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Выпуск персональных и мультипротокольных ключей с VPS, импорт по QR-коду с камеры на Android, а также экспорт готовых <code>.conf</code>, <code>.nvkey</code> и <code>.json</code>.
+                    Выпуск персональных и мультипротокольных ключей с VPS (IPv4 / IPv6), импорт по QR-коду с камеры на Android, а также экспорт готовых <code>.conf</code>, <code>.nvkey</code> и <code>.json</code>.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-amber-400 font-bold text-xs">
                     <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    TLS Фрагментация и Speedtest / Телеметрия
+                    TLS Фрагментация, Speedtest и Телеметрия
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Фрагментация TCP и TLS ClientHello (RFC 5246/8446), встроенный тест скорости и задержек с историей по протоколам и проверкой доступности ключевых сервисов.
+                    Фрагментация TCP и TLS ClientHello (RFC 5246/8446), встроенный тест скорости и задержек с историей по протоколам, стабильное Android-ядро <code>libbox</code> с защитой от смены сети.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-rose-400 font-bold text-xs">
                     <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                    Kill Switch, DNS DoH & IPv6 Shield
+                    Kill Switch, DoH, IPv6 Shield и Масштаб
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Аварийная блокировка трафика при обрыве туннеля, перехват DNS через зашифрованный Cloudflare DoH (1.1.1.1), защита от утечек IPv6 и резервное копирование настроек.
+                    Аварийная блокировка трафика при обрыве туннеля, Cloudflare DoH (<code>1.1.1.1</code>), защита от утечек IPv6, резервное копирование, настройка масштаба окна на ПК и автопроверка обновлений.
                   </p>
                 </div>
               </div>
@@ -13616,7 +15369,7 @@ export default function App() {
                   <div>
                     <h3 className="text-sm font-bold text-white">Центр обновлений приложения</h3>
                     <p className="text-[11px] text-slate-400">
-                      Основной клиент NeuroVeil VPN v{APP_VERSION} — проверка и установка новых версий
+                      Автопроверка при запуске и каждые 3 часа • установка новых версий в 1 клик
                     </p>
                   </div>
                 </div>

@@ -53,6 +53,8 @@ pub struct MobileVpnStatus {
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]
+    pub veil_transport_info: Option<String>,
+    #[serde(default)]
     pub ipc_failed: bool,
 }
 

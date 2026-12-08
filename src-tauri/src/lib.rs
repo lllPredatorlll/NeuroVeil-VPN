@@ -1,14 +1,18 @@
 pub mod enigma;
 pub mod hydra;
+pub use veil_proto::{obscure, veil, veil_core, veil_server};
 mod models;
 mod singbox;
 mod ssh_deployer;
 #[cfg(target_os = "android")]
+mod android_veil_jni;
+#[cfg(target_os = "android")]
 mod android_vpn;
 
 use models::{
-    default_routing_presets, is_awg_protocol, is_hydra_protocol, strip_ip_brackets,
-    AppPersistentState, AppUpdateInfo, BridgeClientConfig, BridgeConfig, BridgePairDeployRequest,
+    default_routing_presets, is_awg_protocol, is_hydra_protocol, is_obscure_protocol,
+    is_veil_family_protocol, is_veil_protocol, strip_ip_brackets, AppPersistentState,
+    AppUpdateInfo, BridgeClientConfig, BridgeConfig, BridgePairDeployRequest,
     BridgePairDeployResult, BridgePairPreset, CreateBridgeClientRequest, DeleteBridgeClientRequest,
     DeployResult, PortProbeResult, ReplaceVpsIpResult, RoutingConfig, RoutingPreset,
     RunningProcessInfo, SpeedTestHistoryRecord, SpeedTestProgressEvent, SpeedTestServiceCheck,
@@ -52,6 +56,8 @@ struct RuntimeState {
     android_connected: bool,
     android_connecting: bool,
     android_socks_port: Option<u16>,
+    #[allow(dead_code)]
+    android_veil_transport_info: Option<String>,
     last_android_error_logged: Option<String>,
     app_handle: Option<AppHandle>,
     active_profile_id: Option<String>,
@@ -71,6 +77,8 @@ struct RuntimeState {
     down_speed: u64,
     enigma_tunnel: Option<enigma::EnigmaTunnelHandle>,
     hydra_tunnel: Option<hydra::HydraTunnelHandle>,
+    veil_tunnel: Option<veil::VeilTunnelHandle>,
+    obscure_tunnel: Option<obscure::ObscureTunnelHandle>,
     active_telemetry: Option<ActiveTelemetryCollector>,
     bridge_active: bool,
     bridge_entry_profile_id: Option<String>,
@@ -999,6 +1007,8 @@ struct DetachedDesktopTunnel {
     child: Option<Child>,
     enigma: Option<enigma::EnigmaTunnelHandle>,
     hydra: Option<hydra::HydraTunnelHandle>,
+    veil: Option<veil::VeilTunnelHandle>,
+    obscure: Option<obscure::ObscureTunnelHandle>,
     local_mixed_port: u16,
     telemetry_rec: Option<TelemetrySessionRecord>,
     persistent_to_save: Option<AppPersistentState>,
@@ -1016,6 +1026,14 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
     let hydra = rt.hydra_tunnel.take();
     if hydra.is_some() {
         push_log(&mut rt.logs, "[Hydra v2] Локальный TLS микро-потоковый шлюз остановлен.".to_string());
+    }
+    let veil = rt.veil_tunnel.take();
+    if veil.is_some() {
+        push_log(&mut rt.logs, "[Veil] Гибридный QUIC/H3 + Stealth шлюз остановлен.".to_string());
+    }
+    let obscure = rt.obscure_tunnel.take();
+    if obscure.is_some() {
+        push_log(&mut rt.logs, "[Obscure] Локальный Stealth TLS/H2 шлюз остановлен.".to_string());
     }
     let child = rt.child.take();
     let persistent_to_save = if child.is_some() {
@@ -1047,6 +1065,8 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
         child,
         enigma,
         hydra,
+        veil,
+        obscure,
         local_mixed_port,
         telemetry_rec,
         persistent_to_save,
@@ -1060,6 +1080,12 @@ fn cleanup_detached_desktop_tunnel(detached: DetachedDesktopTunnel, async_post_c
     }
     if let Some(ht) = detached.hydra {
         ht.stop();
+    }
+    if let Some(vt) = detached.veil {
+        vt.stop();
+    }
+    if let Some(ot) = detached.obscure {
+        ot.stop();
     }
     if let Some(mut child) = detached.child {
         let _ = set_windows_system_proxy(false, detached.local_mixed_port);
@@ -1105,6 +1131,12 @@ fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
         }
         if let Some(ht) = rt.hydra_tunnel.take() {
             ht.stop();
+        }
+        if let Some(vt) = rt.veil_tunnel.take() {
+            vt.stop();
+        }
+        if let Some(ot) = rt.obscure_tunnel.take() {
+            ot.stop();
         }
         let was_connected = rt.android_connected || rt.android_connecting;
         let app_opt = rt.app_handle.clone();
@@ -1231,6 +1263,10 @@ fn apply_mobile_vpn_status_in_memory(
         if mob.local_gw_port > 0 {
             rt.active_listen_port = Some(mob.local_gw_port);
         }
+        rt.android_veil_transport_info = mob
+            .veil_transport_info
+            .clone()
+            .filter(|s| !s.trim().is_empty());
         let delta_up = mob.up_bytes.saturating_sub(rt.up_bytes);
         let delta_down = mob.down_bytes.saturating_sub(rt.down_bytes);
         rt.up_bytes = mob.up_bytes;
@@ -1271,6 +1307,10 @@ fn apply_mobile_vpn_status_in_memory(
         rt.android_connected = false;
         rt.android_connecting = true;
         rt.android_socks_port = None;
+        rt.android_veil_transport_info = mob
+            .veil_transport_info
+            .clone()
+            .filter(|s| !s.trim().is_empty());
         rt.is_handshaking = false;
         rt.handshake_status = Some("Запуск VPN-туннеля...".to_string());
         rt.up_bytes = 0;
@@ -1299,7 +1339,10 @@ fn apply_mobile_vpn_status_in_memory(
                 rt.active_profile_name = Some(p.name.clone());
                 rt.active_protocol = Some(p.protocol.clone());
                 rt.active_port = Some(p.port);
-                rt.active_listen_port = if p.protocol == "enigma" || is_hydra_protocol(&p.protocol) {
+                rt.active_listen_port = if p.protocol == "enigma"
+                    || is_hydra_protocol(&p.protocol)
+                    || is_veil_family_protocol(&p.protocol)
+                {
                     (mob.local_gw_port > 0).then_some(mob.local_gw_port)
                 } else if is_awg_protocol(&p.protocol) && p.protocol != "awg_vless" {
                     p.listen_port
@@ -1327,6 +1370,7 @@ fn apply_mobile_vpn_status_in_memory(
             rt.android_connected = false;
             rt.android_connecting = false;
             rt.android_socks_port = None;
+            rt.android_veil_transport_info = None;
             rt.active_profile_id = None;
             rt.active_profile_name = None;
             rt.active_protocol = None;
@@ -1378,6 +1422,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             singbox_path: "libbox.aar (встроенное ядро Android)".to_string(),
             logs: rt.logs.clone(),
             enigma_rotor_info: None,
+            veil_transport_info: rt.android_veil_transport_info.clone(),
             bridge_active: rt.bridge_active,
             bridge_entry_profile_id: rt.bridge_entry_profile_id.clone(),
             bridge_entry_name: rt.bridge_entry_name.clone(),
@@ -1406,6 +1451,12 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                 }
                 if let Some(ht) = rt.hydra_tunnel.take() {
                     ht.stop();
+                }
+                if let Some(vt) = rt.veil_tunnel.take() {
+                    vt.stop();
+                }
+                if let Some(ot) = rt.obscure_tunnel.take() {
+                    ot.stop();
                 }
                 rt.child = None;
                 rt.active_profile_id = None;
@@ -1445,6 +1496,26 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             .and_then(|h| h.summary())
             .or_else(|| rt.hydra_tunnel.as_ref().and_then(|h| h.summary()));
 
+        let veil_transport_info = rt
+            .veil_tunnel
+            .as_ref()
+            .map(|h| {
+                let s = h.snapshot();
+                match s.rtt_ms {
+                    Some(ms) => format!("{} · {} ms", s.active_transport, ms),
+                    None => s.active_transport,
+                }
+            })
+            .or_else(|| {
+                rt.obscure_tunnel.as_ref().map(|h| {
+                    let s = h.snapshot();
+                    match s.rtt_ms {
+                        Some(ms) => format!("{} · {} ms", s.active_transport, ms),
+                        None => s.active_transport,
+                    }
+                })
+            });
+
         VpnStatus {
             connected: rt.child.is_some(),
             active_profile_id: rt.active_profile_id.clone(),
@@ -1467,6 +1538,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             singbox_path: sb_bin.to_string_lossy().to_string(),
             logs: rt.logs.clone(),
             enigma_rotor_info,
+            veil_transport_info,
             bridge_active: rt.bridge_active,
             bridge_entry_profile_id: rt.bridge_entry_profile_id.clone(),
             bridge_entry_name: rt.bridge_entry_name.clone(),
@@ -2011,6 +2083,30 @@ fn spawn_and_monitor_singbox(
         None
     };
 
+    let veil_target = if let Some(entry) = bridge_entry {
+        if is_veil_protocol(&entry.protocol) {
+            Some((entry, entry.port, true))
+        } else {
+            None
+        }
+    } else if is_veil_protocol(&profile.protocol) {
+        Some((profile, active_port, false))
+    } else {
+        None
+    };
+
+    let obscure_target = if let Some(entry) = bridge_entry {
+        if is_obscure_protocol(&entry.protocol) {
+            Some((entry, entry.port, true))
+        } else {
+            None
+        }
+    } else if is_obscure_protocol(&profile.protocol) {
+        Some((profile, active_port, false))
+    } else {
+        None
+    };
+
     let (enigma_handle, enigma_is_entry) = if let Some((ep_prof, ep_port, is_entry)) = enigma_target {
         let (kb, _kb_path) = crate::enigma::ensure_profile_keybook(
             &get_app_data_dir(),
@@ -2064,11 +2160,95 @@ fn spawn_and_monitor_singbox(
         (None, false)
     };
 
+    let (veil_handle, veil_is_entry) = if let Some((vp_prof, vp_port, is_entry)) = veil_target {
+        let _rt_guard = tauri::async_runtime::handle().inner().enter();
+        let secret = vp_prof
+            .veil_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&vp_prof.password)
+            .trim()
+            .to_string();
+        if secret.is_empty() {
+            return Err("У профиля Veil отсутствует секретный ключ".to_string());
+        }
+        let sni = if vp_prof.sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
+        } else {
+            vp_prof.sni.trim().to_string()
+        };
+        let cfg = crate::veil::VeilConfig {
+            server_host: strip_ip_brackets(&vp_prof.server),
+            server_port: vp_port,
+            sni,
+            secret,
+            cert_sha256: vp_prof.veil_cert_sha256.clone(),
+            padding: vp_prof.veil_padding.unwrap_or(true),
+            auto_fallback: vp_prof.veil_auto_fallback.unwrap_or(true),
+            quic_timeout_ms: 1800,
+            fallback_recovery_secs: 45,
+        };
+        let v_logs = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let h = crate::veil::start_veil_client_tunnel(cfg, v_logs.clone())?;
+        if let (Ok(mut src), Ok(mut dst)) = (v_logs.lock(), enigma_logs_buf.lock()) {
+            for line in src.drain(..) {
+                dst.push(line);
+            }
+        }
+        (Some(h), is_entry)
+    } else {
+        (None, false)
+    };
+
+    let (obscure_handle, obscure_is_entry) =
+        if let Some((op_prof, op_port, is_entry)) = obscure_target {
+            let _rt_guard = tauri::async_runtime::handle().inner().enter();
+            let secret = op_prof
+                .veil_secret
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&op_prof.password)
+                .trim()
+                .to_string();
+            if secret.is_empty() {
+                return Err("У профиля Obscure отсутствует секретный ключ".to_string());
+            }
+            let sni = if op_prof.sni.trim().is_empty() {
+                "www.cloudflare.com".to_string()
+            } else {
+                op_prof.sni.trim().to_string()
+            };
+            let cfg = crate::obscure::ObscureConfig {
+                server_host: strip_ip_brackets(&op_prof.server),
+                server_port: op_port,
+                sni,
+                secret,
+                cert_sha256: op_prof.veil_cert_sha256.clone(),
+                mode: crate::obscure::ObscureMode::from_str_opt(op_prof.obscure_mode.as_deref()),
+                relay_url: op_prof.obscure_relay_url.clone(),
+                padding: op_prof.veil_padding.unwrap_or(true),
+                pool_size: op_prof.obscure_pool_size.unwrap_or(3).clamp(1, 8) as usize,
+                split_chunk_kb: op_prof.obscure_chunk_kb.unwrap_or(10).clamp(4, 64) as usize,
+            };
+            let o_logs = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let h = crate::obscure::start_obscure_client_tunnel(cfg, o_logs.clone())?;
+            if let (Ok(mut src), Ok(mut dst)) = (o_logs.lock(), enigma_logs_buf.lock()) {
+                for line in src.drain(..) {
+                    dst.push(line);
+                }
+            }
+            (Some(h), is_entry)
+        } else {
+            (None, false)
+        };
+
     let local_gw_port = enigma_handle
         .as_ref()
         .map(|h| h.local_wg_port)
-        .or_else(|| hydra_handle.as_ref().map(|h| h.local_wg_port));
-    let local_gw_is_entry = enigma_is_entry || hydra_is_entry;
+        .or_else(|| hydra_handle.as_ref().map(|h| h.local_wg_port))
+        .or_else(|| veil_handle.as_ref().map(|h| h.local_socks_port))
+        .or_else(|| obscure_handle.as_ref().map(|h| h.local_socks_port));
+    let local_gw_is_entry = enigma_is_entry || hydra_is_entry || veil_is_entry || obscure_is_entry;
 
     let sb_peer_port = if !local_gw_is_entry {
         local_gw_port.unwrap_or(active_port)
@@ -2095,6 +2275,12 @@ fn spawn_and_monitor_singbox(
                 h.stop();
             }
             if let Some(h) = hydra_handle {
+                h.stop();
+            }
+            if let Some(h) = veil_handle {
+                h.stop();
+            }
+            if let Some(h) = obscure_handle {
                 h.stop();
             }
             return Err(e);
@@ -2164,6 +2350,8 @@ fn spawn_and_monitor_singbox(
         rt.child = Some(child);
         rt.enigma_tunnel = enigma_handle;
         rt.hydra_tunnel = hydra_handle;
+        rt.veil_tunnel = veil_handle;
+        rt.obscure_tunnel = obscure_handle;
         rt.active_profile_id = Some(profile.id.clone());
         rt.active_profile_name = Some(display_name);
         rt.active_protocol = Some(profile.protocol.clone());
@@ -2203,6 +2391,10 @@ fn spawn_and_monitor_singbox(
                 rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port)
             } else if is_hydra_protocol(&entry.protocol) {
                 rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port)
+            } else if is_veil_protocol(&entry.protocol) {
+                rt.veil_tunnel.as_ref().map(|h| h.local_socks_port)
+            } else if is_obscure_protocol(&entry.protocol) {
+                rt.obscure_tunnel.as_ref().map(|h| h.local_socks_port)
             } else if is_awg_protocol(&entry.protocol) && entry.protocol != "awg_vless" {
                 entry.listen_port
             } else {
@@ -2212,6 +2404,10 @@ fn spawn_and_monitor_singbox(
             rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port)
         } else if is_hydra_protocol(&profile.protocol) {
             rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port)
+        } else if is_veil_protocol(&profile.protocol) {
+            rt.veil_tunnel.as_ref().map(|h| h.local_socks_port)
+        } else if is_obscure_protocol(&profile.protocol) {
+            rt.obscure_tunnel.as_ref().map(|h| h.local_socks_port)
         } else if is_awg && profile.protocol != "awg_vless" {
             profile.listen_port
         } else {
@@ -2873,7 +3069,9 @@ fn hot_reload_or_restart_singbox(
                 .enigma_tunnel
                 .as_ref()
                 .map(|h| h.local_wg_port)
-                .or_else(|| rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port));
+                .or_else(|| rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port))
+                .or_else(|| rt.veil_tunnel.as_ref().map(|h| h.local_socks_port))
+                .or_else(|| rt.obscure_tunnel.as_ref().map(|h| h.local_socks_port));
             let entry = if rt.bridge_active {
                 rt.bridge_entry_profile_id
                     .as_deref()
@@ -2886,7 +3084,11 @@ fn hot_reload_or_restart_singbox(
         .unwrap_or((None, None));
     let enigma_is_entry = bridge_entry
         .as_ref()
-        .map(|e| e.protocol == "enigma" || is_hydra_protocol(&e.protocol))
+        .map(|e| {
+            e.protocol == "enigma"
+                || is_hydra_protocol(&e.protocol)
+                || is_veil_family_protocol(&e.protocol)
+        })
         .unwrap_or(false);
     let config_json = generate_singbox_config_with_bridge(
         profile,
@@ -5652,6 +5854,7 @@ async fn test_vps_ssh(
         if let Ok(mut rt) = state.lock() {
             let mut saved = creds.clone();
             saved.password = String::new(); // Don't persist raw password to disk
+            saved.ssh_key_passphrase = String::new();
             rt.persistent.saved_vps = Some(saved);
             save_persistent_state(&rt.persistent);
         }
@@ -5681,6 +5884,13 @@ async fn deploy_vps_server(
         }
         let mut saved = creds.clone();
         saved.password = String::new();
+        saved.ssh_key_passphrase = String::new();
+        if saved.setup_ssh_key_on_deploy
+            && saved.disable_ssh_password_auth
+            && !saved.ssh_private_key.trim().is_empty()
+        {
+            saved.ssh_auth_mode = "key".to_string();
+        }
         if let Some(port) = result.new_ssh_port {
             saved.ssh_port = port;
         }
@@ -5780,9 +5990,24 @@ fn build_single_protocol_vps_creds(
         hydra_port: 2053,
         hydra_sni: "www.microsoft.com".to_string(),
         hydra_relay_url: None,
+        deploy_veil: is_veil_protocol(&proto),
+        veil_port: 2083,
+        veil_sni: "www.cloudflare.com".to_string(),
+        deploy_obscure: is_obscure_protocol(&proto),
+        obscure_port: 2087,
+        obscure_sni: "www.cloudflare.com".to_string(),
+        obscure_mode: "h2".to_string(),
+        obscure_relay_url: None,
         use_ipv6: models::is_ipv6_host(host),
         ipv6_host: None,
         enable_ipv6_tunnel: true,
+        enable_ufw: false,
+        block_ru_on_vps: false,
+        ssh_auth_mode: "password".to_string(),
+        ssh_private_key: String::new(),
+        ssh_key_passphrase: String::new(),
+        setup_ssh_key_on_deploy: false,
+        disable_ssh_password_auth: false,
         enable_salamander: true,
         enable_port_hopping: true,
         ssh_proxy: ssh_proxy.trim().to_string(),
@@ -6331,9 +6556,9 @@ async fn create_device_key(
         );
     }
 
-    if creds.password.trim().is_empty() {
+    if !has_vps_ssh_auth(&creds) {
         return Err(
-            "Отказано в доступе. Для выпуска нового ключа на сервере требуется ввести SSH-пароль root. Доступ разрешен только владельцу VPS."
+            "Отказано в доступе. Для выпуска нового ключа на сервере требуется пароль или SSH-ключ. Доступ разрешен только владельцу VPS."
                 .to_string(),
         );
     }
@@ -6353,6 +6578,14 @@ async fn create_device_key(
     .await?;
 
     Ok(profile)
+}
+
+fn has_vps_ssh_auth(creds: &VpsCredentials) -> bool {
+    if creds.ssh_auth_mode.trim().eq_ignore_ascii_case("key") {
+        !creds.ssh_private_key.trim().is_empty()
+    } else {
+        !creds.password.trim().is_empty() || !creds.ssh_private_key.trim().is_empty()
+    }
 }
 
 #[tauri::command]
@@ -6376,9 +6609,9 @@ async fn create_device_keys(
         );
     }
 
-    if creds.password.trim().is_empty() {
+    if !has_vps_ssh_auth(&creds) {
         return Err(
-            "Отказано в доступе. Для выпуска нового ключа на сервере требуется ввести SSH-пароль root. Доступ разрешен только владельцу VPS."
+            "Отказано в доступе. Для выпуска нового ключа на сервере требуется пароль или SSH-ключ. Доступ разрешен только владельцу VPS."
                 .to_string(),
         );
     }
@@ -6417,6 +6650,7 @@ fn sync_server_profiles_with_state(
     if let Ok(mut rt) = state.lock() {
         let mut saved = creds.clone();
         saved.password = String::new(); // Do not store plaintext password on disk
+        saved.ssh_key_passphrase = String::new();
         rt.persistent.saved_vps = Some(saved);
 
         for s_prof in server_profiles.iter_mut() {
@@ -6487,8 +6721,8 @@ async fn login_vps_admin(
     if creds.host.trim().is_empty() {
         return Err("Введите IP-адрес сервера".to_string());
     }
-    if creds.password.trim().is_empty() {
-        return Err("Введите пароль SSH (root)".to_string());
+    if !has_vps_ssh_auth(&creds) {
+        return Err("Введите пароль SSH или укажите приватный SSH-ключ".to_string());
     }
 
     let mut server_profiles = ssh_deployer::fetch_vps_profiles(&app, &creds).await?;
@@ -6510,8 +6744,8 @@ async fn get_vps_admin_state(
     if creds.host.trim().is_empty() {
         return Err("Введите IP-адрес сервера".to_string());
     }
-    if creds.password.trim().is_empty() {
-        return Err("Введите пароль SSH (root)".to_string());
+    if !has_vps_ssh_auth(&creds) {
+        return Err("Введите пароль SSH или укажите приватный SSH-ключ".to_string());
     }
 
     let mut admin_state = ssh_deployer::fetch_vps_admin_state(&app, &creds).await?;
@@ -6532,8 +6766,8 @@ async fn manage_vps_container_cmd(
     action: String,
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
-    if creds.host.trim().is_empty() || creds.password.trim().is_empty() {
-        return Err("Введите IP-адрес сервера и пароль SSH (root)".to_string());
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
     let msg = ssh_deployer::manage_vps_container(&app, &creds, &container_id, &action).await?;
 
@@ -6577,10 +6811,118 @@ async fn toggle_vps_antisleep_cmd(
     creds: VpsCredentials,
     enable: bool,
 ) -> Result<bool, String> {
-    if creds.host.trim().is_empty() || creds.password.trim().is_empty() {
-        return Err("Введите IP-адрес сервера и пароль SSH (root)".to_string());
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
     ssh_deployer::set_vps_antisleep(&app, &creds, enable).await
+}
+
+#[tauri::command]
+async fn toggle_vps_ufw_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    enable: bool,
+) -> Result<bool, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::set_vps_ufw(&app, &creds, enable).await
+}
+
+#[tauri::command]
+async fn toggle_vps_block_ru_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    enable: bool,
+) -> Result<bool, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::set_vps_block_ru(&app, &creds, enable).await
+}
+
+#[tauri::command]
+fn generate_ssh_keypair_cmd(
+    comment: Option<String>,
+    passphrase: Option<String>,
+) -> Result<models::GeneratedSshKeyPair, String> {
+    ssh_deployer::generate_ssh_keypair(comment.as_deref(), passphrase.as_deref())
+}
+
+#[tauri::command]
+fn inspect_ssh_private_key_cmd(
+    private_key: String,
+    passphrase: Option<String>,
+) -> Result<models::GeneratedSshKeyPair, String> {
+    ssh_deployer::inspect_ssh_private_key(&private_key, passphrase.as_deref())
+}
+
+#[tauri::command]
+async fn install_vps_ssh_key_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    public_key: Option<String>,
+    verify_private_key: Option<String>,
+    verify_passphrase: Option<String>,
+    disable_password_auth: bool,
+    state: State<'_, SharedState>,
+) -> Result<String, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    let msg = ssh_deployer::install_vps_ssh_key(
+        &app,
+        &creds,
+        public_key.as_deref(),
+        verify_private_key.as_deref(),
+        verify_passphrase.as_deref(),
+        disable_password_auth,
+    )
+    .await?;
+
+    if let Some(ref priv_pem) = verify_private_key {
+        if !priv_pem.trim().is_empty() {
+            if let Ok(mut rt) = state.lock() {
+                let mut saved = creds.clone();
+                saved.password = String::new();
+                saved.ssh_private_key = priv_pem.trim().to_string();
+                saved.ssh_key_passphrase = String::new();
+                if disable_password_auth {
+                    saved.ssh_auth_mode = "key".to_string();
+                }
+                rt.persistent.saved_vps = Some(saved);
+                save_persistent_state(&rt.persistent);
+            }
+            use tauri::Emitter;
+            let _ = app.emit("state-updated", ());
+        }
+    }
+
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn toggle_vps_ssh_password_auth_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    allow_password: bool,
+) -> Result<bool, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::set_vps_ssh_password_auth(&app, &creds, allow_password).await
+}
+
+#[tauri::command]
+async fn remove_vps_ssh_key_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    public_key: String,
+) -> Result<String, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::remove_vps_ssh_key(&app, &creds, &public_key).await
 }
 
 #[tauri::command]
@@ -6590,7 +6932,7 @@ async fn delete_vps_device_cmd(
     profile: VpnProfile,
     state: State<'_, SharedState>,
 ) -> Result<Vec<VpnProfile>, String> {
-    if !creds.host.trim().is_empty() && !creds.password.trim().is_empty() {
+    if !creds.host.trim().is_empty() && has_vps_ssh_auth(&creds) {
         ssh_deployer::delete_vps_device(&app, &creds, &profile).await?;
     }
 
@@ -6637,7 +6979,7 @@ async fn delete_vps_multi_group_cmd(
     group_name: String,
     state: State<'_, SharedState>,
 ) -> Result<Vec<VpnProfile>, String> {
-    if !creds.host.trim().is_empty() && !creds.password.trim().is_empty() {
+    if !creds.host.trim().is_empty() && has_vps_ssh_auth(&creds) {
         ssh_deployer::delete_vps_multi_group(
             &app,
             &creds,
@@ -7530,12 +7872,20 @@ fn apply_frameless_dark_border(window: &tauri::WebviewWindow) {
 fn apply_frameless_dark_border(_window: &tauri::WebviewWindow) {}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn apply_scaled_main_window_size(window: &tauri::WebviewWindow) {
+fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64) {
     let _ = window.set_maximizable(false);
-    let (mut k, sw, sh) = compute_screen_scale_factor(window);
+    let (base_k, sw, sh) = compute_screen_scale_factor(window);
     let max_k_w = (sw * 0.90) / 460.0;
     let max_k_h = (sh * 0.92) / 748.0;
-    k = k.min(max_k_w).min(max_k_h).clamp(0.75, 1.32);
+    let clamped_user = if user_scale.is_finite() {
+        user_scale.clamp(0.65, 1.25)
+    } else {
+        1.0
+    };
+    let k = (base_k * clamped_user)
+        .min(max_k_w)
+        .min(max_k_h)
+        .clamp(0.55, 1.35);
 
     let target_w = (460.0 * k).round();
     let target_h = (748.0 * k).round();
@@ -7551,6 +7901,33 @@ fn apply_scaled_main_window_size(window: &tauri::WebviewWindow) {
     let _ = window.set_zoom(k);
     install_non_resizable_frameless_hook(window);
     apply_frameless_dark_border(window);
+}
+
+#[tauri::command]
+fn set_window_scale(
+    app: tauri::AppHandle,
+    scale: f64,
+    state: State<'_, SharedState>,
+) -> Result<f64, String> {
+    let clamped = if scale.is_finite() {
+        (scale.clamp(0.65, 1.25) * 100.0).round() / 100.0
+    } else {
+        1.0
+    };
+    {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        rt.persistent.window_scale = clamped;
+        save_persistent_state(&rt.persistent);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(window) = app.get_webview_window("main") {
+            apply_scaled_main_window_size(&window, clamped);
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = app;
+    Ok(clamped)
 }
 
 #[tauri::command]
@@ -7633,15 +8010,21 @@ async fn open_popup_window(
     mode: String,
     profile_id: Option<String>,
     submode: Option<String>,
+    state: State<'_, SharedState>,
 ) -> Result<(), String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = (app, mode, profile_id, submode);
+        let _ = (app, mode, profile_id, submode, state);
         return Ok(());
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use tauri::Emitter;
+        let user_scale = state
+            .lock()
+            .map(|rt| rt.persistent.window_scale)
+            .unwrap_or(1.0)
+            .clamp(0.65, 1.25);
         let label = format!("popup_{}", mode);
         if let Some(existing) = app.get_webview_window(&label) {
             let _ = app.emit_to(
@@ -7705,7 +8088,7 @@ async fn open_popup_window(
         let (k, sw, sh) = compute_screen_scale_factor(&win);
         let max_k_w = (sw * 0.92) / width;
         let max_k_h = (sh * 0.86) / height;
-        let popup_k = k.min(max_k_w).min(max_k_h).clamp(0.75, 1.32);
+        let popup_k = (k * user_scale).min(max_k_w).min(max_k_h).clamp(0.58, 1.35);
         let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
             width: (width * popup_k).round(),
             height: (height * popup_k).round(),
@@ -10439,6 +10822,7 @@ pub fn run() {
             android_connected: false,
             android_connecting: false,
             android_socks_port: None,
+            android_veil_transport_info: None,
             last_android_error_logged: None,
             app_handle: Some(app.handle().clone()),
             active_profile_id: None,
@@ -10464,6 +10848,8 @@ pub fn run() {
             down_speed: 0,
             enigma_tunnel: None,
             hydra_tunnel: None,
+            veil_tunnel: None,
+            obscure_tunnel: None,
             active_telemetry: None,
             bridge_active: false,
             bridge_entry_profile_id: None,
@@ -10553,14 +10939,17 @@ pub fn run() {
 
             // Determine if window should start minimized
             let is_minimized_arg = std::env::args().any(|a| a == "--minimized");
-            let should_start_minimized = if let Ok(rt) = shared_state.lock() {
-                is_minimized_arg || rt.persistent.start_minimized
+            let (should_start_minimized, saved_window_scale) = if let Ok(rt) = shared_state.lock() {
+                (
+                    is_minimized_arg || rt.persistent.start_minimized,
+                    rt.persistent.window_scale,
+                )
             } else {
-                is_minimized_arg
+                (is_minimized_arg, 1.0)
             };
 
             if let Some(window) = app.get_webview_window("main") {
-                apply_scaled_main_window_size(&window);
+                apply_scaled_main_window_size(&window, saved_window_scale);
                 let _ = window.center();
 
                 if should_start_minimized {
@@ -10706,8 +11095,12 @@ pub fn run() {
             let close_state = window.app_handle().state::<SharedState>();
             match event {
                 tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    let user_scale = close_state
+                        .lock()
+                        .map(|rt| rt.persistent.window_scale)
+                        .unwrap_or(1.0);
                     if let Some(wv) = window.app_handle().get_webview_window("main") {
-                        apply_scaled_main_window_size(&wv);
+                        apply_scaled_main_window_size(&wv, user_scale);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -10793,6 +11186,13 @@ pub fn run() {
             get_vps_admin_state,
             manage_vps_container_cmd,
             toggle_vps_antisleep_cmd,
+            toggle_vps_ufw_cmd,
+            toggle_vps_block_ru_cmd,
+            generate_ssh_keypair_cmd,
+            inspect_ssh_private_key_cmd,
+            install_vps_ssh_key_cmd,
+            toggle_vps_ssh_password_auth_cmd,
+            remove_vps_ssh_key_cmd,
             delete_vps_device_cmd,
             delete_vps_multi_group_cmd,
             replace_vps_ip_cmd,
@@ -10803,6 +11203,7 @@ pub fn run() {
             open_popup_window,
             emit_window_event,
             app_show_window,
+            set_window_scale,
             save_system_settings,
             export_backup_file,
             import_backup_file,
