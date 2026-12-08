@@ -1305,6 +1305,7 @@ export default function App() {
   const [qrModalProfile, setQrModalProfile] = useState<VpnProfile | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [routingProfileId, setRoutingProfileId] = useState<string>("");
+  const [routingProfileMenuOpen, setRoutingProfileMenuOpen] = useState(false);
   const [probingAwgId, setProbingAwgId] = useState<string | null>(null);
   const [awgProbeResults, setAwgProbeResults] = useState<Record<string, { port: number; reachable: boolean; latency_ms?: number; message: string }[]>>({});
 
@@ -11695,293 +11696,443 @@ export default function App() {
         )}
 
         {/* TAB 4: ROUTING & CORE */}
-        {activeTab === "routing" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3 animate-tab-enter">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Globe className="w-4 h-4 text-cyan-400 shrink-0" />
-                  <span>Раздельное туннелирование</span>
-                </h2>
-                <p className="text-[10px] text-slate-400 mt-0.5 truncate">
-                  Правила обхода и списки приложений для каждого профиля (рекомендуется TUN)
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={handleSaveRouting}
-                className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white shadow-md shadow-cyan-600/20 shrink-0 cursor-pointer transition"
+        {activeTab === "routing" && (() => {
+          const isOnlySelectedMode = routing.default_outbound === "direct";
+          const activeProcessesCount = isOnlySelectedMode
+            ? proxyProcessesList.length
+            : directProcessesList.length;
+          const activeDomainsCount = (isOnlySelectedMode ? proxyDomainsText : directDomainsText)
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean).length;
+          const activeIpsCount = (isOnlySelectedMode ? proxyIpsText : directIpsText)
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean).length;
+          const currentActivePreset = routingPresets.find((p) => p.id === activePresetId) || null;
+          const canUpdatePreset = Boolean(currentActivePreset && !currentActivePreset.is_builtin);
+          const formatRoutingProto = (proto?: string) => {
+            if (!proto) return "";
+            if (proto === "enigma_v2") return "HYDRA V2";
+            if (proto === "enigma") return "ENIGMA V1";
+            if (proto === "awg_vless") return "AWG + REALITY";
+            if (proto === "amneziawg") return "AMNEZIA 3.1";
+            if (proto === "hysteria2") return "HYSTERIA 2";
+            if (proto === "wireguard") return "WG";
+            if (proto === "vless") return "VLESS";
+            return proto.toUpperCase();
+          };
+          const selectedProfileObj =
+            activeRoutingProfile ||
+            visibleDashboardProfiles.find((p) => p.id === (routingProfileId || selectedProfileId)) ||
+            visibleDashboardProfiles[0] ||
+            null;
+
+          return (
+            <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 animate-tab-enter">
+              {/* 1. ВЫКЛЮЧАТЕЛЬ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ — В САМОМ ВЕРХУ, НА ФОНЕ (БЕЗ БЛОКА) */}
+              <div
+                className={`flex items-center justify-between gap-3 pb-3 border-b ${
+                  isLightTheme ? "border-slate-200/90" : "border-slate-800/75"
+                }`}
               >
-                Сохранить
-              </button>
-            </div>
-
-            {/* Profile Selector for Routing (Compact) */}
-            {totalVisibleTunnelCount > 0 && (
-              <div className="p-2.5 rounded-xl bg-[#111827] border border-slate-800/90 soft-edge-block space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                    <Smartphone className="w-3.5 h-3.5 text-cyan-400" />
-                    Профиль маршрутизации ({totalVisibleTunnelCount})
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5 max-h-[104px] overflow-y-auto pr-1 custom-scrollbar">
-                  {visibleDashboardProfiles.map((p) => {
-                    const isTarget = p.id === (routingProfileId || selectedProfileId);
-                    const isSplitActive = p.routing ? p.routing.split_tunneling : routing.split_tunneling;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => switchRoutingProfile(p.id)}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center justify-between gap-1.5 transition border cursor-pointer min-w-0 text-left ${
-                          isTarget
-                            ? "bg-cyan-500/20 border-cyan-400 text-white shadow-sm shadow-cyan-500/20"
-                            : "bg-[#0b101d] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700"
-                        }`}
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          <span
-                            style={
-                              isSplitActive
-                                ? {
-                                    backgroundColor: "var(--color-accent)",
-                                    boxShadow: "0 0 5px var(--color-accent-glow)",
-                                  }
-                                : undefined
-                            }
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              isSplitActive ? "" : isLightTheme ? "bg-slate-400" : "bg-slate-600"
-                            }`}
-                          />
-                          <span className="truncate font-bold">{p.name}</span>
-                        </div>
-                        <span className="tunnel-meta-chip text-[8px] px-1 py-0.5 rounded uppercase font-mono shrink-0">
-                          {p.protocol === "awg_quic"
-                            ? "AWG+Q"
-                            : p.protocol === "awg_vless"
-                            ? "AWG+R"
-                            : p.protocol === "amneziawg"
-                            ? "AWG"
-                            : p.protocol}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Master Split Tunneling Toggle Card (Compact) */}
-            <div
-              className={`px-2.5 py-2 rounded-xl border soft-edge-block transition-all ${
-                routing.split_tunneling
-                  ? "bg-[#111827] border-cyan-500/50"
-                  : "bg-[#111827] border-slate-800/90"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <div
-                    className={`p-1.5 rounded-lg border shrink-0 ${
-                      routing.split_tunneling
-                        ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-400"
-                        : "bg-slate-800/60 border-slate-700/60 text-slate-400"
-                    }`}
-                  >
-                    <Zap className="w-3.5 h-3.5" />
-                  </div>
-                  <div className="min-w-0 flex items-center gap-1.5">
-                    <h3 className="text-[11.5px] font-bold text-white truncate">
-                      Раздельное туннелирование: «{activeRoutingProfile?.name || "По умолчанию"}»
-                    </h3>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-[15px] font-bold text-white tracking-tight">
+                      Раздельное туннелирование
+                    </h2>
                     <span
-                      className={`text-[8.5px] px-1.5 py-0.5 rounded-full font-bold uppercase border shrink-0 ${
+                      className={`text-[9.5px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wide border shrink-0 ${
                         routing.split_tunneling
-                          ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-300"
-                          : "bg-slate-800 border-slate-700 text-slate-400"
+                          ? isLightTheme
+                            ? "bg-cyan-600/12 border-cyan-600/35 text-cyan-700"
+                            : "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
+                          : isLightTheme
+                          ? "bg-slate-200/80 border-slate-300 text-slate-600"
+                          : "bg-slate-800/80 border-slate-700 text-slate-400"
                       }`}
                     >
                       {routing.split_tunneling ? "ВКЛ" : "ВЫКЛ"}
                     </span>
                   </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                    {routing.split_tunneling
+                      ? `Активно для «${selectedProfileObj?.name || "По умолчанию"}»`
+                      : "Выключено — весь трафик идёт через VPN без исключений"}
+                  </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleToggleSplitForProfile}
-                  className={`w-9 h-5 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer border flex items-center ${
-                    routing.split_tunneling
-                      ? "theme-toggle-on"
-                      : isLightTheme
-                      ? "bg-slate-300 border-slate-400/40"
-                      : "bg-slate-700 border-slate-600/50"
-                  }`}
-                  title={
-                    routing.split_tunneling
-                      ? "Выключить раздельное туннелирование"
-                      : "Включить раздельное туннелирование"
-                  }
-                >
-                  <div
-                    className={`w-3.5 h-3.5 rounded-full bg-white shadow-sm transform transition-transform ${
-                      routing.split_tunneling ? "translate-x-4" : "translate-x-0"
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleToggleSplitForProfile}
+                    aria-pressed={routing.split_tunneling}
+                    className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer border flex items-center ${
+                      routing.split_tunneling
+                        ? "theme-toggle-on"
+                        : isLightTheme
+                        ? "bg-slate-300 border-slate-400/50"
+                        : "bg-slate-700/90 border-slate-600/60"
                     }`}
-                  />
-                </button>
-              </div>
-            </div>
+                    title={
+                      routing.split_tunneling
+                        ? "Выключить раздельное туннелирование"
+                        : "Включить раздельное туннелирование"
+                    }
+                  >
+                    <div
+                      className={`w-[18px] h-[18px] rounded-full bg-white shadow-sm transform transition-transform ${
+                        routing.split_tunneling ? "translate-x-5" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
 
-            {/* Split Tunneling Inactive Notice */}
-            {!routing.split_tunneling && (
+                  <button
+                    type="button"
+                    onClick={handleSaveRouting}
+                    className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white shadow-md shadow-cyan-600/20 shrink-0 cursor-pointer transition keep-white"
+                  >
+                    Сохранить
+                  </button>
+                </div>
+              </div>
+
+              {/* Уведомление при выключенном раздельном туннелировании */}
+              {!routing.split_tunneling && (
+                <div
+                  className={`px-3 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] leading-relaxed flex items-center gap-2.5 ${
+                    isLightTheme ? "text-amber-800" : "text-amber-200"
+                  }`}
+                >
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 ${isLightTheme ? "text-amber-600" : "text-amber-400"}`}
+                  />
+                  <span>
+                    <b className="font-semibold">Раздельное туннелирование выключено.</b> Включите переключатель выше, чтобы активировать выбранный режим и предустановки.
+                  </span>
+                </div>
+              )}
+
+              {/* 2. ЕДИНАЯ ПЛИТКА РЕЖИМОВ (СЛЕВА — ТОЛЬКО ВЫБРАННОЕ, СПРАВА — ВЕСЬ ТРАФИК ЧЕРЕЗ VPN) */}
               <div
-                className={`p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] flex items-center gap-2 ${
-                  isLightTheme ? "text-amber-800" : "text-amber-200"
+                className={`routing-section-tile rounded-2xl p-3.5 space-y-3 transition-all duration-200 ${
+                  !routing.split_tunneling
+                    ? "opacity-40 pointer-events-none select-none filter grayscale-[30%]"
+                    : ""
                 }`}
               >
-                <AlertTriangle
-                  className={`w-4 h-4 shrink-0 ${isLightTheme ? "text-amber-600" : "text-amber-400"}`}
-                />
-                <div>
-                  <span className="font-bold">Внимание:</span> {t.splitTunnelingDisabledNotice}
-                </div>
-              </div>
-            )}
-
-            {/* Split Tunneling Rules Container */}
-            <div
-              className={`space-y-3 transition-all duration-300 ${
-                !routing.split_tunneling
-                  ? "opacity-35 pointer-events-none select-none filter grayscale-[35%]"
-                  : ""
-              }`}
-            >
-              {/* 1. ROUTING PRESETS (Compact Card) */}
-              <div className="p-3 rounded-xl bg-[#111827] border border-slate-800/90 soft-edge-block space-y-2">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="p-1.5 rounded-lg bg-cyan-500/15 border border-cyan-500/30 text-cyan-400 shrink-0">
-                      <Bookmark className="w-3.5 h-3.5" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-bold uppercase tracking-wider text-white flex items-center gap-1.5">
-                        <span>Предустановки маршрутизации</span>
-                        {status.connected && (
-                          <span
-                            className={`text-[9px] px-1.5 py-0.5 rounded-full border flex items-center gap-0.5 font-semibold ${
-                              isLightTheme
-                                ? "bg-emerald-600/15 text-emerald-700 border-emerald-600/35"
-                                : "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
-                            }`}
-                          >
-                            <Zap className="w-2.5 h-2.5" /> На лету
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-slate-400 truncate">
-                        Быстрое переключение списков программ в один клик
-                      </p>
-                    </div>
-                  </div>
-
-                  {activePresetId && !routingPresets.find((p) => p.id === activePresetId)?.is_builtin && (
-                    <button
-                      type="button"
-                      onClick={handleUpdateCurrentPreset}
-                      className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 flex items-center gap-1 transition cursor-pointer shrink-0"
-                      title="Обновить текущий пресет"
-                    >
-                      <Save className="w-3 h-3 text-cyan-400" />
-                      <span>Обновить</span>
-                    </button>
-                  )}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    Режим маршрутизации
+                  </span>
+                  <span className="text-[10.5px] text-slate-400">
+                    {isOnlySelectedMode
+                      ? "Через VPN — только список правил"
+                      : "Через VPN — всё, кроме исключений"}
+                  </span>
                 </div>
 
-                {/* Preset Chips (Compact) + Add (+) button immediately to the right */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {routingPresets.map((pr) => {
-                    const isActive = activePresetId === pr.id;
-                    const totalCount = (pr.proxy_processes || []).length + (pr.direct_processes || []).length;
-                    return (
-                      <div
-                        key={pr.id}
-                        onClick={() => handleSelectPreset(pr)}
-                        className={`group relative flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition cursor-pointer select-none ${
-                          isActive
-                            ? "bg-cyan-500/20 border-cyan-400 text-white shadow-sm"
-                            : "bg-[#0b101d] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white"
-                        }`}
-                      >
-                        {pr.id.includes("games") ? (
-                          <Gamepad2
-                            className={`w-3 h-3 shrink-0 ${
-                              isLightTheme ? "text-emerald-600" : "text-emerald-400"
-                            }`}
-                          />
-                        ) : pr.id.includes("discord") ? (
-                          <MessageSquare className="w-3 h-3 text-indigo-400 shrink-0" />
-                        ) : pr.id.includes("browser") ? (
-                          <Globe className="w-3 h-3 text-cyan-400 shrink-0" />
-                        ) : pr.id.includes("media") ? (
-                          <Sparkles
-                            className={`w-3 h-3 shrink-0 ${
-                              isLightTheme ? "text-amber-600" : "text-amber-400"
-                            }`}
-                          />
-                        ) : (
-                          <Zap className="w-3 h-3 text-cyan-400 shrink-0" />
-                        )}
-                        <span className="font-semibold truncate max-w-[115px]">{pr.name}</span>
-                        <span className="text-[9px] font-mono text-cyan-400/90 font-bold">
-                          ({totalCount})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleDeletePreset(pr.id);
-                          }}
-                          className="text-slate-500 hover:text-rose-400 p-0.5 opacity-60 group-hover:opacity-100 transition"
-                          title="Удалить пресет"
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                      </div>
-                    );
-                  })}
+                {/* Два режима в одной плитке: слева «Только выбранное», справа «Весь трафик через VPN» */}
+                <div className="routing-segment-shell grid grid-cols-2 gap-1.5 p-1 rounded-xl">
                   <button
                     type="button"
                     onClick={() => {
-                      void openPopupWindow(
-                        "save_preset",
-                        routingProfileId || selectedProfileId || null,
-                        routing.default_outbound || "direct"
-                      );
+                      if (!isOnlySelectedMode) {
+                        const nextRouting = buildCurrentRoutingObject({
+                          default_outbound: "direct",
+                        });
+                        void syncAndApplyRoutingImmediately(nextRouting);
+                      }
                     }}
-                    className="w-7 h-7 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 flex items-center justify-center transition cursor-pointer shrink-0"
-                    title="Создать предустановку"
+                    className={`routing-segment-btn rounded-lg px-3 py-2.5 text-left transition-all cursor-pointer flex flex-col justify-between gap-1 ${
+                      isOnlySelectedMode ? "is-active" : ""
+                    }`}
                   >
-                    <Plus className="w-3.5 h-3.5" />
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[12px] font-bold leading-snug">
+                        Только выбранное через VPN
+                      </span>
+                      <span
+                        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 border transition ${
+                          isOnlySelectedMode
+                            ? "bg-cyan-500 border-cyan-400 text-white"
+                            : isLightTheme
+                            ? "border-slate-300"
+                            : "border-slate-700"
+                        }`}
+                      >
+                        {isOnlySelectedMode && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                      </span>
+                    </div>
+                    <span className="text-[10.5px] opacity-75 leading-snug">
+                      Остальной трафик идёт напрямую
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isOnlySelectedMode) {
+                        const nextRouting = buildCurrentRoutingObject({
+                          default_outbound: "proxy",
+                        });
+                        void syncAndApplyRoutingImmediately(nextRouting);
+                      }
+                    }}
+                    className={`routing-segment-btn rounded-lg px-3 py-2.5 text-left transition-all cursor-pointer flex flex-col justify-between gap-1 ${
+                      !isOnlySelectedMode ? "is-active" : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[12px] font-bold leading-snug">
+                        Весь трафик через VPN
+                      </span>
+                      <span
+                        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 border transition ${
+                          !isOnlySelectedMode
+                            ? "bg-cyan-500 border-cyan-400 text-white"
+                            : isLightTheme
+                            ? "border-slate-300"
+                            : "border-slate-700"
+                        }`}
+                      >
+                        {!isOnlySelectedMode && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                      </span>
+                    </div>
+                    <span className="text-[10.5px] opacity-75 leading-snug">
+                      Кроме выбранных исключений (мимо VPN)
+                    </span>
                   </button>
                 </div>
 
-                {/* Active Preset Description Banner + Apply & Confirmed Reset */}
-                <div className="pt-1.5 text-[10px] text-slate-400 flex items-center justify-between gap-2 flex-wrap border-t border-slate-800/80">
-                  <div className="flex items-center gap-1 truncate min-w-0">
-                    <span className="text-cyan-400 font-medium">Активен:</span>
-                    <span className="text-slate-300 truncate">
-                      {routingPresets.find((p) => p.id === activePresetId)?.name || "Пользовательский"}
+                {/* Сводка активных правил + кнопка настройки списков */}
+                <div
+                  className={`flex items-center justify-between gap-2 flex-wrap pt-2.5 border-t ${
+                    isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-mono">
+                    <span className="routing-mode-counter px-2.5 py-1 rounded-lg">
+                      Программ: <b>{activeProcessesCount}</b>
+                    </span>
+                    <span className="routing-mode-counter px-2.5 py-1 rounded-lg">
+                      Доменов: <b>{activeDomainsCount}</b>
+                    </span>
+                    <span className="routing-mode-counter px-2.5 py-1 rounded-lg">
+                      IP / CIDR: <b>{activeIpsCount}</b>
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void openPopupWindow(
+                        "routing_rules",
+                        routingProfileId || selectedProfileId || null,
+                        isOnlySelectedMode ? "proxy" : "direct"
+                      )
+                    }
+                    className="routing-mode-config-btn px-3 py-1.5 rounded-xl text-[11.5px] font-semibold flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>Настроить списки</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. ПРОФИЛЬ МАРШРУТИЗАЦИИ (НИЖЕ РЕЖИМОВ — ТОЛЬКО ОДИН ТЕКУЩИЙ + ВЫПАДАЮЩИЙ СПИСОК) */}
+              {totalVisibleTunnelCount > 0 && selectedProfileObj && (
+                <div className="routing-section-tile rounded-2xl p-3.5 space-y-2.5 relative">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Профиль маршрутизации
+                    </span>
+                    {visibleDashboardProfiles.length > 1 && (
+                      <span className="text-[10.5px] text-slate-400">
+                        Доступно профилей: {visibleDashboardProfiles.length}
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (visibleDashboardProfiles.length > 1) {
+                        setRoutingProfileMenuOpen((prev) => !prev);
+                      }
+                    }}
+                    className={`routing-dropdown-trigger w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2.5 transition text-left ${
+                      visibleDashboardProfiles.length > 1 ? "cursor-pointer" : "cursor-default"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <span
+                        style={
+                          (selectedProfileObj.routing
+                            ? selectedProfileObj.routing.split_tunneling
+                            : routing.split_tunneling)
+                            ? {
+                                backgroundColor: "var(--color-accent)",
+                                boxShadow: "0 0 6px var(--color-accent-glow)",
+                              }
+                            : undefined
+                        }
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          (selectedProfileObj.routing
+                            ? selectedProfileObj.routing.split_tunneling
+                            : routing.split_tunneling)
+                            ? ""
+                            : isLightTheme
+                            ? "bg-slate-400"
+                            : "bg-slate-600"
+                        }`}
+                      />
+                      <span className="text-[13px] font-bold text-white truncate">
+                        {selectedProfileObj.name}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="tunnel-meta-chip text-[10px] px-2 py-0.5 rounded-md uppercase font-mono font-semibold">
+                        {formatRoutingProto(selectedProfileObj.protocol)}
+                      </span>
+                      {visibleDashboardProfiles.length > 1 && (
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-400 transition-transform duration-200 ${
+                            routingProfileMenuOpen ? "rotate-180" : ""
+                          }`}
+                        />
+                      )}
+                    </div>
+                  </button>
+
+                  {routingProfileMenuOpen && visibleDashboardProfiles.length > 1 && (
+                    <div className="routing-dropdown-menu rounded-xl p-1.5 space-y-1 max-h-52 overflow-y-auto custom-scrollbar">
+                      {visibleDashboardProfiles.map((p) => {
+                        const isTarget = p.id === selectedProfileObj.id;
+                        const isSplitActive = p.routing
+                          ? p.routing.split_tunneling
+                          : routing.split_tunneling;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              switchRoutingProfile(p.id);
+                              setRoutingProfileMenuOpen(false);
+                            }}
+                            className={`w-full px-2.5 py-2 rounded-lg text-[12px] font-semibold flex items-center justify-between gap-2 transition cursor-pointer text-left ${
+                              isTarget
+                                ? isLightTheme
+                                  ? "bg-cyan-600/12 text-slate-900"
+                                  : "bg-cyan-500/18 text-white"
+                                : isLightTheme
+                                ? "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                                : "text-slate-300 hover:bg-slate-800/80 hover:text-white"
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <span
+                                style={
+                                  isSplitActive
+                                    ? {
+                                        backgroundColor: "var(--color-accent)",
+                                        boxShadow: "0 0 5px var(--color-accent-glow)",
+                                      }
+                                    : undefined
+                                }
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  isSplitActive
+                                    ? ""
+                                    : isLightTheme
+                                    ? "bg-slate-400"
+                                    : "bg-slate-600"
+                                }`}
+                              />
+                              <span className="truncate">{p.name}</span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="tunnel-meta-chip text-[9.5px] px-1.5 py-0.5 rounded uppercase font-mono">
+                                {formatRoutingProto(p.protocol)}
+                              </span>
+                              {isTarget && <Check className="w-3.5 h-3.5 text-cyan-400" />}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 4. ПРЕДУСТАНОВКИ МАРШРУТИЗАЦИИ (НИЖЕ ПРОФИЛЯ: [+] [↻] [Применить]) */}
+              <div
+                className={`routing-section-tile rounded-2xl p-3.5 space-y-3 transition-all duration-200 ${
+                  !routing.split_tunneling
+                    ? "opacity-40 pointer-events-none select-none filter grayscale-[30%]"
+                    : ""
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
+                      <span>Предустановки маршрутизации</span>
+                      {status.connected && (
+                        <span
+                          className={`text-[9.5px] px-1.5 py-0.5 rounded-full border font-semibold normal-case tracking-normal ${
+                            isLightTheme
+                              ? "bg-emerald-600/12 text-emerald-700 border-emerald-600/35"
+                              : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                          }`}
+                        >
+                          На лету
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Переключение готовых списков программ в один клик
+                    </p>
+                  </div>
+
+                  {/* Панель действий: [ + ] слева от [ ↻ ], [ Применить ] справа от [ ↻ ] */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void openPopupWindow(
+                          "save_preset",
+                          routingProfileId || selectedProfileId || null,
+                          routing.default_outbound || "direct"
+                        );
+                      }}
+                      className="routing-icon-btn w-8 h-8 rounded-xl flex items-center justify-center transition cursor-pointer shrink-0"
+                      title="Создать предустановку"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleUpdateCurrentPreset}
+                      disabled={!canUpdatePreset}
+                      className="routing-icon-btn w-8 h-8 rounded-xl flex items-center justify-center transition cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed"
+                      title={
+                        canUpdatePreset
+                          ? `Обновить предустановку «${currentActivePreset?.name}»`
+                          : "Выберите пользовательскую предустановку, чтобы обновить её"
+                      }
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+
                     <button
                       type="button"
                       onClick={handleApplyOnTheFly}
                       disabled={isApplyingPreset}
-                      className={`px-2 py-0.5 rounded-lg border text-[10px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 ${
+                      className={`h-8 px-3 rounded-xl border text-[11.5px] font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shrink-0 ${
                         isLightTheme
                           ? "bg-emerald-600/15 hover:bg-emerald-600/25 border-emerald-600/40 text-emerald-700"
-                          : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300"
+                          : "bg-emerald-500/18 hover:bg-emerald-500/28 border-emerald-500/45 text-emerald-300"
                       }`}
                       title={
                         status.connected
@@ -11989,277 +12140,124 @@ export default function App() {
                           : "Сохранить текущие списки программ"
                       }
                     >
-                      <Zap className={`w-3 h-3 ${isApplyingPreset ? "animate-spin" : ""}`} />
-                      <span>Применить</span>
+                      <span>{isApplyingPreset ? "Применяю..." : "Применить"}</span>
                     </button>
-                    {confirmResetPresets ? (
-                      <div className="flex items-center gap-1 bg-rose-500/10 border border-rose-500/35 rounded-lg px-1.5 py-0.5">
-                        <span className="text-[10px] text-rose-300 font-semibold">Сбросить?</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConfirmResetPresets(false);
-                            void handleResetPresets();
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[9.5px] font-bold transition cursor-pointer keep-white"
-                        >
-                          Да
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmResetPresets(false)}
-                          className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[9.5px] font-medium transition cursor-pointer"
-                        >
-                          Отмена
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmResetPresets(true)}
-                        className="text-[10px] text-slate-400 hover:text-cyan-300 transition shrink-0 cursor-pointer"
-                      >
-                        Сбросить пресеты
-                      </button>
-                    )}
                   </div>
                 </div>
-              </div>
 
-              {/* ДВЕ СВЕРНУТЫЕ КОМПАКТНЫЕ ПЛИТКИ РЕЖИМОВ С КНОПКОЙ «НАСТРОИТЬ» */}
-              <div className="grid grid-cols-1 gap-2.5">
-                {/* ПЛИТКА 1: ТОЛЬКО ВЫБРАННОЕ ЧЕРЕЗ VPN (Белый список) */}
+                {/* Чипы предустановок */}
+                {routingPresets.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {routingPresets.map((pr) => {
+                      const isActive = activePresetId === pr.id;
+                      const totalCount =
+                        (pr.proxy_processes || []).length + (pr.direct_processes || []).length;
+                      return (
+                        <div
+                          key={pr.id}
+                          onClick={() => handleSelectPreset(pr)}
+                          className={`group relative flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11.5px] font-medium transition cursor-pointer select-none ${
+                            isActive
+                              ? isLightTheme
+                                ? "bg-cyan-600/12 border-cyan-500 text-slate-900 shadow-sm"
+                                : "bg-cyan-500/20 border-cyan-400 text-white shadow-sm"
+                              : isLightTheme
+                              ? "bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300 hover:text-slate-900"
+                              : "bg-[#0b101d] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white"
+                          }`}
+                        >
+                          {pr.id.includes("games") ? (
+                            <Gamepad2
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isLightTheme ? "text-emerald-600" : "text-emerald-400"
+                              }`}
+                            />
+                          ) : pr.id.includes("discord") ? (
+                            <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          ) : pr.id.includes("browser") ? (
+                            <Globe className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                          ) : pr.id.includes("media") ? (
+                            <Sparkles
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isLightTheme ? "text-amber-600" : "text-amber-400"
+                              }`}
+                            />
+                          ) : (
+                            <Bookmark className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                          )}
+                          <span className="font-semibold truncate max-w-[140px]">{pr.name}</span>
+                          <span className="text-[10px] font-mono text-cyan-400 font-bold">
+                            {totalCount}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeletePreset(pr.id);
+                            }}
+                            className="text-slate-500 hover:text-rose-400 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
+                            title="Удалить пресет"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="text-[11.5px] text-slate-400 py-1">
+                    Предустановок пока нет — нажмите «+», чтобы сохранить текущие списки.
+                  </div>
+                )}
+
+                {/* Нижняя строка: активный пресет и сброс стандартных */}
                 <div
-                  className={`routing-mode-card p-3 rounded-xl transition-all flex flex-col gap-2 ${
-                    routing.default_outbound === "direct" ? "is-active" : ""
+                  className={`pt-2.5 text-[11px] text-slate-400 flex items-center justify-between gap-2 flex-wrap border-t ${
+                    isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div
-                      onClick={() => {
-                        if (routing.default_outbound !== "direct") {
-                          const nextRouting = buildCurrentRoutingObject({
-                            default_outbound: "direct",
-                          });
-                          void syncAndApplyRoutingImmediately(nextRouting);
-                        }
-                      }}
-                      className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
-                    >
-                      <div
-                        className={`routing-mode-icon w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                          routing.default_outbound === "direct" ? "is-active" : ""
-                        }`}
-                      >
-                        <Shield className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span
-                            className={`text-xs font-bold ${
-                              routing.default_outbound === "direct"
-                                ? "text-white"
-                                : "text-slate-200"
-                            }`}
-                          >
-                            Только выбранное через VPN
-                          </span>
-                          <span className="routing-mode-pill text-[9px] px-1.5 py-0.5 rounded-full font-semibold font-mono">
-                            Белый список
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 truncate mt-0.5">
-                          Через VPN идут только выбранные программы, домены и IP
-                        </p>
-                      </div>
-                    </div>
+                  <div className="flex items-center gap-1.5 truncate min-w-0">
+                    <span className="text-slate-400">Активна:</span>
+                    <span className="font-semibold text-white truncate">
+                      {currentActivePreset?.name || "Пользовательская"}
+                    </span>
+                  </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                  {confirmResetPresets ? (
+                    <div className="flex items-center gap-1.5 bg-rose-500/10 border border-rose-500/35 rounded-lg px-2 py-0.5">
+                      <span className="text-[10.5px] text-rose-300 font-semibold">Сбросить?</span>
                       <button
                         type="button"
-                        onClick={() =>
-                          void openPopupWindow(
-                            "routing_rules",
-                            routingProfileId || selectedProfileId || null,
-                            "proxy"
-                          )
-                        }
-                        className="routing-mode-config-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                        onClick={() => {
+                          setConfirmResetPresets(false);
+                          void handleResetPresets();
+                        }}
+                        className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer keep-white"
                       >
-                        <Sliders className="w-3 h-3" />
-                        <span>Настроить</span>
+                        Да
                       </button>
-
-                      {routing.default_outbound === "direct" ? (
-                        <span className="routing-mode-active-badge text-[10px] px-2.5 py-1 rounded-lg font-bold uppercase flex items-center gap-1">
-                          <Check className="w-3 h-3 stroke-[3]" /> Активен
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextRouting = buildCurrentRoutingObject({
-                              default_outbound: "direct",
-                            });
-                            void syncAndApplyRoutingImmediately(nextRouting);
-                          }}
-                          className="routing-mode-enable-btn text-[10px] px-2.5 py-1 rounded-lg transition font-semibold cursor-pointer"
-                        >
-                          Включить
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Compact counters summary */}
-                  <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800/80 text-[10px] text-slate-400 font-mono">
-                    <span className="routing-mode-counter px-2 py-0.5 rounded">
-                      Программ: <b>{proxyProcessesList.length}</b>
-                    </span>
-                    <span className="routing-mode-counter px-2 py-0.5 rounded">
-                      Доменов:{" "}
-                      <b>
-                        {
-                          proxyDomainsText
-                            .split("\n")
-                            .map((s) => s.trim())
-                            .filter(Boolean).length
-                        }
-                      </b>
-                    </span>
-                    <span className="routing-mode-counter px-2 py-0.5 rounded">
-                      IP / CIDR:{" "}
-                      <b>
-                        {
-                          proxyIpsText
-                            .split("\n")
-                            .map((s) => s.trim())
-                            .filter(Boolean).length
-                        }
-                      </b>
-                    </span>
-                  </div>
-                </div>
-
-                {/* ПЛИТКА 2: ВЕСЬ ТРАФИК ЧЕРЕЗ VPN (Черный список / Исключения) */}
-                <div
-                  className={`routing-mode-card p-3 rounded-xl transition-all flex flex-col gap-2 ${
-                    (routing.default_outbound || "proxy") === "proxy" ? "is-active" : ""
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div
-                      onClick={() => {
-                        if ((routing.default_outbound || "proxy") !== "proxy") {
-                          const nextRouting = buildCurrentRoutingObject({
-                            default_outbound: "proxy",
-                          });
-                          void syncAndApplyRoutingImmediately(nextRouting);
-                        }
-                      }}
-                      className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
-                    >
-                      <div
-                        className={`routing-mode-icon w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                          (routing.default_outbound || "proxy") === "proxy" ? "is-active" : ""
-                        }`}
-                      >
-                        <Zap className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span
-                            className={`text-xs font-bold ${
-                              (routing.default_outbound || "proxy") === "proxy"
-                                ? "text-white"
-                                : "text-slate-200"
-                            }`}
-                          >
-                            Весь трафик через VPN
-                          </span>
-                          <span className="routing-mode-pill text-[9px] px-1.5 py-0.5 rounded-full font-semibold font-mono">
-                            Черный список
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 truncate mt-0.5">
-                          Весь трафик через VPN, кроме выбранных исключений (мимо VPN)
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() =>
-                          void openPopupWindow(
-                            "routing_rules",
-                            routingProfileId || selectedProfileId || null,
-                            "direct"
-                          )
-                        }
-                        className="routing-mode-config-btn px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer"
+                        onClick={() => setConfirmResetPresets(false)}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-medium transition cursor-pointer"
                       >
-                        <Sliders className="w-3 h-3" />
-                        <span>Настроить</span>
+                        Отмена
                       </button>
-
-                      {(routing.default_outbound || "proxy") === "proxy" ? (
-                        <span className="routing-mode-active-badge text-[10px] px-2.5 py-1 rounded-lg font-bold uppercase flex items-center gap-1">
-                          <Check className="w-3 h-3 stroke-[3]" /> Активен
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextRouting = buildCurrentRoutingObject({
-                              default_outbound: "proxy",
-                            });
-                            void syncAndApplyRoutingImmediately(nextRouting);
-                          }}
-                          className="routing-mode-enable-btn text-[10px] px-2.5 py-1 rounded-lg transition font-semibold cursor-pointer"
-                        >
-                          Включить
-                        </button>
-                      )}
                     </div>
-                  </div>
-
-                  {/* Compact counters summary */}
-                  <div className="flex items-center gap-2 pt-1.5 border-t border-slate-800/80 text-[10px] text-slate-400 font-mono">
-                    <span className="routing-mode-counter px-2 py-0.5 rounded">
-                      Программ: <b>{directProcessesList.length}</b>
-                    </span>
-                    <span className="routing-mode-counter px-2 py-0.5 rounded">
-                      Доменов:{" "}
-                      <b>
-                        {
-                          directDomainsText
-                            .split("\n")
-                            .map((s) => s.trim())
-                            .filter(Boolean).length
-                        }
-                      </b>
-                    </span>
-                    <span className="routing-mode-counter px-2 py-0.5 rounded">
-                      IP / CIDR:{" "}
-                      <b>
-                        {
-                          directIpsText
-                            .split("\n")
-                            .map((s) => s.trim())
-                            .filter(Boolean).length
-                        }
-                      </b>
-                    </span>
-                  </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetPresets(true)}
+                      className="text-[11px] text-slate-400 hover:text-cyan-300 transition shrink-0 cursor-pointer"
+                    >
+                      Сбросить пресеты
+                    </button>
+                  )}
                 </div>
               </div>
-
             </div>
-
-
-          </div>
-        )}
+          );
+        })()}
 
         {/* TAB 5: SETTINGS & THEMES */}
         {activeTab === "settings" && (
