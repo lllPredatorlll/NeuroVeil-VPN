@@ -1239,7 +1239,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;
     let need_awg_server = creds.deploy_awg || creds.deploy_awg_quic || creds.deploy_awg_vless;
-    let need_container = need_vless_server
+    let need_singbox_container = need_vless_server
         || need_awg_server
         || creds.deploy_hy2
         || creds.deploy_tuic
@@ -1248,6 +1248,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_enigma
         || creds.deploy_hydra
         || creds.deploy_shadowtls;
+    let need_container = need_singbox_container || creds.deploy_veil || creds.deploy_obscure;
     if need_awg_server && (creds.awg_port == 0 || creds.awg_port == 51820) {
         creds.awg_port = random_u32_in_range(20000, 55000) as u16;
         emit_log(app, &format!("Авто-рандомизация: выбран порт Amnezia 3.1 UDP {}", creds.awg_port));
@@ -1408,12 +1409,13 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
     }
 
     // 2. Install sing-box binary (non-destructive if already installed/running!) & check Docker runtime
-    emit_log(
-        app,
-        "Шаг 2/6: Проверка ядра sing-box и среды контейнеризации Docker...",
-    );
-    let install_sb_cmd = format!(
-        r#"
+    let use_docker = if need_singbox_container {
+        emit_log(
+            app,
+            "Шаг 2/6: Проверка ядра sing-box и среды контейнеризации Docker...",
+        );
+        let install_sb_cmd = format!(
+            r#"
 set -e
 mkdir -p "{cdir}" /opt/neuroveil/containers /tmp/sb-install
 if [ ! -x /usr/local/bin/sing-box ]; then
@@ -1454,31 +1456,51 @@ fi
 echo "SB_VER=$(/usr/local/bin/sing-box version | head -n 1)"
 echo "DOCKER_OK=$DOCKER_OK"
 "#,
-        cdir = container_dir,
-        arch = sb_arch
-    );
-    let (code, sb_ver_out) = run_remote_cmd(&sess, &install_sb_cmd).await?;
-    if code != 0 {
-        return Err(format!("Ошибка установки sing-box на сервере: {}", sb_ver_out));
-    }
-    let use_docker = sb_ver_out.lines().any(|l| l.trim() == "DOCKER_OK=1");
-    let sb_ver_line = sb_ver_out
-        .lines()
-        .find(|l| l.starts_with("SB_VER="))
-        .map(|l| l.trim_start_matches("SB_VER="))
-        .unwrap_or("sing-box");
-    emit_log(
-        app,
-        &format!(
-            "Ядро: {} | Среда контейнера: {}",
-            sb_ver_line,
-            if use_docker {
-                format!("Docker (neuroveil-{})", container_id)
-            } else {
-                format!("Systemd сервис (neuroveil-{})", container_id)
-            }
-        ),
-    );
+            cdir = container_dir,
+            arch = sb_arch
+        );
+        let (code, sb_ver_out) = run_remote_cmd(&sess, &install_sb_cmd).await?;
+        if code != 0 {
+            return Err(format!("Ошибка установки sing-box на сервере: {}", sb_ver_out));
+        }
+        let ud = sb_ver_out.lines().any(|l| l.trim() == "DOCKER_OK=1");
+        let sb_ver_line = sb_ver_out
+            .lines()
+            .find(|l| l.starts_with("SB_VER="))
+            .map(|l| l.trim_start_matches("SB_VER="))
+            .unwrap_or("sing-box");
+        emit_log(
+            app,
+            &format!(
+                "Ядро: {} | Среда контейнера: {}",
+                sb_ver_line,
+                if ud {
+                    format!("Docker (neuroveil-{})", container_id)
+                } else {
+                    format!("Systemd сервис (neuroveil-{})", container_id)
+                }
+            ),
+        );
+        ud
+    } else {
+        emit_log(
+            app,
+            "Шаг 2/6: Подготовка каталога для нативного ядра NeuroVeil Veil / Obscure...",
+        );
+        let _ = run_remote_cmd(
+            &sess,
+            &format!("mkdir -p \"{}\" /opt/neuroveil/containers", container_dir),
+        )
+        .await?;
+        emit_log(
+            app,
+            &format!(
+                "Ядро: neuroveil-veil-srv (Rust) | Среда: Systemd сервис ({})",
+                container_id
+            ),
+        );
+        false
+    };
 
     // Probe currently occupied ports and 10.8.X.0/24 subnets on VPS so repeated deploys never conflict
     let (_, probe_out) = run_remote_cmd(
@@ -1486,7 +1508,7 @@ echo "DOCKER_OK=$DOCKER_OK"
         r#"
 echo "===PORTS==="
 ss -tulnH 2>/dev/null | awk '{print $5}' | rev | cut -d: -f1 | rev | sort -un || true
-grep -hoE '"(listen_port|external_port|wg_port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json /opt/neuroveil/containers/*/hydra.json 2>/dev/null | grep -oE '[0-9]+' || true
+grep -hoE '"(listen_port|external_port|wg_port|veil_port|obscure_port|port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json /opt/neuroveil/containers/*/hydra.json /opt/neuroveil/containers/*/veil.json /opt/neuroveil/containers/*/obscure.json /opt/neuroveil/containers/*/meta.json 2>/dev/null | grep -oE '[0-9]+' || true
 echo "===SUBNETS==="
 grep -hoE '10\.8\.[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json 2>/dev/null | sort -u || true
 echo "===CONTAINERS==="
@@ -3086,6 +3108,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
         "protocols": proto_labels,
         "ports": proto_ports,
         "enable_port_hopping": creds.enable_port_hopping && !is_additional_container,
+        "has_singbox": need_singbox_container,
         "has_enigma": creds.deploy_enigma,
         "enigma_port": creds.enigma_port,
         "enigma_wg_port": enigma_wg_port,
@@ -3099,7 +3122,7 @@ systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 ||
     });
     let meta_str = serde_json::to_string_pretty(&meta_json).unwrap();
 
-    let start_container_block = if !need_container {
+    let start_container_block = if !need_singbox_container {
         if use_docker {
             "echo \"true\"\n".to_string()
         } else {
@@ -3334,6 +3357,24 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             .find_map(|tok| tok.strip_prefix("FP="))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let veil_meta = json!({
+            "port": creds.veil_port,
+            "secret": deployed_veil_secret,
+            "sni": veil_sni_eff,
+            "cert_sha256": deployed_veil_fp,
+            "padding": true,
+            "auto_fallback": true
+        });
+        let veil_meta_str = serde_json::to_string_pretty(&veil_meta).unwrap_or_default();
+        let _ = run_remote_cmd(
+            &sess,
+            &format!(
+                "cat << 'EOF_VEIL_JSON' > \"{cdir}/veil.json\"\n{body}\nEOF_VEIL_JSON\nchmod 600 \"{cdir}/veil.json\"",
+                cdir = container_dir,
+                body = veil_meta_str
+            ),
+        )
+        .await;
     }
 
     if creds.deploy_obscure {
@@ -3341,6 +3382,11 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             "www.cloudflare.com".to_string()
         } else {
             creds.obscure_sni.trim().to_string()
+        };
+        let obscure_mode_eff = if creds.obscure_mode.trim().eq_ignore_ascii_case("split") {
+            "split".to_string()
+        } else {
+            "h2".to_string()
         };
         deployed_obscure_secret = crate::veil_core::generate_veil_secret()?;
         emit_log(
@@ -3375,6 +3421,27 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             .find_map(|tok| tok.strip_prefix("FP="))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let obscure_meta = json!({
+            "port": creds.obscure_port,
+            "secret": deployed_obscure_secret,
+            "sni": obscure_sni_eff,
+            "cert_sha256": deployed_obscure_fp,
+            "mode": obscure_mode_eff,
+            "relay_url": creds.obscure_relay_url.clone().filter(|s| !s.trim().is_empty()),
+            "padding": true,
+            "pool_size": 3,
+            "chunk_kb": 10
+        });
+        let obscure_meta_str = serde_json::to_string_pretty(&obscure_meta).unwrap_or_default();
+        let _ = run_remote_cmd(
+            &sess,
+            &format!(
+                "cat << 'EOF_OBSCURE_JSON' > \"{cdir}/obscure.json\"\n{body}\nEOF_OBSCURE_JSON\nchmod 600 \"{cdir}/obscure.json\"",
+                cdir = container_dir,
+                body = obscure_meta_str
+            ),
+        )
+        .await;
     }
 
     if creds.block_ru_on_vps {
@@ -8552,6 +8619,11 @@ done 2>/dev/null || true
         let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&cfg_raw) else {
             continue;
         };
+        let has_sb_inbounds = cfg.get("inbounds").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+            || cfg.get("endpoints").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+        if !has_sb_inbounds {
+            continue;
+        }
 
         let is_docker = if is_legacy {
             false
@@ -9434,6 +9506,12 @@ pub async fn fetch_vps_admin_state(
         let (_, hydra_raw) = run_remote_cmd(&sess, &format!("cat \"{}/hydra.json\" 2>/dev/null || true", cdir))
             .await
             .unwrap_or((1, String::new()));
+        let (_, veil_raw) = run_remote_cmd(&sess, &format!("cat \"{}/veil.json\" 2>/dev/null || true", cdir))
+            .await
+            .unwrap_or((1, String::new()));
+        let (_, obscure_raw) = run_remote_cmd(&sess, &format!("cat \"{}/obscure.json\" 2>/dev/null || true", cdir))
+            .await
+            .unwrap_or((1, String::new()));
         let (_, multi_raw) = run_remote_cmd(&sess, &format!("cat \"{}/multi_protocols.json\" 2>/dev/null || true", cdir))
             .await
             .unwrap_or((1, String::new()));
@@ -9459,7 +9537,7 @@ pub async fn fetch_vps_admin_state(
             .and_then(|m| m["enable_port_hopping"].as_bool())
             .unwrap_or(false);
 
-        let status_str = if runtime == "docker" {
+        let mut status_str = if runtime == "docker" {
             let dname = meta
                 .as_ref()
                 .and_then(|m| m["docker_name"].as_str())
@@ -9485,7 +9563,24 @@ pub async fn fetch_vps_admin_state(
             }
         };
 
-        let (mut profs, protos, ports) = parse_container_profiles(
+        if status_str != "running" && (!veil_raw.trim().is_empty() || !obscure_raw.trim().is_empty()) {
+            let check_vo_cmd = format!(
+                "if systemctl is-active --quiet \"neuroveil-veil-{cid}\" 2>/dev/null || \
+                 systemctl is-active --quiet \"neuroveil-obscure-{cid}\" 2>/dev/null || \
+                 ([ -f \"{cdir}/veil.pid\" ] && kill -0 \"$(cat \"{cdir}/veil.pid\" 2>/dev/null)\" 2>/dev/null) || \
+                 ([ -f \"{cdir}/obscure.pid\" ] && kill -0 \"$(cat \"{cdir}/obscure.pid\" 2>/dev/null)\" 2>/dev/null); then echo active; else echo inactive; fi",
+                cid = cid,
+                cdir = cdir
+            );
+            let (_, vo_out) = run_remote_cmd(&sess, &check_vo_cmd)
+                .await
+                .unwrap_or((1, "inactive".to_string()));
+            if vo_out.trim() == "active" {
+                status_str = "running".to_string();
+            }
+        }
+
+        let (mut profs, mut protos, mut ports) = parse_container_profiles(
             cid,
             &connect_host,
             creds,
@@ -9499,6 +9594,93 @@ pub async fn fetch_vps_admin_state(
             enable_port_hopping,
             multi_container_host,
         );
+
+        let cid_suffix = if multi_container_host {
+            format!(" [{}]", cid)
+        } else {
+            String::new()
+        };
+
+        if let Ok(vj) = serde_json::from_str::<serde_json::Value>(&veil_raw) {
+            let v_port = vj.get("port").and_then(|v| v.as_u64()).unwrap_or(2083) as u16;
+            let v_secret = vj.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let v_sni = vj.get("sni").and_then(|v| v.as_str()).unwrap_or("www.cloudflare.com").trim().to_string();
+            let v_fp = vj.get("cert_sha256").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if !v_secret.is_empty() && v_port > 0 {
+                let mut vp = VpnProfile {
+                    id: Uuid::new_v4().to_string(),
+                    name: format!("Veil QUIC ({}){}", format_host_port(&connect_host, v_port), cid_suffix),
+                    protocol: "veil".to_string(),
+                    server: connect_host.clone(),
+                    port: v_port,
+                    sni: v_sni,
+                    password: v_secret.clone(),
+                    veil_secret: Some(v_secret),
+                    veil_cert_sha256: v_fp,
+                    veil_padding: Some(vj.get("padding").and_then(|v| v.as_bool()).unwrap_or(true)),
+                    veil_auto_fallback: Some(vj.get("auto_fallback").and_then(|v| v.as_bool()).unwrap_or(true)),
+                    up_mbps: 100,
+                    down_mbps: 100,
+                    pinned_on_pc: Some(true),
+                    container_id: Some(cid.clone()),
+                    ..Default::default()
+                };
+                vp.uri = build_profile_uri(&vp);
+                profs.push(vp);
+                if !protos.iter().any(|p| p == "Veil") {
+                    protos.push("Veil".to_string());
+                }
+                if !ports.contains(&v_port) {
+                    ports.push(v_port);
+                }
+            }
+        }
+
+        if let Ok(oj) = serde_json::from_str::<serde_json::Value>(&obscure_raw) {
+            let o_port = oj.get("port").and_then(|v| v.as_u64()).unwrap_or(2087) as u16;
+            let o_secret = oj.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let o_sni = oj.get("sni").and_then(|v| v.as_str()).unwrap_or("www.cloudflare.com").trim().to_string();
+            let o_fp = oj.get("cert_sha256").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let o_mode = oj.get("mode").and_then(|v| v.as_str()).unwrap_or("h2").trim().to_string();
+            let o_relay = oj.get("relay_url").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if !o_secret.is_empty() && o_port > 0 {
+                let o_label = if o_mode.eq_ignore_ascii_case("split") {
+                    "Obscure Split-HTTP"
+                } else {
+                    "Obscure Stealth H2"
+                };
+                let mut op = VpnProfile {
+                    id: Uuid::new_v4().to_string(),
+                    name: format!("{} ({}){}", o_label, format_host_port(&connect_host, o_port), cid_suffix),
+                    protocol: "obscure".to_string(),
+                    server: connect_host.clone(),
+                    port: o_port,
+                    sni: o_sni,
+                    password: o_secret.clone(),
+                    veil_secret: Some(o_secret),
+                    veil_cert_sha256: o_fp,
+                    veil_padding: Some(oj.get("padding").and_then(|v| v.as_bool()).unwrap_or(true)),
+                    obscure_mode: Some(o_mode),
+                    obscure_relay_url: o_relay,
+                    obscure_chunk_kb: Some(oj.get("chunk_kb").and_then(|v| v.as_u64()).unwrap_or(10) as u16),
+                    obscure_pool_size: Some(oj.get("pool_size").and_then(|v| v.as_u64()).unwrap_or(3) as u16),
+                    up_mbps: 100,
+                    down_mbps: 100,
+                    pinned_on_pc: Some(true),
+                    container_id: Some(cid.clone()),
+                    ..Default::default()
+                };
+                op.uri = build_profile_uri(&op);
+                profs.push(op);
+                if !protos.iter().any(|p| p == "Obscure") {
+                    protos.push("Obscure".to_string());
+                }
+                if !ports.contains(&o_port) {
+                    ports.push(o_port);
+                }
+            }
+        }
+
         let m_groups = apply_multi_groups(&mut profs, cid, &multi_raw);
         let client_count = profs.len();
         all_profiles.extend(profs);
@@ -9678,7 +9860,9 @@ pub async fn manage_vps_container(
         "start" | "restart" => {
             let enigma_part = format!(
                 "if [ -f \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" ]; then systemctl {act} \"neuroveil-enigma-{cid}\" >/dev/null 2>&1 || true; fi\n\
-                 if [ -f \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" ]; then systemctl {act} \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true; fi",
+                 if [ -f \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" ]; then systemctl {act} \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true; fi\n\
+                 if [ -f \"/etc/systemd/system/neuroveil-veil-{cid}.service\" ]; then systemctl {act} \"neuroveil-veil-{cid}\" >/dev/null 2>&1 || true; fi\n\
+                 if [ -f \"/etc/systemd/system/neuroveil-obscure-{cid}.service\" ]; then systemctl {act} \"neuroveil-obscure-{cid}\" >/dev/null 2>&1 || true; fi",
                 cid = cid_clean,
                 act = action
             );
@@ -9691,18 +9875,21 @@ pub async fn manage_vps_container(
                 )
             } else {
                 format!(
-                    "systemctl {act} \"{u}\"\n{ep}\nsleep 1\nsystemctl is-active \"{u}\"",
+                    "if [ -f \"/etc/systemd/system/{u}.service\" ]; then systemctl {act} \"{u}\" >/dev/null 2>&1 || true; fi\n{ep}\nsleep 1\nif systemctl is-active --quiet \"{u}\" 2>/dev/null || systemctl is-active --quiet \"neuroveil-veil-{cid}\" 2>/dev/null || systemctl is-active --quiet \"neuroveil-obscure-{cid}\" 2>/dev/null; then echo \"active\"; else echo \"ERR_STATE\"; fi",
                     act = action,
                     u = target.unit_name,
+                    cid = cid_clean,
                     ep = enigma_part
                 )
             }
         }
         "stop" => {
             let enigma_stop = format!(
-                "systemctl stop \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                "systemctl stop \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" \"neuroveil-veil-{cid}\" \"neuroveil-obscure-{cid}\" >/dev/null 2>&1 || true\n\
                  if [ -f \"{cdir}/enigma.pid\" ]; then kill \"$(cat \"{cdir}/enigma.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
-                 if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi",
+                 if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                 if [ -f \"{cdir}/veil.pid\" ]; then kill \"$(cat \"{cdir}/veil.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                 if [ -f \"{cdir}/obscure.pid\" ]; then kill \"$(cat \"{cdir}/obscure.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi",
                 cid = cid_clean,
                 cdir = target.cdir
             );
@@ -9726,11 +9913,13 @@ pub async fn manage_vps_container(
             } else {
                 format!(
                     "if command -v docker >/dev/null 2>&1; then docker rm -f \"{u}\" >/dev/null 2>&1 || true; fi\n\
-                     systemctl stop \"{u}\" \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
-                     systemctl disable \"{u}\" \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" >/dev/null 2>&1 || true\n\
+                     systemctl stop \"{u}\" \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" \"neuroveil-veil-{cid}\" \"neuroveil-obscure-{cid}\" >/dev/null 2>&1 || true\n\
+                     systemctl disable \"{u}\" \"neuroveil-enigma-{cid}\" \"neuroveil-hydra-{cid}\" \"neuroveil-veil-{cid}\" \"neuroveil-obscure-{cid}\" >/dev/null 2>&1 || true\n\
                      if [ -f \"{cdir}/enigma.pid\" ]; then kill \"$(cat \"{cdir}/enigma.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
                      if [ -f \"{cdir}/hydra.pid\" ]; then kill \"$(cat \"{cdir}/hydra.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
-                     rm -f \"/etc/systemd/system/{u}.service\" \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" \"/var/log/neuroveil-enigma-{cid}.log\" \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" \"/var/log/neuroveil-hydra-{cid}.log\"\n\
+                     if [ -f \"{cdir}/veil.pid\" ]; then kill \"$(cat \"{cdir}/veil.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                     if [ -f \"{cdir}/obscure.pid\" ]; then kill \"$(cat \"{cdir}/obscure.pid\" 2>/dev/null)\" >/dev/null 2>&1 || true; fi\n\
+                     rm -f \"/etc/systemd/system/{u}.service\" \"/etc/systemd/system/neuroveil-enigma-{cid}.service\" \"/var/log/neuroveil-enigma-{cid}.log\" \"/etc/systemd/system/neuroveil-hydra-{cid}.service\" \"/var/log/neuroveil-hydra-{cid}.log\" \"/etc/systemd/system/neuroveil-veil-{cid}.service\" \"/var/log/neuroveil-veil-{cid}.log\" \"/etc/systemd/system/neuroveil-obscure-{cid}.service\" \"/var/log/neuroveil-obscure-{cid}.log\"\n\
                      systemctl daemon-reload >/dev/null 2>&1 || true\n\
                      rm -rf \"{cdir}\"\n\
                      echo \"OK_DELETED\"",

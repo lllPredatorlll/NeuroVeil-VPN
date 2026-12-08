@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.7"
-description = "NeuroVeil VPN Client 2.3.7 (Veil Hybrid & Obscure Stealth protocols for Windows, Android & VPS, SSH Key Manager, darker themes)"
+version = "2.3.8"
+description = "NeuroVeil VPN Client 2.3.8 (Fix standalone Veil Hybrid & Obscure Stealth VPS Auto-Deploy and VPS Admin management)"
 authors = ["vlad"]
 edition = "2021"
 
