@@ -712,6 +712,8 @@ pub struct AppPersistentState {
     #[serde(default = "default_routing_presets")]
     pub routing_presets: Vec<RoutingPreset>,
     #[serde(default)]
+    pub deleted_builtin_preset_ids: Vec<String>,
+    #[serde(default)]
     pub active_preset_id: Option<String>,
     pub saved_vps: Option<VpsCredentials>,
     #[serde(default)]
@@ -743,6 +745,7 @@ impl Default for AppPersistentState {
             selected_profile_id: None,
             routing: RoutingConfig::default(),
             routing_presets: default_routing_presets(),
+            deleted_builtin_preset_ids: vec![],
             active_preset_id: None,
             saved_vps: None,
             autostart: false,
@@ -971,7 +974,7 @@ pub struct VpsCredentials {
     pub deploy_awg: bool,
     #[serde(default)]
     pub deploy_ssh: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub deploy_shadowtls: bool,
     #[serde(default = "default_shadowtls_port")]
     pub shadowtls_port: u16,
@@ -987,7 +990,7 @@ pub struct VpsCredentials {
     pub deploy_webrtc: bool,
     #[serde(default = "default_webrtc_port")]
     pub webrtc_port: u16,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub deploy_awg_quic: bool,
     #[serde(default = "default_true")]
     pub deploy_awg_vless: bool,

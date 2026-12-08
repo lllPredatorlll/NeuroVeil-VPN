@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.4"
-description = "NeuroVeil VPN Client 2.3.4 (Android split-tunneling fixes, RU apps bypass presets, native localDnsTransport, multi-select app picker)"
+version = "2.3.5"
+description = "NeuroVeil VPN Client 2.3.5 (Android libbox stability, routing presets persistence, streamlined 7-protocol stack)"
 authors = ["vlad"]
 edition = "2021"
 

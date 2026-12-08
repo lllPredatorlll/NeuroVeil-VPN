@@ -295,6 +295,7 @@ export interface AppPersistentState {
   selected_profile_id?: string | null;
   routing: RoutingConfig;
   routing_presets?: RoutingPreset[];
+  deleted_builtin_preset_ids?: string[];
   active_preset_id?: string | null;
   saved_vps?: VpsCredentials | null;
   autostart?: boolean;

@@ -906,7 +906,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_shadowtls;
 
     if !any_proto {
-        return Err("Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS Reality, Enigma v1, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard, Hysteria 2, TUIC v5 или ShadowTLS v3)".to_string());
+        return Err("Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS Reality, Enigma v1, Amnezia 3.1, Гибрид AWG + Reality, WireGuard или Hysteria 2)".to_string());
     }
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;

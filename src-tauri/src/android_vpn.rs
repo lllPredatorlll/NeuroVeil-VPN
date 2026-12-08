@@ -52,6 +52,8 @@ pub struct MobileVpnStatus {
     pub profile_name: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
+    #[serde(default)]
+    pub ipc_failed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

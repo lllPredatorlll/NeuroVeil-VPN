@@ -654,26 +654,18 @@ type VpsDeviceProtocolId =
   | "vless"
   | "enigma"
   | "amneziawg"
-  | "awg_quic"
   | "awg_vless"
-  | "awg2"
   | "wireguard"
-  | "hysteria2"
-  | "tuic"
-  | "shadowtls";
+  | "hysteria2";
 
 const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
   "enigma_v2",
   "vless",
   "enigma",
   "amneziawg",
-  "awg_quic",
   "awg_vless",
-  "awg2",
   "wireguard",
   "hysteria2",
-  "tuic",
-  "shadowtls",
 ];
 
 function isProtocolAvailableInContainer(
@@ -692,20 +684,13 @@ function isProtocolAvailableInContainer(
     case "enigma":
       return labels.includes("Enigma v1");
     case "amneziawg":
-    case "awg_quic":
       return hasAwg31;
     case "awg_vless":
       return hasAwg31 && hasVless;
-    case "awg2":
-      return labels.includes("AWG 2.0");
     case "wireguard":
       return labels.includes("WireGuard");
     case "hysteria2":
       return labels.includes("Hysteria 2");
-    case "tuic":
-      return labels.includes("TUIC v5");
-    case "shadowtls":
-      return labels.includes("ShadowTLS v3");
   }
 }
 
@@ -1104,7 +1089,7 @@ export default function App() {
       deploy_tuic: false,
       deploy_ss: false,
       deploy_awg: true,
-      deploy_awg_quic: true,
+      deploy_awg_quic: false,
       deploy_awg_vless: true,
       deploy_awg2: false,
       deploy_wg: false,
@@ -1118,7 +1103,7 @@ export default function App() {
       ipv6_host: "",
       enable_ipv6_tunnel: true,
       deploy_ssh: false,
-      deploy_shadowtls: true,
+      deploy_shadowtls: false,
       shadowtls_port: 8443,
       shadowtls_sni: "www.microsoft.com",
       deploy_vless_ws: false,
@@ -1891,7 +1876,7 @@ export default function App() {
           setProxyProcessesList(initialRouting.proxy_processes || []);
         }
 
-        if (appState.routing_presets && appState.routing_presets.length > 0) {
+        if (Array.isArray(appState.routing_presets)) {
           setRoutingPresets(appState.routing_presets);
         }
         if (appState.active_preset_id !== undefined) {
@@ -1907,15 +1892,15 @@ export default function App() {
             ...appState.saved_vps!,
             deploy_vless: appState.saved_vps!.deploy_vless !== undefined ? appState.saved_vps!.deploy_vless : true,
             deploy_hy2: appState.saved_vps!.deploy_hy2 !== undefined ? appState.saved_vps!.deploy_hy2 : true,
-            deploy_tuic: appState.saved_vps!.deploy_tuic !== undefined ? appState.saved_vps!.deploy_tuic : false,
+            deploy_tuic: false,
             deploy_ss: false,
             deploy_awg: appState.saved_vps!.deploy_awg !== undefined ? appState.saved_vps!.deploy_awg : true,
-            deploy_awg_quic: appState.saved_vps!.deploy_awg_quic !== undefined ? appState.saved_vps!.deploy_awg_quic : true,
+            deploy_awg_quic: false,
             deploy_awg_vless: appState.saved_vps!.deploy_awg_vless !== undefined ? appState.saved_vps!.deploy_awg_vless : true,
-            deploy_awg2: appState.saved_vps!.deploy_awg2 !== undefined ? appState.saved_vps!.deploy_awg2 : false,
+            deploy_awg2: false,
             deploy_wg: appState.saved_vps!.deploy_wg !== undefined ? appState.saved_vps!.deploy_wg : false,
             deploy_ssh: false,
-            deploy_shadowtls: appState.saved_vps!.deploy_shadowtls !== undefined ? appState.saved_vps!.deploy_shadowtls : true,
+            deploy_shadowtls: false,
             shadowtls_port: appState.saved_vps!.shadowtls_port || 8443,
             shadowtls_sni: appState.saved_vps!.shadowtls_sni || "www.microsoft.com",
             deploy_vless_ws: false,
@@ -3027,20 +3012,16 @@ export default function App() {
     const hasAnyProtocol =
       vpsCreds.deploy_vless ||
       vpsCreds.deploy_hy2 ||
-      vpsCreds.deploy_tuic ||
       vpsCreds.deploy_awg ||
-      vpsCreds.deploy_awg_quic ||
       vpsCreds.deploy_awg_vless ||
-      vpsCreds.deploy_awg2 ||
       vpsCreds.deploy_wg ||
       vpsCreds.deploy_enigma ||
-      vpsCreds.deploy_hydra ||
-      vpsCreds.deploy_shadowtls;
+      vpsCreds.deploy_hydra;
 
     if (!hasAnyProtocol) {
       showNotice(
         "error",
-        "Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS, Enigma v1, Hysteria 2, TUIC, Amnezia 3.1, AWG + QUIC Pre-Warm, Гибрид AWG + Reality, AmneziaWG 2.0, WireGuard или ShadowTLS)"
+        "Выберите хотя бы один протокол для развертывания (Enigma v2 Hydra, VLESS, Enigma v1, Hysteria 2, Amnezia 3.1, Гибрид AWG + Reality или WireGuard)"
       );
       return;
     }
@@ -3049,7 +3030,6 @@ export default function App() {
     const autoAwgPort = getRandomInt(21000, 55000);
     const r31 = generateRandomAwg31Params();
 
-    const autoAwg2Port = (vpsCreds.awg2_port && vpsCreds.awg2_port !== 51821 && vpsCreds.awg2_port !== 51820) ? vpsCreds.awg2_port : getRandomInt(21000, 55000);
     const autoWgPort =
       vpsCreds.wg_port && vpsCreds.wg_port > 0 ? vpsCreds.wg_port : 51820;
     const autoEnigmaPort =
@@ -3065,13 +3045,14 @@ export default function App() {
       deploy_ssh: false,
       deploy_vless_ws: false,
       deploy_webrtc: false,
-      deploy_awg_quic: vpsCreds.deploy_awg_quic ?? true,
+      deploy_tuic: false,
+      deploy_awg2: false,
+      deploy_shadowtls: false,
+      deploy_awg_quic: false,
       deploy_awg_vless: vpsCreds.deploy_awg_vless ?? true,
-      deploy_awg2: vpsCreds.deploy_awg2 ?? false,
       deploy_wg: vpsCreds.deploy_wg ?? false,
       deploy_enigma: vpsCreds.deploy_enigma ?? true,
       deploy_hydra: vpsCreds.deploy_hydra ?? true,
-      awg2_port: autoAwg2Port,
       wg_port: autoWgPort,
       enigma_port: autoEnigmaPort,
       enigma_hop_ports: vpsCreds.enigma_hop_ports || vpsCreds.awg_hop_ports || "20000:65000",
@@ -3093,9 +3074,6 @@ export default function App() {
     const logMessages = [
       `[Авто-рандомизация] Сгенерирован порт Amnezia 3.1 (UDP ${autoAwgPort}), 32-битные заголовки H1-H4 (${r31.awg_h1}..${r31.awg_h4}) и непересекающиеся сдвиги S1/S2 (${r31.awg_s1}/${r31.awg_s2}).`,
     ];
-    if (vpsCreds.deploy_awg2) {
-      logMessages.push(`[Авто-рандомизация] Сгенерирован порт AmneziaWG 2.0 (UDP ${autoAwg2Port}).`);
-    }
     if (deployedCreds.deploy_wg) {
       logMessages.push(`[WireGuard] Выбран стандартный UDP порт ${autoWgPort} (чистый WireGuard, MTU 1420, PersistentKeepalive 25).`);
     }
@@ -4795,7 +4773,7 @@ export default function App() {
                 <div>
                   <h2 className="text-sm font-bold text-white">Вставить ключ или текст конфига</h2>
                   <p className="text-[11px] text-slate-400">
-                    Поддерживаются ключи <code>hydra://</code>, <code>enigma://</code>, <code>vless://</code>, <code>awg://</code>, <code>hy2://</code>, <code>ss://</code>, <code>tuic://</code> или текст <code>[Interface]</code>
+                    Поддерживаются ключи <code>hydra://</code>, <code>enigma://</code>, <code>vless://</code>, <code>awg://</code>, <code>hy2://</code> или текст <code>[Interface]</code>
                   </p>
                 </div>
               </div>
@@ -4803,7 +4781,7 @@ export default function App() {
               <div className="space-y-2">
                 <textarea
                   rows={5}
-                  placeholder="Вставьте сюда ссылку-ключ (hydra://..., enigma://..., vless://..., awg://..., hy2://..., ss://..., tuic://...) или полный текст .conf / .json"
+                  placeholder="Вставьте сюда ссылку-ключ (hydra://..., enigma://..., vless://..., awg://..., hy2://...) или полный текст .conf / .json"
                   value={uriInput}
                   onChange={(e) => setUriInput(e.target.value)}
                   className="w-full p-3 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-cyan-200 focus:border-cyan-500 focus:outline-none select-text resize-none"
@@ -4865,13 +4843,9 @@ export default function App() {
                               "vless",
                               "enigma",
                               "amneziawg",
-                              "awg_quic",
                               "awg_vless",
-                              "awg2",
                               "wireguard",
                               "hysteria2",
-                              "tuic",
-                              "shadowtls",
                             ] as const
                           ).map((protoKey) => {
                             const meta = getProtocolMeta(protoKey);
@@ -4883,9 +4857,7 @@ export default function App() {
                                 onClick={() => {
                                   const isAwg31 =
                                     protoKey === "amneziawg" ||
-                                    protoKey === "awg_quic" ||
                                     protoKey === "awg_vless";
-                                  const isAwg20 = protoKey === "awg2";
                                   const isWg = protoKey === "wireguard";
                                   const isEnigma = protoKey === "enigma";
                                   const isHydra = protoKey === "enigma_v2";
@@ -4908,11 +4880,9 @@ export default function App() {
                                         ? 443
                                         : isHydra
                                         ? 2053
-                                        : protoKey === "tuic"
-                                        ? 9443
                                         : isWg
                                         ? 51820
-                                        : isAwg31 || isAwg20 || isEnigma
+                                        : isAwg31 || isEnigma
                                         ? getRandomInt(21000, 55000)
                                         : 8443,
                                   });
@@ -5226,13 +5196,9 @@ export default function App() {
                       { key: "vless", field: "deploy_vless", defaultChecked: true },
                       { key: "enigma", field: "deploy_enigma", defaultChecked: true },
                       { key: "amneziawg", field: "deploy_awg", defaultChecked: true },
-                      { key: "awg_quic", field: "deploy_awg_quic", defaultChecked: true },
                       { key: "awg_vless", field: "deploy_awg_vless", defaultChecked: true },
-                      { key: "awg2", field: "deploy_awg2", defaultChecked: false },
                       { key: "wireguard", field: "deploy_wg", defaultChecked: false },
                       { key: "hysteria2", field: "deploy_hy2", defaultChecked: true },
-                      { key: "tuic", field: "deploy_tuic", defaultChecked: false },
-                      { key: "shadowtls", field: "deploy_shadowtls", defaultChecked: true },
                     ] as const
                   ).map((item) => {
                     const meta = getProtocolMeta(item.key);
@@ -6701,7 +6667,7 @@ export default function App() {
                     1. <b>Лучше всего использовать NeuroVeil VPN для Android</b> — просто отсканируйте QR-код встроенным сканером (поддерживаются все протоколы, включая Hydra v2 и Enigma v1).
                   </div>
                   <div>
-                    2. Для Hiddify откройте <b>Параметры конфигурации</b> → <b>Регион</b> → <b>«Другой (other)»</b> и включите <b>«Allow Insecure»</b> (для TUIC v5 / Hysteria 2).
+                    2. Для Hiddify откройте <b>Параметры конфигурации</b> → <b>Регион</b> → <b>«Другой (other)»</b> и включите <b>«Allow Insecure»</b> (для Hysteria 2).
                   </div>
                   <div>
                     3. <b>Также подходят <code>sing-box</code>, v2rayNG / NekoBox</b> или экспорт файла <code>.json</code> / <code>.conf</code>.
@@ -10561,13 +10527,16 @@ export default function App() {
               : "flex-1 flex flex-col p-3.5 gap-3 overflow-hidden h-full min-h-0"
           }
         >
-          {/* Missing Core Warning Banner (if sing-box is not downloaded yet) */}
-          {!status.singbox_installed && (
+          {/* Missing Core Warning Banner (desktop only, after initial status check) */}
+          {!isMobilePlatform &&
+            !/Android/i.test(navigator.userAgent || "") &&
+            status.singbox_version !== "Проверка..." &&
+            !status.singbox_installed && (
             <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
                 <span className="text-[11px] font-semibold text-amber-200 truncate">
-                  {isMobilePlatform ? "Требуется ядро libbox" : "Требуется ядро sing-box.exe"}
+                  Требуется ядро sing-box.exe
                 </span>
               </div>
               <button
@@ -11310,7 +11279,7 @@ export default function App() {
                         Вставить ключ
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Вставить ключ-ссылку (hydra://, enigma://, vless://, awg://, hy2://, tuic://) или текст конфига
+                        Вставить ключ-ссылку (hydra://, enigma://, vless://, awg://, hy2://) или текст конфига
                       </div>
                     </div>
                   </div>
@@ -12668,7 +12637,7 @@ export default function App() {
                       </span>
                     </div>
                     <p className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
-                      Разбивает ClientHello на фрагменты для VLESS Reality, TUIC и Hysteria 2
+                      Разбивает ClientHello на фрагменты для VLESS Reality и Hysteria 2
                     </p>
                   </div>
 
@@ -13393,7 +13362,7 @@ export default function App() {
                     </span>
                   </div>
                   <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-                    NeuroVeil VPN — кроссплатформенный защищенный клиент нового поколения для Windows и Android. Объединяет 11 проверенных криптографических протоколов (включая многопортовый <b>Enigma v2 «Hydra»</b> и роторный <b>Enigma v1</b>), гибридные схемы защиты заголовков и рукопожатия WireGuard / Amnezia, интеллектуальный автоподбор портов, развертывание изолированных контейнеров на VPS в 1 клик, массовую смену IP и раздельное туннелирование на лету.
+                    NeuroVeil VPN — кроссплатформенный защищенный клиент нового поколения для Windows и Android. Объединяет 8 проверенных криптографических протоколов (включая многопортовый <b>Enigma v2 «Hydra»</b> и роторный <b>Enigma v1</b>), гибридные схемы защиты заголовков и рукопожатия WireGuard / Amnezia, интеллектуальный автоподбор портов, развертывание изолированных контейнеров на VPS в 1 клик, массовую смену IP и раздельное туннелирование на лету.
                   </p>
                 </div>
               </div>
@@ -13479,7 +13448,7 @@ export default function App() {
             >
               <div className="flex items-center gap-2">
                 <Cpu className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
-                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (11 режимов)</h3>
+                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (7 режимов)</h3>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1">
@@ -13504,16 +13473,6 @@ export default function App() {
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                  <div className="flex items-center gap-2 text-sky-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-sky-400" />
-                    AWG + QUIC Pre-Warm (Спецпротокол)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Отправляет 20-байтный пакет STUN Binding Request (RFC 5389) и 1200-байтный QUIC v1 Initial (RFC 9000) с рабочего UDP-порта за 15 мс до старта AmneziaWG для предварительной инициализации UDP-сессии.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-fuchsia-400 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-fuchsia-400" />
                     Гибрид AWG + Reality (Спецпротокол)
@@ -13526,10 +13485,10 @@ export default function App() {
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                    AmneziaWG 3.1, 2.0 & WireGuard
+                    Amnezia 3.1 & WireGuard
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Шифрование заголовков ChaCha20 (HPK), 32-битная рандомизация <code>H1–H4</code>, сдвиги <code>S1–S4</code>, мусорные пакеты <code>Jc</code>, совместимость с AWG 2.0 и классический WireGuard.
+                    Шифрование заголовков ChaCha20 (HPK), 32-битная рандомизация <code>H1–H4</code>, сдвиги <code>S1–S4</code>, мусорные пакеты <code>Jc</code> и классический высокоскоростной WireGuard.
                   </p>
                 </div>
 
@@ -13544,22 +13503,12 @@ export default function App() {
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                  <div className="flex items-center gap-2 text-pink-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-pink-400" />
-                    ShadowTLS v3
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Протокол маскировки TLS 1.3 рукопожатия с верификацией реального сертификата внешнего домена, защитой от активного сканирования и изолированным внутренним бэкендом на сервере.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
                   <div className="flex items-center gap-2 text-purple-400 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-purple-400" />
-                    Hysteria 2 & TUIC v5
+                    Hysteria 2 (Salamander)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Ультраскоростные UDP QUIC-протоколы с контролем перегрузок BBR, обфускацией Salamander, Port Hopping (20000–65000 + порт 53) и 0-RTT рукопожатием.
+                    Ультраскоростной UDP QUIC-протокол с обфускацией заголовков Salamander, контролем перегрузок Brutal/BBR и Port Hopping (20000–65000 + порт 53) для каналов с потерями.
                   </p>
                 </div>
 

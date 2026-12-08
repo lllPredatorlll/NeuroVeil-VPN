@@ -119,12 +119,38 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
             p.uri = build_profile_uri(p);
         }
         state.profiles.retain(|p| p.pinned_on_pc != Some(false));
+        let defaults = default_routing_presets();
+        let default_ids: std::collections::HashSet<String> =
+            defaults.iter().map(|p| p.id.clone()).collect();
+        let deleted_ids: std::collections::HashSet<String> = state
+            .deleted_builtin_preset_ids
+            .iter()
+            .cloned()
+            .collect();
+        let existing_builtin_ids: std::collections::HashSet<String> = state
+            .routing_presets
+            .iter()
+            .filter(|p| p.is_builtin)
+            .map(|p| p.id.clone())
+            .collect();
+        let has_foreign_builtin = existing_builtin_ids
+            .iter()
+            .any(|id| !default_ids.contains(id));
+
         let user_presets: Vec<_> = state
             .routing_presets
             .into_iter()
             .filter(|p| !p.is_builtin)
             .collect();
-        let mut merged_presets = default_routing_presets();
+        let mut merged_presets: Vec<_> = defaults
+            .into_iter()
+            .filter(|p| {
+                if deleted_ids.contains(&p.id) {
+                    return false;
+                }
+                existing_builtin_ids.contains(&p.id) || has_foreign_builtin
+            })
+            .collect();
         merged_presets.extend(user_presets);
         state.routing_presets = merged_presets;
         return Some(state);
@@ -1135,6 +1161,9 @@ fn apply_mobile_vpn_status_in_memory(
     rt: &mut RuntimeState,
     mob: crate::android_vpn::MobileVpnStatus,
 ) {
+    if mob.ipc_failed {
+        return;
+    }
     if !mob.libbox_version.trim().is_empty() {
         rt.singbox_version = mob.libbox_version.clone();
     }
@@ -4080,6 +4109,24 @@ fn delete_routing_preset(
 ) -> Result<Vec<RoutingPreset>, String> {
     use tauri::Emitter;
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+    let is_builtin = rt
+        .persistent
+        .routing_presets
+        .iter()
+        .find(|p| p.id == preset_id)
+        .map(|p| p.is_builtin)
+        .unwrap_or_else(|| preset_id.starts_with("builtin-"));
+    if is_builtin
+        && !rt
+            .persistent
+            .deleted_builtin_preset_ids
+            .iter()
+            .any(|id| id == &preset_id)
+    {
+        rt.persistent
+            .deleted_builtin_preset_ids
+            .push(preset_id.clone());
+    }
     rt.persistent.routing_presets.retain(|p| p.id != preset_id);
     if rt.persistent.active_preset_id.as_deref() == Some(&preset_id) {
         rt.persistent.active_preset_id = None;
@@ -4095,6 +4142,7 @@ fn delete_routing_preset(
 fn reset_routing_presets(app: AppHandle, state: State<'_, SharedState>) -> Result<Vec<RoutingPreset>, String> {
     use tauri::Emitter;
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+    rt.persistent.deleted_builtin_preset_ids.clear();
     let user_presets: Vec<RoutingPreset> = rt
         .persistent
         .routing_presets
@@ -8944,7 +8992,9 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     let mut restored_state: AppPersistentState = serde_json::from_value(restored_state_val)
         .map_err(|e| format!("Некорректная структура резервной копии: {}", e))?;
 
-    if restored_state.routing_presets.is_empty() {
+    if restored_state.routing_presets.is_empty()
+        && restored_state.deleted_builtin_preset_ids.is_empty()
+    {
         restored_state.routing_presets = default_routing_presets();
     }
 
