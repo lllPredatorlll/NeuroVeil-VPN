@@ -100,7 +100,7 @@ import {
 import pkg from "../package.json";
 
 const APP_VERSION = pkg.version;
-const APP_BUILD = "2311";
+const APP_BUILD = "2312";
 
 function isHydraProtocol(protocol?: string | null): boolean {
   const p = (protocol || "").trim().toLowerCase();

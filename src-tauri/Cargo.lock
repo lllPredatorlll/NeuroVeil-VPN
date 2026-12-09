@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "neuroveil-vpn-v2"
-version = "2.3.11"
+version = "2.3.12"
 dependencies = [
  "base64 0.22.1",
  "chrono",
