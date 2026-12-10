@@ -1599,7 +1599,7 @@ fn sync_android_tile_from_state(rt: &RuntimeState) {
             .cloned();
 
         let payload = if let Some(prof) = profile {
-            let effective_routing = prof.routing.as_ref().unwrap_or(&rt.persistent.routing);
+            let effective_routing = &rt.persistent.routing;
             let cfg_val = generate_android_runtime_singbox_config(&prof, effective_routing);
             let cfg_str = serde_json::to_string_pretty(&cfg_val).unwrap_or_default();
             (cfg_str, prof.name, prof.id, prof.protocol)
@@ -3369,20 +3369,20 @@ async fn connect_vpn_internal(
             let detached = Some(detach_desktop_tunnel(&mut rt));
 
             rt.persistent.selected_profile_id = Some(profile_id.clone());
-
-            let default_routing = rt.persistent.routing.clone();
-            let (prof, prof_routing) = if let Some(p) = rt.persistent.profiles.iter_mut().find(|p| p.id == profile_id) {
-                let mut pr = p.routing.clone().unwrap_or(default_routing);
-                pr.mode = mode.clone();
-                pr.split_tunneling = split_tunneling;
-                p.routing = Some(pr.clone());
-                (p.clone(), pr)
-            } else {
-                return Err("Выбранный профиль не найден".to_string());
-            };
-
             rt.persistent.routing.mode = mode.clone();
             rt.persistent.routing.split_tunneling = split_tunneling;
+            for p in rt.persistent.profiles.iter_mut() {
+                p.routing = None;
+            }
+
+            let prof = rt
+                .persistent
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .cloned()
+                .ok_or_else(|| "Выбранный профиль не найден".to_string())?;
+            let prof_routing = rt.persistent.routing.clone();
             let pers_snap = rt.persistent.clone();
 
             (prof, prof_routing, had_child, pers_snap, detached)
@@ -3763,24 +3763,20 @@ async fn connect_bridge_internal(
                 .ok_or_else(|| "Профиль «Входной мост» не найден.".to_string())?
                 .clone();
 
-            let default_routing = rt.persistent.routing.clone();
-            let (exit_prof, prof_routing) = if let Some(p) = rt
-                .persistent
-                .profiles
-                .iter_mut()
-                .find(|p| p.id == exit_profile_id)
-            {
-                let mut pr = p.routing.clone().unwrap_or(default_routing);
-                pr.mode = mode.clone();
-                pr.split_tunneling = split_tunneling;
-                p.routing = Some(pr.clone());
-                (p.clone(), pr)
-            } else {
-                return Err("Профиль «Выходной сервер» не найден.".to_string());
-            };
-
             rt.persistent.routing.mode = mode.clone();
             rt.persistent.routing.split_tunneling = split_tunneling;
+            for p in rt.persistent.profiles.iter_mut() {
+                p.routing = None;
+            }
+
+            let exit_prof = rt
+                .persistent
+                .profiles
+                .iter()
+                .find(|p| p.id == exit_profile_id)
+                .cloned()
+                .ok_or_else(|| "Профиль «Выходной сервер» не найден.".to_string())?;
+            let prof_routing = rt.persistent.routing.clone();
             let pers_snap = rt.persistent.clone();
 
             (entry_prof, exit_prof, prof_routing, had_child, pers_snap, detached)
@@ -4200,13 +4196,7 @@ async fn reconnect_vpn(
             .or_else(|| rt.persistent.selected_profile_id.clone())
             .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()))
             .ok_or_else(|| "Не найден профиль для переподключения".to_string())?;
-        let prof_routing = rt
-            .persistent
-            .profiles
-            .iter()
-            .find(|p| p.id == pid)
-            .and_then(|p| p.routing.as_ref())
-            .unwrap_or(&rt.persistent.routing);
+        let prof_routing = &rt.persistent.routing;
         let bridge_entry = if rt.bridge_active
             && (profile_id.is_none() || profile_id.as_deref() == rt.active_profile_id.as_deref())
         {
@@ -4295,21 +4285,10 @@ fn save_routing_preset(
     rt.persistent.routing.proxy_processes = preset_clone.proxy_processes.clone();
     rt.persistent.routing.direct_processes = preset_clone.direct_processes.clone();
 
-    let target_pid = rt
-        .active_profile_id
-        .clone()
-        .or_else(|| rt.persistent.selected_profile_id.clone())
-        .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()));
-    let default_routing = rt.persistent.routing.clone();
-    if let Some(ref pid) = target_pid {
-        if let Some(prof) = rt.persistent.profiles.iter_mut().find(|p| &p.id == pid) {
-            let mut pr = prof.routing.clone().unwrap_or(default_routing);
-            pr.split_tunneling = true;
-            pr.default_outbound = preset_clone.default_outbound.clone();
-            pr.proxy_processes = preset_clone.proxy_processes.clone();
-            pr.direct_processes = preset_clone.direct_processes.clone();
-            prof.routing = Some(pr);
-        }
+    // Unified split-tunneling: clear legacy per-profile routing overrides so every VPN profile
+    // shares the active routing mode, lists, and presets seamlessly.
+    for prof in rt.persistent.profiles.iter_mut() {
+        prof.routing = None;
     }
 
     save_persistent_state(&rt.persistent);
@@ -4405,27 +4384,24 @@ async fn apply_routing_preset(
             rt.persistent.routing.proxy_processes = preset.proxy_processes.clone();
             rt.persistent.routing.direct_processes = preset.direct_processes.clone();
 
+            for prof in rt.persistent.profiles.iter_mut() {
+                prof.routing = None;
+            }
+
             let target_pid = profile_id
                 .clone()
                 .or_else(|| rt.active_profile_id.clone())
                 .or_else(|| rt.persistent.selected_profile_id.clone())
                 .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()));
 
-            let default_routing = rt.persistent.routing.clone();
-            let mut prof_opt = None;
-            let mut resolved_routing = default_routing.clone();
-            if let Some(ref pid) = target_pid {
-                if let Some(prof) = rt.persistent.profiles.iter_mut().find(|p| &p.id == pid) {
-                    let mut pr = prof.routing.clone().unwrap_or(default_routing);
-                    pr.split_tunneling = true;
-                    pr.default_outbound = preset.default_outbound.clone();
-                    pr.proxy_processes = preset.proxy_processes.clone();
-                    pr.direct_processes = preset.direct_processes.clone();
-                    resolved_routing = pr.clone();
-                    prof.routing = Some(pr);
-                    prof_opt = Some(prof.clone());
-                }
-            }
+            let resolved_routing = rt.persistent.routing.clone();
+            let prof_opt = target_pid.as_ref().and_then(|pid| {
+                rt.persistent
+                    .profiles
+                    .iter()
+                    .find(|p| &p.id == pid)
+                    .cloned()
+            });
 
             save_persistent_state(&rt.persistent);
             sync_android_tile_from_state(&rt);
@@ -4495,19 +4471,23 @@ async fn apply_routing_on_the_fly(
             rt.persistent.routing = routing.clone();
             rt.persistent.active_preset_id = preset_id;
 
+            for prof in rt.persistent.profiles.iter_mut() {
+                prof.routing = None;
+            }
+
             let target_pid = profile_id
                 .clone()
                 .or_else(|| rt.active_profile_id.clone())
                 .or_else(|| rt.persistent.selected_profile_id.clone())
                 .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()));
 
-            let mut prof_opt = None;
-            if let Some(ref pid) = target_pid {
-                if let Some(prof) = rt.persistent.profiles.iter_mut().find(|p| &p.id == pid) {
-                    prof.routing = Some(routing.clone());
-                    prof_opt = Some(prof.clone());
-                }
-            }
+            let prof_opt = target_pid.as_ref().and_then(|pid| {
+                rt.persistent
+                    .profiles
+                    .iter()
+                    .find(|p| &p.id == pid)
+                    .cloned()
+            });
 
             save_persistent_state(&rt.persistent);
             sync_android_tile_from_state(&rt);
@@ -5406,19 +5386,10 @@ fn save_routing_config(
     state: State<'_, SharedState>,
 ) -> Result<RoutingConfig, String> {
     use tauri::Emitter;
+    let _ = profile_id;
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
-    if let Some(ref pid) = profile_id {
-        if let Some(prof) = rt.persistent.profiles.iter_mut().find(|p| &p.id == pid) {
-            prof.routing = Some(routing.clone());
-        }
-    }
     for prof in rt.persistent.profiles.iter_mut() {
-        if let Some(ref mut r) = prof.routing {
-            r.mode = routing.mode.clone();
-            r.tun_stack = routing.tun_stack.clone();
-            r.tun_mtu = routing.tun_mtu;
-            r.udp_timeout_secs = routing.udp_timeout_secs;
-        }
+        prof.routing = None;
     }
     rt.persistent.routing = routing.clone();
     save_persistent_state(&rt.persistent);

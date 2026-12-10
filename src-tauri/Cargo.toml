@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.12"
-description = "NeuroVeil VPN Client 2.3.12 (Fix Android VPN status-bar key icon staying active after disconnect by closing original TUN ParcelFileDescriptor)"
+version = "2.3.13"
+description = "NeuroVeil VPN Client 2.3.13 (Remove Routing Profile selector, merge Routing Presets into Routing Mode card, and unify split-tunneling rules across all profiles)"
 authors = ["vlad"]
 edition = "2021"
 
