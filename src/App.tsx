@@ -11675,9 +11675,6 @@ export default function App() {
                   <span className="text-xs font-extrabold tracking-tight text-white truncate">
                     NeuroVeil VPN
                   </span>
-                  <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-bold shrink-0">
-                    v{APP_VERSION}
-                  </span>
                 </div>
                 <div className="text-[10px] text-slate-400 flex items-center gap-1.5 truncate">
                   <span
@@ -11840,9 +11837,11 @@ export default function App() {
               <h1 className="text-2xl font-extrabold tracking-tight text-white">
                 NeuroVeil VPN
               </h1>
-              <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[11px] font-mono font-bold text-cyan-300">
-                <span>Версия {APP_VERSION}</span>
-              </div>
+              {!isMobilePlatform && (
+                <div className="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[11px] font-mono font-bold text-cyan-300">
+                  <span>Версия {APP_VERSION}</span>
+                </div>
+              )}
 
               <p className="text-xs text-slate-400 mt-4 leading-relaxed">
                 Нет добавленных туннелей или VPS. Добавьте готовый файл конфигурации, ключ или разверните свой сервер в разделе <b className="text-slate-200">«Добавление и Автодеплой»</b>.
@@ -15237,8 +15236,24 @@ export default function App() {
               backgroundColor: "var(--bg-sidebar)",
               borderTopColor: "var(--color-accent-border)",
             }}
-            className="mobile-safe-bottom border-t px-1.5 pt-1.5 grid grid-cols-6 gap-0.5 shrink-0 z-30 select-none"
+            className="mobile-safe-bottom border-t px-1 pt-1.5 grid grid-cols-7 gap-0.5 shrink-0 z-30 select-none"
           >
+            <button
+              type="button"
+              onClick={() => setActiveTab("dashboard")}
+              style={
+                activeTab === "dashboard"
+                  ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
+                  : undefined
+              }
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+                activeTab === "dashboard" ? "font-bold" : "text-slate-400"
+              }`}
+            >
+              <Shield className="w-4 h-4 shrink-0" />
+              <span className="text-[8.5px] leading-none truncate max-w-full">Главная</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setActiveTab("premium")}
@@ -15247,7 +15262,7 @@ export default function App() {
                   ? { color: "#fbbf24", backgroundColor: "rgba(245, 158, 11, 0.14)" }
                   : undefined
               }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
                 activeTab === "premium" ? "font-bold text-amber-300" : "text-amber-400/80"
               }`}
             >
@@ -15257,7 +15272,7 @@ export default function App() {
                   <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_5px_#fbbf24]" />
                 )}
               </div>
-              <span className="text-[9.5px] leading-none truncate">Премиум</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">Премиум</span>
             </button>
 
             <button
@@ -15272,7 +15287,7 @@ export default function App() {
                   ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
                   : undefined
               }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition ${
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition ${
                 !hasTunnelsOrVps
                   ? "text-slate-600 opacity-35 cursor-not-allowed"
                   : activeTab === "profiles"
@@ -15281,7 +15296,7 @@ export default function App() {
               }`}
             >
               <Layers className="w-4 h-4 shrink-0" />
-              <span className="text-[9.5px] leading-none truncate">Профили</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">Профили</span>
             </button>
 
             <button
@@ -15297,7 +15312,7 @@ export default function App() {
                   ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
                   : undefined
               }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition ${
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition ${
                 !hasTunnelsOrVps
                   ? "text-slate-600 opacity-35 cursor-not-allowed"
                   : activeTab === "routing"
@@ -15311,7 +15326,7 @@ export default function App() {
                     <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-cyan-400 shadow-[0_0_5px_#22d3ee]" />
                   )}
               </div>
-              <span className="text-[9.5px] leading-none truncate">Обход</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">Обход</span>
             </button>
 
             <button
@@ -15322,12 +15337,12 @@ export default function App() {
                   ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
                   : undefined
               }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
                 activeTab === "vps" ? "font-bold" : "text-slate-400"
               }`}
             >
               <Server className="w-4 h-4 shrink-0" />
-              <span className="text-[9.5px] leading-none truncate">VPS/+</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">VPS/+</span>
             </button>
 
             <button
@@ -15338,12 +15353,12 @@ export default function App() {
                   ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
                   : undefined
               }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
                 activeTab === "settings" ? "font-bold" : "text-slate-400"
               }`}
             >
               <Settings className="w-4 h-4 shrink-0" />
-              <span className="text-[9.5px] leading-none truncate">Опции</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">Опции</span>
             </button>
 
             <button
@@ -15354,7 +15369,7 @@ export default function App() {
                   ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
                   : undefined
               }
-              className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
+              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
                 updateInfo?.has_update
                   ? "text-amber-400 font-bold animate-pulse"
                   : activeTab === "about"
@@ -15363,7 +15378,7 @@ export default function App() {
               }`}
             >
               <Info className="w-4 h-4 shrink-0" />
-              <span className="text-[9.5px] leading-none truncate">О нас</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">О нас</span>
             </button>
           </nav>
         )}
