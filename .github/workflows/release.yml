@@ -65,3 +65,25 @@ jobs:
             neuroveil-veil-srv-linux-amd64
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup old GitHub releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_TAG: ${{ steps.pkg.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CURRENT_TAG" ]; then
+            echo "CURRENT_TAG is empty, aborting cleanup"
+            exit 1
+          fi
+          gh api --paginate "repos/${REPO}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name != \"${CURRENT_TAG}\") | \"\(.id)\t\(.tag_name // \"\")\"" \
+          | while IFS=$'\t' read -r rel_id rel_tag; do
+              [ -z "$rel_id" ] && continue
+              echo "Deleting old release id=${rel_id} tag=${rel_tag}"
+              gh api -X DELETE "repos/${REPO}/releases/${rel_id}" || true
+              if [ -n "$rel_tag" ] && [ "$rel_tag" != "$CURRENT_TAG" ]; then
+                gh api -X DELETE "repos/${REPO}/git/refs/tags/${rel_tag}" || true
+              fi
+            done
