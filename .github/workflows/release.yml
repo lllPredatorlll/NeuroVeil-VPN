@@ -13,9 +13,13 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Create or Update Release
+  build-veil-srv:
+    name: Build Veil & Obscure Linux Server
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
+      tag: ${{ steps.pkg.outputs.tag }}
+      build: ${{ steps.pkg.outputs.build }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,8 +28,10 @@ jobs:
         id: pkg
         run: |
           VERSION=$(node -p "require('./package.json').version")
+          BUILD=$(echo "$VERSION" | tr -cd '0-9')
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "tag=v$VERSION" >> $GITHUB_OUTPUT
+          echo "build=$BUILD" >> $GITHUB_OUTPUT
 
       - name: Build Veil & Obscure Linux Server Binary (static musl amd64)
         run: |
@@ -35,13 +41,145 @@ jobs:
           cp src-tauri/veil-proto/target/x86_64-unknown-linux-musl/release/neuroveil-veil-srv ./neuroveil-veil-srv-linux-amd64
           strip ./neuroveil-veil-srv-linux-amd64 || true
 
+      - name: Upload Linux server binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veil-srv-linux
+          path: neuroveil-veil-srv-linux-amd64
+
+  build-android:
+    name: Build & Sign Android ARM64 APK
+    runs-on: ubuntu-latest
+    needs: [build-veil-srv]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check signing secrets & libbox.aar availability
+        id: check
+        env:
+          HAS_KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$HAS_KS" != "true" ] || [ "$HAS_PASS" != "true" ]; then
+            echo "ready=false" >> $GITHUB_OUTPUT
+            echo "::warning::Android APK CI build skipped: set ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD in repository secrets."
+            exit 0
+          fi
+          mkdir -p src-tauri/gen/android/app/libs
+          LIBBOX_URL="https://github.com/${REPO}/releases/download/libbox-assets/libbox.aar"
+          if ! curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "$LIBBOX_URL" -o src-tauri/gen/android/app/libs/libbox.aar; then
+            rm -f src-tauri/gen/android/app/libs/libbox.aar
+            echo "ready=false" >> $GITHUB_OUTPUT
+            echo "::warning::Android APK CI build skipped: upload libbox.aar to a pre-release tagged 'libbox-assets'."
+            exit 0
+          fi
+          echo "ready=true" >> $GITHUB_OUTPUT
+
+      - name: Setup Node.js
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Java 17
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Rust & Android target
+        if: steps.check.outputs.ready == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android SDK & NDK
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" "ndk;27.3.13750724"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> $GITHUB_ENV
+
+      - name: Install frontend dependencies
+        if: steps.check.outputs.ready == 'true'
+        run: npm ci
+
+      - name: Build Android ARM64 release APK
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          chmod +x src-tauri/gen/android/gradlew
+          npx tauri android build --apk --target aarch64
+
+      - name: Align & sign Android ARM64 APK
+        if: steps.check.outputs.ready == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          VERSION: ${{ needs.build-veil-srv.outputs.version }}
+        run: |
+          set -euo pipefail
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" | head -n 1)
+          if [ -z "$UNSIGNED_APK" ] || [ ! -f "$UNSIGNED_APK" ]; then
+            echo "Unsigned release APK not found!"
+            exit 1
+          fi
+
+          KEYSTORE_PATH="/tmp/nv-release-keystore.jks"
+          trap 'rm -f "$KEYSTORE_PATH" /tmp/nv-aligned.apk' EXIT
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/zipalign" -p -f 4 "$UNSIGNED_APK" /tmp/nv-aligned.apk
+
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-neuroveil}"
+          export KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          OUT_APK="NeuroVeil-VPN-v${VERSION}-arm64.apk"
+
+          "$BT/apksigner" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:KEY_PASS \
+            --out "$OUT_APK" \
+            /tmp/nv-aligned.apk
+
+          "$BT/apksigner" verify "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload signed Android APK artifact
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: NeuroVeil-VPN-*-arm64.apk
+
+  release:
+    name: Create or Update Release
+    runs-on: ubuntu-latest
+    needs: [build-veil-srv, build-android]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
       - name: Publish Release to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2314)"
+          tag_name: ${{ needs.build-veil-srv.outputs.tag }}
+          name: "NeuroVeil VPN ${{ needs.build-veil-srv.outputs.tag }} (Build ${{ needs.build-veil-srv.outputs.build }})"
           body: |
-            ### NeuroVeil VPN v2.3.14 (Build 2314)
+            ### NeuroVeil VPN ${{ needs.build-veil-srv.outputs.tag }} (Build ${{ needs.build-veil-srv.outputs.build }})
 
             #### Безопасность, стабильность протоколов и исправление ошибок
             - **Veil Hybrid & Obscure Stealth (`veil-proto`)**: включена криптографическая проверка TLS-подписей (`VeilCertVerifier`), устранены утечки QUIC/UDP-сокетов при остановке, потеря байтов после `STATUS_OK` в H2, гонка переупорядочивания Split-HTTP и ошибки UDP Associate; ограничены буферы фреймов и добавлены таймауты.
@@ -52,8 +190,8 @@ jobs:
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`
-            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.14-x64-setup.exe`
-            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.14-arm64.apk`
+            - **Windows (Установщик x64)**: `NeuroVeil-VPN-${{ needs.build-veil-srv.outputs.tag }}-x64-setup.exe`
+            - **Android (ARM64)**: `NeuroVeil-VPN-${{ needs.build-veil-srv.outputs.tag }}-arm64.apk`
             - **Linux VPS Server (Veil & Obscure)**: `neuroveil-veil-srv-linux-amd64`
           draft: false
           prerelease: false
@@ -69,7 +207,7 @@ jobs:
       - name: Cleanup old GitHub releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CURRENT_TAG: ${{ steps.pkg.outputs.tag }}
+          CURRENT_TAG: ${{ needs.build-veil-srv.outputs.tag }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -78,12 +216,12 @@ jobs:
             exit 1
           fi
           gh api --paginate "repos/${REPO}/releases?per_page=100" \
-            --jq ".[] | select(.tag_name != \"${CURRENT_TAG}\") | \"\(.id)\t\(.tag_name // \"\")\"" \
+            --jq ".[] | select(.tag_name != \"${CURRENT_TAG}\" and .tag_name != \"libbox-assets\") | \"\(.id)\t\(.tag_name // \"\")\"" \
           | while IFS=$'\t' read -r rel_id rel_tag; do
               [ -z "$rel_id" ] && continue
               echo "Deleting old release id=${rel_id} tag=${rel_tag}"
               gh api -X DELETE "repos/${REPO}/releases/${rel_id}" || true
-              if [ -n "$rel_tag" ] && [ "$rel_tag" != "$CURRENT_TAG" ]; then
+              if [ -n "$rel_tag" ] && [ "$rel_tag" != "$CURRENT_TAG" ] && [ "$rel_tag" != "libbox-assets" ]; then
                 gh api -X DELETE "repos/${REPO}/git/refs/tags/${rel_tag}" || true
               fi
             done

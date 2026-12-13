@@ -1,0 +1,6 @@
+-keep class com.neuroveil.vpn2.** { *; }
+-keep class io.nekohasekai.libbox.** { *; }
+-keep class go.** { *; }
+-keep class app.tauri.** { *; }
+-dontwarn io.nekohasekai.libbox.**
+-dontwarn go.**
