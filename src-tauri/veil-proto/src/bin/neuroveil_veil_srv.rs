@@ -104,13 +104,29 @@ async fn main() {
                 running.tcp_addr, running.udp_addr, mode, sni, block_ru, padding
             );
             println!("[neuroveil-veil-srv] CERT_SHA256={}", running.cert_sha256);
-            let _ = tokio::signal::ctrl_c().await;
+            wait_for_shutdown_signal().await;
             println!("[neuroveil-veil-srv] Shutting down...");
             running.stop();
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         }
         Err(e) => {
             eprintln!("[neuroveil-veil-srv] Startup failed: {}", e);
             std::process::exit(1);
         }
     }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

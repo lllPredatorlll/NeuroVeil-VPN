@@ -751,7 +751,9 @@ static enigma_session_t *alloc_session(int epfd, uint32_t sid,
     memcpy(&g_sessions[slot].client_addr, caddr, caddr_len);
     g_sessions[slot].client_addr_len = caddr_len;
     g_sessions[slot].upstream_fd = ufd;
-    g_sessions[slot].tx_seq = 1;
+    /* Set bit 63 on server->client sequence numbers so S2C and C2S nonces never collide
+     * under the shared session data_key (100% wire-compatible with existing clients). */
+    g_sessions[slot].tx_seq = (1ULL << 63) | 1ULL;
     g_sessions[slot].last_seen = now;
     return &g_sessions[slot];
 }
@@ -904,6 +906,10 @@ int main(int argc, char **argv) {
                             wlen = enigma_seal_handshake(&kb, buf, (size_t)n, s->session_id, rand8, now, wire_out);
                         } else {
                             uint64_t seq = s->tx_seq++;
+                            if ((seq & (1ULL << 63)) == 0) {
+                                s->tx_seq = (1ULL << 63) | 1ULL;
+                                seq = s->tx_seq++;
+                            }
                             wlen = enigma_seal_data(&kb, s->cur_data_key, s->session_id, seq, buf, (size_t)n, wire_out);
                         }
                         if (wlen > 0) {
@@ -965,7 +971,7 @@ int main(int argc, char **argv) {
         uint8_t rand8[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
         int c_hs_len = enigma_seal_handshake(&kb, wg, (size_t)w1, sid, rand8, now, c_hs);
         if (c_hs_len <= 0) { fprintf(stderr, "C_HS_SEAL_FAIL\n"); return 6; }
-        int c_dt_len = enigma_seal_data(&kb, dk, sid, dseq + 1, out, (size_t)w2, c_dt);
+        int c_dt_len = enigma_seal_data(&kb, dk, sid, (1ULL << 63) | (dseq + 1), out, (size_t)w2, c_dt);
         if (c_dt_len <= 0) { fprintf(stderr, "C_DT_SEAL_FAIL\n"); return 7; }
 
         if (argc >= 7) {

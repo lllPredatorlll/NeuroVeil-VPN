@@ -82,6 +82,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 static APP_DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "android")]
 pub fn set_app_data_dir(dir: PathBuf) {
     let _ = fs::create_dir_all(&dir);
     let _ = APP_DATA_DIR_OVERRIDE.set(dir);
@@ -106,7 +107,7 @@ pub fn get_app_data_dir() -> PathBuf {
 
     // If running from src-tauri/target/debug or src-tauri/target/release, go up to project root
     if base.ends_with("debug") || base.ends_with("release") {
-        if let Some(p1) = base.parent() {
+        if let Some(p1) = base.parent().filter(|p| p.ends_with("target")) {
             if let Some(p2) = p1.parent() {
                 if let Some(p3) = p2.parent() {
                     base = p3.to_path_buf();
@@ -149,10 +150,16 @@ pub fn check_singbox_version() -> (bool, String) {
         match cmd.output() {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
-                let first_line = text.lines().next().unwrap_or("sing-box").to_string();
+                let first_line = text
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("sing-box")
+                    .to_string();
                 (true, first_line)
             }
-            _ => (true, "sing-box (установлен)".to_string()),
+            _ => (false, "Повреждён (переустановите)".to_string()),
         }
     }
 }
@@ -167,16 +174,24 @@ pub fn download_singbox_core() -> Result<String, String> {
     let bin_path = get_singbox_bin_path();
 
     let user_agent = concat!("NeuroVeilVPN-Client/", env!("CARGO_PKG_VERSION"));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(120))
+        .build();
     // Query latest release from GitHub API (sing-box-lx with native AmneziaWG support)
-    let release_resp: Value = ureq::get("https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest")
+    let api_resp = match agent
+        .get("https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest")
         .set("User-Agent", user_agent)
         .call()
-        .or_else(|_| {
-            ureq::get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-                .set("User-Agent", user_agent)
-                .call()
-        })
-        .map_err(|e| format!("Ошибка запроса к GitHub API: {}", e))?
+    {
+        Ok(r) => r,
+        Err(_) => agent
+            .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
+            .set("User-Agent", user_agent)
+            .call()
+            .map_err(|e| format!("Ошибка запроса к GitHub API: {}", e))?,
+    };
+    let release_resp: Value = api_resp
         .into_json()
         .map_err(|e| format!("Ошибка чтения ответа GitHub: {}", e))?;
 
@@ -196,7 +211,8 @@ pub fn download_singbox_core() -> Result<String, String> {
 
     let url = download_url.ok_or_else(|| "Не найден архив windows-amd64.zip в последнем релизе".to_string())?;
 
-    let resp = ureq::get(&url)
+    let resp = agent
+        .get(&url)
         .set("User-Agent", user_agent)
         .call()
         .map_err(|e| format!("Ошибка скачивания архива sing-box: {}", e))?;
@@ -211,26 +227,38 @@ pub fn download_singbox_core() -> Result<String, String> {
         .map_err(|e| format!("Ошибка распаковки ZIP: {}", e))?;
 
     let bin_dir = bin_path.parent().unwrap_or(&bin_path);
+    let write_atomic = |target: &std::path::Path, src: &mut dyn std::io::Read, label: &str| -> Result<(), String> {
+        let tmp = target.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        {
+            let mut out_file = fs::File::create(&tmp)
+                .map_err(|e| format!("Не удалось создать {}: {}", label, e))?;
+            std::io::copy(src, &mut out_file)
+                .map_err(|e| format!("Ошибка записи {}: {}", label, e))?;
+            let _ = out_file.sync_all();
+        }
+        if fs::rename(&tmp, target).is_err() {
+            let res = fs::copy(&tmp, target)
+                .map(|_| ())
+                .map_err(|e| format!("Не удалось обновить {} (возможно процесс запущен): {}", label, e));
+            let _ = fs::remove_file(&tmp);
+            res?;
+        }
+        Ok(())
+    };
+
     let mut extracted = false;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = file.name().to_string();
         if name.ends_with("sing-box.exe") {
-            let mut out_file = fs::File::create(&bin_path)
-                .map_err(|e| format!("Не удалось создать sing-box.exe: {}", e))?;
-            std::io::copy(&mut file, &mut out_file)
-                .map_err(|e| format!("Ошибка записи sing-box.exe: {}", e))?;
+            write_atomic(&bin_path, &mut file, "sing-box.exe")?;
             extracted = true;
         } else if name.ends_with("wintun.dll") {
             let wintun_path = bin_dir.join("wintun.dll");
-            if let Ok(mut out_file) = fs::File::create(&wintun_path) {
-                let _ = std::io::copy(&mut file, &mut out_file);
-            }
+            let _ = write_atomic(&wintun_path, &mut file, "wintun.dll");
         } else if name.ends_with("libcronet.dll") {
             let cronet_path = bin_dir.join("libcronet.dll");
-            if let Ok(mut out_file) = fs::File::create(&cronet_path) {
-                let _ = std::io::copy(&mut file, &mut out_file);
-            }
+            let _ = write_atomic(&cronet_path, &mut file, "libcronet.dll");
         }
     }
 
@@ -241,6 +269,17 @@ pub fn download_singbox_core() -> Result<String, String> {
     let (_, ver) = check_singbox_version();
     Ok(ver)
     }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut std::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut std::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
 }
 
 #[allow(unused_variables)]
@@ -285,8 +324,49 @@ pub fn set_windows_system_proxy(enable: bool, port: u16) -> Result<(), String> {
                 .creation_flags(CREATE_NO_WINDOW);
             let _ = cmd2.output();
         }
+        unsafe {
+            // INTERNET_OPTION_SETTINGS_CHANGED (39) & INTERNET_OPTION_REFRESH (37)
+            let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+            let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+        }
     }
     Ok(())
+}
+
+fn sanitize_dns_host(raw: &str, fallback: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in ["https://", "http://", "tls://", "udp://", "tcp://"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some((host_port, _)) = s.split_once('/') {
+        s = host_port;
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return fallback.to_string();
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((v6, _)) = rest.split_once(']') {
+            let v6 = v6.trim();
+            return if v6.is_empty() {
+                fallback.to_string()
+            } else {
+                v6.to_string()
+            };
+        }
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return s.to_string();
+    }
+    let host = s.split(':').next().unwrap_or("").trim();
+    if host.is_empty() {
+        fallback.to_string()
+    } else {
+        host.to_string()
+    }
 }
 
 fn escape_regex(s: &str) -> String {
@@ -362,7 +442,7 @@ fn build_process_rules(entries: &[String], outbound: &str) -> (Vec<Value>, Vec<V
         if trimmed.is_empty() {
             continue;
         }
-        let lower = trimmed.to_lowercase();
+        let lower = trimmed.to_ascii_lowercase();
         if lower.contains("telegram") {
             has_telegram = true;
         }
@@ -608,6 +688,22 @@ pub fn build_process_ip_ruleset_content(processes: &[String], is_proxy: bool) ->
     })
 }
 
+fn normalize_domain_entry(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once(':') {
+        s = host.to_string();
+    }
+    s.trim_start_matches('*').trim().to_string()
+}
+
 pub fn build_domain_ip_ruleset_content(domains: &[String], ips: &[String]) -> Value {
     let mut rules: Vec<Value> = Vec::new();
 
@@ -615,15 +711,15 @@ pub fn build_domain_ip_ruleset_content(domains: &[String], ips: &[String]) -> Va
     let mut domain_suffixes = Vec::new();
     let mut full_domains = Vec::new();
     for d in domains {
-        let trimmed = d.trim();
+        let trimmed = normalize_domain_entry(d);
         if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('.') {
-            domain_suffixes.push(trimmed.to_string());
+            domain_suffixes.push(trimmed);
         } else {
             domain_suffixes.push(format!(".{}", trimmed));
-            full_domains.push(trimmed.to_string());
+            full_domains.push(trimmed);
         }
     }
     if !domain_suffixes.is_empty() || !full_domains.is_empty() {
@@ -653,29 +749,6 @@ pub fn build_domain_ip_ruleset_content(domains: &[String], ips: &[String]) -> Va
         rules.push(json!({ "ip_cidr": cidrs }));
     }
 
-    json!({
-        "version": 1,
-        "rules": rules
-    })
-}
-
-#[allow(dead_code)]
-pub fn build_ruleset_content(
-    processes: &[String],
-    domains: &[String],
-    ips: &[String],
-    is_proxy: bool,
-) -> Value {
-    let mut rules = build_process_ruleset_content(processes, is_proxy)["rules"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if let Some(ip_rules) = build_process_ip_ruleset_content(processes, is_proxy)["rules"].as_array() {
-        rules.extend(ip_rules.iter().cloned());
-    }
-    if let Some(dom_rules) = build_domain_ip_ruleset_content(domains, ips)["rules"].as_array() {
-        rules.extend(dom_rules.iter().cloned());
-    }
     json!({
         "version": 1,
         "rules": rules
@@ -743,11 +816,25 @@ pub fn write_routing_rulesets(routing: &RoutingConfig) -> Result<(), String> {
     let write_and_sync = |p: &std::path::Path, content: &Value, name: &str| -> Result<(), String> {
         use std::io::Write;
         let data = serde_json::to_string_pretty(content).unwrap_or_default();
-        let mut f = std::fs::File::create(p)
-            .map_err(|e| format!("Не удалось открыть {}: {}", name, e))?;
-        f.write_all(data.as_bytes())
-            .map_err(|e| format!("Не удалось записать {}: {}", name, e))?;
-        let _ = f.sync_all();
+        let tmp = p.with_extension(format!("tmp.{}", Uuid::new_v4()));
+        {
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("Не удалось создать временный {}: {}", name, e))?;
+            f.write_all(data.as_bytes())
+                .map_err(|e| format!("Не удалось записать {}: {}", name, e))?;
+            let _ = f.sync_all();
+        }
+        if std::fs::rename(&tmp, p).is_err() {
+            let copy_res = std::fs::copy(&tmp, p);
+            let _ = std::fs::remove_file(&tmp);
+            if copy_res.is_err() {
+                let mut f = std::fs::File::create(p)
+                    .map_err(|e| format!("Не удалось открыть {}: {}", name, e))?;
+                f.write_all(data.as_bytes())
+                    .map_err(|e| format!("Не удалось записать {}: {}", name, e))?;
+                let _ = f.sync_all();
+            }
+        }
         Ok(())
     };
 
@@ -760,30 +847,6 @@ pub fn write_routing_rulesets(routing: &RoutingConfig) -> Result<(), String> {
     write_and_sync(&direct_ip_path, &direct_ip_content, "rules_direct_ip.json")?;
 
     Ok(())
-}
-
-#[allow(dead_code)]
-fn detect_physical_ipv4(server_ip: &str) -> Option<String> {
-    let target = if server_ip.parse::<std::net::Ipv4Addr>().is_ok() {
-        format!("{}:80", server_ip)
-    } else {
-        "8.8.8.8:80".to_string()
-    };
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect(&target).is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                let ip = local.ip().to_string();
-                if !ip.starts_with("127.")
-                    && !ip.starts_with("172.19.")
-                    && !ip.starts_with("169.254.")
-                    && ip != "0.0.0.0"
-                {
-                    return Some(ip);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn build_single_outbound(profile: &VpnProfile, tag: &str, bind_ipv4: Option<&str>, override_port: Option<u16>) -> Value {
@@ -1055,24 +1118,22 @@ pub fn parse_hop_port_ranges(
 ) -> (Vec<(u16, u16)>, Vec<u16>) {
     let mut ranges: Vec<(u16, u16)> = Vec::new();
     let mut singles: Vec<u16> = Vec::new();
-    for hop_opt in [hop_a, hop_b] {
-        if let Some(hop) = hop_opt {
-            for part in hop.split(',') {
-                let p = part.trim();
-                if p.is_empty() {
-                    continue;
+    for hop in [hop_a, hop_b].into_iter().flatten() {
+        for part in hop.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((start_s, end_s)) = p.split_once(':').or_else(|| p.split_once('-')) {
+                if let (Ok(s), Ok(e)) = (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>()) {
+                    let (min_p, max_p) = if s <= e { (s, e) } else { (e, s) };
+                    if min_p > 0 && max_p > 0 && !ranges.contains(&(min_p, max_p)) {
+                        ranges.push((min_p, max_p));
+                    }
                 }
-                if let Some((start_s, end_s)) = p.split_once(':').or_else(|| p.split_once('-')) {
-                    if let (Ok(s), Ok(e)) = (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>()) {
-                        let (min_p, max_p) = if s <= e { (s, e) } else { (e, s) };
-                        if min_p > 0 && max_p > 0 && !ranges.contains(&(min_p, max_p)) {
-                            ranges.push((min_p, max_p));
-                        }
-                    }
-                } else if let Ok(port_num) = p.parse::<u16>() {
-                    if port_num > 0 && !singles.contains(&port_num) {
-                        singles.push(port_num);
-                    }
+            } else if let Ok(port_num) = p.parse::<u16>() {
+                if port_num > 0 && !singles.contains(&port_num) {
+                    singles.push(port_num);
                 }
             }
         }
@@ -1242,11 +1303,7 @@ pub fn get_profile_candidate_ports(
     ports
 }
 
-#[allow(dead_code)]
-pub fn get_awg_candidate_ports(profile: &VpnProfile) -> Vec<u16> {
-    get_profile_candidate_ports(profile, None, None, 40)
-}
-
+#[cfg(test)]
 pub fn generate_singbox_config(
     profile: &VpnProfile,
     routing: &RoutingConfig,
@@ -1254,6 +1311,7 @@ pub fn generate_singbox_config(
     generate_singbox_config_with_port(profile, routing, None)
 }
 
+#[cfg(test)]
 pub fn generate_singbox_config_with_port(
     profile: &VpnProfile,
     routing: &RoutingConfig,
@@ -1271,6 +1329,7 @@ pub fn generate_singbox_config_internal(
     generate_singbox_config_with_bridge(profile, None, routing, override_port, None, for_mobile)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_bridge_profile_nodes(
     profile: &VpnProfile,
     node_tag: &str,
@@ -1564,11 +1623,15 @@ pub fn generate_singbox_config_with_bridge(
     if !for_mobile {
         // Dedicated internal proxy inbound that ALWAYS routes through the active VPN tunnel ("proxy")
         // regardless of split tunneling / whitelist settings, used for SSH fallback when ISP blocks direct SSH.
+        let mut internal_port = 2081u16;
+        while internal_port == routing.local_mixed_port || internal_port == routing.clash_api_port {
+            internal_port = internal_port.saturating_add(1);
+        }
         inbounds.push(json!({
             "type": "mixed",
             "tag": "vpn-tunnel-in",
             "listen": "127.0.0.1",
-            "listen_port": 2081
+            "listen_port": internal_port
         }));
     }
 
@@ -1733,10 +1796,12 @@ pub fn generate_singbox_config_with_bridge(
         }));
     }
 
-    route_rules.push(json!({
-        "ip_is_private": true,
-        "outbound": "direct"
-    }));
+    if routing.bypass_lan {
+        route_rules.push(json!({
+            "ip_is_private": true,
+            "outbound": "direct"
+        }));
+    }
 
     if for_mobile {
         route_rules.push(json!({
@@ -1795,23 +1860,6 @@ pub fn generate_singbox_config_with_bridge(
                 build_process_rules(&routing.direct_processes, "direct");
             route_rules.extend(direct_proc_routes);
             dns_rules.extend(direct_proc_dns);
-
-            let normalize_domain_entry = |raw: &str| -> String {
-                let mut s = raw.trim().to_ascii_lowercase();
-                if let Some(rest) = s.strip_prefix("https://") {
-                    s = rest.to_string();
-                } else if let Some(rest) = s.strip_prefix("http://") {
-                    s = rest.to_string();
-                }
-                if let Some((host, _)) = s.split_once('/') {
-                    s = host.to_string();
-                }
-                if let Some((host, _)) = s.split_once(':') {
-                    s = host.to_string();
-                }
-                s = s.trim_start_matches('*').trim().to_string();
-                s
-            };
 
             let mut domain_suffixes = Vec::new();
             let mut full_domains = Vec::new();
@@ -2062,25 +2110,8 @@ pub fn generate_singbox_config_with_bridge(
         "dns-remote"
     };
 
-    let remote_dns_host = routing
-        .remote_dns
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("udp://")
-        .split('/')
-        .next()
-        .unwrap_or("1.1.1.1")
-        .to_string();
-
-    let direct_dns_host = routing
-        .direct_dns
-        .trim()
-        .trim_start_matches("udp://")
-        .split('/')
-        .next()
-        .unwrap_or("77.88.8.8")
-        .to_string();
+    let remote_dns_host = sanitize_dns_host(&routing.remote_dns, "1.1.1.1");
+    let direct_dns_host = sanitize_dns_host(&routing.direct_dns, "77.88.8.8");
 
     let is_tcp_only = profile.protocol == "ssh"
         || profile.protocol == "shadowtls"
@@ -2169,6 +2200,7 @@ pub fn generate_mobile_singbox_config(profile: &VpnProfile, routing: &RoutingCon
     cfg
 }
 
+#[cfg(any(target_os = "android", test))]
 fn is_android_package_id(entry: &str) -> bool {
     let t = entry.trim();
     !t.is_empty()
@@ -2179,10 +2211,12 @@ fn is_android_package_id(entry: &str) -> bool {
         && !t.chars().any(char::is_whitespace)
 }
 
+#[cfg(any(target_os = "android", test))]
 pub fn generate_android_runtime_singbox_config(profile: &VpnProfile, routing: &RoutingConfig) -> Value {
     generate_android_runtime_singbox_config_with_bridge(profile, None, routing)
 }
 
+#[cfg(any(target_os = "android", test))]
 pub fn generate_android_runtime_singbox_config_with_bridge(
     profile: &VpnProfile,
     entry_profile: Option<&VpnProfile>,
@@ -2561,14 +2595,12 @@ fn build_wireguard_endpoint(
             let trimmed = pka.trim();
             if let Ok(num) = trimmed.parse::<u32>() {
                 num
-            } else if let Some(first) = trimmed
-                .split('-')
-                .next()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-            {
-                first
             } else {
-                25
+                trimmed
+                    .split('-')
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(25)
             }
         } else {
             25
@@ -2786,7 +2818,7 @@ fn build_wireguard_endpoint(
         vless_detour_opt = Some(json!({
             "type": "vless",
             "tag": detour_tag,
-            "server": profile.server,
+            "server": strip_ip_brackets(&profile.server),
             "server_port": profile.vless_port.unwrap_or(443),
             "uuid": profile.uuid.clone().unwrap_or_else(|| profile.password.clone()),
             "flow": flow,
@@ -2955,10 +2987,12 @@ pub fn generate_multi_singbox_config(
             "outbound": "block"
         }));
     }
-    route_rules.push(json!({
-        "ip_is_private": true,
-        "outbound": "direct"
-    }));
+    if routing.bypass_lan {
+        route_rules.push(json!({
+            "ip_is_private": true,
+            "outbound": "direct"
+        }));
+    }
     route_rules.push(json!({
         "domain_suffix": ["steamcontent.com", "steamserver.net"],
         "outbound": "direct"
@@ -3022,16 +3056,20 @@ pub fn generate_multi_singbox_config(
         }
 
         if !domain_suffixes.is_empty() || !full_domains.is_empty() {
-            dns_rules.push(json!({
-                "domain_suffix": domain_suffixes.clone(),
-                "domain": full_domains.clone(),
-                "server": "dns-direct"
-            }));
-            route_rules.push(json!({
-                "domain_suffix": domain_suffixes,
-                "domain": full_domains,
-                "outbound": "direct"
-            }));
+            let mut dns_rule = serde_json::Map::new();
+            let mut route_rule = serde_json::Map::new();
+            if !domain_suffixes.is_empty() {
+                dns_rule.insert("domain_suffix".to_string(), json!(domain_suffixes.clone()));
+                route_rule.insert("domain_suffix".to_string(), json!(domain_suffixes));
+            }
+            if !full_domains.is_empty() {
+                dns_rule.insert("domain".to_string(), json!(full_domains.clone()));
+                route_rule.insert("domain".to_string(), json!(full_domains));
+            }
+            dns_rule.insert("server".to_string(), json!("dns-direct"));
+            route_rule.insert("outbound".to_string(), json!("direct"));
+            dns_rules.push(Value::Object(dns_rule));
+            route_rules.push(Value::Object(route_rule));
         }
 
         if !routing.proxy_ips.is_empty() {
@@ -3073,25 +3111,8 @@ pub fn generate_multi_singbox_config(
         "dns-remote"
     };
 
-    let remote_dns_host = routing
-        .remote_dns
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("udp://")
-        .split('/')
-        .next()
-        .unwrap_or("1.1.1.1")
-        .to_string();
-
-    let direct_dns_host = routing
-        .direct_dns
-        .trim()
-        .trim_start_matches("udp://")
-        .split('/')
-        .next()
-        .unwrap_or("77.88.8.8")
-        .to_string();
+    let remote_dns_host = sanitize_dns_host(&routing.remote_dns, "1.1.1.1");
+    let direct_dns_host = sanitize_dns_host(&routing.direct_dns, "77.88.8.8");
 
     let all_tcp_only = !profiles.is_empty()
         && profiles
@@ -3418,7 +3439,7 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
         if !psk.is_empty() {
             params.push_str(&format!("&psk={}", urlencoding::encode(psk)));
         }
-        if let Some(ref hop) = profile.hop_ports.as_ref().or(profile.awg_hop_ports.as_ref()) {
+        if let Some(hop) = profile.hop_ports.as_ref().or(profile.awg_hop_ports.as_ref()) {
             if !hop.trim().is_empty() {
                 params.push_str(&format!("&hop_ports={}", urlencoding::encode(hop.trim())));
             }
@@ -3855,9 +3876,10 @@ pub fn build_awg_conf(profile: &VpnProfile) -> String {
     conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
     conf.push_str(&format!("Endpoint = {}\n", endpoint_str));
 
-    let pk = profile.awg_persistent_keepalive.as_deref().unwrap_or_else(|| {
-        if is_v31 { "25-35" } else { "25" }
-    });
+    let pk = profile
+        .awg_persistent_keepalive
+        .as_deref()
+        .unwrap_or(if is_v31 { "25-35" } else { "25" });
     conf.push_str(&format!("PersistentKeepalive = {}\n", pk));
 
     conf
@@ -4097,6 +4119,7 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
         .unwrap_or_else(|| format!("{} ({})", server, scheme.to_uppercase()));
 
     let mut sni = "www.bing.com".to_string();
+    let mut sni_explicit = false;
     let mut insecure = true;
     let mut insecure_explicit = false;
     let mut obfs_password = None;
@@ -4119,7 +4142,12 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             "listen_port" | "listenport" | "lp" => {
                 listen_port = v.parse().ok();
             }
-            "sni" | "peer" => sni = v.to_string(),
+            "sni" | "peer" => {
+                if !v.trim().is_empty() {
+                    sni = v.to_string();
+                    sni_explicit = true;
+                }
+            }
             "insecure" | "allow_insecure" | "allowInsecure" => {
                 insecure = v == "1" || v.eq_ignore_ascii_case("true");
                 insecure_explicit = true;
@@ -4182,10 +4210,8 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
                     st_password = Some(v.to_string());
                 }
             }
-            "password" => {
-                if !v.is_empty() {
-                    query_password = Some(v.to_string());
-                }
+            "password" if !v.is_empty() => {
+                query_password = Some(v.to_string());
             }
             _ => {}
         }
@@ -4207,7 +4233,7 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
                 password: uuid.clone(),
                 uuid: Some(uuid),
                 ws_path: ws_path.or_else(|| Some("/neuroveil-ws".to_string())),
-                cdn_host: cdn_host.or_else(|| Some(sni)),
+                cdn_host: cdn_host.or(Some(sni)),
                 ..Default::default()
             };
             prof.uri = build_profile_uri(&prof);
@@ -4253,6 +4279,11 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
         let user_pass = urlencoding::decode(parsed.username())
             .unwrap_or_else(|_| parsed.username().to_string());
         let ss_pass = query_password.unwrap_or(user_pass);
+        let st_sni = if sni_explicit {
+            sni
+        } else {
+            "www.microsoft.com".to_string()
+        };
         let mut prof = VpnProfile {
             id: Uuid::new_v4().to_string(),
             name,
@@ -4260,8 +4291,8 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             server,
             port,
             listen_port,
-            sni: sni.clone(),
-            shadowtls_sni: Some(sni),
+            sni: st_sni.clone(),
+            shadowtls_sni: Some(st_sni),
             shadowtls_password: st_password.or_else(|| Some(ss_pass.clone())),
             password: ss_pass,
             ss_method: ss_method.or_else(|| Some("2022-blake3-aes-128-gcm".to_string())),
@@ -4361,7 +4392,7 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             .get("relay")
             .cloned()
             .filter(|s| !s.trim().is_empty());
-        let effective_sni = if sni.trim().is_empty() {
+        let effective_sni = if !sni_explicit || sni.trim().is_empty() {
             "www.cloudflare.com".to_string()
         } else {
             sni
@@ -4399,7 +4430,7 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             name,
             protocol: "ssh".to_string(),
             server,
-            port: if port == 443 { 22 } else { port },
+            port: parsed.port().unwrap_or(22),
             sni: if user.is_empty() { "root".to_string() } else { user },
             insecure: false,
             password,
@@ -4499,9 +4530,8 @@ fn parse_shadowsocks_uri(uri_str: &str) -> Result<VpnProfile, String> {
         }
     }
 
-    let (method, password, server, port) = if user_host_part.contains('@') {
+    let (method, password, server, port) = if let Some((userinfo, host_port)) = user_host_part.split_once('@') {
         // Standard SIP002 format: [userinfo]@[server]:[port]
-        let (userinfo, host_port) = user_host_part.split_once('@').unwrap();
         let (m, p) = if let Some(decoded) = decode_b64_str(userinfo) {
             if let Some((m, p)) = decoded.split_once(':') {
                 (m.to_string(), p.to_string())
@@ -4575,36 +4605,34 @@ fn parse_shadowsocks_uri(uri_str: &str) -> Result<VpnProfile, String> {
 
 pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
     let raw = uri_str.trim();
-    let lower = raw.to_lowercase();
+    let lower = raw.to_ascii_lowercase();
     let is_explicit_wg = lower.starts_with("wg://") || lower.starts_with("wireguard://");
     let is_explicit_awg2 = lower.starts_with("awg2://");
     let is_explicit_awg_quic = lower.starts_with("awgquic://");
     let is_explicit_awg_vless = lower.starts_with("awgvless://");
     let is_explicit_enigma = lower.starts_with("enigma://");
     let is_explicit_hydra = lower.starts_with("hydra://") || lower.starts_with("enigmav2://");
-    let without_scheme = if lower.starts_with("hydra://") {
-        &raw[8..]
-    } else if lower.starts_with("enigmav2://") {
-        &raw[11..]
-    } else if is_explicit_enigma {
-        &raw[9..]
-    } else if let Some(s) = raw.strip_prefix("awg://") {
-        s
-    } else if let Some(s) = raw.strip_prefix("amneziawg://") {
-        s
-    } else if let Some(s) = raw.strip_prefix("awg2://") {
-        s
-    } else if let Some(s) = raw.strip_prefix("awgquic://") {
-        s
-    } else if let Some(s) = raw.strip_prefix("awgvless://") {
-        s
-    } else if let Some(s) = raw.strip_prefix("wg://") {
-        s
-    } else if let Some(s) = raw.strip_prefix("wireguard://") {
-        s
-    } else {
-        raw
-    };
+    let without_scheme = [
+        "hydra://",
+        "enigmav2://",
+        "enigma://",
+        "amneziawg://",
+        "awgquic://",
+        "awgvless://",
+        "awg2://",
+        "awg://",
+        "wireguard://",
+        "wg://",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        if lower.starts_with(prefix) {
+            Some(&raw[prefix.len()..])
+        } else {
+            None
+        }
+    })
+    .unwrap_or(raw);
 
     let (body, fragment) = match without_scheme.split_once('#') {
         Some((b, f)) => (b, Some(f)),
@@ -5476,7 +5504,7 @@ fn parse_singbox_outbound(
                 .as_array()
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_str())
-                .and_then(|s| s.split(|c: char| c == ':' || c == '-').next())
+                .and_then(|s| s.split([':', '-']).next())
                 .and_then(|s| s.trim().parse::<u64>().ok())
         })
         .unwrap_or(default_port) as u16;
@@ -5686,7 +5714,7 @@ pub fn parse_multi_profiles_input(content: &str) -> Result<Vec<VpnProfile>, Stri
             continue;
         }
 
-        let lower = line.to_lowercase();
+        let lower = line.to_ascii_lowercase();
         let mut earliest: Option<(usize, &str)> = None;
         for &sch in SCHEMES {
             if let Some(pos) = lower.find(sch) {
@@ -5847,14 +5875,41 @@ pub fn parse_multi_zip_bytes(bytes: &[u8]) -> Result<Vec<VpnProfile>, String> {
 }
 
 pub mod urlencoding {
+    /// RFC 3986 percent-encoding (encodes space as `%20`, preserves unreserved `-_.~`).
     pub fn encode(input: &str) -> String {
-        url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(input.len() + 8);
+        for &b in input.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+        out
     }
+
+    /// RFC 3986 percent-decoding (preserves `+`, `=`, `&` in Base64 keys, passwords, and fragments).
     pub fn decode(input: &str) -> Result<String, ()> {
-        let decoded: String = url::form_urlencoded::parse(input.as_bytes())
-            .map(|(k, v)| if v.is_empty() { k.to_string() } else { format!("{}={}", k, v) })
-            .collect();
-        Ok(decoded)
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out).map_err(|_| ())
     }
 }
 
@@ -5930,7 +5985,7 @@ pub fn reset_stale_app_sockets(proxy_processes: &[String]) {
             if trimmed.is_empty() {
                 continue;
             }
-            let lower = trimmed.to_lowercase();
+            let lower = trimmed.to_ascii_lowercase();
             if lower.contains("telegram") {
                 target_names.insert("telegram.exe".to_string());
             }
@@ -5970,7 +6025,7 @@ pub fn reset_stale_app_sockets(proxy_processes: &[String]) {
         let mut target_pids = std::collections::HashSet::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(0x00000002, 0); // TH32CS_SNAPPROCESS = 2
-            if snap as isize > 0 && snap as isize != -1 {
+            if !snap.is_null() && snap as isize != -1 {
                 let mut entry: ProcessEntry32W = std::mem::zeroed();
                 entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
                 if Process32FirstW(snap, &mut entry) != 0 {
@@ -6003,11 +6058,23 @@ pub fn reset_stale_app_sockets(proxy_processes: &[String]) {
             if size == 0 {
                 return;
             }
-            let mut buf = vec![0u8; size as usize];
-            if GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, 2, 5, 0) != 0 {
-                return;
+            let mut buf = Vec::new();
+            let mut ok = false;
+            for _ in 0..3 {
+                // Over-allocate slightly to avoid ERROR_INSUFFICIENT_BUFFER (122) under churn
+                let alloc = (size as usize).saturating_add(4096);
+                buf.resize(alloc, 0u8);
+                size = alloc as u32;
+                let rc = GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, 2, 5, 0);
+                if rc == 0 {
+                    ok = true;
+                    break;
+                }
+                if rc != 122 {
+                    break;
+                }
             }
-            if buf.len() < 4 {
+            if !ok || buf.len() < 4 {
                 return;
             }
             let num_entries = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
@@ -6246,6 +6313,7 @@ Endpoint = 1.2.3.4:51820
 
     #[test]
     fn test_singbox_client_validation_both_protocols() {
+        let _guard = RULESET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let singbox_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -6454,7 +6522,7 @@ PersistentKeepalive = 25
             protocol: "shadowtls".to_string(),
             server: "1.2.3.4".to_string(),
             port: 8443,
-            password: "ss-pass-secret".to_string(),
+            password: "MDEyMzQ1Njc4OWFiY2RlZg==".to_string(),
             ss_method: Some("2022-blake3-aes-128-gcm".to_string()),
             shadowtls_password: Some("st-pass-secret".to_string()),
             shadowtls_sni: Some("gateway.icloud.com".to_string()),
@@ -6509,8 +6577,15 @@ PersistentKeepalive = 25
             .join("bin")
             .join("sing-box.exe");
         if singbox_bin.exists() {
+            // `override_android_vpn` is rejected by desktop `sing-box check` on Windows/Linux hosts;
+            // strip it only in the temp validation copy after verifying it is present in the Android bundle.
+            let mut check_val: Value = serde_json::from_str(&multi_json).unwrap();
+            assert_eq!(check_val["route"]["override_android_vpn"], json!(true));
+            if let Some(route_obj) = check_val.get_mut("route").and_then(|v| v.as_object_mut()) {
+                route_obj.remove("override_android_vpn");
+            }
             let temp_multi = std::env::temp_dir().join("test_singbox_multi_bundle.json");
-            std::fs::write(&temp_multi, &multi_json).unwrap();
+            std::fs::write(&temp_multi, serde_json::to_string_pretty(&check_val).unwrap()).unwrap();
             let out_multi = std::process::Command::new(&singbox_bin)
                 .args(["check", "-c", temp_multi.to_str().unwrap()])
                 .output()
@@ -6530,13 +6605,15 @@ PersistentKeepalive = 25
     #[test]
     fn test_desktop_process_ruleset_precedence_and_awg_mtu() {
         let _guard = RULESET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut routing = RoutingConfig::default();
-        routing.mode = "tun".to_string();
-        routing.split_tunneling = true;
-        routing.default_outbound = "direct".to_string();
-        routing.direct_domains = vec![".ru".to_string(), ".su".to_string()];
-        routing.proxy_processes = vec!["Tanki.exe".to_string()];
-        routing.direct_processes = vec!["lgc.exe".to_string()];
+        let routing = RoutingConfig {
+            mode: "tun".to_string(),
+            split_tunneling: true,
+            default_outbound: "direct".to_string(),
+            direct_domains: vec![".ru".to_string(), ".su".to_string()],
+            proxy_processes: vec!["Tanki.exe".to_string()],
+            direct_processes: vec!["lgc.exe".to_string()],
+            ..Default::default()
+        };
 
         let awg_prof = VpnProfile {
             id: "awg-vless-test".to_string(),
@@ -6673,9 +6750,11 @@ PersistentKeepalive = 25
 
     #[test]
     fn test_android_runtime_config_omits_experimental_clash_api() {
-        let mut routing = RoutingConfig::default();
-        routing.mode = "tun".to_string();
-        routing.split_tunneling = false;
+        let routing = RoutingConfig {
+            mode: "tun".to_string(),
+            split_tunneling: false,
+            ..Default::default()
+        };
 
         let prof = VpnProfile {
             id: "android-vless-test".to_string(),
@@ -6699,8 +6778,12 @@ PersistentKeepalive = 25
             .join("bin")
             .join("sing-box.exe");
         if singbox_bin.exists() {
+            let mut check_cfg = cfg.clone();
+            if let Some(route_obj) = check_cfg.get_mut("route").and_then(|v| v.as_object_mut()) {
+                route_obj.remove("override_android_vpn");
+            }
             let temp_cfg = std::env::temp_dir().join("test_android_no_clash_api_cfg.json");
-            std::fs::write(&temp_cfg, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            std::fs::write(&temp_cfg, serde_json::to_string_pretty(&check_cfg).unwrap()).unwrap();
             let out = std::process::Command::new(&singbox_bin)
                 .args(["check", "-c", temp_cfg.to_str().unwrap()])
                 .output()
@@ -6717,6 +6800,7 @@ PersistentKeepalive = 25
 
     #[test]
     fn test_enigma_uri_roundtrip_and_config() {
+        let _guard = RULESET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let kb = crate::enigma::EnigmaKeybook::generate().unwrap();
         let kb_b64 = kb.to_base64();
         let mut prof = VpnProfile {
@@ -6746,8 +6830,10 @@ PersistentKeepalive = 25
         assert_eq!(parsed.hop_ports.as_deref(), Some("20000:65000"));
 
         prof.uri = uri;
-        let mut routing = RoutingConfig::default();
-        routing.mode = "tun".to_string();
+        let routing = RoutingConfig {
+            mode: "tun".to_string(),
+            ..Default::default()
+        };
         let cfg = generate_singbox_config_with_port(&prof, &routing, Some(49152));
         let ep = cfg["endpoints"][0].clone();
         assert_eq!(ep["type"], json!("wireguard"));
@@ -6764,9 +6850,12 @@ PersistentKeepalive = 25
 
     #[test]
     fn test_bridge_2hop_configs_and_singbox_check() {
-        let mut routing = RoutingConfig::default();
-        routing.mode = "tun".to_string();
-        routing.split_tunneling = false;
+        let _guard = RULESET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let routing = RoutingConfig {
+            mode: "tun".to_string(),
+            split_tunneling: false,
+            ..Default::default()
+        };
 
         let valid_priv = "vKYKrbcUQj34y1N3ZHwB+dNXJgk3b2oJZ5EuH0hqhLY=";
         let valid_pub = "fN7baW+3+uBNuwSQsO+lwD6GkP3oNucDfn5UW1EWphQ=";
@@ -7033,20 +7122,22 @@ PersistentKeepalive = 25
     #[test]
     fn test_desktop_dns_rulesets_contain_no_ip_cidr_and_no_legacy_warning() {
         let _guard = RULESET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut routing = RoutingConfig::default();
-        routing.mode = "tun".to_string();
-        routing.split_tunneling = true;
-        routing.default_outbound = "direct".to_string();
-        routing.proxy_processes = vec![
-            "Telegram.exe".to_string(),
-            "Discord.exe".to_string(),
-            "destiny2.exe".to_string(),
-        ];
-        routing.direct_processes = vec!["yandex.exe".to_string()];
-        routing.proxy_domains = vec!["bungie.net".to_string(), "deadorbit.net".to_string()];
-        routing.direct_domains = vec![".ru".to_string()];
-        routing.proxy_ips = vec!["1.2.3.4".to_string(), "5.6.7.0/24".to_string()];
-        routing.direct_ips = vec!["9.8.7.6".to_string()];
+        let routing = RoutingConfig {
+            mode: "tun".to_string(),
+            split_tunneling: true,
+            default_outbound: "direct".to_string(),
+            proxy_processes: vec![
+                "Telegram.exe".to_string(),
+                "Discord.exe".to_string(),
+                "destiny2.exe".to_string(),
+            ],
+            direct_processes: vec!["yandex.exe".to_string()],
+            proxy_domains: vec!["bungie.net".to_string(), "deadorbit.net".to_string()],
+            direct_domains: vec![".ru".to_string()],
+            proxy_ips: vec!["1.2.3.4".to_string(), "5.6.7.0/24".to_string()],
+            direct_ips: vec!["9.8.7.6".to_string()],
+            ..Default::default()
+        };
 
         let prof = VpnProfile {
             id: "enigma-dns-test".to_string(),
@@ -7263,5 +7354,36 @@ PersistentKeepalive = 25
         assert_eq!(ip_to_cidr("2001:db8::/32"), "2001:db8::/32");
         assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
         assert_eq!(format_host_port("1.2.3.4", 443), "1.2.3.4:443");
+    }
+
+    #[test]
+    fn test_urlencoding_base64_and_dns_sanitization_and_utf8_process_rules() {
+        // 1. urlencoding must preserve Base64 '+', '/', '=', and '&' round-trip safely
+        let b64_key = "a+b/c=d&e%20f мир";
+        let enc = urlencoding::encode(b64_key);
+        assert!(!enc.contains('+'), "encode must percent-escape '+': {}", enc);
+        assert!(!enc.contains('='), "encode must percent-escape '=': {}", enc);
+        assert!(!enc.contains('&'), "encode must percent-escape '&': {}", enc);
+        assert_eq!(urlencoding::decode(&enc).unwrap(), b64_key);
+
+        // 2. Uppercase AWG URI scheme & Base64 key with '+' must parse cleanly
+        let uri = "AWG://a%2Bb%2Fc%3D@198.51.100.10:44333?pub=DRRsYgL85ZNKPjyVKOKnGdT76CcZpEyTDAulvxZtumc%3D#Test";
+        let parsed = parse_profile_uri(uri).expect("parse uppercase AWG URI");
+        assert_eq!(parsed.protocol, "amneziawg");
+        assert_eq!(parsed.awg_private_key.as_deref(), Some("a+b/c="));
+        assert_eq!(parsed.server, "198.51.100.10");
+        assert_eq!(parsed.port, 44333);
+
+        // 3. sanitize_dns_host handles schemes, ports, IPv6 brackets, and blanks
+        assert_eq!(sanitize_dns_host("", "1.1.1.1"), "1.1.1.1");
+        assert_eq!(sanitize_dns_host("tls://dns.quad9.net:853/dns-query", "1.1.1.1"), "dns.quad9.net");
+        assert_eq!(sanitize_dns_host("https://1.1.1.1/dns-query", "8.8.8.8"), "1.1.1.1");
+        assert_eq!(sanitize_dns_host("[2001:4860:4860::8888]:853", "1.1.1.1"), "2001:4860:4860::8888");
+
+        // 4. build_process_rules must not panic on non-ASCII uppercase characters whose
+        //    to_lowercase() changes UTF-8 byte length (e.g. Turkish 'İ' -> 'i\u{307}').
+        let (dns_rules, route_rules) =
+            build_process_rules(&["C:\\İ\\App.exe".to_string(), "İstanbul.exe".to_string()], "proxy");
+        assert!(!dns_rules.is_empty() && !route_rules.is_empty());
     }
 }

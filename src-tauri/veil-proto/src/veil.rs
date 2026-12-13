@@ -75,11 +75,21 @@ impl VeilTunnelHandle {
     }
 }
 
+type UdpFlowMap = Arc<Mutex<HashMap<u32, mpsc::Sender<(TargetAddr, Bytes)>>>>;
+
 struct ActiveQuicSession {
     conn: Connection,
-    #[allow(dead_code)]
     endpoint: Endpoint,
-    udp_flows: Arc<Mutex<HashMap<u32, mpsc::Sender<(TargetAddr, Bytes)>>>>,
+    udp_flows: UdpFlowMap,
+    dgram_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveQuicSession {
+    fn drop(&mut self) {
+        self.dgram_task.abort();
+        self.conn.close(0u32.into(), b"shutdown");
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
 }
 
 struct VeilHybridTransport {
@@ -92,6 +102,8 @@ struct VeilHybridTransport {
     auto_fallback: bool,
     quic_timeout: Duration,
     recovery_interval: Duration,
+    started_at: Instant,
+    stop_flag: Arc<AtomicBool>,
     quic_session: AsyncMutex<Option<Arc<ActiveQuicSession>>>,
     quic_sni_mode: AtomicU8,
     in_fallback: AtomicBool,
@@ -103,11 +115,8 @@ struct VeilHybridTransport {
 }
 
 impl VeilHybridTransport {
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
     }
 
     async fn resolve_server_socket(&self) -> Result<SocketAddr, String> {
@@ -116,20 +125,26 @@ impl VeilHybridTransport {
             .trim()
             .trim_start_matches('[')
             .trim_end_matches(']');
-        let mut addrs = tokio::net::lookup_host((clean_host, self.server_port))
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, self.server_port))
             .await
             .map_err(|e| {
                 format!(
                     "DNS lookup failed for {}:{}: {}",
                     clean_host, self.server_port, e
                 )
-            })?;
-        addrs.next().ok_or_else(|| {
-            format!(
-                "No IP addresses found for {}:{}",
-                clean_host, self.server_port
-            )
-        })
+            })?
+            .collect();
+        addrs
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.into_iter().next())
+            .ok_or_else(|| {
+                format!(
+                    "No IP addresses found for {}:{}",
+                    clean_host, self.server_port
+                )
+            })
     }
 
     fn build_quinn_client_config(&self, enable_sni: bool) -> Result<QuinnClientConfig, String> {
@@ -224,13 +239,12 @@ impl VeilHybridTransport {
         self.metrics
             .set_status(format!("QUIC/H3 connected ({} ms)", rtt));
 
-        let udp_flows: Arc<Mutex<HashMap<u32, mpsc::Sender<(TargetAddr, Bytes)>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let udp_flows: UdpFlowMap = Arc::new(Mutex::new(HashMap::new()));
 
         // Spawn QUIC RFC 9221 DATAGRAM reader loop for all UDP flows on this connection
         let dgram_conn = conn.clone();
         let dgram_flows = udp_flows.clone();
-        tokio::spawn(async move {
+        let dgram_task = tokio::spawn(async move {
             loop {
                 let pkt = match dgram_conn.read_datagram().await {
                     Ok(p) => p,
@@ -263,6 +277,7 @@ impl VeilHybridTransport {
             conn,
             endpoint,
             udp_flows,
+            dgram_task,
         }))
     }
 
@@ -319,17 +334,36 @@ impl VeilHybridTransport {
         }
     }
 
-    async fn get_quic_session(&self) -> Result<Arc<ActiveQuicSession>, String> {
-        // Check if we're in cooldown after falling back to Stealth TCP/H2
+    fn is_in_fallback_cooldown(&self) -> bool {
         if self.in_fallback.load(Ordering::Relaxed) && self.auto_fallback {
-            let elapsed_ms = Self::now_ms()
+            let elapsed_ms = self
+                .elapsed_ms()
                 .saturating_sub(self.last_fallback_at_ms.load(Ordering::Relaxed));
             if elapsed_ms < self.recovery_interval.as_millis() as u64 {
-                return Err("QUIC in fallback cooldown".to_string());
+                return true;
             }
+        }
+        false
+    }
+
+    async fn get_quic_session(&self) -> Result<Arc<ActiveQuicSession>, String> {
+        if self.stop_flag.load(Ordering::Relaxed) {
+            return Err("Veil tunnel stopped".to_string());
+        }
+        // Fast-path check before acquiring lock
+        if self.is_in_fallback_cooldown() {
+            return Err("QUIC in fallback cooldown".to_string());
         }
 
         let mut guard = self.quic_session.lock().await;
+        if self.stop_flag.load(Ordering::Relaxed) {
+            *guard = None;
+            return Err("Veil tunnel stopped".to_string());
+        }
+        // Re-check cooldown after acquiring lock to prevent serial dial storms
+        if self.is_in_fallback_cooldown() {
+            return Err("QUIC in fallback cooldown".to_string());
+        }
         if let Some(existing) = guard.as_ref() {
             if existing.conn.close_reason().is_none() {
                 return Ok(existing.clone());
@@ -339,6 +373,9 @@ impl VeilHybridTransport {
 
         match self.dial_quic().await {
             Ok(session) => {
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    return Err("Veil tunnel stopped".to_string());
+                }
                 if self.in_fallback.swap(false, Ordering::Relaxed) {
                     push_log(
                         &self.logs,
@@ -352,7 +389,7 @@ impl VeilHybridTransport {
                 if self.auto_fallback {
                     let first_switch = !self.in_fallback.swap(true, Ordering::Relaxed);
                     self.last_fallback_at_ms
-                        .store(Self::now_ms(), Ordering::Relaxed);
+                        .store(self.elapsed_ms(), Ordering::Relaxed);
                     if first_switch {
                         self.metrics.fallback_count.fetch_add(1, Ordering::Relaxed);
                         self.metrics.set_transport("Veil Stealth Fallback (TLS/H2)");
@@ -478,10 +515,8 @@ impl VeilHybridTransport {
             while let Some((target, payload)) = rx_in.recv().await {
                 let dgram = encode_quic_udp_datagram(flow_id, &target, &payload);
                 if let Some(max_sz) = conn.max_datagram_size() {
-                    if dgram.len() <= max_sz {
-                        if conn.send_datagram(dgram).is_err() {
-                            break;
-                        }
+                    if dgram.len() <= max_sz && conn.send_datagram(dgram).is_err() {
+                        break;
                     }
                 } else {
                     break;
@@ -582,6 +617,8 @@ pub fn start_veil_client_tunnel(
         auto_fallback: cfg.auto_fallback,
         quic_timeout: Duration::from_millis(cfg.quic_timeout_ms.clamp(400, 10_000)),
         recovery_interval: Duration::from_secs(cfg.fallback_recovery_secs.max(5)),
+        started_at: Instant::now(),
+        stop_flag: stop_flag.clone(),
         quic_session: AsyncMutex::new(None),
         quic_sni_mode: AtomicU8::new(QUIC_SNI_AUTO),
         in_fallback: AtomicBool::new(false),
@@ -594,8 +631,15 @@ pub fn start_veil_client_tunnel(
 
     // Eagerly warm up QUIC (or trigger immediate Stealth H2 fallback) in background
     let warm_t = transport.clone();
-    tokio::spawn(async move {
-        if warm_t.get_quic_session().await.is_err() && warm_t.auto_fallback {
+    let warm_stop = stop_flag.clone();
+    let warm_handle = tokio::spawn(async move {
+        if warm_stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if warm_t.get_quic_session().await.is_err()
+            && warm_t.auto_fallback
+            && !warm_stop.load(Ordering::Relaxed)
+        {
             match warm_t.h2_fallback.probe_connectivity().await {
                 Ok(rtt) => {
                     warm_t
@@ -615,6 +659,18 @@ pub fn start_veil_client_tunnel(
                 }
             }
         }
+    });
+
+    // Shutdown watcher: closes active QUIC endpoint & aborts warm-up when stop_flag is set
+    let stop_watch = stop_flag.clone();
+    let close_t = transport.clone();
+    tokio::spawn(async move {
+        while !stop_watch.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        warm_handle.abort();
+        let mut g = close_t.quic_session.lock().await;
+        *g = None;
     });
 
     let dyn_transport: Arc<dyn VeilTransport> = transport;

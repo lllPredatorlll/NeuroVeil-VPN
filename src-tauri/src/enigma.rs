@@ -8,7 +8,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -498,11 +498,13 @@ pub fn seal_handshake_with_salt(
     ))
 }
 
+pub type EnigmaHandshakeResult = (Vec<u8>, u32, [u8; 12], [u8; 32]);
+
 pub fn open_handshake(
     keybook: &EnigmaKeybook,
     wire_pkt: &[u8],
     now_secs: u64,
-) -> Result<(Vec<u8>, u32, [u8; 12], [u8; 32]), String> {
+) -> Result<EnigmaHandshakeResult, String> {
     if wire_pkt.len() < ENIGMA_WIRE_HEADER_LEN + 7 + ENIGMA_TAG_LEN {
         return Err("Enigma handshake packet too short".to_string());
     }
@@ -696,11 +698,16 @@ pub fn ensure_profile_keybook(
     b64_opt: Option<&str>,
     path_opt: Option<&str>,
 ) -> Result<(EnigmaKeybook, String), String> {
+    let safe_id: String = profile_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let safe_id = if safe_id.is_empty() { "profile".to_string() } else { safe_id };
     if let Some(b64) = b64_opt {
         if !b64.trim().is_empty() {
             let kb = EnigmaKeybook::from_base64(b64)?;
             let key_dir = app_data_dir.join("enigma_keys");
-            let file_path = key_dir.join(format!("{}.nvkey", profile_id));
+            let file_path = key_dir.join(format!("{}.nvkey", safe_id));
             let _ = kb.save_to_file(&file_path);
             return Ok((kb, file_path.to_string_lossy().to_string()));
         }
@@ -717,7 +724,7 @@ pub fn ensure_profile_keybook(
     }
     let fallback_path = app_data_dir
         .join("enigma_keys")
-        .join(format!("{}.nvkey", profile_id));
+        .join(format!("{}.nvkey", safe_id));
     if fallback_path.exists() {
         let kb = EnigmaKeybook::from_file(&fallback_path)?;
         return Ok((kb, fallback_path.to_string_lossy().to_string()));
@@ -809,7 +816,7 @@ pub fn start_enigma_client_tunnel(
                 let Ok(local_sock) = UdpSocket::from_std(std_local) else { return; };
                 let Ok(remote_sock) = UdpSocket::from_std(std_remote) else { return; };
 
-                let seq_counter = AtomicU64::new(1);
+                let mut seq_counter: u64 = 1;
                 let mut cur_data_key: Option<[u8; 32]> = None;
                 let mut prev_data_key: Option<[u8; 32]> = None;
                 let mut last_local_peer: Option<SocketAddr> = None;
@@ -838,11 +845,15 @@ pub fn start_enigma_client_tunnel(
 
                             if is_wg_handshake_packet(wg_pkt) || cur_data_key.is_none() {
                                 let mut rand_decoy = [0u8; 16];
-                                let _ = rng.fill(&mut rand_decoy);
+                                if rng.fill(&mut rand_decoy).is_err() {
+                                    continue;
+                                }
                                 let decoy_count = 1 + (rand_decoy[0] % 3); // 1..3 decoy packets per handshake
                                 for d_idx in 0..decoy_count {
                                     let mut d_rand = [0u8; 16];
-                                    let _ = rng.fill(&mut d_rand);
+                                    if rng.fill(&mut d_rand).is_err() {
+                                        break;
+                                    }
                                     let decoy = build_decoy_packet(&keybook, &d_rand, mimic_mode);
                                     let _ = remote_sock.send(&decoy).await;
                                     if d_idx + 1 < decoy_count {
@@ -852,7 +863,9 @@ pub fn start_enigma_client_tunnel(
                                 }
 
                                 let mut rand8 = [0u8; 8];
-                                let _ = rng.fill(&mut rand8);
+                                if rng.fill(&mut rand8).is_err() {
+                                    continue;
+                                }
                                 let now = unix_now_secs();
                                 if let Ok((wire_pkt, new_dk, meta)) = seal_handshake_with_salt(
                                     &keybook,
@@ -867,7 +880,7 @@ pub fn start_enigma_client_tunnel(
                                         cur_data_key = Some(new_dk);
                                     }
                                     let _ = remote_sock.send(&wire_pkt).await;
-                                    if let Ok(mut tel) = telemetry_clone.lock() {
+                                    let hs_num = if let Ok(mut tel) = telemetry_clone.lock() {
                                         tel.handshakes_sent += 1;
                                         tel.decoys_sent += decoy_count as u64;
                                         tel.packets_tx += 1;
@@ -881,10 +894,13 @@ pub fn start_enigma_client_tunnel(
                                             if meta.swapped { "⇄" } else { "" },
                                             decoy_count
                                         ));
-                                    }
+                                        tel.handshakes_sent
+                                    } else {
+                                        1
+                                    };
                                     push_log(format!(
                                         "[Enigma] Рукопожатие #{}: роторы [{:03}·{:03}·{:03}], мимикрия={}, {}B, swap={}, decoy={}",
-                                        telemetry_clone.lock().map(|t| t.handshakes_sent).unwrap_or(1),
+                                        hs_num,
                                         meta.r1, meta.r2, meta.r3,
                                         MimicMode::label(meta.mimic_mode),
                                         meta.wire_len,
@@ -893,7 +909,11 @@ pub fn start_enigma_client_tunnel(
                                     ));
                                 }
                             } else if let Some(dk) = cur_data_key {
-                                let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+                                let seq = seq_counter & 0x7FFF_FFFF_FFFF_FFFF;
+                                seq_counter = (seq.wrapping_add(1)) & 0x7FFF_FFFF_FFFF_FFFF;
+                                if seq_counter == 0 {
+                                    seq_counter = 1;
+                                }
                                 if let Ok(wire_pkt) = seal_data_packet(&keybook, &dk, session_id, seq, wg_pkt, mimic_mode) {
                                     let _ = remote_sock.send(&wire_pkt).await;
                                     if let Ok(mut tel) = telemetry_clone.lock() {
@@ -1127,26 +1147,26 @@ mod tests {
         let (dec_wg_data, dec_dsid, dec_dseq) = open_data_packet(&kb, &r_dk, &c_dt_bytes).unwrap();
         assert_eq!(dec_wg_data, wg_data);
         assert_eq!(dec_dsid, sid);
-        assert_eq!(dec_dseq, 778);
+        assert_eq!(dec_dseq, (1u64 << 63) | 778);
     }
 
     #[test]
     fn test_deterministic_wire_vector_for_android_cross_check() {
         let mut raw = vec![0u8; ENIGMA_KEYBOOK_LEN];
         raw[0..16].copy_from_slice(ENIGMA_KEYBOOK_MAGIC);
-        for i in 16..ENIGMA_KEYBOOK_LEN {
-            raw[i] = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
+        for (i, byte) in raw.iter_mut().enumerate().skip(16) {
+            *byte = ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8;
         }
         let kb = EnigmaKeybook::from_bytes(&raw).unwrap();
         let mut wg_init = vec![0u8; 148];
         wg_init[0] = 1;
-        for i in 4..148 {
-            wg_init[i] = ((i * 13 + 7) & 0xFF) as u8;
+        for (i, byte) in wg_init.iter_mut().enumerate().skip(4) {
+            *byte = ((i * 13 + 7) & 0xFF) as u8;
         }
         let mut wg_data = vec![0u8; 96];
         wg_data[0] = 4;
-        for i in 4..96 {
-            wg_data[i] = ((i * 19 + 3) & 0xFF) as u8;
+        for (i, byte) in wg_data.iter_mut().enumerate().skip(4) {
+            *byte = ((i * 19 + 3) & 0xFF) as u8;
         }
         let sid: u32 = 0xCAFEBABE;
         let rand8: [u8; 8] = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18];

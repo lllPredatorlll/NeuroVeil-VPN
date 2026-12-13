@@ -158,6 +158,13 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
+fn vpn_handle<'a, R: Runtime>(
+    app: &'a AppHandle<R>,
+) -> Result<tauri::State<'a, AndroidVpnHandle<R>>, String> {
+    app.try_state::<AndroidVpnHandle<R>>()
+        .ok_or_else(|| "Android VPN plugin not initialized".to_string())
+}
+
 pub fn start_vpn<R: Runtime>(
     app: &AppHandle<R>,
     config_json: String,
@@ -165,7 +172,7 @@ pub fn start_vpn<R: Runtime>(
     profile_id: String,
     protocol: String,
 ) -> Result<StartVpnResult, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     state
         .0
         .run_mobile_plugin::<StartVpnResult>(
@@ -181,7 +188,7 @@ pub fn start_vpn<R: Runtime>(
 }
 
 pub fn is_battery_optimization_ignored<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let res: BatteryOptResult = state
         .0
         .run_mobile_plugin("isBatteryOptimizationIgnored", serde_json::json!({}))
@@ -192,7 +199,7 @@ pub fn is_battery_optimization_ignored<R: Runtime>(app: &AppHandle<R>) -> Result
 pub fn request_battery_optimization_exemption<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<BatteryOptResult, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     state
         .0
         .run_mobile_plugin::<BatteryOptResult>(
@@ -203,7 +210,7 @@ pub fn request_battery_optimization_exemption<R: Runtime>(
 }
 
 pub fn stop_vpn<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let _: serde_json::Value = state
         .0
         .run_mobile_plugin("stopVpn", serde_json::json!({}))
@@ -212,7 +219,7 @@ pub fn stop_vpn<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 }
 
 pub fn get_vpn_status<R: Runtime>(app: &AppHandle<R>) -> Result<MobileVpnStatus, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     state
         .0
         .run_mobile_plugin::<MobileVpnStatus>("getVpnStatus", serde_json::json!({}))
@@ -220,7 +227,7 @@ pub fn get_vpn_status<R: Runtime>(app: &AppHandle<R>) -> Result<MobileVpnStatus,
 }
 
 pub fn request_add_quick_tile<R: Runtime>(app: &AppHandle<R>) -> Result<QuickTileResult, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     state
         .0
         .run_mobile_plugin::<QuickTileResult>("requestAddQuickTile", serde_json::json!({}))
@@ -234,7 +241,7 @@ pub fn sync_tile_profile<R: Runtime>(
     profile_id: String,
     protocol: String,
 ) -> Result<(), String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let _: serde_json::Value = state
         .0
         .run_mobile_plugin(
@@ -251,7 +258,7 @@ pub fn sync_tile_profile<R: Runtime>(
 }
 
 pub fn clear_logs<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let _: serde_json::Value = state
         .0
         .run_mobile_plugin("clearLogs", serde_json::json!({}))
@@ -262,7 +269,7 @@ pub fn clear_logs<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 pub fn get_installed_apps<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<Vec<RunningProcessInfo>, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let resp: InstalledAppsResp = state
         .0
         .run_mobile_plugin("getInstalledApps", serde_json::json!({}))
@@ -281,7 +288,7 @@ pub fn pick_file_bytes<R: Runtime>(
     app: &AppHandle<R>,
     mime_types: Vec<String>,
 ) -> Result<Option<(String, Vec<u8>)>, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let res: PickedFileResult = state
         .0
         .run_mobile_plugin("pickFile", PickFilePayload { mime_types })
@@ -301,7 +308,7 @@ pub fn save_file_bytes<R: Runtime>(
     mime_type: String,
     bytes: &[u8],
 ) -> Result<Option<String>, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let res: SaveFileResp = state
         .0
@@ -322,7 +329,7 @@ pub fn save_file_bytes<R: Runtime>(
 }
 
 pub fn open_url<R: Runtime>(app: &AppHandle<R>, url: String) -> Result<(), String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let _: serde_json::Value = state
         .0
         .run_mobile_plugin("openUrl", OpenUrlPayload { url })
@@ -337,7 +344,7 @@ struct InstallApkPayload {
 }
 
 pub fn install_apk<R: Runtime>(app: &AppHandle<R>, apk_path: String) -> Result<QuickTileResult, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     state
         .0
         .run_mobile_plugin::<QuickTileResult>("installApk", InstallApkPayload { apk_path })
@@ -354,7 +361,7 @@ struct ScanQrResp {
 }
 
 pub fn scan_qr_code<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
-    let state = app.state::<AndroidVpnHandle<R>>();
+    let state = vpn_handle(app)?;
     let res: ScanQrResp = state
         .0
         .run_mobile_plugin("scanQrCode", serde_json::json!({}))

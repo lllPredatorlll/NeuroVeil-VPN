@@ -24,7 +24,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,11 +72,8 @@ impl RunningVeilServer {
 
 struct SplitSession {
     created_at: Instant,
-    next_expected_seq: u64,
-    pending_chunks: BTreeMap<u64, Bytes>,
-    up_tx: mpsc::Sender<Bytes>,
-    notify_ready: Arc<Notify>,
-    down_rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
+    up_tx: mpsc::Sender<(u64, Bytes)>,
+    down_rx: Option<mpsc::Receiver<Bytes>>,
 }
 
 struct ServerShared {
@@ -85,8 +82,11 @@ struct ServerShared {
     block_ru: bool,
     padding: bool,
     replay: ReplayCache,
-    split_sessions: Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>,
+    split_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>>,
 }
+
+const MAX_SPLIT_PENDING_CHUNKS: usize = 64;
+const MAX_SPLIT_PENDING_BYTES: usize = 2 * 1024 * 1024;
 
 impl ServerShared {
     fn allowed_h2_modes(&self) -> Vec<u8> {
@@ -99,8 +99,8 @@ impl ServerShared {
         }
     }
 
-    fn get_or_create_split_session(&self, sid: &str) -> Arc<Mutex<SplitSession>> {
-        let mut map = self.split_sessions.lock().unwrap();
+    fn get_or_create_split_session(&self, sid: &str) -> Option<Arc<Mutex<SplitSession>>> {
+        let mut map = self.split_sessions.lock().ok()?;
         if map.len() > 256 {
             let now = Instant::now();
             map.retain(|_, s| {
@@ -110,38 +110,113 @@ impl ServerShared {
             });
         }
         if let Some(existing) = map.get(sid) {
-            return existing.clone();
+            return Some(existing.clone());
         }
 
-        let (up_tx, mut up_rx) = mpsc::channel::<Bytes>(128);
+        let (up_tx, mut up_rx) = mpsc::channel::<(u64, Bytes)>(128);
         let (down_tx, down_rx) = mpsc::channel::<Bytes>(128);
-        let notify_ready = Arc::new(Notify::new());
         let block_ru = self.block_ru;
         let padding_enabled = self.padding;
         let sid_owned = sid.to_string();
+        let sessions_map = self.split_sessions.clone();
 
-        // Spawn session worker that decodes Seq=0 target header, dials TCP, and bridges up_rx <-> down_tx
+        // Spawn session worker that reorders (seq, chunk) in-order, decodes Seq=0 target header,
+        // dials TCP, and bridges up_rx <-> down_tx, removing itself on exit.
         tokio::spawn(async move {
-            let mut dec = FrameDecoder::new();
-            let mut target_opt: Option<TargetAddr> = None;
-
-            // 1. Wait for opening frame containing [VERSION][CMD_TCP_CONNECT][TargetAddr]
-            'wait_open: while let Some(chunk) = up_rx.recv().await {
-                dec.push(&chunk);
-                while let Ok(Some((flags, payload))) = dec.next_frame() {
-                    if flags == FRAME_DATA && payload.len() >= 2 {
-                        if payload[0] == VEIL_PROTO_VERSION && payload[1] == CMD_TCP_CONNECT {
-                            if let Ok((target, _)) = TargetAddr::decode(&payload[2..]) {
-                                target_opt = Some(target);
-                                break 'wait_open;
-                            }
-                        }
+            struct CleanupGuard {
+                sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>>,
+                sid: String,
+            }
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut map) = self.sessions.lock() {
+                        map.remove(&self.sid);
                     }
                 }
             }
+            let _cleanup = CleanupGuard {
+                sessions: sessions_map,
+                sid: sid_owned,
+            };
 
-            let Some(target) = target_opt else {
-                return;
+            let mut dec = FrameDecoder::new();
+            let mut next_expected_seq: u64 = 0;
+            let mut pending: BTreeMap<u64, Bytes> = BTreeMap::new();
+            let mut pending_bytes: usize = 0;
+
+            let push_ordered = |seq: u64,
+                                chunk: Bytes,
+                                next_seq: &mut u64,
+                                pending: &mut BTreeMap<u64, Bytes>,
+                                pending_bytes: &mut usize,
+                                dec: &mut FrameDecoder|
+             -> Result<(), ()> {
+                if seq < *next_seq {
+                    return Ok(()); // duplicate/retried older chunk
+                }
+                if seq == *next_seq {
+                    dec.push(&chunk);
+                    *next_seq = next_seq.saturating_add(1);
+                    while let Some(next_chunk) = pending.remove(next_seq) {
+                        *pending_bytes = pending_bytes.saturating_sub(next_chunk.len());
+                        dec.push(&next_chunk);
+                        *next_seq = next_seq.saturating_add(1);
+                    }
+                } else {
+                    if pending.len() >= MAX_SPLIT_PENDING_CHUNKS
+                        || pending_bytes.saturating_add(chunk.len()) > MAX_SPLIT_PENDING_BYTES
+                    {
+                        return Err(());
+                    }
+                    if let Some(old) = pending.insert(seq, chunk.clone()) {
+                        *pending_bytes = pending_bytes.saturating_sub(old.len());
+                    }
+                    *pending_bytes = pending_bytes.saturating_add(chunk.len());
+                }
+                Ok(())
+            };
+
+            // 1. Wait for opening frame containing [VERSION][CMD_TCP_CONNECT][TargetAddr] (15s total deadline)
+            let open_deadline = Instant::now() + Duration::from_secs(15);
+            let target = 'wait_open: loop {
+                let remaining = open_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                let Ok(Some((seq, chunk))) =
+                    tokio::time::timeout(remaining, up_rx.recv()).await
+                else {
+                    return;
+                };
+                if push_ordered(
+                    seq,
+                    chunk,
+                    &mut next_expected_seq,
+                    &mut pending,
+                    &mut pending_bytes,
+                    &mut dec,
+                )
+                .is_err()
+                {
+                    return;
+                }
+                loop {
+                    match dec.next_frame() {
+                        Ok(Some((flags, payload))) => {
+                            if flags == FRAME_DATA
+                                && payload.len() >= 2
+                                && payload[0] == VEIL_PROTO_VERSION
+                                && payload[1] == CMD_TCP_CONNECT
+                            {
+                                if let Ok((target, _)) = TargetAddr::decode(&payload[2..]) {
+                                    break 'wait_open target;
+                                }
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => return,
+                    }
+                }
             };
 
             let mut down_padder = SmartPadder::new(padding_enabled);
@@ -181,19 +256,21 @@ impl ServerShared {
 
             // Drain any leftover frames already in `dec`
             let mut already_closed = false;
-            while let Ok(Some((flags, payload))) = dec.next_frame() {
-                match flags {
-                    FRAME_DATA => {
+            loop {
+                match dec.next_frame() {
+                    Ok(Some((FRAME_DATA, payload))) => {
                         if !payload.is_empty() && rem_w.write_all(&payload).await.is_err() {
                             already_closed = true;
                             break;
                         }
                     }
-                    FRAME_CLOSE => {
+                    Ok(Some((FRAME_CLOSE, _))) => {
                         already_closed = true;
                         break;
                     }
-                    _ => {}
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
                 }
             }
 
@@ -202,8 +279,19 @@ impl ServerShared {
                     let _ = rem_w.shutdown().await;
                     return;
                 }
-                while let Some(chunk) = up_rx.recv().await {
-                    dec.push(&chunk);
+                while let Some((seq, chunk)) = up_rx.recv().await {
+                    if push_ordered(
+                        seq,
+                        chunk,
+                        &mut next_expected_seq,
+                        &mut pending,
+                        &mut pending_bytes,
+                        &mut dec,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
                     loop {
                         match dec.next_frame() {
                             Ok(Some((FRAME_DATA, payload))) => {
@@ -246,19 +334,15 @@ impl ServerShared {
                 }
             }
             up_pump.abort();
-            let _ = sid_owned;
         });
 
         let sess = Arc::new(Mutex::new(SplitSession {
             created_at: Instant::now(),
-            next_expected_seq: 0,
-            pending_chunks: BTreeMap::new(),
             up_tx,
-            notify_ready,
-            down_rx: Mutex::new(Some(down_rx)),
+            down_rx: Some(down_rx),
         }));
         map.insert(sid.to_string(), sess.clone());
-        sess
+        Some(sess)
     }
 
     fn remove_split_session(&self, sid: &str) {
@@ -271,8 +355,10 @@ impl ServerShared {
 fn load_or_generate_tls(
     cfg: &VeilServerConfig,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String), String> {
-    if let (Some(cert_path), Some(key_path)) = (&cfg.cert_pem_path, &cfg.key_pem_path) {
-        if !cert_path.trim().is_empty() && !key_path.trim().is_empty() {
+    let cert_path = cfg.cert_pem_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let key_path = cfg.key_pem_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => {
             let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
                 .map_err(|e| format!("Failed reading cert PEM '{}': {}", cert_path, e))?
                 .collect::<Result<Vec<_>, _>>()
@@ -285,6 +371,10 @@ fn load_or_generate_tls(
             let fp = crate::veil_core::cert_sha256_hex(&certs[0]);
             return Ok((certs, key, fp));
         }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("Both --cert and --key must be specified together".to_string());
+        }
+        (None, None) => {}
     }
     generate_self_signed_tls_material(&cfg.sni)
 }
@@ -301,7 +391,7 @@ pub async fn start_veil_server(cfg: VeilServerConfig) -> Result<RunningVeilServe
         block_ru: cfg.block_ru,
         padding: cfg.padding,
         replay: ReplayCache::new(),
-        split_sessions: Mutex::new(HashMap::new()),
+        split_sessions: Arc::new(Mutex::new(HashMap::new())),
     });
 
     // 1. Bind TCP listener (TLS 1.3 + HTTP/2 + HTTP/1.1 Web Facade)
@@ -459,9 +549,10 @@ async fn handle_h2_connection(
         .initial_connection_window_size(4 * 1024 * 1024)
         .max_frame_size(16384);
 
-    let mut conn = match builder.handshake(tls).await {
-        Ok(c) => c,
-        Err(_) => return,
+    let mut conn = match tokio::time::timeout(Duration::from_secs(10), builder.handshake(tls)).await
+    {
+        Ok(Ok(c)) => c,
+        _ => return,
     };
 
     while let Some(stream_res) = conn.accept().await {
@@ -514,14 +605,28 @@ async fn handle_h2_request(
     let mut recv_body = req.into_body();
     let mut dec = FrameDecoder::new();
 
-    // 1. Read opening frame carrying [VERSION][CMD][TargetAddr?]
-    let open_payload = loop {
-        match tokio::time::timeout(Duration::from_secs(10), recv_body.data()).await {
+    // 1. Read opening frame carrying [VERSION][CMD][TargetAddr?] (10s total deadline)
+    let open_deadline = Instant::now() + Duration::from_secs(10);
+    let open_payload = 'open: loop {
+        let remaining = open_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            send_h2_decoy(respond).await;
+            return;
+        }
+        match tokio::time::timeout(remaining, recv_body.data()).await {
             Ok(Some(Ok(data))) => {
                 let _ = recv_body.flow_control().release_capacity(data.len());
                 dec.push(&data);
-                if let Ok(Some((FRAME_DATA, payload))) = dec.next_frame() {
-                    break payload;
+                loop {
+                    match dec.next_frame() {
+                        Ok(Some((FRAME_DATA, payload))) => break 'open payload,
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            send_h2_decoy(respond).await;
+                            return;
+                        }
+                    }
                 }
             }
             _ => {
@@ -595,14 +700,20 @@ async fn handle_h2_request(
             let (mut rem_r, mut rem_w) = remote.into_split();
 
             // Drain any leftover client frames already decoded
-            while let Ok(Some((flags, payload))) = dec.next_frame() {
-                if flags == FRAME_DATA && !payload.is_empty() {
-                    if rem_w.write_all(&payload).await.is_err() {
+            loop {
+                match dec.next_frame() {
+                    Ok(Some((FRAME_DATA, payload))) => {
+                        if !payload.is_empty() && rem_w.write_all(&payload).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Some((FRAME_CLOSE, _))) => {
+                        let _ = rem_w.shutdown().await;
                         return;
                     }
-                } else if flags == FRAME_CLOSE {
-                    let _ = rem_w.shutdown().await;
-                    return;
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => return,
                 }
             }
 
@@ -714,26 +825,21 @@ async fn handle_h2_request(
 
             let mut buf = vec![0u8; 65535];
             let mut out = BytesMut::with_capacity(4096);
-            loop {
-                match tokio::time::timeout(Duration::from_secs(90), udp_sock.recv_from(&mut buf))
+            while let Ok(Ok((n, src_sa))) =
+                tokio::time::timeout(Duration::from_secs(90), udp_sock.recv_from(&mut buf)).await
+            {
+                let src_target = match src_sa {
+                    SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+                    SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+                };
+                let encoded = encode_udp_frame_payload(&src_target, &buf[..n]);
+                out.clear();
+                padder.encode_data(FRAME_UDP, &encoded, &mut out);
+                if h2_send_all(&mut send_stream, out.split().freeze(), false)
                     .await
+                    .is_err()
                 {
-                    Ok(Ok((n, src_sa))) => {
-                        let src_target = match src_sa {
-                            SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
-                            SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
-                        };
-                        let encoded = encode_udp_frame_payload(&src_target, &buf[..n]);
-                        out.clear();
-                        padder.encode_data(FRAME_UDP, &encoded, &mut out);
-                        if h2_send_all(&mut send_stream, out.split().freeze(), false)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    _ => break,
+                    break;
                 }
             }
             up_task.abort();
@@ -759,12 +865,11 @@ async fn handle_split_http_request(
             send_h2_decoy(respond).await;
             return;
         };
-        let sess = shared.get_or_create_split_session(sid);
-        let down_rx_opt = {
-            let g = sess.lock().unwrap();
-            let mut rx_g = g.down_rx.lock().unwrap();
-            rx_g.take()
+        let Some(sess) = shared.get_or_create_split_session(sid) else {
+            send_h2_decoy(respond).await;
+            return;
         };
+        let down_rx_opt = sess.lock().ok().and_then(|mut g| g.down_rx.take());
         let Some(mut down_rx) = down_rx_opt else {
             send_h2_decoy(respond).await;
             return;
@@ -805,37 +910,31 @@ async fn handle_split_http_request(
         };
 
         let mut body = BytesMut::new();
-        while let Some(chunk_res) = recv_body.data().await {
-            let data = match chunk_res {
-                Ok(d) => d,
-                Err(_) => return,
-            };
-            let _ = recv_body.flow_control().release_capacity(data.len());
-            body.extend_from_slice(&data);
-            if body.len() > 256 * 1024 {
+        let body_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = body_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return;
+            }
+            match tokio::time::timeout(remaining, recv_body.data()).await {
+                Ok(Some(Ok(data))) => {
+                    let _ = recv_body.flow_control().release_capacity(data.len());
+                    body.extend_from_slice(&data);
+                    if body.len() > 256 * 1024 {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                _ => return,
             }
         }
 
-        let sess = shared.get_or_create_split_session(sid);
-        let (to_flush, up_tx) = {
-            let mut g = sess.lock().unwrap();
-            g.pending_chunks.insert(seq, body.freeze());
-            let mut ready_list = Vec::new();
-            loop {
-                let next_seq = g.next_expected_seq;
-                let Some(chunk) = g.pending_chunks.remove(&next_seq) else {
-                    break;
-                };
-                g.next_expected_seq += 1;
-                ready_list.push(chunk);
-            }
-            g.notify_ready.notify_waiters();
-            (ready_list, g.up_tx.clone())
+        let Some(sess) = shared.get_or_create_split_session(sid) else {
+            return;
         };
-
-        for chunk in to_flush {
-            let _ = up_tx.send(chunk).await;
+        let up_tx_opt = sess.lock().ok().map(|g| g.up_tx.clone());
+        if let Some(up_tx) = up_tx_opt {
+            let _ = up_tx.send((seq, body.freeze())).await;
         }
 
         let resp = Response::builder()
@@ -893,7 +992,8 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
     let dgram_conn = conn.clone();
     let dgram_shared = shared.clone();
     let dgram_task = tokio::spawn(async move {
-        let mut sockets: HashMap<u32, Arc<UdpSocket>> = HashMap::new();
+        let sockets: Arc<Mutex<HashMap<u32, Arc<UdpSocket>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         loop {
             let pkt = match dgram_conn.read_datagram().await {
                 Ok(p) => p,
@@ -905,42 +1005,48 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
             if dgram_shared.block_ru && target.is_ru_domain() {
                 continue;
             }
-            let sock = if let Some(existing) = sockets.get(&flow_id) {
-                existing.clone()
+            let existing = sockets.lock().ok().and_then(|g| g.get(&flow_id).cloned());
+            let sock = if let Some(s) = existing {
+                s
             } else {
+                if sockets.lock().map(|g| g.len() >= 256).unwrap_or(true) {
+                    continue;
+                }
                 let Ok(bound) =
                     UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await
                 else {
                     continue;
                 };
                 let arc_sock = Arc::new(bound);
-                sockets.insert(flow_id, arc_sock.clone());
+                if let Ok(mut g) = sockets.lock() {
+                    g.insert(flow_id, arc_sock.clone());
+                }
 
-                // Spawn return path reader for this UDP flow
+                // Spawn return path reader for this UDP flow; cleans up its flow_id entry on exit
                 let ret_sock = arc_sock.clone();
                 let ret_conn = dgram_conn.clone();
+                let ret_sockets = sockets.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
-                    loop {
-                        match tokio::time::timeout(
-                            Duration::from_secs(60),
-                            ret_sock.recv_from(&mut buf),
-                        )
-                        .await
-                        {
-                            Ok(Ok((n, src_sa))) => {
-                                let src_target = match src_sa {
-                                    SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
-                                    SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
-                                };
-                                let dgram =
-                                    encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
-                                if ret_conn.send_datagram(dgram).is_err() {
-                                    break;
-                                }
-                            }
-                            _ => break,
+                    while let Ok(Ok((n, src_sa))) = tokio::time::timeout(
+                        Duration::from_secs(60),
+                        ret_sock.recv_from(&mut buf),
+                    )
+                    .await
+                    {
+                        let src_target = match src_sa {
+                            SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+                            SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+                        };
+                        let dgram = encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
+                        match ret_conn.send_datagram(dgram) {
+                            Ok(()) => {}
+                            Err(quinn::SendDatagramError::TooLarge) => continue,
+                            Err(_) => break,
                         }
+                    }
+                    if let Ok(mut g) = ret_sockets.lock() {
+                        g.remove(&flow_id);
                     }
                 });
 

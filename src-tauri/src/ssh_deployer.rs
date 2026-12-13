@@ -1,7 +1,8 @@
 use crate::models::{
-    format_host_port, is_hydra_protocol, strip_ip_brackets, BridgeClientConfig,
-    CreateBridgeClientRequest, DeployResult, GeneratedSshKeyPair, VpnProfile, VpsAdminState,
-    VpsContainerInfo, VpsCredentials, VpsMultiProtocolGroup, VpsSshKeyInfo,
+    format_host_port, is_hydra_protocol, is_obscure_protocol, is_veil_family_protocol,
+    strip_ip_brackets, BridgeClientConfig, CreateBridgeClientRequest, DeployResult,
+    GeneratedSshKeyPair, VpnProfile, VpsAdminState, VpsContainerInfo, VpsCredentials,
+    VpsMultiProtocolGroup, VpsSshKeyInfo,
 };
 use crate::singbox::{build_awg_conf, build_bridge_exit_nodes, build_profile_uri, urlencoding};
 use base64::Engine as _;
@@ -324,6 +325,44 @@ echo "VEIL_SRV_READY"
     )
 }
 
+fn validate_safe_id(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("Некорректный идентификатор {}: '{}'", label, trimmed));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_safe_sni(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .take(253)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_systemd_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\'' && *c != '`')
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_veil_service_start_cmd(
     unit_prefix: &str, // "veil" or "obscure"
     cid: &str,
@@ -334,6 +373,12 @@ fn build_veil_service_start_cmd(
     mode: &str, // "veil" or "obscure"
     block_ru: bool,
 ) -> String {
+    let safe_sni = sanitize_safe_sni(sni, "www.cloudflare.com");
+    let safe_secret: String = secret
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '$' && *c != '`')
+        .collect();
     let ru_flag = if block_ru { " --block-ru" } else { "" };
     let quic_flag = if mode == "obscure" { " --no-quic" } else { "" };
     let svc_name = format!("neuroveil-{}-{}", unit_prefix, cid);
@@ -403,8 +448,8 @@ fi
         cert_file = cert_file,
         key_file = key_file,
         env_file = env_file,
-        sni = sni,
-        secret = secret,
+        sni = safe_sni,
+        secret = safe_secret,
         svc_name = svc_name,
         unit_prefix = unit_prefix,
         cid = cid,
@@ -549,18 +594,6 @@ fn random_u32_in_range(min: u32, max: u32) -> u32 {
     min + (n % (max - min + 1))
 }
 
-#[allow(dead_code)]
-fn generate_random_h_values() -> (String, String, String, String) {
-    let mut vals = Vec::with_capacity(4);
-    while vals.len() < 4 {
-        let v = random_u32_in_range(10_000_000, 2_147_483_640);
-        if !vals.contains(&v) {
-            vals.push(v);
-        }
-    }
-    (vals[0].to_string(), vals[1].to_string(), vals[2].to_string(), vals[3].to_string())
-}
-
 struct SshClientHandler;
 
 impl client::Handler for SshClientHandler {
@@ -591,77 +624,86 @@ async fn connect_via_socks5(
         .map_err(|e| format!("Не удалось подключиться к прокси {}: {}", proxy_addr, e))?;
     let _ = stream.set_nodelay(true);
 
-    // SOCKS5 greeting: VER=5, NMETHODS=1, METHOD=0 (No auth)
-    stream
-        .write_all(&[0x05, 0x01, 0x00])
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut reply = [0u8; 2];
-    stream
-        .read_exact(&mut reply)
-        .await
-        .map_err(|e| format!("Прокси {} не ответил по SOCKS5: {}", proxy_addr, e))?;
-
-    if reply[0] != 0x05 || reply[1] != 0x00 {
-        return Err(format!("Прокси {} отклонил SOCKS5 без авторизации", proxy_addr));
-    }
-
-    // SOCKS5 CONNECT request (ATYP=0x01 IPv4, 0x04 IPv6, 0x03 domain)
+    // SOCKS5 greeting + CONNECT with explicit handshake timeout
     let clean_target = strip_ip_brackets(target_host);
-    let mut req = Vec::with_capacity(24 + clean_target.len());
-    req.push(0x05); // VER
-    req.push(0x01); // CMD = CONNECT
-    req.push(0x00); // RSV
-    if let Ok(v4) = clean_target.parse::<std::net::Ipv4Addr>() {
-        req.push(0x01); // ATYP = IPv4
-        req.extend_from_slice(&v4.octets());
-    } else if let Ok(v6) = clean_target.parse::<std::net::Ipv6Addr>() {
-        req.push(0x04); // ATYP = IPv6
-        req.extend_from_slice(&v6.octets());
-    } else {
-        let host_bytes = clean_target.as_bytes();
-        req.push(0x03); // ATYP = DOMAINNAME
-        req.push(host_bytes.len() as u8);
-        req.extend_from_slice(host_bytes);
-    }
-    req.push((target_port >> 8) as u8);
-    req.push((target_port & 0xff) as u8);
+    tokio::time::timeout(Duration::from_secs(7), async {
+        // SOCKS5 greeting: VER=5, NMETHODS=1, METHOD=0 (No auth)
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| e.to_string())?;
 
-    stream.write_all(&req).await.map_err(|e| e.to_string())?;
+        let mut reply = [0u8; 2];
+        stream
+            .read_exact(&mut reply)
+            .await
+            .map_err(|e| format!("Прокси {} не ответил по SOCKS5: {}", proxy_addr, e))?;
 
-    let mut hdr = [0u8; 4];
-    stream
-        .read_exact(&mut hdr)
-        .await
-        .map_err(|e| format!("Ошибка чтения ответа SOCKS5: {}", e))?;
-
-    if hdr[1] != 0x00 {
-        return Err(format!(
-            "Прокси не смог соединиться с {} (SOCKS5 код {})",
-            format_host_port(&clean_target, target_port),
-            hdr[1]
-        ));
-    }
-
-    // Drain bound address
-    match hdr[3] {
-        0x01 => {
-            let mut buf = [0u8; 6];
-            let _ = stream.read_exact(&mut buf).await;
+        if reply[0] != 0x05 || reply[1] != 0x00 {
+            return Err(format!("Прокси {} отклонил SOCKS5 без авторизации", proxy_addr));
         }
-        0x03 => {
-            let mut len = [0u8; 1];
-            let _ = stream.read_exact(&mut len).await;
-            let mut buf = vec![0u8; (len[0] as usize) + 2];
-            let _ = stream.read_exact(&mut buf).await;
+
+        // SOCKS5 CONNECT request (ATYP=0x01 IPv4, 0x04 IPv6, 0x03 domain)
+        let mut req = Vec::with_capacity(24 + clean_target.len());
+        req.push(0x05); // VER
+        req.push(0x01); // CMD = CONNECT
+        req.push(0x00); // RSV
+        if let Ok(v4) = clean_target.parse::<std::net::Ipv4Addr>() {
+            req.push(0x01); // ATYP = IPv4
+            req.extend_from_slice(&v4.octets());
+        } else if let Ok(v6) = clean_target.parse::<std::net::Ipv6Addr>() {
+            req.push(0x04); // ATYP = IPv6
+            req.extend_from_slice(&v6.octets());
+        } else {
+            let host_bytes = clean_target.as_bytes();
+            if host_bytes.len() > 255 {
+                return Err("Имя хоста превышает 255 байт для SOCKS5".to_string());
+            }
+            req.push(0x03); // ATYP = DOMAINNAME
+            req.push(host_bytes.len() as u8);
+            req.extend_from_slice(host_bytes);
         }
-        0x04 => {
-            let mut buf = [0u8; 18];
-            let _ = stream.read_exact(&mut buf).await;
+        req.push((target_port >> 8) as u8);
+        req.push((target_port & 0xff) as u8);
+
+        stream.write_all(&req).await.map_err(|e| e.to_string())?;
+
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("Ошибка чтения ответа SOCKS5: {}", e))?;
+
+        if hdr[1] != 0x00 {
+            return Err(format!(
+                "Прокси не смог соединиться с {} (SOCKS5 код {})",
+                format_host_port(&clean_target, target_port),
+                hdr[1]
+            ));
         }
-        _ => {}
-    }
+
+        // Drain bound address
+        match hdr[3] {
+            0x01 => {
+                let mut buf = [0u8; 6];
+                let _ = stream.read_exact(&mut buf).await;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                let _ = stream.read_exact(&mut len).await;
+                let mut buf = vec![0u8; (len[0] as usize) + 2];
+                let _ = stream.read_exact(&mut buf).await;
+            }
+            0x04 => {
+                let mut buf = [0u8; 18];
+                let _ = stream.read_exact(&mut buf).await;
+            }
+            _ => {}
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| format!("Таймаут SOCKS5-рукопожатия через прокси {}", proxy_addr))??;
 
     Ok(stream)
 }
@@ -671,6 +713,9 @@ async fn connect_via_http_connect(
     target_host: &str,
     target_port: u16,
 ) -> Result<TcpStream, String> {
+    if target_host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Некорректный хост для HTTP CONNECT".to_string());
+    }
     let mut stream = tokio::time::timeout(Duration::from_secs(7), TcpStream::connect(proxy_addr))
         .await
         .map_err(|_| format!("Таймаут подключения к HTTP-прокси {}", proxy_addr))?
@@ -682,23 +727,39 @@ async fn connect_via_http_connect(
         "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
         authority
     );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(7), async {
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let mut buf = vec![0u8; 1024];
-    let n = stream
-        .read(&mut buf)
-        .await
-        .map_err(|e| format!("Ошибка чтения ответа HTTP CONNECT: {}", e))?;
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
-        return Err(format!(
-            "HTTP-прокси вернул ошибку: {}",
-            resp.lines().next().unwrap_or("Unknown")
-        ));
-    }
+        // Read byte-by-byte until end of HTTP headers (\r\n\r\n) so we never consume SSH banner bytes
+        let mut resp_bytes = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        while resp_bytes.len() < 8192 {
+            let n = stream
+                .read(&mut b)
+                .await
+                .map_err(|e| format!("Ошибка чтения ответа HTTP CONNECT: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            resp_bytes.push(b[0]);
+            if resp_bytes.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let resp = String::from_utf8_lossy(&resp_bytes);
+        if !resp.starts_with("HTTP/1.1 200") && !resp.starts_with("HTTP/1.0 200") {
+            return Err(format!(
+                "HTTP-прокси вернул ошибку: {}",
+                resp.lines().next().unwrap_or("Unknown")
+            ));
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| format!("Таймаут HTTP CONNECT через прокси {}", proxy_addr))??;
 
     Ok(stream)
 }
@@ -1098,7 +1159,7 @@ async fn run_remote_cmd(
     let read_fut = async move {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let mut exit_code = 0u32;
+        let mut exit_code: Option<u32> = None;
 
         while let Some(msg) = read_half.wait().await {
             match msg {
@@ -1111,7 +1172,10 @@ async fn run_remote_cmd(
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = exit_status;
+                    exit_code = Some(exit_status);
+                }
+                ChannelMsg::ExitSignal { .. } => {
+                    exit_code = Some(137);
                 }
                 _ => {}
             }
@@ -1119,7 +1183,16 @@ async fn run_remote_cmd(
         (exit_code, stdout, stderr)
     };
 
-    let (write_res, (exit_code, stdout, stderr)) = tokio::join!(write_fut, read_fut);
+    let (write_res, (exit_code_opt, stdout, stderr)) = tokio::join!(write_fut, read_fut);
+    let exit_code = match exit_code_opt {
+        Some(c) => c,
+        None => {
+            if let Err(e) = write_res {
+                return Err(e);
+            }
+            return Err("SSH-канал закрылся без кода завершения команды".to_string());
+        }
+    };
     if let Err(e) = write_res {
         if exit_code == 0 {
             return Err(e);
@@ -1884,78 +1957,53 @@ chmod 600 "{cdir}/reality.json"
             ""
         };
 
+        let awg_json_val = json!({
+            "server_private_key": s_priv,
+            "server_public_key": s_pub,
+            "client_private_key": c_priv,
+            "client_public_key": c_pub,
+            "header_protection_key": hpk,
+            "preshared_key": psk,
+            "port": creds.awg_port,
+            "hop_ports": awg_hop_effective,
+            "jc": jc,
+            "jmin": jmin,
+            "jmax": jmax,
+            "s1": s1,
+            "s2": s2,
+            "s3": s3,
+            "s4": s4,
+            "h1": h1,
+            "h2": h2,
+            "h3": h3,
+            "h4": h4,
+            "rekey_after_time": rekey_after,
+            "rekey_timeout": rekey_to,
+            "reject_after_time": reject_after,
+            "keepalive_timeout": keepalive_to,
+            "max_handshake_attempts": max_handshake,
+            "random_trailers": random_trailers,
+            "disable_cookies": disable_cookies,
+            "persistent_keepalive": persistent_ka,
+            "devices": [
+                {
+                    "name": "default",
+                    "client_private_key": c_priv,
+                    "client_public_key": c_pub,
+                    "preshared_key": psk,
+                    "ip": awg1_client_ip
+                }
+            ]
+        });
+        let awg_json_b64 = base64::engine::general_purpose::STANDARD.encode(
+            serde_json::to_string_pretty(&awg_json_val)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         let awg_save_cmd = format!(
-            r#"cat << 'EOF_AWG' > "{cdir}/awg.json"
-{{
-  "server_private_key": "{s_priv}",
-  "server_public_key": "{s_pub}",
-  "client_private_key": "{c_priv}",
-  "client_public_key": "{c_pub}",
-  "header_protection_key": "{hpk}",
-  "preshared_key": "{psk}",
-  "port": {p},
-  "hop_ports": "{hop}",
-  "jc": {jc},
-  "jmin": {jmin},
-  "jmax": {jmax},
-  "s1": {s1},
-  "s2": {s2},
-  "s3": {s3},
-  "s4": {s4},
-  "h1": "{h1}",
-  "h2": "{h2}",
-  "h3": "{h3}",
-  "h4": "{h4}",
-  "rekey_after_time": "{rekey_after}",
-  "rekey_timeout": "{rekey_to}",
-  "reject_after_time": "{reject_after}",
-  "keepalive_timeout": "{keepalive_to}",
-  "max_handshake_attempts": "{max_handshake}",
-  "random_trailers": {random_trailers},
-  "disable_cookies": {disable_cookies},
-  "persistent_keepalive": "{persistent_ka}",
-  "devices": [
-    {{
-      "name": "default",
-      "client_private_key": "{c_priv}",
-      "client_public_key": "{c_pub}",
-      "preshared_key": "{psk}",
-      "ip": "{client_ip}"
-    }}
-  ]
-}}
-EOF_AWG
-chmod 600 "{cdir}/awg.json"
-"#,
+            "set -e\nprintf '%s' '{b64}' | base64 -d > \"{cdir}/awg.json\"\nchmod 600 \"{cdir}/awg.json\"\n",
+            b64 = awg_json_b64,
             cdir = container_dir,
-            s_priv = s_priv,
-            s_pub = s_pub,
-            c_priv = c_priv,
-            c_pub = c_pub,
-            hpk = hpk,
-            psk = psk,
-            p = creds.awg_port,
-            hop = awg_hop_effective,
-            jc = jc,
-            jmin = jmin,
-            jmax = jmax,
-            s1 = s1,
-            s2 = s2,
-            s3 = s3,
-            s4 = s4,
-            h1 = h1,
-            h2 = h2,
-            h3 = h3,
-            h4 = h4,
-            rekey_after = rekey_after,
-            rekey_to = rekey_to,
-            reject_after = reject_after,
-            keepalive_to = keepalive_to,
-            max_handshake = max_handshake,
-            random_trailers = random_trailers,
-            disable_cookies = disable_cookies,
-            persistent_ka = persistent_ka,
-            client_ip = awg1_client_ip
         );
         let _ = run_remote_cmd(&sess, &awg_save_cmd).await?;
         (
@@ -2271,6 +2319,34 @@ echo "ENIGMA_KEYS_OK"
             ""
         };
 
+        let hydra_json_val = json!({
+            "server_private_key": s_priv,
+            "server_public_key": s_pub,
+            "client_private_key": c_priv,
+            "client_public_key": c_pub,
+            "preshared_key": psk,
+            "external_port": creds.hydra_port,
+            "wg_port": hydra_wg_port,
+            "sni": hydra_sni,
+            "relay_url": relay_val,
+            "keybook_b64": kb_b64,
+            "devices": [
+                {
+                    "name": "default",
+                    "protocol": "enigma_v2",
+                    "client_private_key": c_priv,
+                    "client_public_key": c_pub,
+                    "preshared_key": psk,
+                    "ip": hydra_client_ip_32,
+                    "ip6": client_ip6_val
+                }
+            ]
+        });
+        let hydra_json_b64 = base64::engine::general_purpose::STANDARD.encode(
+            serde_json::to_string_pretty(&hydra_json_val)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         let hydra_save_cmd = format!(
             r#"set -e
 printf '%s' '{kb_b64}' | base64 -d > "{cdir}/hydra.nvkey"
@@ -2280,47 +2356,13 @@ if [ "$NV_SZ" != "16384" ]; then
     echo "ERR_HYDRA_NVKEY_SIZE=$NV_SZ"
     exit 1
 fi
-cat << 'EOF_HYDRA_JSON' > "{cdir}/hydra.json"
-{{
-  "server_private_key": "{s_priv}",
-  "server_public_key": "{s_pub}",
-  "client_private_key": "{c_priv}",
-  "client_public_key": "{c_pub}",
-  "preshared_key": "{psk}",
-  "external_port": {ext_p},
-  "wg_port": {wg_p},
-  "sni": "{h_sni}",
-  "relay_url": "{relay}",
-  "keybook_b64": "{kb_b64}",
-  "devices": [
-    {{
-      "name": "default",
-      "protocol": "enigma_v2",
-      "client_private_key": "{c_priv}",
-      "client_public_key": "{c_pub}",
-      "preshared_key": "{psk}",
-      "ip": "{client_ip}",
-      "ip6": "{client_ip6}"
-    }}
-  ]
-}}
-EOF_HYDRA_JSON
+printf '%s' '{hj_b64}' | base64 -d > "{cdir}/hydra.json"
 chmod 600 "{cdir}/hydra.json"
 echo "HYDRA_KEYS_OK"
 "#,
             cdir = container_dir,
             kb_b64 = kb_b64,
-            s_priv = s_priv,
-            s_pub = s_pub,
-            c_priv = c_priv,
-            c_pub = c_pub,
-            psk = psk,
-            ext_p = creds.hydra_port,
-            wg_p = hydra_wg_port,
-            h_sni = hydra_sni,
-            relay = relay_val,
-            client_ip = hydra_client_ip_32,
-            client_ip6 = client_ip6_val
+            hj_b64 = hydra_json_b64,
         );
         let (hk_code, hk_out) = run_remote_cmd(&sess, &hydra_save_cmd).await?;
         if hk_code != 0 || !hk_out.contains("HYDRA_KEYS_OK") {
@@ -2339,11 +2381,14 @@ echo "HYDRA_KEYS_OK"
     };
 
     if creds.deploy_hy2 || creds.deploy_tuic || creds.deploy_webrtc || creds.deploy_vless_ws || creds.deploy_hydra {
-        let cert_cn = if creds.deploy_hydra && !(creds.deploy_hy2 || creds.deploy_tuic || creds.deploy_webrtc || creds.deploy_vless_ws) {
-            hydra_sni.as_str()
-        } else {
-            sni.as_str()
-        };
+        let cert_cn = sanitize_safe_sni(
+            if creds.deploy_hydra && !(creds.deploy_hy2 || creds.deploy_tuic || creds.deploy_webrtc || creds.deploy_vless_ws) {
+                hydra_sni.as_str()
+            } else {
+                sni.as_str()
+            },
+            "www.microsoft.com",
+        );
         emit_log(
             app,
             &format!(
@@ -3276,7 +3321,7 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
     let started_ok = if use_docker {
         svc_code == 0 && svc_out.lines().any(|l| l.trim() == "true")
     } else {
-        svc_code == 0 && svc_out.contains("active")
+        svc_code == 0 && svc_out.lines().any(|l| l.trim() == "active")
     };
     if !started_ok {
         let diag_cmd = if use_docker {
@@ -4110,6 +4155,7 @@ async fn resolve_container_target(
                 enable_port_hopping: true,
             });
         }
+        let cid = validate_safe_id(cid, "контейнера")?;
         let cdir = format!("/opt/neuroveil/containers/{}", cid);
         let (code, _) = run_remote_cmd(sess, &format!("test -f \"{}/config.json\"", cdir)).await?;
         if code != 0 {
@@ -4118,7 +4164,7 @@ async fn resolve_container_target(
         let (_, meta_raw) = run_remote_cmd(sess, &format!("cat \"{}/meta.json\" 2>/dev/null || true", cdir))
             .await
             .unwrap_or((1, String::new()));
-        return Ok(inspect_one(cid, &meta_raw));
+        return Ok(inspect_one(&cid, &meta_raw));
     }
 
     // Auto-discover containers when container_id is not explicitly specified
@@ -4203,7 +4249,7 @@ fn build_container_restart_cmd(target: &ResolvedContainer, start_if_active: bool
                    docker restart \"{u}\" >/dev/null 2>&1 || docker start \"{u}\" >/dev/null 2>&1\n\
                  fi\n\
                  sleep 1\n\
-                 if [ \"$(docker inspect -f '{{{{.State.Running}}}}' \"{u}\" 2>/dev/null)\" = \"true\" ]; then echo \"active\"; else echo \"inactive\"; fi",
+                 if [ \"$(docker inspect -f '{{{{.State.Running}}}}' \"{u}\" 2>/dev/null)\" = \"true\" ]; then echo \"active\"; else echo \"inactive\"; exit 1; fi",
                 u = target.unit_name,
                 cdir = target.cdir
             )
@@ -4812,6 +4858,7 @@ fn find_wg_endpoint_idx(cfg: &serde_json::Value, variant: WgVariant, target_tag:
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_vless_reality_ready(
     app: &AppHandle,
     sess: &Handle<SshClientHandler>,
@@ -4936,6 +4983,7 @@ async fn ensure_vless_reality_ready(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_awg_ready(
     app: &AppHandle,
     sess: &Handle<SshClientHandler>,
@@ -5280,6 +5328,7 @@ async fn ensure_awg_ready(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_standard_inbound_ready(
     app: &AppHandle,
     sess: &Handle<SshClientHandler>,
@@ -5533,6 +5582,7 @@ async fn ensure_standard_inbound_ready(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_enigma_ready(
     app: &AppHandle,
     sess: &Handle<SshClientHandler>,
@@ -5746,6 +5796,7 @@ fn extract_wg_ipv6_prefix(wg_ep: &serde_json::Value) -> Option<String> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ensure_hydra_ready(
     app: &AppHandle,
     sess: &Handle<SshClientHandler>,
@@ -6492,7 +6543,8 @@ rm -rf /tmp/sb-install
             }
 
             // For hybrid AWG + Reality, auto-provision VLESS Reality + reality.json if missing
-            let mut hybrid_vless_data: Option<(u16, String, String, Option<String>, Option<String>)> = None;
+            type HybridVlessData = (u16, String, String, Option<String>, Option<String>);
+            let mut hybrid_vless_data: Option<HybridVlessData> = None;
             if proto == "awg_vless" {
                 if let Err(err) = ensure_vless_reality_ready(
                     app,
@@ -7340,7 +7392,7 @@ rm -rf /tmp/sb-install
         let update_cmd = cmd_parts.join("\n");
 
         let (restart_code, restart_out) = run_remote_cmd(&sess, &update_cmd).await?;
-        if needs_restart && (restart_code != 0 || !restart_out.contains("active")) {
+        if needs_restart && (restart_code != 0 || !restart_out.lines().any(|l| l.trim() == "active")) {
             let _ = sess
                 .disconnect(russh::Disconnect::ByApplication, "err", "en")
                 .await;
@@ -7440,6 +7492,7 @@ pub async fn create_vps_device_user(
         .ok_or_else(|| "Не удалось создать ключ для выбранного протокола".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_container_profiles(
     cid: &str,
     connect_host: &str,
@@ -9135,8 +9188,11 @@ fn parse_authorized_keys_output(raw: &str) -> Vec<VpsSshKeyInfo> {
         } else {
             String::new()
         };
-        let preview = if blob.len() > 26 {
-            format!("{}…{}", &blob[..14], &blob[blob.len() - 10..])
+        let blob_chars: Vec<char> = blob.chars().collect();
+        let preview = if blob_chars.len() > 26 {
+            let prefix: String = blob_chars[..14].iter().collect();
+            let suffix: String = blob_chars[blob_chars.len() - 10..].iter().collect();
+            format!("{}…{}", prefix, suffix)
         } else {
             blob.to_string()
         };
@@ -9515,9 +9571,16 @@ pub async fn remove_vps_ssh_key(
     creds: &VpsCredentials,
     public_key: &str,
 ) -> Result<String, String> {
-    let key_blob = public_key
-        .split_whitespace()
-        .find(|part| part.len() > 24 && !part.starts_with("ssh-") && !part.starts_with("ecdsa-") && !part.starts_with("sk-"))
+    let parts: Vec<&str> = public_key.split_whitespace().collect();
+    let key_blob = parts
+        .iter()
+        .position(|p| {
+            p.starts_with("ssh-")
+                || p.starts_with("ecdsa-sha2-")
+                || p.starts_with("sk-ssh-")
+                || p.starts_with("sk-ecdsa-")
+        })
+        .and_then(|idx| parts.get(idx + 1).copied())
         .unwrap_or("")
         .to_string();
     if key_blob.is_empty() {
@@ -9892,7 +9955,7 @@ pub async fn fetch_vps_admin_state(
         let needle = format!("{}:{}", marker_prefix, port);
         let mut sum = 0u64;
         for line in raw.lines() {
-            if line.contains(&needle) {
+            if line.split_whitespace().any(|tok| tok == needle) {
                 let mut parts = line.split_whitespace();
                 let _pkts = parts.next();
                 if let Some(bytes_str) = parts.next() {
@@ -9913,9 +9976,7 @@ pub async fn fetch_vps_admin_state(
                 let bytes_val = cols[1].parse::<u64>().unwrap_or(0);
                 let src = cols[7].trim_end_matches("/32");
                 let dst = cols[8].trim_end_matches("/32");
-                if is_src && src == ip_clean {
-                    sum = sum.saturating_add(bytes_val);
-                } else if !is_src && dst == ip_clean {
+                if (is_src && src == ip_clean) || (!is_src && dst == ip_clean) {
                     sum = sum.saturating_add(bytes_val);
                 }
             }
@@ -9926,8 +9987,21 @@ pub async fn fetch_vps_admin_state(
     let mut acct_setup = String::new();
     for p in &mut all_profiles {
         let port = p.port;
-        let is_tcp = p.protocol == "vless" || p.protocol == "vless_ws" || p.protocol == "webrtc" || p.protocol == "shadowsocks" || p.protocol == "shadowtls" || p.protocol == "ssh" || is_hydra_protocol(&p.protocol);
-        let is_udp = p.protocol != "vless" && p.protocol != "vless_ws" && p.protocol != "webrtc" && p.protocol != "shadowtls" && p.protocol != "ssh" && !is_hydra_protocol(&p.protocol);
+        let is_tcp = p.protocol == "vless"
+            || p.protocol == "vless_ws"
+            || p.protocol == "webrtc"
+            || p.protocol == "shadowsocks"
+            || p.protocol == "shadowtls"
+            || p.protocol == "ssh"
+            || is_hydra_protocol(&p.protocol)
+            || is_veil_family_protocol(&p.protocol);
+        let is_udp = p.protocol != "vless"
+            && p.protocol != "vless_ws"
+            && p.protocol != "webrtc"
+            && p.protocol != "shadowtls"
+            && p.protocol != "ssh"
+            && !is_hydra_protocol(&p.protocol)
+            && !is_obscure_protocol(&p.protocol);
         if is_tcp {
             acct_setup.push_str(&format!(
                 "iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || true\n\
@@ -9945,7 +10019,7 @@ pub async fn fetch_vps_admin_state(
 
         if let Some(ref peer_ip_cidr) = p.awg_local_address {
             let ip_only = peer_ip_cidr.split('/').next().unwrap_or("").trim();
-            if !ip_only.is_empty() {
+            if ip_only.parse::<std::net::Ipv4Addr>().is_ok() {
                 acct_setup.push_str(&format!(
                     "iptables -C FORWARD -s {ip}/32 -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {ip}/32 -j ACCEPT 2>/dev/null || true\n\
                      iptables -C FORWARD -d {ip}/32 -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {ip}/32 -j ACCEPT 2>/dev/null || true\n",
@@ -10057,14 +10131,14 @@ pub async fn manage_vps_container(
             );
             if target.runtime == "docker" {
                 format!(
-                    "docker {act} \"{u}\"\n{ep}\nsleep 1\nif [ \"$(docker inspect -f '{{{{.State.Running}}}}' \"{u}\" 2>/dev/null)\" = \"true\" ]; then echo \"OK_RUNNING\"; else echo \"ERR_STATE\"; fi",
+                    "docker {act} \"{u}\"\n{ep}\nsleep 1\nif [ \"$(docker inspect -f '{{{{.State.Running}}}}' \"{u}\" 2>/dev/null)\" = \"true\" ]; then echo \"OK_RUNNING\"; else echo \"ERR_STATE\"; exit 1; fi",
                     act = action,
                     u = target.unit_name,
                     ep = enigma_part
                 )
             } else {
                 format!(
-                    "if [ -f \"/etc/systemd/system/{u}.service\" ]; then systemctl {act} \"{u}\" >/dev/null 2>&1 || true; fi\n{ep}\nsleep 1\nif systemctl is-active --quiet \"{u}\" 2>/dev/null || systemctl is-active --quiet \"neuroveil-veil-{cid}\" 2>/dev/null || systemctl is-active --quiet \"neuroveil-obscure-{cid}\" 2>/dev/null; then echo \"active\"; else echo \"ERR_STATE\"; fi",
+                    "if [ -f \"/etc/systemd/system/{u}.service\" ]; then systemctl {act} \"{u}\" >/dev/null 2>&1 || true; fi\n{ep}\nsleep 1\nif systemctl is-active --quiet \"{u}\" 2>/dev/null || systemctl is-active --quiet \"neuroveil-veil-{cid}\" 2>/dev/null || systemctl is-active --quiet \"neuroveil-obscure-{cid}\" 2>/dev/null; then echo \"active\"; else echo \"ERR_STATE\"; exit 1; fi",
                     act = action,
                     u = target.unit_name,
                     cid = cid_clean,
@@ -10129,7 +10203,10 @@ pub async fn manage_vps_container(
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
 
-    if code != 0 && !out.contains("OK_") && !out.contains("active") {
+    let ok_marker = out
+        .lines()
+        .any(|l| matches!(l.trim(), "OK_RUNNING" | "OK_STOPPED" | "OK_DELETED" | "active"));
+    if code != 0 || !ok_marker {
         return Err(format!("Ошибка управления контейнером {}: {}", target.id, out));
     }
 
@@ -10733,7 +10810,7 @@ pub async fn delete_vps_device(
     let service_action = build_container_restart_cmd(&target, has_inbounds || has_endpoints);
 
     let update_cmd = format!(
-        r#"
+        r#"set -e
 cat << 'EOF_CFG' > "{cdir}/config.json"
 {new_cfg_str}
 EOF_CFG
@@ -10746,10 +10823,16 @@ EOF_CFG
         service_action = service_action
     );
 
-    let _ = run_remote_cmd(&sess, &update_cmd).await?;
+    let (upd_code, upd_out) = run_remote_cmd(&sess, &update_cmd).await?;
     let _ = sess
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
+    if upd_code != 0 {
+        return Err(format!(
+            "Ошибка обновления контейнера {} при удалении конфигурации: {}",
+            target.id, upd_out
+        ));
+    }
 
     emit_log(
         app,
@@ -10982,7 +11065,7 @@ pub async fn delete_vps_multi_group(
     let service_action = build_container_restart_cmd(&target, has_inbounds || has_endpoints);
 
     let update_cmd = format!(
-        r#"
+        r#"set -e
 cat << 'EOF_CFG' > "{cdir}/config.json"
 {new_cfg_str}
 EOF_CFG
@@ -10995,10 +11078,16 @@ EOF_CFG
         service_action = service_action
     );
 
-    let _ = run_remote_cmd(&sess, &update_cmd).await?;
+    let (upd_code, upd_out) = run_remote_cmd(&sess, &update_cmd).await?;
     let _ = sess
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
+    if upd_code != 0 {
+        return Err(format!(
+            "Ошибка обновления контейнера {} при удалении группы: {}",
+            target.id, upd_out
+        ));
+    }
 
     emit_log(
         app,
@@ -11051,8 +11140,11 @@ pub async fn deploy_bridge_client_gateway(
     if entry_host.is_empty() || req.entry_password.trim().is_empty() {
         return Err("Укажите IP-адрес и SSH-пароль Входного моста (Сервер 1).".to_string());
     }
-    if exit_profile.protocol == "enigma" || is_hydra_protocol(&exit_profile.protocol) {
-        return Err("Протокол Enigma / Hydra не может быть Выходным сервером для шлюза моста.".to_string());
+    if exit_profile.protocol == "enigma"
+        || is_hydra_protocol(&exit_profile.protocol)
+        || is_veil_family_protocol(&exit_profile.protocol)
+    {
+        return Err("Протокол Enigma / Hydra / Veil / Obscure не может быть Выходным сервером для шлюза моста.".to_string());
     }
     if !matches!(
         proto.as_str(),
@@ -11354,9 +11446,9 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
                 s2 = (s2 + 7) % 100 + 15;
             }
             let h1 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000);
-            let h2 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000) ^ 0x1111;
-            let h3 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000) ^ 0x2222;
-            let h4 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000) ^ 0x3333;
+            let h2 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x1111;
+            let h3 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x2222;
+            let h4 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x3333;
 
             let mut peer = json!({
                 "public_key": c_pub,
@@ -11454,9 +11546,9 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
             let s3 = 12 + (rand_u32_from_uuid() % 30);
             let s4 = 12 + (rand_u32_from_uuid() % 30);
             let h1 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000);
-            let h2 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000) ^ 0x1111;
-            let h3 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000) ^ 0x2222;
-            let h4 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000) ^ 0x3333;
+            let h2 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x1111;
+            let h3 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x2222;
+            let h4 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x3333;
 
             let mut peer = json!({
                 "public_key": c_pub,
@@ -11513,32 +11605,34 @@ grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/n
                 p = listen_port
             ));
 
-            let mut temp_prof = VpnProfile::default();
-            temp_prof.id = gw_id.clone();
-            temp_prof.name = device_name.clone();
-            temp_prof.protocol = "amneziawg".to_string();
-            temp_prof.server = entry_host.clone();
-            temp_prof.port = listen_port;
-            temp_prof.awg_version = Some("3.1".to_string());
-            temp_prof.awg_private_key = Some(c_priv);
-            temp_prof.awg_public_key = Some(s_pub);
-            temp_prof.awg_preshared_key = if psk.is_empty() { None } else { Some(psk) };
-            temp_prof.awg_local_address = Some(cli_ip);
-            temp_prof.awg_jc = Some(jc as u16);
-            temp_prof.awg_jmin = Some(jmin as u16);
-            temp_prof.awg_jmax = Some(jmax as u16);
-            temp_prof.awg_s1 = Some(s1 as u16);
-            temp_prof.awg_s2 = Some(s2 as u16);
-            temp_prof.awg_s3 = Some(s3 as u16);
-            temp_prof.awg_s4 = Some(s4 as u16);
-            temp_prof.awg_h1 = Some(h1.to_string());
-            temp_prof.awg_h2 = Some(h2.to_string());
-            temp_prof.awg_h3 = Some(h3.to_string());
-            temp_prof.awg_h4 = Some(h4.to_string());
-            temp_prof.awg_header_protection_key = Some(hpk);
-            temp_prof.awg_random_trailers = Some(true);
-            temp_prof.awg_disable_cookies = Some(true);
-            temp_prof.awg_persistent_keepalive = Some("25".to_string());
+            let temp_prof = VpnProfile {
+                id: gw_id.clone(),
+                name: device_name.clone(),
+                protocol: "amneziawg".to_string(),
+                server: entry_host.clone(),
+                port: listen_port,
+                awg_version: Some("3.1".to_string()),
+                awg_private_key: Some(c_priv),
+                awg_public_key: Some(s_pub),
+                awg_preshared_key: if psk.is_empty() { None } else { Some(psk) },
+                awg_local_address: Some(cli_ip),
+                awg_jc: Some(jc as u16),
+                awg_jmin: Some(jmin as u16),
+                awg_jmax: Some(jmax as u16),
+                awg_s1: Some(s1 as u16),
+                awg_s2: Some(s2 as u16),
+                awg_s3: Some(s3 as u16),
+                awg_s4: Some(s4 as u16),
+                awg_h1: Some(h1.to_string()),
+                awg_h2: Some(h2.to_string()),
+                awg_h3: Some(h3.to_string()),
+                awg_h4: Some(h4.to_string()),
+                awg_header_protection_key: Some(hpk),
+                awg_random_trailers: Some(true),
+                awg_disable_cookies: Some(true),
+                awg_persistent_keepalive: Some("25".to_string()),
+                ..Default::default()
+            };
 
             let conf = build_awg_conf(&temp_prof);
             let awg_uri = build_profile_uri(&temp_prof);
@@ -11822,7 +11916,7 @@ fi
 "#,
             svc = service_name,
             gid = gw_id,
-            dname = device_name,
+            dname = sanitize_systemd_label(&device_name),
             gdir = gw_dir
         )
     };
@@ -11932,8 +12026,10 @@ pub async fn remove_bridge_client_gateway(
     )
     .await?;
 
-    let gw_dir = format!("/opt/neuroveil/bridge-gateways/{}", cfg.id);
-    let svc = cfg.service_name.trim();
+    let safe_gw_id = validate_safe_id(&cfg.id, "шлюза")?;
+    let safe_svc = validate_safe_id(cfg.service_name.trim(), "сервиса шлюза")?;
+    let gw_dir = format!("/opt/neuroveil/bridge-gateways/{}", safe_gw_id);
+    let svc = safe_svc.as_str();
     let rm_cmd = format!(
         r#"
 if command -v docker >/dev/null 2>&1; then

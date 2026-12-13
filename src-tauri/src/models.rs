@@ -870,6 +870,7 @@ pub fn is_awg_protocol(proto: &str) -> bool {
         || p == "wg"
         || p == "enigma"
         || p == "enigma_v2"
+        || p == "enigma2"
         || p == "hydra"
 }
 

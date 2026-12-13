@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -488,16 +488,18 @@ impl H2StealthClient {
     }
 
     /// Opens a full-duplex H2 stream (standard Obscure H2 / Veil Stealth Fallback).
+    /// Returns the FrameDecoder alongside the stream so any bytes coalesced after STATUS_OK are preserved.
     async fn open_h2_duplex_stream(
         &self,
         cmd: u8,
         target: Option<&TargetAddr>,
-    ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream), String> {
+        auth_mode: u8,
+    ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream, FrameDecoder), String> {
         let mut last_err = String::new();
         for attempt in 0..2 {
             let (slot_idx, mut handle) = self.get_ready_handle().await?;
             let path = self.next_decoy_path("");
-            let req = self.build_request(Method::POST, &path, self.auth_mode)?;
+            let req = self.build_request(Method::POST, &path, auth_mode)?;
 
             let (resp_fut, mut send_stream) = match handle.send_request(req, false) {
                 Ok(pair) => pair,
@@ -561,10 +563,10 @@ impl H2StealthClient {
                     Some(Ok(data)) => {
                         let _ = recv_body.flow_control().release_capacity(data.len());
                         dec.push(&data);
-                        if let Some((flags, payload)) = dec.next_frame()? {
+                        while let Some((flags, payload)) = dec.next_frame()? {
                             if flags == FRAME_DATA && !payload.is_empty() {
                                 if payload[0] == STATUS_OK {
-                                    return Ok((send_stream, recv_body));
+                                    return Ok((send_stream, recv_body, dec));
                                 }
                                 return Err(format!("Remote rejected target (status={})", payload[0]));
                             }
@@ -600,9 +602,9 @@ impl H2StealthClient {
         if self.split_mode {
             return self.open_split_http_tcp(target).await;
         }
-        let (mut send_stream, mut recv_body) =
-            self.open_h2_duplex_stream(CMD_TCP_CONNECT, Some(&target))
-                .await?;
+        let (mut send_stream, mut recv_body, mut dec) = self
+            .open_h2_duplex_stream(CMD_TCP_CONNECT, Some(&target), self.auth_mode)
+            .await?;
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
         let padding_enabled = self.padding;
@@ -637,7 +639,28 @@ impl H2StealthClient {
 
         // Download pump: H2 framed stream -> local
         tokio::spawn(async move {
-            let mut dec = FrameDecoder::new();
+            // Drain any frames already buffered in `dec` after STATUS_OK
+            loop {
+                match dec.next_frame() {
+                    Ok(Some((FRAME_DATA, payload))) => {
+                        if !payload.is_empty() && local_w.write_all(&payload).await.is_err() {
+                            up_task.abort();
+                            return;
+                        }
+                    }
+                    Ok(Some((FRAME_CLOSE, _))) => {
+                        let _ = local_w.shutdown().await;
+                        up_task.abort();
+                        return;
+                    }
+                    Ok(Some((FRAME_KEEPALIVE, _))) | Ok(Some((_, _))) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        up_task.abort();
+                        return;
+                    }
+                }
+            }
             while let Some(chunk_res) = recv_body.data().await {
                 let data = match chunk_res {
                     Ok(d) => d,
@@ -722,7 +745,7 @@ impl H2StealthClient {
 
         let mut recv_body = resp.into_body();
         let mut dec = FrameDecoder::new();
-        loop {
+        'ack_loop: loop {
             let chunk = tokio::time::timeout(Duration::from_secs(10), recv_body.data())
                 .await
                 .map_err(|_| "Split-HTTP status ACK timeout".to_string())?;
@@ -730,10 +753,10 @@ impl H2StealthClient {
                 Some(Ok(data)) => {
                     let _ = recv_body.flow_control().release_capacity(data.len());
                     dec.push(&data);
-                    if let Some((flags, payload)) = dec.next_frame()? {
+                    while let Some((flags, payload)) = dec.next_frame()? {
                         if flags == FRAME_DATA && !payload.is_empty() {
                             if payload[0] == STATUS_OK {
-                                break;
+                                break 'ack_loop;
                             }
                             return Err(format!(
                                 "Split-HTTP server rejected target (status={})",
@@ -755,11 +778,11 @@ impl H2StealthClient {
         let sid_up = sid.clone();
         let padding_enabled = self.padding;
         let max_post = self.split_chunk_bytes.max(4096);
-        let seq = Arc::new(AtomicU64::new(1));
         let up_task = tokio::spawn(async move {
+            let mut seq: u64 = 1;
             let mut padder = SmartPadder::new(padding_enabled);
-            // Leave headroom for 5B frame hdr + initial padding so wire POST stays strictly under budget
-            let read_cap = max_post.saturating_sub(512).max(2048);
+            // Leave headroom for 5B frame hdr + multi-frame initial SmartPadder padding so wire POST stays under budget
+            let read_cap = max_post.saturating_sub(1024).max(2048);
             let mut buf = vec![0u8; read_cap];
             let mut out = BytesMut::with_capacity(max_post + 256);
             loop {
@@ -767,14 +790,14 @@ impl H2StealthClient {
                     Ok(0) => {
                         out.clear();
                         padder.encode_data(FRAME_CLOSE, &[], &mut out);
-                        let s = seq.fetch_add(1, Ordering::Relaxed);
-                        let _ = this.send_split_post(&sid_up, s, out.split().freeze()).await;
+                        let _ = this.send_split_post(&sid_up, seq, out.split().freeze()).await;
                         break;
                     }
                     Ok(n) => {
                         out.clear();
                         padder.encode_data(FRAME_DATA, &buf[..n], &mut out);
-                        let s = seq.fetch_add(1, Ordering::Relaxed);
+                        let s = seq;
+                        seq = seq.saturating_add(1);
                         if this
                             .send_split_post(&sid_up, s, out.split().freeze())
                             .await
@@ -891,6 +914,14 @@ impl H2StealthClient {
             if !resp.status().is_success() {
                 return Err(format!("Split-HTTP POST HTTP {}", resp.status()));
             }
+            // Drain tiny response body (e.g. `{"ok":true}`) so h2 doesn't emit RST_STREAM(CANCEL)
+            let mut resp_body = resp.into_body();
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(Ok(chunk)) = resp_body.data().await {
+                    let _ = resp_body.flow_control().release_capacity(chunk.len());
+                }
+            })
+            .await;
             return Ok(());
         }
         Err(last_err)
@@ -898,8 +929,14 @@ impl H2StealthClient {
 
     /// Opens a Full-Cone UDP relay over an H2 stream (works for both Obscure and Veil Stealth Fallback).
     pub(crate) async fn open_udp_relay(self: &Arc<Self>) -> Result<UdpTunnelRelay, String> {
-        let (mut send_stream, mut recv_body) =
-            self.open_h2_duplex_stream(CMD_UDP_RELAY, None).await?;
+        // In Split-HTTP mode, UDP relay still uses an H2 duplex stream, so authenticate with MODE_OBSCURE_H2
+        let udp_auth_mode = if self.auth_mode == MODE_OBSCURE_SPLIT {
+            MODE_OBSCURE_H2
+        } else {
+            self.auth_mode
+        };
+        let (mut send_stream, mut recv_body, mut dec) =
+            self.open_h2_duplex_stream(CMD_UDP_RELAY, None, udp_auth_mode).await?;
         let (tx_in, mut rx_in) = mpsc::channel::<(TargetAddr, Bytes)>(256);
         let (tx_out, rx_out) = mpsc::channel::<(TargetAddr, Bytes)>(256);
         let padding_enabled = self.padding;
@@ -924,7 +961,29 @@ impl H2StealthClient {
         });
 
         tokio::spawn(async move {
-            let mut dec = FrameDecoder::new();
+            // Drain any UDP frames already buffered after STATUS_OK
+            loop {
+                match dec.next_frame() {
+                    Ok(Some((FRAME_UDP, payload))) => {
+                        if let Ok((src, udp_data)) = decode_udp_frame_payload(&payload) {
+                            if tx_out.send((src, udp_data)).await.is_err() {
+                                up_task.abort();
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Some((FRAME_CLOSE, _))) => {
+                        up_task.abort();
+                        return;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        up_task.abort();
+                        return;
+                    }
+                }
+            }
             while let Some(chunk_res) = recv_body.data().await {
                 let data = match chunk_res {
                     Ok(d) => d,

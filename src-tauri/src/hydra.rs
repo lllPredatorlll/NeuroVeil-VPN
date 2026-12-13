@@ -72,7 +72,9 @@ impl HydraTunnelHandle {
 }
 
 #[derive(Debug)]
-struct PermissiveServerCertVerifier;
+struct PermissiveServerCertVerifier {
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
 
 impl ServerCertVerifier for PermissiveServerCertVerifier {
     fn verify_server_cert(
@@ -88,34 +90,24 @@ impl ServerCertVerifier for PermissiveServerCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-        ]
+        self.algs.supported_schemes()
     }
 }
 
@@ -159,11 +151,13 @@ pub fn hydra_build_token(
     (token, slot)
 }
 
+pub type HydraDerivedKeys = ([u8; 32], [u8; 32], [u8; 12], [u8; 12], (u8, u8, u8));
+
 pub fn hydra_derive_keys(
     keybook: &EnigmaKeybook,
     slot: u64,
     token: &[u8; 32],
-) -> ([u8; 32], [u8; 32], [u8; 12], [u8; 12], (u8, u8, u8)) {
+) -> HydraDerivedKeys {
     let slot_be = slot.to_be_bytes();
     let sid_and_nonce = &token[0..16];
     let req_nonce = &token[8..16];
@@ -215,12 +209,18 @@ pub fn hydra_seal_batch(
     token: &[u8; 32],
     packets: &[Vec<u8>],
 ) -> Result<Vec<u8>, String> {
+    if packets.len() > u16::MAX as usize {
+        return Err("Hydra batch exceeds max packet count".to_string());
+    }
     let mut pt = Vec::with_capacity(64 + packets.iter().map(|p| p.len() + 2).sum::<usize>());
     let pad_len = 8 + ((token[14] as usize) % 25);
     pt.push(0u8); // flags
     pt.push(pad_len as u8);
     pt.extend_from_slice(&(packets.len() as u16).to_be_bytes());
     for pkt in packets {
+        if pkt.len() > u16::MAX as usize {
+            return Err("Hydra packet exceeds max length".to_string());
+        }
         pt.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
         pt.extend_from_slice(pkt);
     }
@@ -384,12 +384,14 @@ pub fn resolve_dual_stack_addr(host: &str, port: u16) -> Result<SocketAddr, Stri
 }
 
 fn build_tls_connector(enable_sni: bool) -> TlsConnector {
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algs = provider.signature_verification_algorithms;
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("rustls protocol versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier))
+        .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier { algs }))
         .with_no_client_auth();
     cfg.enable_sni = enable_sni;
     cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
@@ -461,7 +463,7 @@ impl HydraTlsDialer {
                 }
             })?;
 
-        Ok(HydraStream::Tls(tls))
+        Ok(HydraStream::Tls(Box::new(tls)))
     }
 
     async fn open<F: Fn(String)>(
@@ -559,7 +561,7 @@ impl HydraTlsDialer {
 }
 
 enum HydraStream {
-    Tls(TlsStream<TcpStream>),
+    Tls(Box<TlsStream<TcpStream>>),
     Plain(TcpStream),
 }
 
@@ -696,7 +698,7 @@ fn parse_http_date_epoch_secs(raw: &str) -> Option<u64> {
     let hour: u64 = hms.next()?.parse().ok()?;
     let min: u64 = hms.next()?.parse().ok()?;
     let sec: u64 = hms.next()?.parse().ok()?;
-    if day == 0 || day > 31 || hour > 23 || min > 59 || sec > 60 || year < 1970 {
+    if day == 0 || day > 31 || hour > 23 || min > 59 || sec > 60 || !(1970..=9999).contains(&year) {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -704,6 +706,46 @@ fn parse_http_date_epoch_secs(raw: &str) -> Option<u64> {
         return None;
     }
     Some((days as u64) * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel])
+            .map_err(|_| "Invalid UTF-8 in chunk size".to_string())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| "Invalid hex chunk size".to_string())?;
+        if chunk_len > 131072 {
+            return Err("Hydra HTTP chunk too large".to_string());
+        }
+        pos += rel + 2;
+        if chunk_len == 0 {
+            if raw[pos..].starts_with(b"\r\n") {
+                return Ok(Some((out, pos + 2)));
+            }
+            if let Some(tr) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some((out, pos + tr + 4)));
+            }
+            return Ok(None);
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "Chunk length overflow".to_string())?;
+        if raw.len() < end {
+            return Ok(None);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos = end;
+        if out.len() > 131072 {
+            return Err("Hydra chunked response too large".to_string());
+        }
+    }
 }
 
 fn format_signed_secs(secs: i64) -> String {
@@ -717,10 +759,14 @@ fn format_signed_secs(secs: i64) -> String {
 async fn read_http_response_body(
     stream: &mut HydraStream,
 ) -> Result<(Vec<u8>, bool, usize), MicroflowError> {
+    const MAX_HTTP_RESPONSE_BYTES: usize = 131072;
+    const MAX_HTTP_HEADER_BYTES: usize = 16384;
+
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut header_end: Option<usize> = None;
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     let mut server_keep_alive = false;
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -741,7 +787,17 @@ async fn read_http_response_body(
             Ok(Err(e)) => {
                 if let Some(hend) = header_end {
                     let body_len = raw.len().saturating_sub(hend);
-                    if content_length.map(|cl| body_len >= cl).unwrap_or(body_len > 0) {
+                    if let Some(cl) = content_length {
+                        if let Some(end) = hend.checked_add(cl) {
+                            if raw.len() >= end {
+                                return Ok((raw[hend..end].to_vec(), false, end));
+                            }
+                        }
+                    } else if is_chunked {
+                        if let Ok(Some((decoded, consumed))) = decode_chunked_body(&raw[hend..]) {
+                            return Ok((decoded, false, hend + consumed));
+                        }
+                    } else if body_len > 0 {
                         return Ok((raw[hend..].to_vec(), false, raw.len()));
                     }
                 }
@@ -754,9 +810,12 @@ async fn read_http_response_body(
         if n == 0 {
             break;
         }
+        let prev_len = raw.len();
         raw.extend_from_slice(&tmp[..n]);
         if header_end.is_none() {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let scan_from = prev_len.saturating_sub(3);
+            if let Some(rel) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let pos = scan_from + rel;
                 let hend = pos + 4;
                 header_end = Some(hend);
                 let hdr_str = String::from_utf8_lossy(&raw[..pos]);
@@ -772,8 +831,18 @@ async fn read_http_response_body(
                         let kl = k.trim();
                         let vl = v.trim();
                         if kl.eq_ignore_ascii_case("content-length") {
-                            if let Ok(cl) = vl.parse::<usize>() {
-                                content_length = Some(cl);
+                            let cl = vl.parse::<usize>().map_err(|_| {
+                                MicroflowError::Other("Invalid Hydra Content-Length".to_string())
+                            })?;
+                            if cl > MAX_HTTP_RESPONSE_BYTES {
+                                return Err(MicroflowError::Other(
+                                    "Hydra HTTP Content-Length too large".to_string(),
+                                ));
+                            }
+                            content_length = Some(cl);
+                        } else if kl.eq_ignore_ascii_case("transfer-encoding") {
+                            if vl.to_ascii_lowercase().contains("chunked") {
+                                is_chunked = true;
                             }
                         } else if kl.eq_ignore_ascii_case("connection") {
                             if vl.eq_ignore_ascii_case("keep-alive") {
@@ -793,18 +862,35 @@ async fn read_http_response_body(
                         server_date_secs,
                     });
                 }
-            }
-        }
-        if let (Some(hend), Some(cl)) = (header_end, content_length) {
-            if raw.len() >= hend + cl {
-                return Ok((
-                    raw[hend..hend + cl].to_vec(),
-                    server_keep_alive,
-                    hend + cl,
+            } else if raw.len() > MAX_HTTP_HEADER_BYTES {
+                return Err(MicroflowError::Other(
+                    "Hydra HTTP headers too large".to_string(),
                 ));
             }
         }
-        if raw.len() > 131072 {
+        if let (Some(hend), Some(cl)) = (header_end, content_length) {
+            let Some(end) = hend.checked_add(cl) else {
+                return Err(MicroflowError::Other(
+                    "Hydra HTTP Content-Length overflow".to_string(),
+                ));
+            };
+            if raw.len() >= end {
+                let exact = raw.len() == end;
+                return Ok((raw[hend..end].to_vec(), server_keep_alive && exact, end));
+            }
+        } else if let Some(hend) = header_end {
+            if is_chunked {
+                match decode_chunked_body(&raw[hend..]) {
+                    Ok(Some((decoded, consumed))) => {
+                        let exact = hend + consumed == raw.len();
+                        return Ok((decoded, server_keep_alive && exact, hend + consumed));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Err(MicroflowError::Other(e)),
+                }
+            }
+        }
+        if raw.len() > MAX_HTTP_RESPONSE_BYTES {
             return Err(MicroflowError::Other(
                 "Hydra HTTP response too large".to_string(),
             ));
@@ -812,6 +898,11 @@ async fn read_http_response_body(
     }
 
     if let Some(hend) = header_end {
+        if is_chunked {
+            if let Ok(Some((decoded, consumed))) = decode_chunked_body(&raw[hend..]) {
+                return Ok((decoded, false, hend + consumed));
+            }
+        }
         let len = raw.len();
         Ok((raw[hend..].to_vec(), false, len))
     } else {
@@ -837,7 +928,9 @@ async fn execute_microflow(
     let mut req_nonce = [0u8; 8];
     rng.fill(&mut req_nonce)
         .map_err(|_| MicroflowError::Other("CSPRNG failure".to_string()))?;
-    let now = (unix_now_secs() as i64 + clock_offset_secs).max(0) as u64;
+    let now = (unix_now_secs() as i64)
+        .saturating_add(clock_offset_secs)
+        .max(0) as u64;
     let (token, slot) = hydra_build_token(keybook, session_id, &req_nonce, now);
     let (c2s_key, s2c_key, c2s_nonce, s2c_nonce, rotors) = hydra_derive_keys(keybook, slot, &token);
 
@@ -996,13 +1089,13 @@ async fn sync_clock_offset_if_needed<F: Fn(String) + Clone + Send + Sync + 'stat
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let mut tasks = Vec::with_capacity(batch_slots.len());
+        let mut join_set = tokio::task::JoinSet::new();
         for &slot_delta in batch_slots {
             let d = dialer.clone();
             let t = target.clone();
             let kb = keybook.clone();
             let lf = log_fn.clone();
-            tasks.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let ok = probe_clock_offset(
                     &d,
                     &t,
@@ -1013,13 +1106,17 @@ async fn sync_clock_offset_if_needed<F: Fn(String) + Clone + Send + Sync + 'stat
                 )
                 .await;
                 (slot_delta, ok)
-            }));
+            });
         }
-        for t in tasks {
-            if let Ok((slot_delta, true)) = t.await {
-                if hit_slot.is_none() {
-                    hit_slot = Some(slot_delta);
-                }
+        while let Some(res) = join_set.join_next().await {
+            if stop.load(Ordering::Relaxed) {
+                join_set.abort_all();
+                break;
+            }
+            if let Ok((slot_delta, true)) = res {
+                hit_slot = Some(slot_delta);
+                join_set.abort_all();
+                break;
             }
         }
         if hit_slot.is_some() {
@@ -1428,7 +1525,7 @@ pub fn start_hydra_client_tunnel(
                                     Err(e) => {
                                         consecutive_errs = consecutive_errs.saturating_add(1);
                                         let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
-                                        if errs == 1 || errs % 15 == 0 {
+                                        if errs == 1 || errs.is_multiple_of(15) {
                                             log_fn(format!("[Hydra v2] Ошибка подключения микро-потока: {}", e));
                                         }
                                         if !batch.is_empty() {
@@ -1484,8 +1581,9 @@ pub fn start_hydra_client_tunnel(
 
                             // Automatic clock-skew sync on HTTP 404/403 (e.g. drifted device clock vs VPS)
                             if let Err(ref auth_err) = flow_res {
-                                if auth_err.is_auth_reject() && !stop.load(Ordering::Relaxed) {
-                                    if sync_clock_offset_if_needed(
+                                if auth_err.is_auth_reject()
+                                    && !stop.load(Ordering::Relaxed)
+                                    && sync_clock_offset_if_needed(
                                         auth_err,
                                         &stop,
                                         &clock_offset,
@@ -1497,27 +1595,28 @@ pub fn start_hydra_client_tunnel(
                                         &log_fn,
                                     )
                                     .await
-                                    {
-                                        let fresh_conn_res = dialer
-                                            .open(&target, &log_fn)
-                                            .await
-                                            .map(HydraConn::from_fresh);
-                                        if let Ok(fresh_conn) = fresh_conn_res {
-                                            conn = fresh_conn;
-                                            flow_res = execute_microflow(
-                                                &mut conn,
-                                                &target,
-                                                &kb,
-                                                session_id,
-                                                &batch,
-                                                rx_budget,
-                                                wait_ms,
-                                                !prefer_fresh_for_bulk,
-                                                &rng,
-                                                clock_offset.load(Ordering::Relaxed),
-                                            )
-                                            .await;
-                                        }
+                                {
+                                    let fresh_conn_res = dialer
+                                        .open(&target, &log_fn)
+                                        .await
+                                        .map(HydraConn::from_fresh);
+                                    if let Ok(fresh_conn) = fresh_conn_res {
+                                        conn = fresh_conn;
+                                        let retry_want_ka = !prefer_fresh_for_bulk
+                                            && tx_bytes + 3400 < safe_conn_budget;
+                                        flow_res = execute_microflow(
+                                            &mut conn,
+                                            &target,
+                                            &kb,
+                                            session_id,
+                                            &batch,
+                                            rx_budget,
+                                            wait_ms,
+                                            retry_want_ka,
+                                            &rng,
+                                            clock_offset.load(Ordering::Relaxed),
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -1551,6 +1650,8 @@ pub fn start_hydra_client_tunnel(
                                     };
                                     if let Ok(fresh_conn) = fresh_conn_res {
                                         conn = fresh_conn;
+                                        let retry_want_ka = !prefer_fresh_for_bulk
+                                            && tx_bytes + 3400 < safe_conn_budget;
                                         flow_res = execute_microflow(
                                             &mut conn,
                                             &target,
@@ -1559,7 +1660,7 @@ pub fn start_hydra_client_tunnel(
                                             &batch,
                                             rx_budget,
                                             wait_ms,
-                                            !prefer_fresh_for_bulk,
+                                            retry_want_ka,
                                             &rng,
                                             clock_offset.load(Ordering::Relaxed),
                                         )
@@ -1592,7 +1693,7 @@ pub fn start_hydra_client_tunnel(
                                                         &batch,
                                                         rx_budget,
                                                         wait_ms,
-                                                        !prefer_fresh_for_bulk,
+                                                        retry_want_ka,
                                                         &rng,
                                                         clock_offset.load(Ordering::Relaxed),
                                                     )
@@ -1648,7 +1749,7 @@ pub fn start_hydra_client_tunnel(
                                         t.packets_tx += tx_count;
                                         t.packets_rx += rx_count;
                                         t.handshakes_sent = flows;
-                                        if flows == 1 || flows % 10 == 0 || rx_count > 0 {
+                                        if flows == 1 || flows.is_multiple_of(10) || rx_count > 0 {
                                             t.last_rotor_summary = Some(format!(
                                                 "Hydra TLS 1.3 • [{:03}·{:03}·{:03}] • ≤{}KB • {} потоков",
                                                 r1,
@@ -1669,7 +1770,7 @@ pub fn start_hydra_client_tunnel(
                                 Err(e) => {
                                     consecutive_errs = consecutive_errs.saturating_add(1);
                                     let errs = mf_err.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if errs == 1 || errs % 15 == 0 {
+                                    if errs == 1 || errs.is_multiple_of(15) {
                                         log_fn(format!(
                                             "[Hydra v2] Ошибка обмена микро-потока: {}",
                                             e.message()

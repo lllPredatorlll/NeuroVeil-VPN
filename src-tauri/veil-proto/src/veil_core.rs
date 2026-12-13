@@ -289,15 +289,19 @@ impl ReplayCache {
         let mode = matched_mode.ok_or("bad hmac")?;
 
         let now = Instant::now();
+        let retention = Duration::from_secs((2 * AUTH_MAX_DRIFT_SLOTS + 2) * AUTH_SLOT_SECS);
         let mut guard = self.seen.lock().map_err(|_| "lock poisoned")?;
         if guard.len() > 2048 {
-            guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(180));
-        }
-        if guard.len() > 50_000 {
-            guard.clear();
+            guard.retain(|_, ts| now.duration_since(*ts) < retention);
         }
         if guard.contains_key(&nonce) {
             return Err("replayed nonce");
+        }
+        if guard.len() >= 50_000 {
+            guard.retain(|_, ts| now.duration_since(*ts) < retention);
+            if guard.len() >= 50_000 {
+                return Err("replay cache saturated");
+            }
         }
         guard.insert(nonce, now);
         Ok(mode)
@@ -351,13 +355,14 @@ impl TargetAddr {
     pub fn is_ru_domain(&self) -> bool {
         match self {
             TargetAddr::Domain(host, _) => {
-                let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                let h = host.trim().trim_end_matches('.').to_lowercase();
                 h == "ru"
                     || h.ends_with(".ru")
                     || h == "su"
                     || h.ends_with(".su")
                     || h == "xn--p1ai"
                     || h.ends_with(".xn--p1ai")
+                    || h == "рф"
                     || h.ends_with(".рф")
             }
             _ => false,
@@ -372,11 +377,14 @@ impl TargetAddr {
                 out.extend_from_slice(&port.to_be_bytes());
             }
             TargetAddr::Domain(domain, port) => {
-                let bytes = domain.as_bytes();
-                let len = bytes.len().min(255);
+                let mut len = domain.len().min(255);
+                while len > 0 && !domain.is_char_boundary(len) {
+                    len -= 1;
+                }
+                let bytes = &domain.as_bytes()[..len];
                 out.push(0x03);
                 out.push(len as u8);
-                out.extend_from_slice(&bytes[..len]);
+                out.extend_from_slice(bytes);
                 out.extend_from_slice(&port.to_be_bytes());
             }
             TargetAddr::Ipv6(ip, port) => {
@@ -628,6 +636,8 @@ impl SmartPadder {
 }
 
 /// Incremental frame decoder for byte-stream transports (QUIC stream, HTTP/2 stream, Split-HTTP).
+pub const MAX_FRAME_DECODER_BUF: usize = 512 * 1024;
+
 pub struct FrameDecoder {
     buf: BytesMut,
 }
@@ -643,15 +653,28 @@ impl FrameDecoder {
         self.buf.extend_from_slice(data);
     }
 
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Pops the next complete frame `(flags, payload)` if available.
     pub fn next_frame(&mut self) -> Result<Option<(u8, Bytes)>, String> {
+        if self.buf.len() > MAX_FRAME_DECODER_BUF {
+            self.buf.clear();
+            return Err("frame decoder buffer overflow".to_string());
+        }
         if self.buf.len() < 5 {
             return Ok(None);
         }
         let flags = self.buf[0];
         let plen = u16::from_be_bytes([self.buf[1], self.buf[2]]) as usize;
         let pad = u16::from_be_bytes([self.buf[3], self.buf[4]]) as usize;
+        if plen > MAX_FRAME_PAYLOAD {
+            self.buf.clear();
+            return Err(format!("excessive frame payload: {}", plen));
+        }
         if pad > MAX_FRAME_PADDING * 2 {
+            self.buf.clear();
             return Err(format!("excessive frame padding: {}", pad));
         }
         let total = 5 + plen + pad;
@@ -695,6 +718,12 @@ pub async fn read_frame_async<R: AsyncRead + Unpin>(
     let flags = hdr[0];
     let plen = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
     let pad = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if plen > MAX_FRAME_PAYLOAD {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid payload length",
+        ));
+    }
     if pad > MAX_FRAME_PADDING * 2 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -706,8 +735,8 @@ pub async fn read_frame_async<R: AsyncRead + Unpin>(
         r.read_exact(&mut payload).await?;
     }
     if pad > 0 {
-        let mut discard = vec![0u8; pad];
-        r.read_exact(&mut discard).await?;
+        let mut discard = [0u8; MAX_FRAME_PADDING * 2];
+        r.read_exact(&mut discard[..pad]).await?;
     }
     Ok(Some((flags, payload)))
 }
@@ -759,6 +788,7 @@ pub fn cert_sha256_hex(cert: &CertificateDer<'_>) -> String {
 #[derive(Debug)]
 struct VeilCertVerifier {
     pinned_sha256: Option<String>,
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl ServerCertVerifier for VeilCertVerifier {
@@ -784,34 +814,24 @@ impl ServerCertVerifier for VeilCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
+        self.algs.supported_schemes()
     }
 }
 
@@ -829,6 +849,7 @@ pub fn build_client_tls_config_with_sni(
 ) -> Result<ClientConfig, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let algs = provider.signature_verification_algorithms;
     let pinned = cert_sha256
         .map(|s| s.trim().replace(':', "").to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -839,6 +860,7 @@ pub fn build_client_tls_config_with_sni(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(VeilCertVerifier {
             pinned_sha256: pinned,
+            algs,
         }))
         .with_no_client_auth();
 
@@ -991,7 +1013,7 @@ pub fn spawn_local_socks5_gateway(
             let m = metrics.clone();
             let l = logs.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_socks5_client(stream, t, stop, m, l.clone()).await {
+                if let Err(e) = handle_socks5_client(stream, t, stop, m).await {
                     let msg = e.to_string();
                     if !msg.contains("early eof") && !msg.contains("connection reset") {
                         push_log(&l, format!("[SOCKS5] client ended: {}", msg));
@@ -1004,58 +1026,78 @@ pub fn spawn_local_socks5_gateway(
     Ok(local_port)
 }
 
+struct ActiveStreamGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl ActiveStreamGuard {
+    fn new(counter: Arc<AtomicU64>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn handle_socks5_client(
     mut stream: TcpStream,
     transport: Arc<dyn VeilTransport>,
     stop_flag: Arc<AtomicBool>,
     metrics: VeilMetrics,
-    logs: Arc<Mutex<VecDeque<String>>>,
 ) -> Result<(), String> {
-    // 1. SOCKS5 Greeting: [VER=0x05][NMETHODS][METHODS...]
-    let mut hdr = [0u8; 2];
-    stream
-        .read_exact(&mut hdr)
-        .await
-        .map_err(|e| format!("socks5 greeting: {}", e))?;
-    if hdr[0] != 0x05 {
-        return Err(format!("unsupported SOCKS version: {}", hdr[0]));
-    }
-    let mut methods = vec![0u8; hdr[1] as usize];
-    if !methods.is_empty() {
+    // 1. SOCKS5 Greeting & Request with handshake timeout
+    let (cmd, target) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut hdr = [0u8; 2];
         stream
-            .read_exact(&mut methods)
+            .read_exact(&mut hdr)
             .await
-            .map_err(|e| format!("socks5 methods: {}", e))?;
-    }
-    // Reply: NO AUTH REQUIRED (0x00)
-    stream
-        .write_all(&[0x05, 0x00])
-        .await
-        .map_err(|e| format!("socks5 auth reply: {}", e))?;
+            .map_err(|e| format!("socks5 greeting: {}", e))?;
+        if hdr[0] != 0x05 {
+            return Err(format!("unsupported SOCKS version: {}", hdr[0]));
+        }
+        let mut methods = vec![0u8; hdr[1] as usize];
+        if !methods.is_empty() {
+            stream
+                .read_exact(&mut methods)
+                .await
+                .map_err(|e| format!("socks5 methods: {}", e))?;
+        }
+        // Reply: NO AUTH REQUIRED (0x00)
+        stream
+            .write_all(&[0x05, 0x00])
+            .await
+            .map_err(|e| format!("socks5 auth reply: {}", e))?;
 
-    // 2. Request: [VER=0x05][CMD][RSV=0x00][ATYP][DST.ADDR][DST.PORT]
-    let mut req = [0u8; 3];
-    stream
-        .read_exact(&mut req)
-        .await
-        .map_err(|e| format!("socks5 req hdr: {}", e))?;
-    if req[0] != 0x05 {
-        return Err("invalid SOCKS5 request version".to_string());
-    }
-    let cmd = req[1];
-    let target = TargetAddr::read_from(&mut stream).await?;
+        // 2. Request: [VER=0x05][CMD][RSV=0x00][ATYP][DST.ADDR][DST.PORT]
+        let mut req = [0u8; 3];
+        stream
+            .read_exact(&mut req)
+            .await
+            .map_err(|e| format!("socks5 req hdr: {}", e))?;
+        if req[0] != 0x05 {
+            return Err("invalid SOCKS5 request version".to_string());
+        }
+        let cmd = req[1];
+        let target = TargetAddr::read_from(&mut stream).await?;
+        Ok::<_, String>((cmd, target))
+    })
+    .await
+    .map_err(|_| "socks5 handshake timeout".to_string())??;
 
     match cmd {
         0x01 => {
             // CONNECT
             metrics.streams_opened.fetch_add(1, Ordering::Relaxed);
-            metrics.active_streams.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = ActiveStreamGuard::new(metrics.active_streams.clone());
 
             let tunnel_res = transport.open_tcp(target.clone()).await;
             let mut tunnel_stream = match tunnel_res {
                 Ok(s) => s,
                 Err(e) => {
-                    metrics.active_streams.fetch_sub(1, Ordering::Relaxed);
                     let _ = stream
                         .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                         .await;
@@ -1069,9 +1111,16 @@ async fn handle_socks5_client(
                 .await
                 .map_err(|e| format!("socks5 connect reply: {}", e))?;
 
-            let copy_res = tokio::io::copy_bidirectional(&mut stream, &mut tunnel_stream).await;
-            metrics.active_streams.fetch_sub(1, Ordering::Relaxed);
-            if let Ok((up, down)) = copy_res {
+            let stop_poll = async {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            let copy_res = tokio::select! {
+                res = tokio::io::copy_bidirectional(&mut stream, &mut tunnel_stream) => Some(res),
+                _ = stop_poll => None,
+            };
+            if let Some(Ok((up, down))) = copy_res {
                 metrics.bytes_tx.fetch_add(up, Ordering::Relaxed);
                 metrics.bytes_rx.fetch_add(down, Ordering::Relaxed);
             }
@@ -1181,7 +1230,6 @@ async fn handle_socks5_client(
             }
             local_to_remote.abort();
             remote_to_local.abort();
-            let _ = logs;
             Ok(())
         }
         other => {

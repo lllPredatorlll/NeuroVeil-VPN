@@ -22,13 +22,17 @@ use models::{
 #[allow(unused_imports)]
 use singbox::{
     build_awg_conf, build_multi_zip_bytes, build_profile_uri, check_singbox_version,
-    collect_exe_in_dir, download_singbox_core, generate_android_runtime_singbox_config,
-    generate_android_runtime_singbox_config_with_bridge, generate_mobile_singbox_config,
-    generate_multi_singbox_config, generate_router_2hop_singbox_json, generate_singbox_config,
-    generate_singbox_config_with_bridge, generate_singbox_config_with_port, get_app_data_dir,
-    get_profile_candidate_ports, get_singbox_bin_path, parse_hop_port_ranges,
-    parse_multi_profiles_input, parse_multi_zip_bytes, parse_profile_uri, port_matches_hop_spec,
-    reset_stale_app_sockets, set_app_data_dir, set_windows_system_proxy, write_routing_rulesets,
+    collect_exe_in_dir, download_singbox_core, generate_mobile_singbox_config,
+    generate_multi_singbox_config, generate_router_2hop_singbox_json,
+    generate_singbox_config_with_bridge, get_app_data_dir, get_profile_candidate_ports,
+    get_singbox_bin_path, parse_hop_port_ranges, parse_multi_profiles_input, parse_multi_zip_bytes,
+    parse_profile_uri, port_matches_hop_spec, reset_stale_app_sockets, set_windows_system_proxy,
+    write_routing_rulesets,
+};
+#[cfg(target_os = "android")]
+use singbox::{
+    generate_android_runtime_singbox_config, generate_android_runtime_singbox_config_with_bridge,
+    set_app_data_dir,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -53,12 +57,17 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 struct RuntimeState {
     persistent: AppPersistentState,
     child: Option<Child>,
+    #[allow(dead_code)]
     android_connected: bool,
+    #[allow(dead_code)]
     android_connecting: bool,
+    #[allow(dead_code)]
     android_socks_port: Option<u16>,
     #[allow(dead_code)]
     android_veil_transport_info: Option<String>,
+    #[allow(dead_code)]
     last_android_error_logged: Option<String>,
+    #[allow(dead_code)]
     app_handle: Option<AppHandle>,
     active_profile_id: Option<String>,
     active_profile_name: Option<String>,
@@ -93,11 +102,11 @@ struct RuntimeState {
 fn is_vpn_running(rt: &RuntimeState) -> bool {
     #[cfg(target_os = "android")]
     {
-        return rt.android_connected;
+        rt.android_connected
     }
     #[cfg(not(target_os = "android"))]
     {
-        return rt.child.is_some();
+        rt.child.is_some()
     }
 }
 
@@ -128,22 +137,11 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
         }
         state.profiles.retain(|p| p.pinned_on_pc != Some(false));
         let defaults = default_routing_presets();
-        let default_ids: std::collections::HashSet<String> =
-            defaults.iter().map(|p| p.id.clone()).collect();
         let deleted_ids: std::collections::HashSet<String> = state
             .deleted_builtin_preset_ids
             .iter()
             .cloned()
             .collect();
-        let existing_builtin_ids: std::collections::HashSet<String> = state
-            .routing_presets
-            .iter()
-            .filter(|p| p.is_builtin)
-            .map(|p| p.id.clone())
-            .collect();
-        let has_foreign_builtin = existing_builtin_ids
-            .iter()
-            .any(|id| !default_ids.contains(id));
 
         let user_presets: Vec<_> = state
             .routing_presets
@@ -152,12 +150,7 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
             .collect();
         let mut merged_presets: Vec<_> = defaults
             .into_iter()
-            .filter(|p| {
-                if deleted_ids.contains(&p.id) {
-                    return false;
-                }
-                existing_builtin_ids.contains(&p.id) || has_foreign_builtin
-            })
+            .filter(|p| !deleted_ids.contains(&p.id))
             .collect();
         merged_presets.extend(user_presets);
         state.routing_presets = merged_presets;
@@ -206,11 +199,14 @@ fn load_persistent_state() -> AppPersistentState {
     AppPersistentState::default()
 }
 
+static STATE_IO_LOCK: Mutex<()> = Mutex::new(());
+
 fn save_persistent_state(state: &AppPersistentState) {
+    let _io_guard = STATE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = get_app_data_dir();
     let _ = fs::create_dir_all(&dir);
     let primary_path = get_state_file_path();
-    let tmp_path = dir.join("state.json.tmp");
+    let tmp_path = dir.join(format!("state.json.{}.tmp", uuid::Uuid::new_v4()));
     let bak_path = dir.join("state.json.bak");
 
     let json = match serde_json::to_string_pretty(state) {
@@ -233,6 +229,7 @@ fn save_persistent_state(state: &AppPersistentState) {
     })();
 
     if write_tmp.is_err() {
+        let _ = fs::remove_file(&tmp_path);
         return;
     }
 
@@ -249,14 +246,17 @@ fn save_persistent_state(state: &AppPersistentState) {
     if fs::rename(&tmp_path, &primary_path).is_err() {
         let _ = fs::remove_file(&primary_path);
         if fs::rename(&tmp_path, &primary_path).is_err() {
-            if let Ok(_) = fs::copy(&tmp_path, &primary_path) {
+            if fs::copy(&tmp_path, &primary_path).is_ok() {
                 let _ = fs::remove_file(&tmp_path);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return;
             }
         }
     }
 
-    // 4. Финальный sync_all на целевом файле для сброса метаданных NTFS
-    if let Ok(f) = fs::OpenOptions::new().read(true).open(&primary_path) {
+    // 4. Финальный sync_all на целевом файле для сброса метаданных NTFS (требует write(true) на Windows)
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(&primary_path) {
         let _ = f.sync_all();
     }
 }
@@ -449,16 +449,8 @@ impl ActiveTelemetryCollector {
             down_bytes: self.down_bytes,
             peak_up_bps: self.peak_up_bps,
             peak_down_bps: self.peak_down_bps,
-            avg_active_up_bps: if self.active_up_samples > 0 {
-                Some(self.active_up_sum_bps / self.active_up_samples)
-            } else {
-                None
-            },
-            avg_active_down_bps: if self.active_down_samples > 0 {
-                Some(self.active_down_sum_bps / self.active_down_samples)
-            } else {
-                None
-            },
+            avg_active_up_bps: self.active_up_sum_bps.checked_div(self.active_up_samples),
+            avg_active_down_bps: self.active_down_sum_bps.checked_div(self.active_down_samples),
             ping_samples_ms: tail_samples,
             ping_min_ms,
             ping_avg_ms,
@@ -480,7 +472,9 @@ fn get_telemetry_file_path() -> std::path::PathBuf {
     get_app_data_dir().join("telemetry_history.json")
 }
 
-fn load_telemetry_store() -> TelemetryStore {
+static TELEMETRY_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn load_telemetry_store_unlocked() -> TelemetryStore {
     let path = get_telemetry_file_path();
     if let Ok(raw) = fs::read_to_string(&path) {
         let clean: String = raw.chars().filter(|c| *c != '\0').collect();
@@ -491,16 +485,22 @@ fn load_telemetry_store() -> TelemetryStore {
     TelemetryStore::default()
 }
 
-fn save_telemetry_store(store: &TelemetryStore) {
+fn load_telemetry_store() -> TelemetryStore {
+    let _guard = TELEMETRY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_telemetry_store_unlocked()
+}
+
+fn save_telemetry_store_unlocked(store: &TelemetryStore) {
     let dir = get_app_data_dir();
     let _ = fs::create_dir_all(&dir);
     let primary_path = get_telemetry_file_path();
-    let tmp_path = dir.join("telemetry_history.json.tmp");
+    let tmp_path = dir.join(format!("telemetry_history.{}.tmp", uuid::Uuid::new_v4()));
 
     let Ok(json) = serde_json::to_string_pretty(store) else {
         return;
     };
     if fs::write(&tmp_path, json.as_bytes()).is_err() {
+        let _ = fs::remove_file(&tmp_path);
         return;
     }
     if fs::rename(&tmp_path, &primary_path).is_err() {
@@ -512,8 +512,14 @@ fn save_telemetry_store(store: &TelemetryStore) {
     }
 }
 
+fn save_telemetry_store(store: &TelemetryStore) {
+    let _guard = TELEMETRY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_telemetry_store_unlocked(store);
+}
+
 fn upsert_telemetry_session(rec: TelemetrySessionRecord) {
-    let mut store = load_telemetry_store();
+    let _guard = TELEMETRY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_telemetry_store_unlocked();
     if let Some(pos) = store.sessions.iter().position(|s| s.id == rec.id) {
         store.sessions[pos] = rec;
     } else {
@@ -522,16 +528,17 @@ fn upsert_telemetry_session(rec: TelemetrySessionRecord) {
             store.sessions.truncate(200);
         }
     }
-    save_telemetry_store(&store);
+    save_telemetry_store_unlocked(&store);
 }
 
 fn append_telemetry_speedtest(rec: SpeedTestHistoryRecord) {
-    let mut store = load_telemetry_store();
+    let _guard = TELEMETRY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_telemetry_store_unlocked();
     store.speedtests.insert(0, rec);
     if store.speedtests.len() > 200 {
         store.speedtests.truncate(200);
     }
-    save_telemetry_store(&store);
+    save_telemetry_store_unlocked(&store);
 }
 
 fn take_finalized_telemetry(rt: &mut RuntimeState, reason: &str) -> Option<TelemetrySessionRecord> {
@@ -740,7 +747,7 @@ fn compute_protocol_summaries(
         })
         .collect();
 
-    out.sort_by(|a, b| b.total_duration_secs.cmp(&a.total_duration_secs));
+    out.sort_by_key(|a| std::cmp::Reverse(a.total_duration_secs));
     out
 }
 
@@ -2107,7 +2114,49 @@ fn spawn_and_monitor_singbox(
         None
     };
 
-    let (enigma_handle, enigma_is_entry) = if let Some((ep_prof, ep_port, is_entry)) = enigma_target {
+    // RAII guard ensures any started local gateway, child process, or Windows proxy is cleanly
+    // stopped if an error occurs before committing into RuntimeState.
+    struct StartupGuard {
+        enigma: Option<enigma::EnigmaTunnelHandle>,
+        hydra: Option<hydra::HydraTunnelHandle>,
+        veil: Option<veil::VeilTunnelHandle>,
+        obscure: Option<obscure::ObscureTunnelHandle>,
+        child: Option<Child>,
+        proxy_port: Option<u16>,
+    }
+    impl Drop for StartupGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            if let Some(h) = self.enigma.take() {
+                h.stop();
+            }
+            if let Some(h) = self.hydra.take() {
+                h.stop();
+            }
+            if let Some(h) = self.veil.take() {
+                h.stop();
+            }
+            if let Some(h) = self.obscure.take() {
+                h.stop();
+            }
+            if let Some(port) = self.proxy_port.take() {
+                let _ = set_windows_system_proxy(false, port);
+            }
+        }
+    }
+    let mut guard = StartupGuard {
+        enigma: None,
+        hydra: None,
+        veil: None,
+        obscure: None,
+        child: None,
+        proxy_port: None,
+    };
+
+    let enigma_is_entry = if let Some((ep_prof, ep_port, is_entry)) = enigma_target {
         let (kb, _kb_path) = crate::enigma::ensure_profile_keybook(
             &get_app_data_dir(),
             &ep_prof.id,
@@ -2122,12 +2171,13 @@ fn spawn_and_monitor_singbox(
             mimic,
             enigma_logs_buf.clone(),
         )?;
-        (Some(h), is_entry)
+        guard.enigma = Some(h);
+        is_entry
     } else {
-        (None, false)
+        false
     };
 
-    let (hydra_handle, hydra_is_entry) = if let Some((hp_prof, hp_port, is_entry)) = hydra_target {
+    let hydra_is_entry = if let Some((hp_prof, hp_port, is_entry)) = hydra_target {
         let (kb, _kb_path) = crate::enigma::ensure_profile_keybook(
             &get_app_data_dir(),
             &hp_prof.id,
@@ -2155,14 +2205,15 @@ fn spawn_and_monitor_singbox(
             pool_size,
         };
         let h = crate::hydra::start_hydra_client_tunnel(cfg, kb, enigma_logs_buf.clone())?;
-        (Some(h), is_entry)
+        guard.hydra = Some(h);
+        is_entry
     } else {
-        (None, false)
+        false
     };
 
     let veil_logs_buf = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
 
-    let (veil_handle, veil_is_entry) = if let Some((vp_prof, vp_port, is_entry)) = veil_target {
+    let veil_is_entry = if let Some((vp_prof, vp_port, is_entry)) = veil_target {
         let _rt_guard = tauri::async_runtime::handle().inner().enter();
         let secret = vp_prof
             .veil_secret
@@ -2196,58 +2247,60 @@ fn spawn_and_monitor_singbox(
                 dst.push(line);
             }
         }
-        (Some(h), is_entry)
+        guard.veil = Some(h);
+        is_entry
     } else {
-        (None, false)
+        false
     };
 
-    let (obscure_handle, obscure_is_entry) =
-        if let Some((op_prof, op_port, is_entry)) = obscure_target {
-            let _rt_guard = tauri::async_runtime::handle().inner().enter();
-            let secret = op_prof
-                .veil_secret
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&op_prof.password)
-                .trim()
-                .to_string();
-            if secret.is_empty() {
-                return Err("У профиля Obscure отсутствует секретный ключ".to_string());
-            }
-            let sni = if op_prof.sni.trim().is_empty() {
-                "www.cloudflare.com".to_string()
-            } else {
-                op_prof.sni.trim().to_string()
-            };
-            let cfg = crate::obscure::ObscureConfig {
-                server_host: strip_ip_brackets(&op_prof.server),
-                server_port: op_port,
-                sni,
-                secret,
-                cert_sha256: op_prof.veil_cert_sha256.clone(),
-                mode: crate::obscure::ObscureMode::from_str_opt(op_prof.obscure_mode.as_deref()),
-                relay_url: op_prof.obscure_relay_url.clone(),
-                padding: op_prof.veil_padding.unwrap_or(true),
-                pool_size: op_prof.obscure_pool_size.unwrap_or(3).clamp(1, 8) as usize,
-                split_chunk_kb: op_prof.obscure_chunk_kb.unwrap_or(10).clamp(4, 64) as usize,
-            };
-            let h = crate::obscure::start_obscure_client_tunnel(cfg, veil_logs_buf.clone())?;
-            if let (Ok(mut src), Ok(mut dst)) = (veil_logs_buf.lock(), enigma_logs_buf.lock()) {
-                for line in src.drain(..) {
-                    dst.push(line);
-                }
-            }
-            (Some(h), is_entry)
+    let obscure_is_entry = if let Some((op_prof, op_port, is_entry)) = obscure_target {
+        let _rt_guard = tauri::async_runtime::handle().inner().enter();
+        let secret = op_prof
+            .veil_secret
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&op_prof.password)
+            .trim()
+            .to_string();
+        if secret.is_empty() {
+            return Err("У профиля Obscure отсутствует секретный ключ".to_string());
+        }
+        let sni = if op_prof.sni.trim().is_empty() {
+            "www.cloudflare.com".to_string()
         } else {
-            (None, false)
+            op_prof.sni.trim().to_string()
         };
+        let cfg = crate::obscure::ObscureConfig {
+            server_host: strip_ip_brackets(&op_prof.server),
+            server_port: op_port,
+            sni,
+            secret,
+            cert_sha256: op_prof.veil_cert_sha256.clone(),
+            mode: crate::obscure::ObscureMode::from_str_opt(op_prof.obscure_mode.as_deref()),
+            relay_url: op_prof.obscure_relay_url.clone(),
+            padding: op_prof.veil_padding.unwrap_or(true),
+            pool_size: op_prof.obscure_pool_size.unwrap_or(3).clamp(1, 8) as usize,
+            split_chunk_kb: op_prof.obscure_chunk_kb.unwrap_or(10).clamp(4, 64) as usize,
+        };
+        let h = crate::obscure::start_obscure_client_tunnel(cfg, veil_logs_buf.clone())?;
+        if let (Ok(mut src), Ok(mut dst)) = (veil_logs_buf.lock(), enigma_logs_buf.lock()) {
+            for line in src.drain(..) {
+                dst.push(line);
+            }
+        }
+        guard.obscure = Some(h);
+        is_entry
+    } else {
+        false
+    };
 
-    let local_gw_port = enigma_handle
+    let local_gw_port = guard
+        .enigma
         .as_ref()
         .map(|h| h.local_wg_port)
-        .or_else(|| hydra_handle.as_ref().map(|h| h.local_wg_port))
-        .or_else(|| veil_handle.as_ref().map(|h| h.local_socks_port))
-        .or_else(|| obscure_handle.as_ref().map(|h| h.local_socks_port));
+        .or_else(|| guard.hydra.as_ref().map(|h| h.local_wg_port))
+        .or_else(|| guard.veil.as_ref().map(|h| h.local_socks_port))
+        .or_else(|| guard.obscure.as_ref().map(|h| h.local_socks_port));
     let local_gw_is_entry = enigma_is_entry || hydra_is_entry || veil_is_entry || obscure_is_entry;
 
     let sb_peer_port = if !local_gw_is_entry {
@@ -2261,40 +2314,42 @@ fn spawn_and_monitor_singbox(
         bridge_entry.map(|e| e.port)
     };
 
-    let child = match start_singbox_child(
+    let child = start_singbox_child(
         state_clone,
         profile,
         bridge_entry,
         routing_snapshot,
         sb_peer_port,
         sb_entry_port,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(h) = enigma_handle {
-                h.stop();
-            }
-            if let Some(h) = hydra_handle {
-                h.stop();
-            }
-            if let Some(h) = veil_handle {
-                h.stop();
-            }
-            if let Some(h) = obscure_handle {
-                h.stop();
-            }
-            return Err(e);
-        }
-    };
+    )?;
+    guard.child = Some(child);
 
     if routing_snapshot.mode == "system_proxy" {
         let port = routing_snapshot.local_mixed_port;
         let _ = set_windows_system_proxy(true, port);
+        guard.proxy_port = Some(port);
     }
 
     // Update runtime state and return status
-    let (status, telemetry_session_id, session_gen) = {
+    let (status, _telemetry_session_id, session_gen) = {
         let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+        // Stop any pre-existing tunnel handles if another connect raced with this one
+        if let Some(mut old_child) = rt.child.take() {
+            let _ = old_child.kill();
+            let _ = old_child.wait();
+        }
+        if let Some(old_h) = rt.enigma_tunnel.take() {
+            old_h.stop();
+        }
+        if let Some(old_h) = rt.hydra_tunnel.take() {
+            old_h.stop();
+        }
+        if let Some(old_h) = rt.veil_tunnel.take() {
+            old_h.stop();
+        }
+        if let Some(old_h) = rt.obscure_tunnel.take() {
+            old_h.stop();
+        }
         if let Ok(mut elogs) = enigma_logs_buf.lock() {
             for line in elogs.drain(..) {
                 push_log(&mut rt.logs, line);
@@ -2347,11 +2402,12 @@ fn spawn_and_monitor_singbox(
         }
         rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
         let gen = rt.tunnel_gen;
-        rt.child = Some(child);
-        rt.enigma_tunnel = enigma_handle;
-        rt.hydra_tunnel = hydra_handle;
-        rt.veil_tunnel = veil_handle;
-        rt.obscure_tunnel = obscure_handle;
+        rt.child = guard.child.take();
+        rt.enigma_tunnel = guard.enigma.take();
+        rt.hydra_tunnel = guard.hydra.take();
+        rt.veil_tunnel = guard.veil.take();
+        rt.obscure_tunnel = guard.obscure.take();
+        guard.proxy_port = None; // committed to RuntimeState
         rt.active_profile_id = Some(profile.id.clone());
         rt.active_profile_name = Some(display_name);
         rt.active_protocol = Some(profile.protocol.clone());
@@ -2548,9 +2604,9 @@ fn spawn_and_monitor_singbox(
     } else {
         None
     };
-    let is_veil_or_obscure_proto = matches!(profile.protocol.as_str(), "veil" | "obscure")
+    let is_veil_or_obscure_proto = is_veil_family_protocol(&profile.protocol)
         || bridge_entry
-            .map(|e| matches!(e.protocol.as_str(), "veil" | "obscure"))
+            .map(|e| is_veil_family_protocol(&e.protocol))
             .unwrap_or(false);
     let veil_logs_for_loop = if is_veil_or_obscure_proto {
         Some(veil_logs_buf)
@@ -2664,7 +2720,7 @@ fn spawn_and_monitor_singbox(
                     let down_bps = ((win_down as f64) / effective_dt).round() as u64;
 
                     let mut checkpoint_rec: Option<TelemetrySessionRecord> = None;
-                    let mut should_spawn_probe = false;
+                    let mut probe_session_id: Option<String> = None;
                     let mut persistent_to_save: Option<AppPersistentState> = None;
 
                     if let Ok(mut guard) = state_for_traffic.lock() {
@@ -2717,9 +2773,7 @@ fn spawn_and_monitor_singbox(
                             if has_tunnel_rx {
                                 mark_active_handshake_succeeded(&mut guard);
                                 if let Some(ref mut tel) = guard.active_telemetry {
-                                    if telemetry_session_id.as_deref() == Some(tel.id.as_str()) {
-                                        tel.mark_handshake_ok();
-                                    }
+                                    tel.mark_handshake_ok();
                                 }
                             }
 
@@ -2808,35 +2862,33 @@ fn spawn_and_monitor_singbox(
 
                             let tel_enabled = guard.persistent.passive_telemetry_enabled;
                             if let Some(ref mut tel) = guard.active_telemetry {
-                                if telemetry_session_id.as_deref() == Some(tel.id.as_str()) {
-                                    tel.record_traffic_tick(
-                                        tunnel_total_up,
-                                        tunnel_total_down,
-                                        up_bps,
-                                        down_bps,
-                                    );
-                                    if let Some(snap) = enigma_snap {
-                                        tel.enigma_handshakes = Some(snap.handshakes_sent);
-                                        tel.enigma_decoys = Some(snap.decoys_sent);
-                                        tel.enigma_packets_tx = Some(snap.packets_tx);
-                                        tel.enigma_packets_rx = Some(snap.packets_rx);
-                                    }
-                                    if tel_enabled
-                                        && start_time.elapsed() >= Duration::from_secs(5)
-                                        && last_probe_at.elapsed() >= Duration::from_secs(20)
-                                        && !probe_in_flight.load(Ordering::Relaxed)
-                                    {
-                                        should_spawn_probe = true;
-                                    }
-                                    if tel_enabled
-                                        && last_checkpoint_at.elapsed() >= Duration::from_secs(60)
-                                        && (tel.started_instant.elapsed().as_secs() >= 5
-                                            || tel.handshake_ok
-                                            || tunnel_total_down > 0)
-                                    {
-                                        checkpoint_rec = Some(tel.to_record(None, "active"));
-                                        last_checkpoint_at = Instant::now();
-                                    }
+                                tel.record_traffic_tick(
+                                    tunnel_total_up,
+                                    tunnel_total_down,
+                                    up_bps,
+                                    down_bps,
+                                );
+                                if let Some(snap) = enigma_snap {
+                                    tel.enigma_handshakes = Some(snap.handshakes_sent);
+                                    tel.enigma_decoys = Some(snap.decoys_sent);
+                                    tel.enigma_packets_tx = Some(snap.packets_tx);
+                                    tel.enigma_packets_rx = Some(snap.packets_rx);
+                                }
+                                if tel_enabled
+                                    && start_time.elapsed() >= Duration::from_secs(5)
+                                    && last_probe_at.elapsed() >= Duration::from_secs(20)
+                                    && !probe_in_flight.load(Ordering::Relaxed)
+                                {
+                                    probe_session_id = Some(tel.id.clone());
+                                }
+                                if tel_enabled
+                                    && last_checkpoint_at.elapsed() >= Duration::from_secs(60)
+                                    && (tel.started_instant.elapsed().as_secs() >= 5
+                                        || tel.handshake_ok
+                                        || tunnel_total_down > 0)
+                                {
+                                    checkpoint_rec = Some(tel.to_record(None, "active"));
+                                    last_checkpoint_at = Instant::now();
                                 }
                             }
                         } else {
@@ -2846,9 +2898,7 @@ fn spawn_and_monitor_singbox(
                             if has_tunnel_rx {
                                 mark_active_handshake_succeeded(&mut guard);
                                 if let Some(ref mut tel) = guard.active_telemetry {
-                                    if telemetry_session_id.as_deref() == Some(tel.id.as_str()) {
-                                        tel.mark_handshake_ok();
-                                    }
+                                    tel.mark_handshake_ok();
                                 }
                             }
                             if is_awg && has_tunnel_rx && guard.is_handshaking {
@@ -2874,44 +2924,41 @@ fn spawn_and_monitor_singbox(
                         save_persistent_state(&pers);
                     }
 
-                    if should_spawn_probe {
-                        if let Some(ref sid) = telemetry_session_id {
-                            last_probe_at = Instant::now();
-                            probe_in_flight.store(true, Ordering::Relaxed);
-                            let st_probe = state_for_traffic.clone();
-                            let flag_probe = probe_in_flight.clone();
-                            let sid_probe = sid.clone();
-                            let delay_url = format!(
-                                "http://127.0.0.1:{}/proxies/proxy/delay?url=http://cp.cloudflare.com/generate_204&timeout=2500",
-                                clash_port
-                            );
-                            thread::spawn(move || {
-                                let mut measured_ms: Option<u32> = None;
-                                if let Ok(r) = ureq::get(&delay_url).timeout(Duration::from_millis(2800)).call() {
-                                    if let Ok(v) = r.into_json::<serde_json::Value>() {
-                                        if let Some(d) = v.get("delay").and_then(|x| x.as_u64()) {
-                                            if d > 0 {
-                                                measured_ms = Some(d as u32);
+                    if let Some(sid_probe) = probe_session_id {
+                        last_probe_at = Instant::now();
+                        probe_in_flight.store(true, Ordering::Relaxed);
+                        let st_probe = state_for_traffic.clone();
+                        let flag_probe = probe_in_flight.clone();
+                        let delay_url = format!(
+                            "http://127.0.0.1:{}/proxies/proxy/delay?url=http://cp.cloudflare.com/generate_204&timeout=2500",
+                            clash_port
+                        );
+                        thread::spawn(move || {
+                            let mut measured_ms: Option<u32> = None;
+                            if let Ok(r) = ureq::get(&delay_url).timeout(Duration::from_millis(2800)).call() {
+                                if let Ok(v) = r.into_json::<serde_json::Value>() {
+                                    if let Some(d) = v.get("delay").and_then(|x| x.as_u64()) {
+                                        if d > 0 {
+                                            measured_ms = Some(d as u32);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(mut g) = st_probe.lock() {
+                                if g.child.is_some() && g.tunnel_gen == session_gen {
+                                    if let Some(ref mut tel) = g.active_telemetry {
+                                        if tel.id == sid_probe {
+                                            if let Some(ms) = measured_ms {
+                                                tel.record_probe_ok(ms);
+                                            } else if tel.handshake_ok {
+                                                tel.record_probe_fail();
                                             }
                                         }
                                     }
                                 }
-                                if let Ok(mut g) = st_probe.lock() {
-                                    if g.child.is_some() && g.tunnel_gen == session_gen {
-                                        if let Some(ref mut tel) = g.active_telemetry {
-                                            if tel.id == sid_probe {
-                                                if let Some(ms) = measured_ms {
-                                                    tel.record_probe_ok(ms);
-                                                } else if tel.handshake_ok {
-                                                    tel.record_probe_fail();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                flag_probe.store(false, Ordering::Relaxed);
-                            });
-                        }
+                            }
+                            flag_probe.store(false, Ordering::Relaxed);
+                        });
                     }
 
                     if let Some(rec) = checkpoint_rec {
@@ -3072,6 +3119,47 @@ fn hot_reload_or_restart_singbox(
         return Err("Ядро sing-box.exe не найдено.".to_string());
     }
 
+    // Detect structural config changes that sing-box cannot reload via fsnotify alone
+    let structural_change = old_routing.mode != routing_snapshot.mode
+        || old_routing.remote_dns != routing_snapshot.remote_dns
+        || old_routing.direct_dns != routing_snapshot.direct_dns
+        || old_routing.block_ipv6 != routing_snapshot.block_ipv6
+        || old_routing.kill_switch != routing_snapshot.kill_switch
+        || old_routing.tun_stack != routing_snapshot.tun_stack
+        || old_routing.tun_mtu != routing_snapshot.tun_mtu
+        || old_routing.udp_timeout_secs != routing_snapshot.udp_timeout_secs
+        || old_routing.local_mixed_port != routing_snapshot.local_mixed_port
+        || old_routing.clash_api_port != routing_snapshot.clash_api_port
+        || old_routing.bypass_lan != routing_snapshot.bypass_lan
+        || old_routing.direct_ips != routing_snapshot.direct_ips;
+
+    if structural_change {
+        let (bridge_entry_opt, active_port) = {
+            let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+            let entry = if rt.bridge_active {
+                rt.bridge_entry_profile_id
+                    .as_deref()
+                    .and_then(|eid| rt.persistent.profiles.iter().find(|p| p.id == eid).cloned())
+            } else {
+                None
+            };
+            let port = rt.active_port.unwrap_or(profile.port);
+            stop_singbox_internal(&mut rt);
+            (entry, port)
+        };
+        if old_routing.mode == "system_proxy" && routing_snapshot.mode != "system_proxy" {
+            let _ = set_windows_system_proxy(false, old_routing.local_mixed_port);
+        }
+        return spawn_and_monitor_singbox(
+            state_clone,
+            profile,
+            bridge_entry_opt.as_ref(),
+            routing_snapshot,
+            active_port,
+            Some(format!("{} (Перезапуск ядра для применения параметров)", log_msg)),
+        );
+    }
+
     // 1. Instantly write and sync updated rules to disk. sing-box watches rules_proxy.json
     // and rules_direct.json via fsnotify and dynamically reloads routing table in memory.
     let _ = write_routing_rulesets(routing_snapshot);
@@ -3220,9 +3308,20 @@ fn hot_reload_or_restart_singbox(
 }
 
 fn sync_awg_vless_sibling(profiles: &mut [VpnProfile], target_id: &str) {
+    let Some(target_server) = profiles
+        .iter()
+        .find(|p| p.id == target_id && p.protocol == "awg_vless")
+        .map(|p| strip_ip_brackets(&p.server))
+    else {
+        return;
+    };
     let sibling_vless = profiles
         .iter()
-        .find(|p| p.protocol == "vless" && p.reality_public_key.is_some())
+        .find(|p| {
+            p.protocol == "vless"
+                && p.reality_public_key.is_some()
+                && strip_ip_brackets(&p.server).eq_ignore_ascii_case(&target_server)
+        })
         .cloned();
     if let Some(vl) = sibling_vless {
         if let Some(p_mut) = profiles.iter_mut().find(|p| p.id == target_id) {
@@ -3295,19 +3394,18 @@ fn validate_profile_credentials(prof: &VpnProfile, label: &str) -> Result<(), St
                 prof.protocol.to_uppercase()
             ));
         }
-    } else if prof.protocol == "hysteria2"
+    } else if (prof.protocol == "hysteria2"
         || prof.protocol == "tuic"
         || prof.protocol == "shadowsocks"
-        || prof.protocol == "shadowtls"
+        || prof.protocol == "shadowtls")
+        && prof.password.trim().is_empty()
     {
-        if prof.password.trim().is_empty() {
-            return Err(format!(
-                "В профиле {} («{}», {}) не указан пароль. Проверьте настройки профиля.",
-                label,
-                prof.name,
-                prof.protocol.to_uppercase()
-            ));
-        }
+        return Err(format!(
+            "В профиле {} («{}», {}) не указан пароль. Проверьте настройки профиля.",
+            label,
+            prof.name,
+            prof.protocol.to_uppercase()
+        ));
     }
     Ok(())
 }
@@ -3707,9 +3805,12 @@ async fn connect_bridge_internal(
                 .ok_or_else(|| "Профиль «Выходной сервер» не найден.".to_string())?
                 .clone();
 
-            if exit_prof.protocol == "enigma" || is_hydra_protocol(&exit_prof.protocol) {
+            if exit_prof.protocol == "enigma"
+                || is_hydra_protocol(&exit_prof.protocol)
+                || is_veil_family_protocol(&exit_prof.protocol)
+            {
                 return Err(
-                    "Протокол Enigma / Hydra v2 не может быть Выходным сервером в режиме моста (он использует локальный шлюз).\n\nПоставьте Enigma / Hydra v2 на «Входной мост», а на «Выходной сервер» выберите AWG 3.1, WireGuard, VLESS Reality или Hysteria 2."
+                    "Протокол Enigma / Hydra v2 / Veil / Obscure не может быть Выходным сервером в режиме моста (он использует локальный шлюз).\n\nПоставьте его на «Входной мост», а на «Выходной сервер» выберите AWG 3.1, WireGuard, VLESS Reality или Hysteria 2."
                         .to_string(),
                 );
             }
@@ -4671,50 +4772,58 @@ async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, 
 
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Test TCP reachability on SSH port 22 or target port to measure network RTT to host (IPv4 & IPv6)
+        // Test TCP reachability on target port first (or SSH port 22 as fallback) to measure network RTT
         let start = Instant::now();
         let clean_server = strip_ip_brackets(&server);
 
-        let direct_res = (clean_server.as_str(), 22u16)
-            .to_socket_addrs()
-            .or_else(|_| (clean_server.as_str(), port).to_socket_addrs())
-            .ok()
-            .and_then(|mut addrs| addrs.next())
-            .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(2000)).ok());
+        let try_direct = |p: u16| -> Option<TcpStream> {
+            (clean_server.as_str(), p)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.next())
+                .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok())
+        };
+        let direct_res = try_direct(port).or_else(|| if port != 22 { try_direct(22) } else { None });
 
         let ms = if direct_res.is_some() {
-            start.elapsed().as_millis() as u32
+            (start.elapsed().as_millis() as u32).max(1)
         } else {
             // Fallback: try through active VPN tunnel (127.0.0.1:2081..2084 or 2080) via SOCKS5
             let mut tunnel_ms = None;
-            for proxy_port in [2081u16, 2082, 2083, 2084, 2080] {
-                let proxy_addr: SocketAddr = format!("127.0.0.1:{}", proxy_port).parse().unwrap();
-                if let Ok(mut sock) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(300)) {
-                    let _ = sock.set_read_timeout(Some(Duration::from_millis(2500)));
-                    let _ = sock.set_write_timeout(Some(Duration::from_millis(2500)));
-                    let t_start = Instant::now();
-                    use std::io::{Read, Write};
-                    if sock.write_all(&[0x05, 0x01, 0x00]).is_ok() {
-                        let mut rep = [0u8; 2];
-                        if sock.read_exact(&mut rep).is_ok() && rep == [0x05, 0x00] {
-                            let mut req = Vec::with_capacity(24 + clean_server.len());
-                            if let Ok(v4) = clean_server.parse::<std::net::Ipv4Addr>() {
-                                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
-                                req.extend_from_slice(&v4.octets());
-                            } else if let Ok(v6) = clean_server.parse::<std::net::Ipv6Addr>() {
-                                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
-                                req.extend_from_slice(&v6.octets());
-                            } else {
-                                let hb = clean_server.as_bytes();
-                                req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
-                                req.extend_from_slice(hb);
-                            }
-                            req.extend_from_slice(&[0x00, 22]); // port 22
-                            if sock.write_all(&req).is_ok() {
-                                let mut hdr = [0u8; 4];
-                                if sock.read_exact(&mut hdr).is_ok() && hdr[1] == 0x00 {
-                                    tunnel_ms = Some((t_start.elapsed().as_millis() as u32).max(1));
-                                    break;
+            let probe_ports: Vec<u16> = if port != 22 { vec![port, 22] } else { vec![22] };
+            'proxy_loop: for proxy_port in [2081u16, 2082, 2083, 2084, 2080] {
+                let proxy_addr = SocketAddr::from(([127, 0, 0, 1], proxy_port));
+                for &dst_port in &probe_ports {
+                    if let Ok(mut sock) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(300)) {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(2500)));
+                        let _ = sock.set_write_timeout(Some(Duration::from_millis(2500)));
+                        let t_start = Instant::now();
+                        use std::io::{Read, Write};
+                        if sock.write_all(&[0x05, 0x01, 0x00]).is_ok() {
+                            let mut rep = [0u8; 2];
+                            if sock.read_exact(&mut rep).is_ok() && rep == [0x05, 0x00] {
+                                let mut req = Vec::with_capacity(24 + clean_server.len());
+                                if let Ok(v4) = clean_server.parse::<std::net::Ipv4Addr>() {
+                                    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+                                    req.extend_from_slice(&v4.octets());
+                                } else if let Ok(v6) = clean_server.parse::<std::net::Ipv6Addr>() {
+                                    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+                                    req.extend_from_slice(&v6.octets());
+                                } else {
+                                    let hb = clean_server.as_bytes();
+                                    if hb.len() > 255 {
+                                        continue;
+                                    }
+                                    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+                                    req.extend_from_slice(hb);
+                                }
+                                req.extend_from_slice(&dst_port.to_be_bytes());
+                                if sock.write_all(&req).is_ok() {
+                                    let mut hdr = [0u8; 4];
+                                    if sock.read_exact(&mut hdr).is_ok() && hdr[1] == 0x00 {
+                                        tunnel_ms = Some((t_start.elapsed().as_millis() as u32).max(1));
+                                        break 'proxy_loop;
+                                    }
                                 }
                             }
                         }
@@ -4768,8 +4877,9 @@ async fn probe_single_port(
         || protocol == "shadowtls"
         || protocol == "shadowsocks"
         || protocol == "ssh"
-        || is_hydra_protocol(protocol);
-    let is_quic = protocol == "hysteria2" || protocol == "tuic";
+        || is_hydra_protocol(protocol)
+        || is_obscure_protocol(protocol);
+    let is_quic = protocol == "hysteria2" || protocol == "tuic" || is_veil_protocol(protocol);
 
     if is_tcp {
         let t0 = Instant::now();
@@ -4901,16 +5011,6 @@ async fn probe_single_port(
                 reachable: false,
                 latency_ms: None,
                 message: "Не удалось подключиться к адресу".to_string(),
-            };
-        }
-
-        // Standard port 51820 check
-        if port == 51820 {
-            return PortProbeResult {
-                port,
-                reachable: false,
-                latency_ms: None,
-                message: "Стандартный порт 51820 недоступен (рекомендуется сменить порт)".to_string(),
             };
         }
 
@@ -5223,36 +5323,14 @@ async fn export_enigma_keybook(
     #[cfg(not(target_os = "android"))]
     {
         let _ = app;
-        let safe_name = clean_name.replace('"', "").replace('\'', "");
-        let chosen_path = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
-            let ps_script = format!(
-                r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.SaveFileDialog
-$dlg.Title = "Сохранить файл чтения Enigma (.nvkey)"
-$dlg.Filter = "Ключевая книга Enigma (*.nvkey)|*.nvkey|Все файлы (*.*)|*.*"
-$dlg.AddExtension = $true
-$dlg.DefaultExt = "nvkey"
-$dlg.FileName = "{}"
-$dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $dlg.FileName
-}}
-"#,
-                safe_name
-            );
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-Sta", "-Command", &ps_script]);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            let out = cmd.output().map_err(|e| e.to_string())?;
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if text.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(text))
-            }
+        let chosen_path = tauri::async_runtime::spawn_blocking(move || {
+            run_windows_save_file_dialog(
+                "Сохранить файл чтения Enigma (.nvkey)",
+                "Ключевая книга Enigma (*.nvkey)|*.nvkey|Все файлы (*.*)|*.*",
+                Some("nvkey"),
+                &clean_name,
+                true,
+            )
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -6039,8 +6117,11 @@ async fn deploy_bridge_pair(
     if entry_host == exit_host {
         return Err("IP-адреса Входного моста и Выходного сервера должны отличаться.".to_string());
     }
-    if exit_proto == "enigma" || is_hydra_protocol(&exit_proto) {
-        return Err("Протокол Enigma / Hydra v2 можно использовать только на Входном мосте (Сервер 1). Для Выходного сервера выберите AmneziaWG 3.1, VLESS Reality, Hysteria 2 или TUIC v5.".to_string());
+    if exit_proto == "enigma"
+        || is_hydra_protocol(&exit_proto)
+        || is_veil_family_protocol(&exit_proto)
+    {
+        return Err("Протокол Enigma / Hydra v2 / Veil / Obscure можно использовать только на Входном мосте (Сервер 1). Для Выходного сервера выберите AmneziaWG 3.1, VLESS Reality, Hysteria 2 или TUIC v5.".to_string());
     }
     if is_tcp_only_bridge_protocol(&entry_proto) && is_udp_only_bridge_protocol(&exit_proto) {
         return Err(format!(
@@ -6181,6 +6262,10 @@ async fn deploy_bridge_pair(
                 "⚠ Прямой SSH к {} не прошёл ({}). Запускаем временный туннель через Входной мост {} для настройки Выходного сервера...",
                 exit_host, direct_err, entry_host
             ));
+            let saved_routing_prefs = state
+                .lock()
+                .ok()
+                .map(|rt| (rt.persistent.routing.mode.clone(), rt.persistent.routing.split_tunneling));
             let state_clone = state.inner().clone();
             match connect_vpn_internal(
                 state_clone,
@@ -6193,14 +6278,28 @@ async fn deploy_bridge_pair(
             {
                 Ok(_) => {
                     started_temp_entry_tunnel = true;
-                    // Wait for local SOCKS5 proxy on 127.0.0.1:2081 to become ready
+                    // Restore user's persisted routing prefs so temporary system_proxy does not clobber them
+                    if let Some((orig_mode, orig_split)) = saved_routing_prefs {
+                        if let Ok(mut rt) = state.lock() {
+                            rt.persistent.routing.mode = orig_mode;
+                            rt.persistent.routing.split_tunneling = orig_split;
+                            save_persistent_state(&rt.persistent);
+                        }
+                    }
+                    // Wait for local SOCKS5 proxy on 127.0.0.1:2081 to become ready (non-blocking async)
                     let mut proxy_ready = false;
+                    let proxy_addr = SocketAddr::from(([127, 0, 0, 1], 2081));
                     for _ in 0..20 {
-                        if let Ok(addr) = "127.0.0.1:2081".parse::<SocketAddr>() {
-                            if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
-                                proxy_ready = true;
-                                break;
-                            }
+                        if matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(250),
+                                tokio::net::TcpStream::connect(proxy_addr)
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
+                            proxy_ready = true;
+                            break;
                         }
                         tokio::time::sleep(Duration::from_millis(350)).await;
                     }
@@ -6215,6 +6314,13 @@ async fn deploy_bridge_pair(
                     }
                 }
                 Err(tun_err) => {
+                    if let Some((orig_mode, orig_split)) = saved_routing_prefs {
+                        if let Ok(mut rt) = state.lock() {
+                            rt.persistent.routing.mode = orig_mode;
+                            rt.persistent.routing.split_tunneling = orig_split;
+                            save_persistent_state(&rt.persistent);
+                        }
+                    }
                     emit_b(&format!(
                         "⚠ Не удалось поднять временный туннель через Входной мост ({}), пробуем стандартное подключение...",
                         tun_err
@@ -6251,18 +6357,29 @@ async fn deploy_bridge_pair(
         }
     };
 
-    let mut exit_profile = exit_res
+    let mut exit_profile = match exit_res
         .created_profiles
         .iter()
         .find(|p| p.protocol == exit_proto)
         .or_else(|| exit_res.created_profiles.first())
         .cloned()
-        .ok_or_else(|| {
-            format!(
+    {
+        Some(p) => p,
+        None => {
+            if started_temp_entry_tunnel {
+                let stop_app = if let Ok(mut rt) = state.lock() {
+                    stop_singbox_in_memory(&mut rt)
+                } else {
+                    None
+                };
+                stop_android_vpn_if_needed(stop_app).await;
+            }
+            return Err(format!(
                 "Выходной сервер ({}) настроен, но профиль не был создан.",
                 exit_host
-            )
-        })?;
+            ));
+        }
+    };
 
     exit_profile.name = if clean_pair_name.is_empty() {
         format!("Мост Выход • {}", exit_host)
@@ -6510,8 +6627,10 @@ fn export_bridge_router_singbox_json(
         || exit.protocol == "enigma"
         || is_hydra_protocol(&entry.protocol)
         || is_hydra_protocol(&exit.protocol)
+        || is_veil_family_protocol(&entry.protocol)
+        || is_veil_family_protocol(&exit.protocol)
     {
-        return Err("Протокол Enigma / Hydra v2 требует локальный бинарный клиент и не может быть экспортирован в чистый sing-box JSON.".to_string());
+        return Err("Протокол Enigma / Hydra v2 / Veil / Obscure требует локальный бинарный клиент и не может быть экспортирован в чистый sing-box JSON.".to_string());
     }
     let cfg = generate_router_2hop_singbox_json(entry, exit, &rt.persistent.routing);
     serde_json::to_string_pretty(&cfg).map_err(|e| format!("Ошибка сериализации JSON: {}", e))
@@ -7209,38 +7328,69 @@ async fn export_profile_json(
 
     #[cfg(not(target_os = "android"))]
     {
-    let _ = app;
-    tauri::async_runtime::spawn_blocking(move || {
-        let ps_script = format!(
-            r#"
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(chosen_path) = run_windows_save_file_dialog(
+                "Сохранить конфиг sing-box (.json) для телефона или другого ПК",
+                "Конфигурация sing-box (*.json)|*.json",
+                Some("json"),
+                &default_filename,
+                false,
+            )? else {
+                return Ok(None);
+            };
+            fs::write(&chosen_path, cfg_str)
+                .map_err(|e| format!("Не удалось сохранить файл: {}", e))?;
+            Ok(Some(chosen_path))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_windows_save_file_dialog(
+    title: &str,
+    filter: &str,
+    default_ext: Option<&str>,
+    default_filename: &str,
+    start_desktop: bool,
+) -> Result<Option<String>, String> {
+    // Pass all dynamic fields via environment variables so PowerShell never expands `$()`, `` ` ``, or quotes.
+    const PS_SCRIPT: &str = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.SaveFileDialog
-$dlg.Title = "Сохранить конфиг sing-box (.json) для телефона или другого ПК"
-$dlg.Filter = "Конфигурация sing-box (*.json)|*.json"
-$dlg.FileName = "{}"
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
+$dlg.Title = $env:NV_DLG_TITLE
+$dlg.Filter = $env:NV_DLG_FILTER
+$dlg.FileName = $env:NV_DLG_FILENAME
+if ($env:NV_DLG_EXT) {
+    $dlg.AddExtension = $true
+    $dlg.DefaultExt = $env:NV_DLG_EXT
+}
+if ($env:NV_DLG_DESKTOP -eq "1") {
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')
+}
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dlg.FileName
-}}
-"#,
-            default_filename
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Sta", "-Command", &ps_script]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+}
+"#;
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-Sta", "-Command", PS_SCRIPT])
+        .env("NV_DLG_TITLE", title)
+        .env("NV_DLG_FILTER", filter)
+        .env("NV_DLG_FILENAME", default_filename)
+        .env("NV_DLG_EXT", default_ext.unwrap_or(""))
+        .env("NV_DLG_DESKTOP", if start_desktop { "1" } else { "0" });
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        let chosen_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if chosen_path.is_empty() {
-            return Ok(None);
-        }
-        fs::write(&chosen_path, cfg_str)
-            .map_err(|e| format!("Не удалось сохранить файл: {}", e))?;
-        Ok(Some(chosen_path))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
     }
 }
 
@@ -7304,38 +7454,23 @@ async fn export_multi_profile_json(
 
     #[cfg(not(target_os = "android"))]
     {
-    let _ = app;
-    tauri::async_runtime::spawn_blocking(move || {
-        let ps_script = format!(
-            r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.SaveFileDialog
-$dlg.Title = "Сохранить мульти-протокол sing-box (.json)"
-$dlg.Filter = "Конфигурация sing-box (*.json)|*.json"
-$dlg.FileName = "{}"
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $dlg.FileName
-}}
-"#,
-            default_filename
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Sta", "-Command", &ps_script]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        let chosen_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if chosen_path.is_empty() {
-            return Ok(None);
-        }
-        fs::write(&chosen_path, cfg_str)
-            .map_err(|e| format!("Не удалось сохранить файл: {}", e))?;
-        Ok(Some(chosen_path))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(chosen_path) = run_windows_save_file_dialog(
+                "Сохранить мульти-протокол sing-box (.json)",
+                "Конфигурация sing-box (*.json)|*.json",
+                Some("json"),
+                &default_filename,
+                false,
+            )? else {
+                return Ok(None);
+            };
+            fs::write(&chosen_path, cfg_str)
+                .map_err(|e| format!("Не удалось сохранить файл: {}", e))?;
+            Ok(Some(chosen_path))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -7378,38 +7513,23 @@ async fn export_multi_profile_zip(
 
     #[cfg(not(target_os = "android"))]
     {
-    let _ = app;
-    tauri::async_runtime::spawn_blocking(move || {
-        let ps_script = format!(
-            r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.SaveFileDialog
-$dlg.Title = "Сохранить архив мульти-протокола (.zip)"
-$dlg.Filter = "ZIP-архив (*.zip)|*.zip"
-$dlg.FileName = "{}"
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $dlg.FileName
-}}
-"#,
-            default_filename
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Sta", "-Command", &ps_script]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        let chosen_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if chosen_path.is_empty() {
-            return Ok(None);
-        }
-        fs::write(&chosen_path, zip_bytes)
-            .map_err(|e| format!("Не удалось сохранить ZIP-архив: {}", e))?;
-        Ok(Some(chosen_path))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let _ = app;
+        tauri::async_runtime::spawn_blocking(move || {
+            let Some(chosen_path) = run_windows_save_file_dialog(
+                "Сохранить архив мульти-протокола (.zip)",
+                "ZIP-архив (*.zip)|*.zip",
+                Some("zip"),
+                &default_filename,
+                false,
+            )? else {
+                return Ok(None);
+            };
+            fs::write(&chosen_path, zip_bytes)
+                .map_err(|e| format!("Не удалось сохранить ZIP-архив: {}", e))?;
+            Ok(Some(chosen_path))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -7882,8 +8002,8 @@ fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64)
     });
     let _ = window.set_min_size(None::<tauri::Size>);
     let _ = window.set_max_size(None::<tauri::Size>);
-    let _ = window.set_size(fixed_size.clone());
-    let _ = window.set_min_size(Some(fixed_size.clone()));
+    let _ = window.set_size(fixed_size);
+    let _ = window.set_min_size(Some(fixed_size));
     let _ = window.set_max_size(Some(fixed_size));
     let _ = window.set_zoom(k);
     install_non_resizable_frameless_hook(window);
@@ -7960,10 +8080,9 @@ fn app_close(window: tauri::WebviewWindow, app: tauri::AppHandle, state: State<'
         if should_hide {
             let _ = window.hide();
         } else {
-            if let Ok(mut rt) = state.lock() {
-                stop_singbox_internal(&mut rt);
-                save_persistent_state(&rt.persistent);
-            }
+            let mut rt = state.lock().unwrap_or_else(|e| e.into_inner());
+            stop_singbox_internal(&mut rt);
+            drop(rt);
             app.exit(0);
         }
     }
@@ -7986,9 +8105,13 @@ fn simple_url_encode(s: &str) -> String {
 }
 
 #[tauri::command]
-fn emit_window_event(app: tauri::AppHandle, event: String, payload: serde_json::Value) {
+fn emit_window_event(
+    app: tauri::AppHandle,
+    event: String,
+    payload: Option<serde_json::Value>,
+) {
     use tauri::Emitter;
-    let _ = app.emit(&event, payload);
+    let _ = app.emit(&event, payload.unwrap_or(serde_json::Value::Null));
 }
 
 #[tauri::command]
@@ -8146,10 +8269,10 @@ fn fetch_url_text_with_tunnel(url: &str) -> Result<String, String> {
                 }
             }
         }
-        Err(ureq::Error::Status(code, _)) if code == 404 => {
+        Err(ureq::Error::Status(404, _)) => {
             saw_404 = true;
         }
-        Err(ureq::Error::Status(code, _)) if code == 403 => {
+        Err(ureq::Error::Status(403, _)) => {
             saw_403 = true;
         }
         Err(_) => {}
@@ -8172,8 +8295,8 @@ fn fetch_url_text_with_tunnel(url: &str) -> Result<String, String> {
                         }
                     }
                 }
-                Err(ureq::Error::Status(code, _)) if code == 404 => saw_404 = true,
-                Err(ureq::Error::Status(code, _)) if code == 403 => saw_403 = true,
+                Err(ureq::Error::Status(404, _)) => saw_404 = true,
+                Err(ureq::Error::Status(403, _)) => saw_403 = true,
                 Err(_) => {}
             }
         }
@@ -8462,7 +8585,7 @@ where
 }
 
 fn parse_version_tuple(ver: &str) -> Vec<u64> {
-    let cleaned = ver.trim().trim_start_matches(|c: char| c == 'v' || c == 'V');
+    let cleaned = ver.trim().trim_start_matches(['v', 'V']);
     let mut nums = Vec::new();
     for part in cleaned.split(|c: char| !c.is_ascii_digit()) {
         if !part.is_empty() {
@@ -9074,21 +9197,61 @@ async fn download_and_install_update(
 
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("Разрешены только HTTP/HTTPS ссылки".to_string());
+    let trimmed = url.trim();
+    if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Разрешены только корректные HTTP/HTTPS ссылки".to_string());
     }
     #[cfg(target_os = "android")]
     {
-        return crate::android_vpn::open_url(&app, url);
+        return crate::android_vpn::open_url(&app, trimmed.to_string());
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        let _ = app;
+        let verb_w: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let url_w: Vec<u16> = OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> usize;
+        }
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_w.as_ptr(),
+                url_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if ret <= 32 {
+            return Err(format!("Не удалось открыть браузер (код ShellExecuteW: {})", ret));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     {
         let _ = app;
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", &url]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
             .map_err(|e| format!("Не удалось открыть браузер: {}", e))?;
         Ok(())
     }
@@ -9243,39 +9406,18 @@ async fn export_backup_file(
 
     #[cfg(not(target_os = "android"))]
     {
-    let _ = app;
-    let save_path = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
-        let ps_script = format!(
-            r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$dlg = New-Object System.Windows.Forms.SaveFileDialog
-$dlg.Title = "Сохранить резервную копию NeuroVeil VPN"
-$dlg.FileName = "{}"
-$dlg.Filter = "Резервная копия NeuroVeil (*.nvbackup;*.json)|*.nvbackup;*.json|Все файлы (*.*)|*.*"
-$dlg.AddExtension = $true
-$dlg.DefaultExt = "nvbackup"
-if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
-    Write-Output $dlg.FileName
-}}
-"#,
-            default_name
-        );
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Sta", "-Command", &ps_script]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if text.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(text))
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        let _ = app;
+        let save_path = tauri::async_runtime::spawn_blocking(move || {
+            run_windows_save_file_dialog(
+                "Сохранить резервную копию NeuroVeil VPN",
+                "Резервная копия NeuroVeil (*.nvbackup;*.json)|*.nvbackup;*.json|Все файлы (*.*)|*.*",
+                Some("nvbackup"),
+                &default_name,
+                false,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())??;
 
     let path_str = match save_path {
         Some(p) => p,
@@ -9406,12 +9548,26 @@ async fn factory_reset_app(
         rt.logs.clear();
         rt.persistent = default_state.clone();
 
+        // Close open singbox.log handle so Windows allows deleting it cleanly
+        if let Ok(mut w) = log_file_mutex().lock() {
+            w.file = None;
+            w.written_bytes = 0;
+        }
         for fname in [
             "state.json",
             "state.json.bak",
             "state.json.tmp",
             "active_config.json",
             "singbox.log",
+            "singbox.log.old",
+            "telemetry_history.json",
+            "rules_proxy.json",
+            "rules_direct.json",
+            "rules_proxy_proc.json",
+            "rules_direct_proc.json",
+            "rules_proxy_proc_ip.json",
+            "rules_proxy_ip.json",
+            "rules_direct_ip.json",
         ] {
             let p = dir.join(fname);
             if p.exists() {
@@ -10548,7 +10704,7 @@ fn clear_telemetry_history(state: State<'_, SharedState>) -> Result<TelemetryRep
 }
 
 fn csv_escape(s: &str) -> String {
-    let clean = s.replace('\r', " ").replace('\n', " ");
+    let clean = s.replace(['\r', '\n'], " ");
     if clean.contains(';') || clean.contains('"') || clean.contains(',') {
         format!("\"{}\"", clean.replace('"', "\"\""))
     } else {
@@ -10704,29 +10860,15 @@ async fn export_telemetry_file(
             } else {
                 "JSON файлы (*.json)|*.json|Все файлы (*.*)|*.*"
             };
-            let ps_script = format!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
-                 Add-Type -AssemblyName System.Windows.Forms\n\
-                 $dlg = New-Object System.Windows.Forms.SaveFileDialog\n\
-                 $dlg.Title = 'Экспорт аналитики и сравнения протоколов'\n\
-                 $dlg.Filter = '{}'\n\
-                 $dlg.FileName = '{}'\n\
-                 $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')\n\
-                 if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{\n\
-                     Write-Output $dlg.FileName\n\
-                 }}",
-                filter, default_filename
-            );
-            let mut cmd = Command::new("powershell");
-            cmd.args(["-NoProfile", "-Sta", "-Command", &ps_script]);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-
-            let output = cmd.output().map_err(|e| e.to_string())?;
-            let selected_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if selected_path.is_empty() {
+            let Some(selected_path) = run_windows_save_file_dialog(
+                "Экспорт аналитики и сравнения протоколов",
+                filter,
+                Some(if is_csv { "csv" } else { "json" }),
+                &default_filename,
+                true,
+            )? else {
                 return Ok(None);
-            }
+            };
             std::fs::write(&selected_path, &content_bytes)
                 .map_err(|e| format!("Не удалось сохранить файл: {}", e))?;
             Ok(Some(selected_path))
@@ -10740,10 +10882,8 @@ async fn export_telemetry_file(
 pub fn run() {
     #[cfg(target_os = "windows")]
     {
-        if !is_elevated() {
-            if relaunch_as_admin() {
-                std::process::exit(0);
-            }
+        if !is_elevated() && relaunch_as_admin() {
+            std::process::exit(0);
         }
         if let Ok(cur_exe) = std::env::current_exe() {
             let old_exe = cur_exe.with_extension("old.exe");
@@ -10874,9 +11014,8 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&show_item, &sep, &quit_item])?;
 
             let tray_cleanup = shared_state.clone();
-            let _tray = TrayIconBuilder::with_id("main-tray")
-                .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("NeuroVeil VPN v2.2.3")
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .tooltip(concat!("NeuroVeil VPN v", env!("CARGO_PKG_VERSION")))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| {
@@ -10891,10 +11030,9 @@ pub fn run() {
                             }
                         }
                         "quit" => {
-                            if let Ok(mut rt) = tray_cleanup.lock() {
-                                stop_singbox_internal(&mut rt);
-                                save_persistent_state(&rt.persistent);
-                            }
+                            let mut rt = tray_cleanup.lock().unwrap_or_else(|e| e.into_inner());
+                            stop_singbox_internal(&mut rt);
+                            drop(rt);
                             app.exit(0);
                         }
                         _ => {}
@@ -10921,8 +11059,11 @@ pub fn run() {
                             }
                         }
                     }
-                })
-                .build(app)?;
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app)?;
 
             // Determine if window should start minimized
             let is_minimized_arg = std::env::args().any(|a| a == "--minimized");
@@ -10941,7 +11082,10 @@ pub fn run() {
 
                 if should_start_minimized {
                     let _ = window.hide();
-                    println!("[NeuroVeil VPN 2.2.3] Window started minimized to system tray.");
+                    println!(
+                        "[NeuroVeil VPN {}] Window started minimized to system tray.",
+                        env!("CARGO_PKG_VERSION")
+                    );
                 } else {
                     let _ = window.show();
                     apply_frameless_dark_border(&window);
@@ -10949,7 +11093,10 @@ pub fn run() {
                         let _ = window.unminimize();
                     }
                     let _ = window.set_focus();
-                    println!("[NeuroVeil VPN 2.2.3] Main window shown and focused.");
+                    println!(
+                        "[NeuroVeil VPN {}] Main window shown and focused.",
+                        env!("CARGO_PKG_VERSION")
+                    );
                 }
             }
         }
@@ -10998,12 +11145,19 @@ pub fn run() {
                         }
                     }
 
-                    let mut kill_cmd = Command::new("taskkill");
-                    kill_cmd
-                        .args(["/F", "/IM", "sing-box.exe"])
-                        .creation_flags(CREATE_NO_WINDOW);
-                    let _ = kill_cmd.output();
-                    let _ = set_windows_system_proxy(false, local_port);
+                    // Guard orphan cleanup so it never kills a tunnel the user just started
+                    let should_cleanup = cleanup_state
+                        .lock()
+                        .map(|rt| !is_vpn_running(&rt))
+                        .unwrap_or(false);
+                    if should_cleanup {
+                        let mut kill_cmd = Command::new("taskkill");
+                        kill_cmd
+                            .args(["/F", "/IM", "sing-box.exe"])
+                            .creation_flags(CREATE_NO_WINDOW);
+                        let _ = kill_cmd.output();
+                        let _ = set_windows_system_proxy(false, local_port);
+                    }
                 })
                 .await;
             }
@@ -11104,18 +11258,15 @@ pub fn run() {
                         let _ = window.hide();
                     } else {
                         let app_handle = window.app_handle().clone();
-                        if let Ok(mut rt) = close_state.lock() {
-                            stop_singbox_internal(&mut rt);
-                            save_persistent_state(&rt.persistent);
-                        }
+                        let mut rt = close_state.lock().unwrap_or_else(|e| e.into_inner());
+                        stop_singbox_internal(&mut rt);
+                        drop(rt);
                         app_handle.exit(0);
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    if let Ok(mut rt) = close_state.lock() {
-                        stop_singbox_internal(&mut rt);
-                        save_persistent_state(&rt.persistent);
-                    }
+                    let mut rt = close_state.lock().unwrap_or_else(|e| e.into_inner());
+                    stop_singbox_internal(&mut rt);
                 }
                 _ => {}
             }
@@ -11301,7 +11452,7 @@ mod traffic_and_log_tests {
 
     #[test]
     fn test_log_buffer_limit_exceeds_250() {
-        assert!(MAX_UI_LOG_LINES >= 2000);
+        const { assert!(MAX_UI_LOG_LINES >= 2000) };
     }
 }
 

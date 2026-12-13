@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -51,19 +51,14 @@ import {
   MessageSquare,
   Layers,
   Radio,
-  Snowflake,
-  Cloud,
   Save,
   Gamepad2,
   Bookmark,
   RotateCcw,
   ChevronLeft,
-  ChevronRight,
   ChevronDown,
   ChevronUp,
   Archive,
-  Crown,
-  CreditCard,
   Play,
   LogOut,
   Box,
@@ -82,7 +77,6 @@ import {
   AppUpdateProgressEvent,
   DeployResult,
   GeneratedSshKeyPair,
-  PortProbeResult,
   ReplaceVpsIpResult,
   RoutingConfig,
   RoutingPreset,
@@ -97,713 +91,33 @@ import {
   VpsMultiProtocolGroup,
   VpsSshKeyInfo,
 } from "./types";
-import pkg from "../package.json";
-
-const APP_VERSION = pkg.version;
-const APP_BUILD = "2313";
-
-function isHydraProtocol(protocol?: string | null): boolean {
-  const p = (protocol || "").trim().toLowerCase();
-  return p === "enigma_v2" || p === "hydra" || p === "enigma2";
-}
-
-function isEnigmaKeybookProtocol(protocol?: string | null): boolean {
-  const p = (protocol || "").trim().toLowerCase();
-  return p === "enigma" || isHydraProtocol(p);
-}
-
-function formatHostPort(host: string, port: number): string {
-  const clean = (host || "").trim().replace(/^\[|\]$/g, "");
-  if (clean.includes(":")) return `[${clean}]:${port}`;
-  return `${clean}:${port}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Б";
-  const k = 1024;
-  const sizes = ["Б", "КБ", "МБ", "ГБ"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
-}
-
-function formatTelemetryDuration(totalSecs: number): string {
-  const s = Math.max(0, Math.floor(totalSecs));
-  if (s < 60) return `${s} с`;
-  const m = Math.floor(s / 60);
-  const remS = s % 60;
-  if (m < 60) return remS > 0 ? `${m}м ${remS}с` : `${m} м`;
-  const h = Math.floor(m / 60);
-  const remM = m % 60;
-  return remM > 0 ? `${h}ч ${remM}м` : `${h} ч`;
-}
-
-function formatBpsToMbps(bps?: number | null): string {
-  if (bps == null || bps <= 0) return "—";
-  return ((bps * 8) / 1_000_000).toFixed(1);
-}
-
-function formatTelemetryTime(iso?: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 19).replace("T", " ");
-  return d.toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-interface ProtocolMeta {
-  id: string;
-  label: string;
-  shortBadge: string;
-  description: string;
-  accent: string;
-  accentTo?: string;
-  bg: string;
-  border: string;
-  text: string;
-  gradient?: string;
-  gradientLine?: string;
-  isHybrid?: boolean;
-}
-
-const PROTOCOL_CATALOG: Record<string, ProtocolMeta> = {
-  veil: {
-    id: "veil",
-    label: "Veil Hybrid",
-    shortBadge: "QUIC/H3 • Авто-H2",
-    description:
-      "Фирменный скоростной гибрид NeuroVeil: QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с авто-фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS паддингом и HTTPS-фасадом.",
-    accent: "#10b981",
-    accentTo: "#06b6d4",
-    bg: "rgba(16, 185, 129, 0.16)",
-    border: "rgba(52, 211, 153, 0.62)",
-    text: "#6ee7b7",
-    gradient:
-      "linear-gradient(135deg, rgba(16, 185, 129, 0.30), rgba(6, 182, 212, 0.28), rgba(59, 130, 246, 0.30))",
-    gradientLine: "linear-gradient(180deg, #34d399 0%, #06b6d4 52%, #3b82f6 100%)",
-    isHybrid: true,
-  },
-  obscure: {
-    id: "obscure",
-    label: "Obscure Stealth",
-    shortBadge: "TLS 1.3 • H2/Split",
-    description:
-      "Анти-DPI стелс-протокол против 16 КБ отсечки и блокировки UDP: TLS 1.3 HTTP/2 или Split-HTTP (<10 КБ POST + GET), умный паддинг, CDN/Relay и HTTPS-фасад.",
-    accent: "#a855f7",
-    accentTo: "#ec4899",
-    bg: "rgba(168, 85, 247, 0.16)",
-    border: "rgba(192, 132, 252, 0.62)",
-    text: "#e9d5ff",
-    gradient:
-      "linear-gradient(135deg, rgba(139, 92, 246, 0.30), rgba(168, 85, 247, 0.28), rgba(236, 72, 153, 0.30))",
-    gradientLine: "linear-gradient(180deg, #8b5cf6 0%, #c084fc 52%, #ec4899 100%)",
-    isHybrid: true,
-  },
-  enigma_v2: {
-    id: "enigma_v2",
-    label: "Enigma v2 Hydra",
-    shortBadge: "TLS 1.3 • Анти-16КБ",
-    description:
-      "Анти-DPI протокол против отсечки 16 КБ и блокировки IP VPS: пул коротких TLS 1.3 + HTTP/1.1 микро-потоков (<13 КБ/сокет), 16КБ книга .nvkey и опциональный CDN/Relay.",
-    accent: "#22d3ee",
-    accentTo: "#818cf8",
-    bg: "rgba(14, 165, 233, 0.16)",
-    border: "rgba(56, 189, 248, 0.62)",
-    text: "#a5f3fc",
-    gradient:
-      "linear-gradient(135deg, rgba(6, 182, 212, 0.30), rgba(59, 130, 246, 0.28), rgba(129, 140, 248, 0.32))",
-    gradientLine: "linear-gradient(180deg, #22d3ee 0%, #3b82f6 52%, #818cf8 100%)",
-    isHybrid: true,
-  },
-  vless: {
-    id: "vless",
-    label: "VLESS Reality",
-    shortBadge: "TCP 443 • TLS 1.3",
-    description:
-      "Маскировка под легитимный TLS 1.3 (Chrome uTLS) на TCP 443 без домена. Оптимален против DPI.",
-    accent: "#22d3ee",
-    bg: "rgba(6, 182, 212, 0.14)",
-    border: "rgba(34, 211, 238, 0.45)",
-    text: "#67e8f9",
-  },
-  enigma: {
-    id: "enigma",
-    label: "Enigma v1 (Прототип)",
-    shortBadge: "UDP • Ротор .nvkey",
-    description:
-      "Полиморфный анти-DPI туннель: каждое рукопожатие уникально по 16КБ ключ-книге (.nvkey), ротация 3 роторов, мимикрия QUIC/STUN/DTLS/DNS и 1-RTT WireGuard внутри.",
-    accent: "#f59e0b",
-    accentTo: "#fb7185",
-    bg: "rgba(245, 158, 11, 0.16)",
-    border: "rgba(251, 191, 36, 0.58)",
-    text: "#fde68a",
-    gradient:
-      "linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(249, 115, 22, 0.26), rgba(244, 63, 94, 0.28))",
-    gradientLine: "linear-gradient(180deg, #fbbf24 0%, #f97316 50%, #fb7185 100%)",
-    isHybrid: true,
-  },
-  amneziawg: {
-    id: "amneziawg",
-    label: "Amnezia 3.1",
-    shortBadge: "UDP • HPK + H1–H4",
-    description:
-      "Модифицированный WireGuard с шифрованием заголовков (HPK), случайными H1–H4 и мусорными пакетами Jc.",
-    accent: "#34d399",
-    bg: "rgba(16, 185, 129, 0.14)",
-    border: "rgba(52, 211, 153, 0.45)",
-    text: "#6ee7b7",
-  },
-  awg_quic: {
-    id: "awg_quic",
-    label: "AWG + QUIC Pre-Warm",
-    shortBadge: "ГИБРИД • UDP + QUIC",
-    description:
-      "Гибридный прогрев UDP: за 15 мс до старта AmneziaWG шлёт STUN и QUIC v1 Initial для пробития stateful-фаерволов.",
-    accent: "#38bdf8",
-    accentTo: "#34d399",
-    bg: "rgba(14, 165, 233, 0.16)",
-    border: "rgba(45, 212, 191, 0.58)",
-    text: "#7dd3fc",
-    gradient: "linear-gradient(135deg, rgba(14, 165, 233, 0.30), rgba(16, 185, 129, 0.30))",
-    gradientLine: "linear-gradient(180deg, #38bdf8 0%, #2dd4bf 50%, #34d399 100%)",
-    isHybrid: true,
-  },
-  awg_vless: {
-    id: "awg_vless",
-    label: "Гибрид AWG + Reality",
-    shortBadge: "ГИБРИД • AWG + TCP 443",
-    description:
-      "Двухслойная капсула: трафик AmneziaWG инкапсулируется в TLS 1.3 VLESS Reality (TCP 443) при блокировке UDP.",
-    accent: "#34d399",
-    accentTo: "#e879f9",
-    bg: "rgba(217, 70, 239, 0.16)",
-    border: "rgba(232, 121, 249, 0.58)",
-    text: "#f0abfc",
-    gradient:
-      "linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(6, 182, 212, 0.24), rgba(217, 70, 239, 0.34))",
-    gradientLine: "linear-gradient(180deg, #34d399 0%, #22d3ee 50%, #e879f9 100%)",
-    isHybrid: true,
-  },
-  awg2: {
-    id: "awg2",
-    label: "AmneziaWG 2.0",
-    shortBadge: "UDP • Классик AWG",
-    description:
-      "Облегчённая совместимая версия AmneziaWG 2.0 без HPK для клиентов AmneziaVPN старых и мобильных версий.",
-    accent: "#2dd4bf",
-    bg: "rgba(20, 184, 166, 0.14)",
-    border: "rgba(45, 212, 191, 0.45)",
-    text: "#5eead4",
-  },
-  hysteria2: {
-    id: "hysteria2",
-    label: "Hysteria 2",
-    shortBadge: "UDP QUIC • BBR",
-    description:
-      "Скоростной UDP QUIC с обфускацией Salamander и прыжками по портам (Port Hopping) для нестабильных сетей.",
-    accent: "#c084fc",
-    bg: "rgba(168, 85, 247, 0.14)",
-    border: "rgba(192, 132, 252, 0.45)",
-    text: "#d8b4fe",
-  },
-  tuic: {
-    id: "tuic",
-    label: "TUIC v5",
-    shortBadge: "UDP QUIC • 0-RTT",
-    description:
-      "Лёгкий UDP QUIC-протокол с 0-RTT рукопожатием и BBR — минимальный пинг для игр и потокового видео.",
-    accent: "#818cf8",
-    bg: "rgba(99, 102, 241, 0.14)",
-    border: "rgba(129, 140, 248, 0.45)",
-    text: "#a5b4fc",
-  },
-  shadowtls: {
-    id: "shadowtls",
-    label: "ShadowTLS v3",
-    shortBadge: "TCP 8443 • TLS 1.3",
-    description:
-      "Верификация рукопожатия L7 TLS 1.3 с защитой от активного зондирования поверх доверенных SNI-доменов.",
-    accent: "#f472b6",
-    bg: "rgba(236, 72, 153, 0.14)",
-    border: "rgba(244, 114, 182, 0.45)",
-    text: "#f9a8d4",
-  },
-  shadowsocks: {
-    id: "shadowsocks",
-    label: "Shadowsocks 2022",
-    shortBadge: "TCP/UDP • AEAD",
-    description:
-      "Современный стандарт шифрования 2022-blake3-aes-gcm с минимальной нагрузкой на CPU и высокой скоростью.",
-    accent: "#fbbf24",
-    bg: "rgba(245, 158, 11, 0.14)",
-    border: "rgba(251, 191, 36, 0.45)",
-    text: "#fcd34d",
-  },
-  vless_ws: {
-    id: "vless_ws",
-    label: "Cloudflare CDN WS",
-    shortBadge: "WS • CDN Shield",
-    description:
-      "VLESS поверх WebSocket для проксирования трафика через сеть Cloudflare CDN и обхода блокировок по IP.",
-    accent: "#fb923c",
-    bg: "rgba(249, 115, 22, 0.14)",
-    border: "rgba(251, 146, 60, 0.45)",
-    text: "#fdba74",
-  },
-  webrtc: {
-    id: "webrtc",
-    label: "WebRTC Steganography",
-    shortBadge: "gRPC • Media",
-    description:
-      "Стеганография трафика через HTTP/2 gRPC с имитацией медиапотоков звонков (WebRTC) в реальном времени.",
-    accent: "#a3e635",
-    bg: "rgba(132, 204, 22, 0.14)",
-    border: "rgba(163, 230, 53, 0.45)",
-    text: "#bef264",
-  },
-  ssh: {
-    id: "ssh",
-    label: "SSH Tunnel",
-    shortBadge: "TCP 22 • Direct",
-    description:
-      "Прямой зашифрованный SSH-туннель (TCP 22) с SOCKS5/портовым форвардингом без установки сторонних ядер.",
-    accent: "#a78bfa",
-    bg: "rgba(139, 92, 246, 0.14)",
-    border: "rgba(167, 139, 250, 0.45)",
-    text: "#c4b5fd",
-  },
-  wireguard: {
-    id: "wireguard",
-    label: "WireGuard",
-    shortBadge: "UDP • Классик",
-    description:
-      "Классический высокопроизводительный туннель ядра на базе Curve25519 и ChaCha20Poly1305.",
-    accent: "#fb7185",
-    bg: "rgba(244, 63, 94, 0.14)",
-    border: "rgba(251, 113, 133, 0.45)",
-    text: "#fda4af",
-  },
-};
-
-function getProtocolMeta(protocol: string, version?: string | null): ProtocolMeta {
-  const p = (protocol || "").toLowerCase();
-  if (p === "wg") return PROTOCOL_CATALOG.wireguard;
-  if (p === "veil" || p === "veil_hybrid") return PROTOCOL_CATALOG.veil;
-  if (p === "obscure" || p === "obscure_stealth") return PROTOCOL_CATALOG.obscure;
-  if (p === "hydra" || p === "enigma2" || p === "enigma_v2") return PROTOCOL_CATALOG.enigma_v2;
-  if (p === "awg2" || (p === "amneziawg" && version === "2.0")) return PROTOCOL_CATALOG.awg2;
-  if (PROTOCOL_CATALOG[p]) return PROTOCOL_CATALOG[p];
-  return {
-    id: p || "proxy",
-    label: protocol ? protocol.toUpperCase() : "PROXY",
-    shortBadge: "PROXY",
-    description: "Стандартный прокси-протокол.",
-    accent: "#94a3b8",
-    bg: "rgba(100, 116, 139, 0.16)",
-    border: "rgba(148, 163, 184, 0.4)",
-    text: "#cbd5e1",
-  };
-}
-
-const LIGHT_PROTOCOL_COLORS: Record<string, { text: string; border: string; bg: string; gradient?: string }> = {
-  veil: {
-    text: "#047857",
-    border: "rgba(5, 150, 105, 0.48)",
-    bg: "rgba(16, 185, 129, 0.16)",
-    gradient:
-      "linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(6, 182, 212, 0.20), rgba(59, 130, 246, 0.20))",
-  },
-  obscure: {
-    text: "#7e22ce",
-    border: "rgba(147, 51, 234, 0.48)",
-    bg: "rgba(168, 85, 247, 0.16)",
-    gradient:
-      "linear-gradient(135deg, rgba(139, 92, 246, 0.22), rgba(168, 85, 247, 0.20), rgba(236, 72, 153, 0.20))",
-  },
-  enigma_v2: {
-    text: "#0369a1",
-    border: "rgba(2, 132, 199, 0.48)",
-    bg: "rgba(14, 165, 233, 0.16)",
-    gradient:
-      "linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(59, 130, 246, 0.20), rgba(99, 102, 241, 0.22))",
-  },
-  vless: { text: "#0e7490", border: "rgba(14, 116, 144, 0.38)", bg: "rgba(6, 182, 212, 0.14)" },
-  enigma: {
-    text: "#b45309",
-    border: "rgba(217, 119, 6, 0.45)",
-    bg: "rgba(245, 158, 11, 0.15)",
-    gradient:
-      "linear-gradient(135deg, rgba(245, 158, 11, 0.20), rgba(249, 115, 22, 0.18), rgba(244, 63, 94, 0.20))",
-  },
-  amneziawg: { text: "#047857", border: "rgba(4, 120, 87, 0.38)", bg: "rgba(16, 185, 129, 0.14)" },
-  awg_quic: {
-    text: "#0369a1",
-    border: "rgba(13, 148, 136, 0.45)",
-    bg: "rgba(14, 165, 233, 0.15)",
-    gradient: "linear-gradient(135deg, rgba(14, 165, 233, 0.20), rgba(16, 185, 129, 0.22))",
-  },
-  awg_vless: {
-    text: "#a21caf",
-    border: "rgba(162, 28, 175, 0.42)",
-    bg: "rgba(217, 70, 239, 0.14)",
-    gradient: "linear-gradient(135deg, rgba(16, 185, 129, 0.18), rgba(6, 182, 212, 0.16), rgba(217, 70, 239, 0.22))",
-  },
-  awg2: { text: "#0f766e", border: "rgba(15, 118, 110, 0.38)", bg: "rgba(20, 184, 166, 0.14)" },
-  hysteria2: { text: "#7e22ce", border: "rgba(126, 34, 206, 0.38)", bg: "rgba(168, 85, 247, 0.14)" },
-  tuic: { text: "#4338ca", border: "rgba(67, 56, 202, 0.38)", bg: "rgba(99, 102, 241, 0.14)" },
-  shadowtls: { text: "#be185d", border: "rgba(190, 24, 93, 0.38)", bg: "rgba(236, 72, 153, 0.14)" },
-  shadowsocks: { text: "#b45309", border: "rgba(180, 83, 9, 0.38)", bg: "rgba(245, 158, 11, 0.15)" },
-  vless_ws: { text: "#c2410c", border: "rgba(194, 65, 12, 0.38)", bg: "rgba(249, 115, 22, 0.14)" },
-  webrtc: { text: "#3f6212", border: "rgba(63, 98, 18, 0.38)", bg: "rgba(132, 204, 22, 0.16)" },
-  ssh: { text: "#6d28d9", border: "rgba(109, 40, 217, 0.38)", bg: "rgba(139, 92, 246, 0.14)" },
-  wireguard: { text: "#be123c", border: "rgba(190, 18, 60, 0.38)", bg: "rgba(244, 63, 94, 0.14)" },
-};
-
-function getProtocolBadgeStyle(meta: ProtocolMeta, lightTheme: boolean): React.CSSProperties {
-  if (!lightTheme) {
-    return {
-      background: meta.isHybrid ? meta.gradient : meta.bg,
-      borderColor: meta.border,
-      color: meta.text,
-    };
-  }
-  const light = LIGHT_PROTOCOL_COLORS[meta.id];
-  if (!light) {
-    return {
-      background: "rgba(100, 116, 139, 0.14)",
-      borderColor: "rgba(71, 85, 105, 0.35)",
-      color: "#334155",
-    };
-  }
-  return {
-    background: meta.isHybrid ? light.gradient || light.bg : light.bg,
-    borderColor: light.border,
-    color: light.text,
-  };
-}
-
-interface ProtocolPowerTheme {
-  idleBg: string;
-  idleBorder: string;
-  idleGlow: string;
-  idleIconBg: string;
-  connectedBg: string;
-  connectedBorder: string;
-  connectedGlow: string;
-  connectedIconBg: string;
-  pulseOverlay: string;
-  dotColor: string;
-}
-
-const PROTOCOL_POWER_THEMES: Record<string, ProtocolPowerTheme> = {
-  veil: {
-    idleBg: "linear-gradient(135deg, #041f1c 0%, #063d3f 52%, #0c2b4e 100%)",
-    idleBorder: "rgba(52, 211, 153, 0.65)",
-    idleGlow: "0 4px 18px -4px rgba(16, 185, 129, 0.38)",
-    idleIconBg: "linear-gradient(135deg, rgba(16, 185, 129, 0.38), rgba(6, 182, 212, 0.38))",
-    connectedBg: "linear-gradient(135deg, #047857 0%, #0891b2 52%, #1d4ed8 100%)",
-    connectedBorder: "rgba(110, 231, 183, 0.72)",
-    connectedGlow: "0 6px 22px -4px rgba(16, 185, 129, 0.52)",
-    connectedIconBg: "linear-gradient(135deg, #10b981, #06b6d4)",
-    pulseOverlay: "rgba(52, 211, 153, 0.16)",
-    dotColor: "#6ee7b7",
-  },
-  obscure: {
-    idleBg: "linear-gradient(135deg, #1b0c2e 0%, #3b1354 52%, #4c113a 100%)",
-    idleBorder: "rgba(192, 132, 252, 0.65)",
-    idleGlow: "0 4px 18px -4px rgba(168, 85, 247, 0.38)",
-    idleIconBg: "linear-gradient(135deg, rgba(139, 92, 246, 0.38), rgba(236, 72, 153, 0.38))",
-    connectedBg: "linear-gradient(135deg, #6d28d9 0%, #9333ea 52%, #db2777 100%)",
-    connectedBorder: "rgba(233, 213, 255, 0.72)",
-    connectedGlow: "0 6px 22px -4px rgba(168, 85, 247, 0.52)",
-    connectedIconBg: "linear-gradient(135deg, #8b5cf6, #ec4899)",
-    pulseOverlay: "rgba(192, 132, 252, 0.16)",
-    dotColor: "#e9d5ff",
-  },
-  enigma_v2: {
-    idleBg: "linear-gradient(135deg, #071b2e 0%, #0e3a5c 52%, #1e1b4b 100%)",
-    idleBorder: "rgba(56, 189, 248, 0.65)",
-    idleGlow: "0 4px 18px -4px rgba(56, 189, 248, 0.38)",
-    idleIconBg: "linear-gradient(135deg, rgba(6, 182, 212, 0.38), rgba(99, 102, 241, 0.38))",
-    connectedBg: "linear-gradient(135deg, #0369a1 0%, #2563eb 52%, #4f46e5 100%)",
-    connectedBorder: "rgba(165, 243, 252, 0.72)",
-    connectedGlow: "0 6px 22px -4px rgba(56, 189, 248, 0.52)",
-    connectedIconBg: "linear-gradient(135deg, #06b6d4, #6366f1)",
-    pulseOverlay: "rgba(56, 189, 248, 0.16)",
-    dotColor: "#a5f3fc",
-  },
-  vless: {
-    idleBg: "linear-gradient(135deg, #0b1628 0%, #0e3a4d 100%)",
-    idleBorder: "rgba(34, 211, 238, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(34, 211, 238, 0.30)",
-    idleIconBg: "rgba(6, 182, 212, 0.28)",
-    connectedBg: "linear-gradient(135deg, #0e7490 0%, #0891b2 50%, #0e7490 100%)",
-    connectedBorder: "rgba(103, 232, 249, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(34, 211, 238, 0.45)",
-    connectedIconBg: "#06b6d4",
-    pulseOverlay: "rgba(34, 211, 238, 0.14)",
-    dotColor: "#67e8f9",
-  },
-  enigma: {
-    idleBg: "linear-gradient(135deg, #24130a 0%, #5c240c 52%, #68132b 100%)",
-    idleBorder: "rgba(251, 191, 36, 0.62)",
-    idleGlow: "0 4px 16px -4px rgba(245, 158, 11, 0.34)",
-    idleIconBg: "linear-gradient(135deg, rgba(245, 158, 11, 0.36), rgba(244, 63, 94, 0.36))",
-    connectedBg: "linear-gradient(135deg, #b45309 0%, #ea580c 52%, #be123c 100%)",
-    connectedBorder: "rgba(253, 230, 138, 0.70)",
-    connectedGlow: "0 6px 20px -4px rgba(245, 158, 11, 0.48)",
-    connectedIconBg: "linear-gradient(135deg, #f59e0b, #f43f5e)",
-    pulseOverlay: "rgba(251, 191, 36, 0.15)",
-    dotColor: "#fde68a",
-  },
-  amneziawg: {
-    idleBg: "linear-gradient(135deg, #0b1918 0%, #0b4432 100%)",
-    idleBorder: "rgba(52, 211, 153, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(52, 211, 153, 0.30)",
-    idleIconBg: "rgba(16, 185, 129, 0.28)",
-    connectedBg: "linear-gradient(135deg, #047857 0%, #059669 50%, #0d9488 100%)",
-    connectedBorder: "rgba(110, 231, 183, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(16, 185, 129, 0.45)",
-    connectedIconBg: "#10b981",
-    pulseOverlay: "rgba(52, 211, 153, 0.14)",
-    dotColor: "#6ee7b7",
-  },
-  awg_quic: {
-    idleBg: "linear-gradient(135deg, #0b1829 0%, #0c4a6e 52%, #065f46 100%)",
-    idleBorder: "rgba(45, 212, 191, 0.62)",
-    idleGlow: "0 4px 16px -4px rgba(56, 189, 248, 0.32)",
-    idleIconBg: "linear-gradient(135deg, rgba(14, 165, 233, 0.36), rgba(16, 185, 129, 0.36))",
-    connectedBg: "linear-gradient(135deg, #0369a1 0%, #0d9488 52%, #059669 100%)",
-    connectedBorder: "rgba(94, 234, 212, 0.68)",
-    connectedGlow: "0 6px 20px -4px rgba(45, 212, 191, 0.45)",
-    connectedIconBg: "linear-gradient(135deg, #0ea5e9, #10b981)",
-    pulseOverlay: "rgba(45, 212, 191, 0.15)",
-    dotColor: "#5eead4",
-  },
-  awg_vless: {
-    idleBg: "linear-gradient(135deg, #064e3b 0%, #164e63 50%, #701a75 100%)",
-    idleBorder: "rgba(232, 121, 249, 0.62)",
-    idleGlow: "0 4px 16px -4px rgba(232, 121, 249, 0.32)",
-    idleIconBg: "linear-gradient(135deg, rgba(16, 185, 129, 0.34), rgba(217, 70, 239, 0.42))",
-    connectedBg: "linear-gradient(135deg, #059669 0%, #0891b2 48%, #a21caf 100%)",
-    connectedBorder: "rgba(240, 171, 252, 0.68)",
-    connectedGlow: "0 6px 20px -4px rgba(232, 121, 249, 0.48)",
-    connectedIconBg: "linear-gradient(135deg, #10b981, #d946ef)",
-    pulseOverlay: "rgba(232, 121, 249, 0.14)",
-    dotColor: "#f0abfc",
-  },
-  awg2: {
-    idleBg: "linear-gradient(135deg, #0a1b1b 0%, #115e59 100%)",
-    idleBorder: "rgba(45, 212, 191, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(45, 212, 191, 0.30)",
-    idleIconBg: "rgba(20, 184, 166, 0.28)",
-    connectedBg: "linear-gradient(135deg, #0f766e 0%, #0d9488 50%, #0f766e 100%)",
-    connectedBorder: "rgba(94, 234, 212, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(20, 184, 166, 0.45)",
-    connectedIconBg: "#14b8a6",
-    pulseOverlay: "rgba(45, 212, 191, 0.14)",
-    dotColor: "#5eead4",
-  },
-  hysteria2: {
-    idleBg: "linear-gradient(135deg, #18102a 0%, #4c1d95 100%)",
-    idleBorder: "rgba(192, 132, 252, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(192, 132, 252, 0.30)",
-    idleIconBg: "rgba(168, 85, 247, 0.30)",
-    connectedBg: "linear-gradient(135deg, #6b21a8 0%, #9333ea 50%, #7e22ce 100%)",
-    connectedBorder: "rgba(216, 180, 254, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(168, 85, 247, 0.45)",
-    connectedIconBg: "#a855f7",
-    pulseOverlay: "rgba(192, 132, 252, 0.14)",
-    dotColor: "#d8b4fe",
-  },
-  tuic: {
-    idleBg: "linear-gradient(135deg, #11152c 0%, #312e81 100%)",
-    idleBorder: "rgba(129, 140, 248, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(129, 140, 248, 0.30)",
-    idleIconBg: "rgba(99, 102, 241, 0.30)",
-    connectedBg: "linear-gradient(135deg, #3730a3 0%, #4f46e5 50%, #4338ca 100%)",
-    connectedBorder: "rgba(165, 180, 252, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(99, 102, 241, 0.45)",
-    connectedIconBg: "#6366f1",
-    pulseOverlay: "rgba(129, 140, 248, 0.14)",
-    dotColor: "#a5b4fc",
-  },
-  shadowtls: {
-    idleBg: "linear-gradient(135deg, #24101e 0%, #831843 100%)",
-    idleBorder: "rgba(244, 114, 182, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(244, 114, 182, 0.30)",
-    idleIconBg: "rgba(236, 72, 153, 0.30)",
-    connectedBg: "linear-gradient(135deg, #9d174d 0%, #db2777 50%, #be185d 100%)",
-    connectedBorder: "rgba(249, 168, 212, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(236, 72, 153, 0.45)",
-    connectedIconBg: "#ec4899",
-    pulseOverlay: "rgba(244, 114, 182, 0.14)",
-    dotColor: "#f9a8d4",
-  },
-  shadowsocks: {
-    idleBg: "linear-gradient(135deg, #21170a 0%, #78350f 100%)",
-    idleBorder: "rgba(251, 191, 36, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(251, 191, 36, 0.28)",
-    idleIconBg: "rgba(245, 158, 11, 0.28)",
-    connectedBg: "linear-gradient(135deg, #92400e 0%, #d97706 50%, #b45309 100%)",
-    connectedBorder: "rgba(252, 211, 77, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(245, 158, 11, 0.45)",
-    connectedIconBg: "#f59e0b",
-    pulseOverlay: "rgba(251, 191, 36, 0.14)",
-    dotColor: "#fcd34d",
-  },
-  vless_ws: {
-    idleBg: "linear-gradient(135deg, #24140a 0%, #7c2d12 100%)",
-    idleBorder: "rgba(251, 146, 60, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(251, 146, 60, 0.28)",
-    idleIconBg: "rgba(249, 115, 22, 0.28)",
-    connectedBg: "linear-gradient(135deg, #9a3412 0%, #ea580c 50%, #c2410c 100%)",
-    connectedBorder: "rgba(253, 186, 116, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(249, 115, 22, 0.45)",
-    connectedIconBg: "#f97316",
-    pulseOverlay: "rgba(251, 146, 60, 0.14)",
-    dotColor: "#fdba74",
-  },
-  webrtc: {
-    idleBg: "linear-gradient(135deg, #161f0a 0%, #365314 100%)",
-    idleBorder: "rgba(163, 230, 53, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(163, 230, 53, 0.26)",
-    idleIconBg: "rgba(132, 204, 22, 0.26)",
-    connectedBg: "linear-gradient(135deg, #3f6212 0%, #65a30d 50%, #4d7c0f 100%)",
-    connectedBorder: "rgba(190, 242, 100, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(132, 204, 22, 0.42)",
-    connectedIconBg: "#65a30d",
-    pulseOverlay: "rgba(163, 230, 53, 0.14)",
-    dotColor: "#bef264",
-  },
-  ssh: {
-    idleBg: "linear-gradient(135deg, #191229 0%, #4c1d95 100%)",
-    idleBorder: "rgba(167, 139, 250, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(167, 139, 250, 0.28)",
-    idleIconBg: "rgba(139, 92, 246, 0.28)",
-    connectedBg: "linear-gradient(135deg, #5b21b6 0%, #7c3aed 50%, #6d28d9 100%)",
-    connectedBorder: "rgba(196, 181, 253, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(139, 92, 246, 0.45)",
-    connectedIconBg: "#8b5cf6",
-    pulseOverlay: "rgba(167, 139, 250, 0.14)",
-    dotColor: "#c4b5fd",
-  },
-  wireguard: {
-    idleBg: "linear-gradient(135deg, #240f17 0%, #881337 100%)",
-    idleBorder: "rgba(251, 113, 133, 0.55)",
-    idleGlow: "0 4px 16px -4px rgba(251, 113, 133, 0.28)",
-    idleIconBg: "rgba(244, 63, 94, 0.28)",
-    connectedBg: "linear-gradient(135deg, #9f1239 0%, #e11d48 50%, #be123c 100%)",
-    connectedBorder: "rgba(253, 164, 175, 0.65)",
-    connectedGlow: "0 6px 20px -4px rgba(244, 63, 94, 0.45)",
-    connectedIconBg: "#f43f5e",
-    pulseOverlay: "rgba(251, 113, 133, 0.14)",
-    dotColor: "#fda4af",
-  },
-};
-
-function getProtocolPowerTheme(meta: ProtocolMeta): ProtocolPowerTheme {
-  return (
-    PROTOCOL_POWER_THEMES[meta.id] || {
-      idleBg: "linear-gradient(135deg, #1e293b 0%, #334155 100%)",
-      idleBorder: meta.border || "rgba(148, 163, 184, 0.45)",
-      idleGlow: "0 4px 14px -4px rgba(148, 163, 184, 0.25)",
-      idleIconBg: meta.bg || "rgba(148, 163, 184, 0.24)",
-      connectedBg: "linear-gradient(135deg, #047857 0%, #059669 50%, #0d9488 100%)",
-      connectedBorder: "rgba(110, 231, 183, 0.6)",
-      connectedGlow: "0 6px 18px -4px rgba(16, 185, 129, 0.4)",
-      connectedIconBg: "#10b981",
-      pulseOverlay: "rgba(52, 211, 153, 0.12)",
-      dotColor: "#6ee7b7",
-    }
-  );
-}
-
-type VpsDeviceProtocolId =
-  | "enigma_v2"
-  | "vless"
-  | "enigma"
-  | "amneziawg"
-  | "awg_vless"
-  | "wireguard"
-  | "hysteria2";
-
-const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
-  "enigma_v2",
-  "vless",
-  "enigma",
-  "amneziawg",
-  "awg_vless",
-  "wireguard",
-  "hysteria2",
-];
-
-function isProtocolAvailableInContainer(
-  protoKey: VpsDeviceProtocolId,
-  container?: { protocols?: string[] }
-): boolean {
-  if (!container) return false;
-  const labels = container.protocols || [];
-  const hasAwg31 = labels.includes("Amnezia 3.1");
-  const hasVless = labels.includes("VLESS Reality");
-  switch (protoKey) {
-    case "enigma_v2":
-      return labels.includes("Hydra v2") || labels.includes("Enigma v2 Hydra");
-    case "vless":
-      return hasVless;
-    case "enigma":
-      return labels.includes("Enigma v1");
-    case "amneziawg":
-      return hasAwg31;
-    case "awg_vless":
-      return hasAwg31 && hasVless;
-    case "wireguard":
-      return labels.includes("WireGuard");
-    case "hysteria2":
-      return labels.includes("Hysteria 2");
-  }
-}
-
-function NeuralWiresIcon({ className = "w-6 h-6" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" className={className}>
-      <defs>
-        <linearGradient id="neuralGradCyan" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-          <stop stopColor="#06b6d4" />
-          <stop offset="0.5" stopColor="#3b82f6" />
-          <stop offset="1" stopColor="#8b5cf6" />
-        </linearGradient>
-        <radialGradient id="neuralCoreGlow" cx="50%" cy="50%" r="50%">
-          <stop stopColor="#22d3ee" stopOpacity="0.8" />
-          <stop offset="100%" stopColor="#06b6d4" stopOpacity="0" />
-        </radialGradient>
-      </defs>
-      {/* Central Synapse Core */}
-      <circle cx="12" cy="12" r="3.2" fill="#06b6d4" />
-      <circle cx="12" cy="12" r="5.5" fill="url(#neuralCoreGlow)" />
-      <circle cx="12" cy="12" r="1.3" fill="#ffffff" />
-      {/* Neural Wires / Synaptic Pathways */}
-      <path d="M12 8.8V3M12 3L9 5M12 3L15 5" stroke="url(#neuralGradCyan)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M12 15.2V21M12 21L9 19M12 21L15 19" stroke="url(#neuralGradCyan)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M8.8 12H3M3 12L5 9M3 12L5 15" stroke="url(#neuralGradCyan)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M15.2 12H21M21 12L19 9M21 12L19 15" stroke="url(#neuralGradCyan)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      {/* Diagonal Axons */}
-      <path d="M9.6 9.6L5.5 5.5" stroke="#38bdf8" strokeWidth="1.4" strokeLinecap="round" />
-      <path d="M14.4 9.6L18.5 5.5" stroke="#818cf8" strokeWidth="1.4" strokeLinecap="round" />
-      <path d="M9.6 14.4L5.5 18.5" stroke="#818cf8" strokeWidth="1.4" strokeLinecap="round" />
-      <path d="M14.4 14.4L18.5 18.5" stroke="#c084fc" strokeWidth="1.4" strokeLinecap="round" />
-      {/* Synaptic Terminals */}
-      <circle cx="5.5" cy="5.5" r="1.5" fill="#38bdf8" />
-      <circle cx="18.5" cy="5.5" r="1.5" fill="#818cf8" />
-      <circle cx="5.5" cy="18.5" r="1.5" fill="#818cf8" />
-      <circle cx="18.5" cy="18.5" r="1.5" fill="#c084fc" />
-    </svg>
-  );
-}
+import {
+  APP_VERSION,
+  APP_BUILD,
+  isHydraProtocol,
+  isEnigmaKeybookProtocol,
+  formatHostPort,
+  formatBytes,
+  formatTelemetryDuration,
+  formatBpsToMbps,
+  formatTelemetryTime,
+  getRandomInt,
+  generateRandomAwg31Params,
+  downloadTextFile,
+  parseIntOrFallback,
+} from "./utils/formatters";
+import {
+  LIGHT_PROTOCOL_COLORS,
+  getProtocolMeta,
+  getProtocolBadgeStyle,
+  getProtocolPowerTheme,
+  getProtocolUriScheme,
+  VPS_DEVICE_PROTOCOLS,
+  VpsDeviceProtocolId,
+  isProtocolAvailableInContainer,
+  POPULAR_RU_ANDROID_PACKAGES,
+} from "./utils/protocols";
+import { ProtocolBadge } from "./components/ProtocolBadge";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
@@ -878,6 +192,11 @@ export default function App() {
   };
 
   const closePopupWindow = async () => {
+    await flushPendingRoutingTextSave();
+    if (deferredMobileRoutingReloadRef.current) {
+      deferredMobileRoutingReloadRef.current = false;
+      await syncRoutingRef.current(buildCurrentRoutingObjectRef.current(), false);
+    }
     if (isMobilePlatformRef.current) {
       const nextStack = mobilePopupStackRef.current.slice(0, -1);
       mobilePopupStackRef.current = nextStack;
@@ -905,25 +224,12 @@ export default function App() {
   const [telemetryCopied, setTelemetryCopied] = useState(false);
   const [telemetryClearConfirm, setTelemetryClearConfirm] = useState(false);
   const [telemetryExportMsg, setTelemetryExportMsg] = useState<string | null>(null);
-
-  // Sidebar Collapse state (persisted in localStorage)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem("neuroveil_sidebar_collapsed") === "true";
-    } catch {
-      return false;
-    }
-  });
-
-  const toggleSidebar = () => {
-    setSidebarCollapsed((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem("neuroveil_sidebar_collapsed", String(next));
-      } catch {}
-      return next;
-    });
-  };
+  const speedTestGenRef = useRef(0);
+  const speedTestRunningRef = useRef(false);
+  const mountedRef = useRef(true);
+  const vpsCredsHydratedRef = useRef(false);
+  const toggleBusyRef = useRef(false);
+  const deferredMobileRoutingReloadRef = useRef(false);
 
   // Window Opacity State (70% - 100%)
   const [windowOpacity, setWindowOpacity] = useState<number>(() => {
@@ -931,7 +237,9 @@ export default function App() {
       const saved =
         localStorage.getItem("neuroveil_window_opacity") ||
         localStorage.getItem("aegis_window_opacity");
-      return saved ? Math.max(70, Math.min(100, parseInt(saved, 10))) : 100;
+      if (!saved) return 100;
+      const parsed = Number.parseInt(saved, 10);
+      return Number.isFinite(parsed) ? Math.max(70, Math.min(100, parsed)) : 100;
     } catch {
       return 100;
     }
@@ -1108,51 +416,6 @@ export default function App() {
   });
   const prevConnectingStatusRef = useRef<boolean>(false);
   const lastStatusLogsLenRef = useRef<number>(0);
-
-  function getRandomInt(min: number, max: number): number {
-    return Math.floor(Math.random() * (max - min + 1)) + min;
-  }
-
-  function getRandomBase64Key(): string {
-    const bytes = new Uint8Array(32);
-    window.crypto.getRandomValues(bytes);
-    let binary = "";
-    for (let i = 0; i < bytes.byteLength; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
-  }
-
-  function generateRandomAwg31Params() {
-    const s1 = getRandomInt(12, 28);
-    let s2 = getRandomInt(12, 28);
-    if (s1 + 56 === s2) {
-      s2 += 1;
-    }
-    return {
-      awg_jc: getRandomInt(4, 7),
-      awg_jmin: getRandomInt(10, 25),
-      awg_jmax: getRandomInt(45, 75),
-      awg_s1: s1,
-      awg_s2: s2,
-      awg_s3: getRandomInt(12, 28),
-      awg_s4: getRandomInt(12, 28),
-      awg_h1: String(getRandomInt(100000000, 499999999)),
-      awg_h2: String(getRandomInt(500000000, 999999999)),
-      awg_h3: String(getRandomInt(1000000000, 1499999999)),
-      awg_h4: String(getRandomInt(1500000000, 2140000000)),
-      awg_header_protection_key: getRandomBase64Key(),
-      awg_preshared_key: getRandomBase64Key(),
-      awg_rekey_after_time: `${getRandomInt(90, 110)}-${getRandomInt(115, 140)}`,
-      awg_rekey_timeout: `${getRandomInt(2, 4)}-${getRandomInt(5, 8)}`,
-      awg_reject_after_time: `${getRandomInt(140, 160)}-${getRandomInt(170, 200)}`,
-      awg_keepalive_timeout: `${getRandomInt(4, 7)}-${getRandomInt(12, 18)}`,
-      awg_max_handshake_attempts: `${getRandomInt(12, 16)}-${getRandomInt(18, 24)}`,
-      awg_persistent_keepalive: `${getRandomInt(20, 25)}-${getRandomInt(30, 40)}`,
-      awg_random_trailers: true,
-      awg_disable_cookies: true,
-    };
-  }
 
   // VPS Auto-Deploy state
   const [vpsCreds, setVpsCreds] = useState<VpsCredentials>(() => {
@@ -1403,7 +666,6 @@ export default function App() {
   const [autoPortAttempt, setAutoPortAttempt] = useState(0);
   const autoPortStopRef = useRef(false);
   const connectAttemptGenRef = useRef(0);
-  const [showAwgAdvanced, setShowAwgAdvanced] = useState(false);
   const [downloadingCore, setDownloadingCore] = useState(false);
   const [uriInput, setUriInput] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -1460,13 +722,11 @@ export default function App() {
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [routingProfileId, setRoutingProfileId] = useState<string>("");
   const [probingAwgId, setProbingAwgId] = useState<string | null>(null);
-  const [awgProbeResults, setAwgProbeResults] = useState<Record<string, { port: number; reachable: boolean; latency_ms?: number; message: string }[]>>({});
 
   // Routing Presets state
   const [routingPresets, setRoutingPresets] = useState<RoutingPreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState("");
-  const [newPresetOutbound, setNewPresetOutbound] = useState<"direct" | "proxy">("direct");
   const [isApplyingPreset, setIsApplyingPreset] = useState(false);
   const [confirmResetPresets, setConfirmResetPresets] = useState(false);
 
@@ -1533,24 +793,47 @@ export default function App() {
       if (restored.start_minimized !== undefined) setStartMinimized(restored.start_minimized);
       if (restored.close_to_tray !== undefined) setCloseToTray(restored.close_to_tray);
       if (restored.auto_connect !== undefined) setAutoConnect(restored.auto_connect);
+      if (typeof restored.window_scale === "number" && Number.isFinite(restored.window_scale)) {
+        const clampedScale = Math.max(0.65, Math.min(1.25, restored.window_scale));
+        setWindowScale(clampedScale);
+        invoke("set_window_scale", { scale: clampedScale }).catch(() => {});
+      }
+      if (restored.saved_vps) {
+        vpsCredsHydratedRef.current = true;
+        setVpsCreds((prev) => ({
+          ...prev,
+          ...restored.saved_vps!,
+          password: prev.password,
+          ssh_key_passphrase: prev.ssh_key_passphrase || "",
+        }));
+      }
 
       if (res.ui_prefs) {
         if (res.ui_prefs.theme) {
           const resolvedTh = resolveThemeId(res.ui_prefs.theme);
           setCurrentThemeId(resolvedTh);
-          localStorage.setItem("neuroveil_theme", resolvedTh);
+          try {
+            localStorage.setItem("neuroveil_theme", resolvedTh);
+          } catch {}
         }
         if (res.ui_prefs.language === "ru" || res.ui_prefs.language === "en") {
           setLanguage(res.ui_prefs.language);
-          localStorage.setItem("neuroveil_lang", res.ui_prefs.language);
+          try {
+            localStorage.setItem("neuroveil_lang", res.ui_prefs.language);
+          } catch {}
         }
-        if (typeof res.ui_prefs.window_opacity === "number") {
+        if (
+          typeof res.ui_prefs.window_opacity === "number" &&
+          Number.isFinite(res.ui_prefs.window_opacity)
+        ) {
           const op = Math.max(70, Math.min(100, res.ui_prefs.window_opacity));
           setWindowOpacity(op);
-          localStorage.setItem("neuroveil_window_opacity", String(op));
+          try {
+            localStorage.setItem("neuroveil_window_opacity", String(op));
+          } catch {}
         }
         try {
-          await invoke("emit_window_event", { event: "ui-prefs-updated" });
+          await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
         } catch {}
       }
 
@@ -1581,16 +864,19 @@ export default function App() {
       setRouting(defState.routing);
       setRoutingPresets(defState.routing_presets || []);
       setActivePresetId(null);
-      setDirectDomainsText("");
-      setProxyDomainsText("");
-      setDirectIpsText("");
-      setProxyIpsText("");
-      setDirectProcessesList([]);
-      setProxyProcessesList([]);
+      setDirectDomainsText((defState.routing?.direct_domains || []).join("\n"));
+      setProxyDomainsText((defState.routing?.proxy_domains || []).join("\n"));
+      setDirectIpsText((defState.routing?.direct_ips || []).join("\n"));
+      setProxyIpsText((defState.routing?.proxy_ips || []).join("\n"));
+      setDirectProcessesList(defState.routing?.direct_processes || []);
+      setProxyProcessesList(defState.routing?.proxy_processes || []);
       setAutostart(false);
       setStartMinimized(false);
       setCloseToTray(true);
       setAutoConnect(false);
+      setWindowScale(1.0);
+      invoke("set_window_scale", { scale: 1.0 }).catch(() => {});
+      vpsCredsHydratedRef.current = false;
       setVpsCreds((prev) => ({
         ...prev,
         host: "",
@@ -1609,7 +895,7 @@ export default function App() {
         localStorage.removeItem("aegis_window_opacity");
         localStorage.removeItem("neuroveil_lang");
         localStorage.removeItem("neuroveil_qr_profile");
-        await invoke("emit_window_event", { event: "ui-prefs-updated" });
+        await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
       } catch {}
 
       const st = await invoke<VpnStatus>("get_vpn_status");
@@ -1652,9 +938,11 @@ export default function App() {
         setEditRawConf(conf);
         setRawTextFormat("conf");
       } catch {
+        setEditRawConf("");
         setRawTextFormat("json");
       }
     } else {
+      setEditRawConf("");
       setRawTextFormat("json");
     }
     setEditModeRaw(initialMode === "text");
@@ -1722,7 +1010,7 @@ export default function App() {
       let updatedProfile: VpnProfile;
       if (editModeRaw) {
         try {
-          const isConfText = (rawTextFormat === "conf" || editRawConf.includes("[Interface]") || editRawConf.includes("[Peer]"));
+          const isConfText = rawTextFormat === "conf";
           if (isConfText) {
             const parsed = await invoke<VpnProfile>("parse_profile_text", { text: editRawConf });
             const keepAwg2 =
@@ -1821,11 +1109,16 @@ export default function App() {
     }
   };
 
-  const handleToggleKillSwitch = async () => {
-    const nextVal = !routing.kill_switch;
+  const applySecurityRoutingToggle = async (
+    patch: Partial<RoutingConfig>,
+    successMsg: string
+  ) => {
+    if (toggleBusyRef.current) return;
+    toggleBusyRef.current = true;
+    const prevRouting = routing;
     const nextRouting: RoutingConfig = {
       ...routing,
-      kill_switch: nextVal,
+      ...patch,
     };
     setRouting(nextRouting);
     try {
@@ -1833,15 +1126,11 @@ export default function App() {
         routing: nextRouting,
         profileId: selectedProfileId || null,
       });
-      showNotice(
-        "success",
-        nextVal
-          ? "Kill Switch включен! Трафик будет заблокирован при обрыве VPN"
-          : "Kill Switch выключен"
-      );
-      if (status.connected && selectedProfile) {
+      showNotice("success", successMsg);
+      const reconnectPid = status.active_profile_id || selectedProfile?.id;
+      if (status.connected && reconnectPid) {
         const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId: selectedProfile.id,
+          profileId: reconnectPid,
           mode: nextRouting.mode,
           splitTunneling: nextRouting.split_tunneling,
           preserveListenPort: true,
@@ -1849,78 +1138,58 @@ export default function App() {
         applyStatusUpdate(st);
       }
     } catch (err: any) {
+      setRouting(prevRouting);
       showNotice("error", String(err));
+    } finally {
+      toggleBusyRef.current = false;
     }
+  };
+
+  const handleToggleKillSwitch = async () => {
+    const nextVal = !routing.kill_switch;
+    await applySecurityRoutingToggle(
+      { kill_switch: nextVal },
+      nextVal
+        ? "Kill Switch включен! Трафик будет заблокирован при обрыве VPN"
+        : "Kill Switch выключен"
+    );
   };
 
   const handleToggleBlockIpv6 = async () => {
     const nextVal = !(routing.block_ipv6 ?? true);
-    const nextRouting: RoutingConfig = {
-      ...routing,
-      block_ipv6: nextVal,
-    };
-    setRouting(nextRouting);
-    try {
-      await invoke("save_routing_config", {
-        routing: nextRouting,
-        profileId: selectedProfileId || null,
-      });
-      showNotice(
-        "success",
-        nextVal
-          ? "Блокировка IPv6 включена! Утечки через IPv6 устранены"
-          : "Блокировка IPv6 отключена"
-      );
-      if (status.connected && selectedProfile) {
-        const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId: selectedProfile.id,
-          mode: nextRouting.mode,
-          splitTunneling: nextRouting.split_tunneling,
-          preserveListenPort: true,
-        });
-        applyStatusUpdate(st);
-      }
-    } catch (err: any) {
-      showNotice("error", String(err));
-    }
+    await applySecurityRoutingToggle(
+      { block_ipv6: nextVal },
+      nextVal
+        ? "Блокировка IPv6 включена! Утечки через IPv6 устранены"
+        : "Блокировка IPv6 отключена"
+    );
   };
 
   const handleToggleDnsLeakProtect = async () => {
     const nextVal = !(routing.dns_leak_protect ?? true);
-    const nextRouting: RoutingConfig = {
-      ...routing,
-      dns_leak_protect: nextVal,
-    };
-    setRouting(nextRouting);
-    try {
-      await invoke("save_routing_config", {
-        routing: nextRouting,
-        profileId: selectedProfileId || null,
-      });
-      showNotice(
-        "success",
-        nextVal
-          ? "Защита от утечек DNS включена! Все запросы шифруются через DoH"
-          : "Защита от утечек DNS отключена"
-      );
-      if (status.connected && selectedProfile) {
-        const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId: selectedProfile.id,
-          mode: nextRouting.mode,
-          splitTunneling: nextRouting.split_tunneling,
-          preserveListenPort: true,
-        });
-        applyStatusUpdate(st);
-      }
-    } catch (err: any) {
-      showNotice("error", String(err));
-    }
+    await applySecurityRoutingToggle(
+      { dns_leak_protect: nextVal },
+      nextVal
+        ? "Защита от утечек DNS включена! Все запросы шифруются через DoH"
+        : "Защита от утечек DNS отключена"
+    );
+  };
+
+  const handleToggleTlsFragment = async () => {
+    const nextVal = !(routing.tls_fragment ?? true);
+    await applySecurityRoutingToggle(
+      { tls_fragment: nextVal },
+      nextVal ? "TLS фрагментация включена" : "TLS фрагментация отключена"
+    );
   };
 
   const handleUpdateTunSetting = async (
     patch: Partial<Pick<RoutingConfig, "tun_stack" | "tun_mtu" | "udp_timeout_secs">>,
     noticeMsg: string
   ) => {
+    if (toggleBusyRef.current) return;
+    toggleBusyRef.current = true;
+    const prevRouting = routing;
     const nextRouting: RoutingConfig = {
       ...routing,
       ...patch,
@@ -1936,11 +1205,12 @@ export default function App() {
         routing: nextRouting,
         profileId: selectedProfileId || null,
       });
-      if (status.connected && !connecting && selectedProfile && nextRouting.mode === "tun") {
+      const reconnectPid = status.active_profile_id || selectedProfile?.id;
+      if (status.connected && !connecting && reconnectPid && nextRouting.mode === "tun") {
         setConnecting(true);
         try {
           const st = await invoke<VpnStatus>("connect_vpn", {
-            profileId: selectedProfile.id,
+            profileId: reconnectPid,
             mode: nextRouting.mode,
             splitTunneling: nextRouting.split_tunneling,
             preserveListenPort: true,
@@ -1954,7 +1224,10 @@ export default function App() {
         showNotice("success", noticeMsg);
       }
     } catch (err: any) {
+      setRouting(prevRouting);
       showNotice("error", String(err));
+    } finally {
+      toggleBusyRef.current = false;
     }
   };
 
@@ -1970,15 +1243,20 @@ export default function App() {
 
   // Initial load & polling
   useEffect(() => {
-    async function init() {
+    let cancelled = false;
+    mountedRef.current = true;
+    async function init(hydrateVpsCreds = true) {
       try {
         invoke<{ platform?: string; is_mobile?: boolean }>("get_platform_info")
           .then((info) => {
+            if (cancelled) return;
             if (info?.is_mobile || info?.platform === "android") {
               isMobilePlatformRef.current = true;
               setIsMobilePlatform(true);
               invoke<boolean>("is_battery_optimization_ignored")
-                .then((ignored) => setBatteryOptIgnored(Boolean(ignored)))
+                .then((ignored) => {
+                  if (!cancelled) setBatteryOptIgnored(Boolean(ignored));
+                })
                 .catch(() => {});
             }
           })
@@ -1986,6 +1264,7 @@ export default function App() {
         let appState: AppPersistentState | null = null;
         let lastInitErr: unknown = null;
         for (let attempt = 0; attempt < 5; attempt++) {
+          if (cancelled) return;
           try {
             appState = await invoke<AppPersistentState>("get_app_state");
             break;
@@ -1994,6 +1273,7 @@ export default function App() {
             await new Promise((r) => setTimeout(r, 400));
           }
         }
+        if (cancelled) return;
         if (!appState) {
           throw lastInitErr || new Error("Не удалось загрузить состояние приложения");
         }
@@ -2030,7 +1310,8 @@ export default function App() {
         if (appState.active_preset_id !== undefined) {
           setActivePresetId(appState.active_preset_id || null);
         }
-        if (appState.saved_vps) {
+        if (appState.saved_vps && (hydrateVpsCreds || !vpsCredsHydratedRef.current)) {
+          vpsCredsHydratedRef.current = true;
           const savedH1 = appState.saved_vps!.awg_h1;
           const savedH2 = appState.saved_vps!.awg_h2;
           const savedH3 = appState.saved_vps!.awg_h3;
@@ -2116,26 +1397,33 @@ export default function App() {
         }
         if (appState.language) {
           setLanguage(appState.language as Language);
-          localStorage.setItem("neuroveil_lang", appState.language);
+          try {
+            localStorage.setItem("neuroveil_lang", appState.language);
+          } catch {}
         }
 
         const st = await invoke<VpnStatus>("get_vpn_status");
-        applyStatusUpdate(st);
+        if (!cancelled) {
+          applyStatusUpdate(st);
+        }
       } catch (err) {
-        console.error("Failed to load initial state:", err);
+        if (!cancelled) {
+          console.error("Failed to load initial state:", err);
+        }
       }
     }
-    init();
+    void init(true);
 
     let isPolling = false;
     let lastTrackedPid: string | null = null;
     let lastUp = 0;
     let lastDown = 0;
     const interval = setInterval(async () => {
-      if (isPolling) return;
+      if (cancelled || isPolling) return;
       isPolling = true;
       try {
         const st = await invoke<VpnStatus>("get_vpn_status");
+        if (cancelled) return;
         applyStatusUpdate(st);
         if (st.connected && st.active_profile_id) {
           if (lastTrackedPid !== st.active_profile_id) {
@@ -2193,13 +1481,23 @@ export default function App() {
         const op =
           localStorage.getItem("neuroveil_window_opacity") ||
           localStorage.getItem("aegis_window_opacity");
-        if (op) setWindowOpacity(Math.max(70, Math.min(100, parseInt(op, 10))));
+        if (op) {
+          const parsedOp = Number.parseInt(op, 10);
+          if (Number.isFinite(parsedOp)) {
+            setWindowOpacity(Math.max(70, Math.min(100, parsedOp)));
+          }
+        }
       } catch {}
     };
     window.addEventListener("storage", syncPrefsFromStorage);
 
     const handlePopState = () => {
       if (!isMobilePlatformRef.current) return;
+      void flushPendingRoutingTextSaveRef.current();
+      if (deferredMobileRoutingReloadRef.current) {
+        deferredMobileRoutingReloadRef.current = false;
+        void syncRoutingRef.current(buildCurrentRoutingObjectRef.current(), false);
+      }
       if (mobilePopupStackRef.current.length > 0) {
         const nextStack = mobilePopupStackRef.current.slice(0, -1);
         mobilePopupStackRef.current = nextStack;
@@ -2215,22 +1513,22 @@ export default function App() {
     window.addEventListener("popstate", handlePopState);
 
     const unlistenUiPrefsPromise = listen("ui-prefs-updated", () => {
-      syncPrefsFromStorage();
+      if (!cancelled) syncPrefsFromStorage();
     });
 
     const unlistenPromise = listen<string>("vps-log", (event) => {
-      setVpsLogs((prev) => [...prev, event.payload]);
+      if (!cancelled) setVpsLogs((prev) => [...prev, event.payload]);
     });
 
     const unlistenUpdateProgressPromise = listen<AppUpdateProgressEvent>(
       "app-update-progress",
       (event) => {
-        setUpdateProgress(event.payload);
+        if (!cancelled) setUpdateProgress(event.payload);
       }
     );
 
     const unlistenStatePromise = listen("state-updated", () => {
-      init();
+      if (!cancelled) void init(false);
     });
 
     const unlistenPopupParamsPromise = listen<{
@@ -2238,6 +1536,7 @@ export default function App() {
       profileId?: string | null;
       submode?: string | null;
     }>("popup-params", (event) => {
+      if (cancelled) return;
       if (!isMobilePlatformRef.current) {
         const ownMode = initialDesktopPopupModeRef.current;
         if (!ownMode) return;
@@ -2256,6 +1555,7 @@ export default function App() {
       target?: "proxy" | "direct";
       item?: string;
     }>("process-picked", (event) => {
+      if (cancelled) return;
       if (popupParamsRef.current.mode === "routing_rules" && event.payload?.item) {
         const targetMode = event.payload.target === "direct" ? "direct" : "proxy";
         addProcessItemRef.current(targetMode, event.payload.item);
@@ -2263,33 +1563,46 @@ export default function App() {
     });
 
     const unlistenConfirmCleanPromise = listen("confirm-clean-vps", () => {
+      if (cancelled) return;
       if (popupParamsRef.current.mode === "vps") {
         void handleCleanVpsRef.current();
       }
     });
 
     const refreshBatteryOptStatus = () => {
-      if (!isMobilePlatformRef.current) return;
+      if (cancelled || !isMobilePlatformRef.current) return;
       invoke<boolean>("is_battery_optimization_ignored")
-        .then((ignored) => setBatteryOptIgnored(Boolean(ignored)))
+        .then((ignored) => {
+          if (!cancelled) setBatteryOptIgnored(Boolean(ignored));
+        })
         .catch(() => {});
     };
     window.addEventListener("focus", refreshBatteryOptStatus);
     document.addEventListener("visibilitychange", refreshBatteryOptStatus);
 
     return () => {
+      cancelled = true;
+      mountedRef.current = false;
       clearInterval(interval);
+      if (routingTextSaveTimerRef.current) {
+        clearTimeout(routingTextSaveTimerRef.current);
+        routingTextSaveTimerRef.current = null;
+      }
+      if (routingSavedBadgeTimerRef.current) {
+        clearTimeout(routingSavedBadgeTimerRef.current);
+        routingSavedBadgeTimerRef.current = null;
+      }
       window.removeEventListener("focus", refreshBatteryOptStatus);
       document.removeEventListener("visibilitychange", refreshBatteryOptStatus);
       window.removeEventListener("storage", syncPrefsFromStorage);
       window.removeEventListener("popstate", handlePopState);
-      unlistenUiPrefsPromise.then((unlisten) => unlisten());
-      unlistenPromise.then((unlisten) => unlisten());
-      unlistenUpdateProgressPromise.then((unlisten) => unlisten());
-      unlistenStatePromise.then((unlisten) => unlisten());
-      unlistenPopupParamsPromise.then((unlisten) => unlisten());
-      unlistenProcessPickedPromise.then((unlisten) => unlisten());
-      unlistenConfirmCleanPromise.then((unlisten) => unlisten());
+      unlistenUiPrefsPromise.then((u) => u()).catch(() => {});
+      unlistenPromise.then((u) => u()).catch(() => {});
+      unlistenUpdateProgressPromise.then((u) => u()).catch(() => {});
+      unlistenStatePromise.then((u) => u()).catch(() => {});
+      unlistenPopupParamsPromise.then((u) => u()).catch(() => {});
+      unlistenProcessPickedPromise.then((u) => u()).catch(() => {});
+      unlistenConfirmCleanPromise.then((u) => u()).catch(() => {});
     };
   }, []);
 
@@ -2453,6 +1766,9 @@ export default function App() {
   };
 
   const handleRunSpeedTest = async (quickOnly = false, overrideUseVpn?: boolean) => {
+    if (speedTestRunningRef.current) return;
+    const myGen = ++speedTestGenRef.current;
+    speedTestRunningRef.current = true;
     const useVpn = overrideUseVpn !== undefined ? overrideUseVpn : speedTestUseVpn;
     setSpeedTestRunning(true);
     setSpeedTestError(null);
@@ -2462,12 +1778,19 @@ export default function App() {
         useVpnTunnel: useVpn,
         quickOnly,
       });
+      if (!mountedRef.current || speedTestGenRef.current !== myGen) return;
       setSpeedTestData(res);
       void loadTelemetryReport(false);
     } catch (e: any) {
+      if (!mountedRef.current || speedTestGenRef.current !== myGen) return;
       setSpeedTestError(String(e));
     } finally {
-      setSpeedTestRunning(false);
+      if (speedTestGenRef.current === myGen) {
+        speedTestRunningRef.current = false;
+        if (mountedRef.current) {
+          setSpeedTestRunning(false);
+        }
+      }
     }
   };
 
@@ -2525,8 +1848,10 @@ export default function App() {
     void handleRunSpeedTest(true);
     return () => {
       active = false;
+      speedTestGenRef.current += 1;
+      speedTestRunningRef.current = false;
       void invoke("cancel_connection_speed_test").catch(() => {});
-      unlistenPromise.then((u) => u());
+      unlistenPromise.then((u) => u()).catch(() => {});
     };
   }, [popupParams.mode]);
 
@@ -2556,9 +1881,6 @@ export default function App() {
   const effectiveDashboardProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
   const visibleDashboardProfiles = effectiveDashboardProfiles;
 
-  // Sync block in Tab 3 ONLY shows active server profiles when logged in as VPS admin,
-  // and completely clears them upon logout or disconnection.
-  const serverProfiles = isVpsAdmin ? syncedServerProfiles : [];
   const effectiveClientProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
   const visibleClientProfiles = effectiveClientProfiles;
   const totalVisibleTunnelCount = visibleDashboardProfiles.length;
@@ -2623,6 +1945,43 @@ export default function App() {
     setRoutingProfileId(profileId);
   };
 
+  const validateProfileBeforeConnect = (target: VpnProfile): boolean => {
+    if (
+      target.protocol === "amneziawg" ||
+      target.protocol === "awg_quic" ||
+      target.protocol === "awg_vless" ||
+      target.protocol === "awg2" ||
+      target.protocol === "wireguard" ||
+      isEnigmaKeybookProtocol(target.protocol)
+    ) {
+      const privKey = (target.awg_private_key || target.password || "").trim();
+      if (!privKey) {
+        showNotice(
+          "error",
+          isEnigmaKeybookProtocol(target.protocol)
+            ? "В профиле Enigma / Hydra отсутствует приватный ключ (Private Key). Откройте настройки (✏️)."
+            : target.protocol === "wireguard"
+            ? "В профиле WireGuard отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
+            : "В профиле Amnezia отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
+        );
+        handleOpenEditModal(target);
+        return false;
+      }
+      if (
+        isEnigmaKeybookProtocol(target.protocol) &&
+        !(target.enigma_keybook || target.enigma_key_path || "").trim()
+      ) {
+        showNotice(
+          "error",
+          "В профиле Enigma / Hydra отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
+        );
+        handleOpenEditModal(target);
+        return false;
+      }
+    }
+    return true;
+  };
+
   const handleQuickSwitchProfile = async (profileId: string) => {
     setSelectedProfileId(profileId);
     setRoutingProfileId(profileId);
@@ -2634,36 +1993,8 @@ export default function App() {
       !connecting &&
       status.active_profile_id !== profileId
     ) {
-      if (
-        target &&
-        (target.protocol === "amneziawg" ||
-          target.protocol === "awg_quic" ||
-          target.protocol === "awg_vless" ||
-          target.protocol === "awg2" ||
-          isEnigmaKeybookProtocol(target.protocol))
-      ) {
-        const privKey = (target.awg_private_key || target.password || "").trim();
-        if (!privKey) {
-          showNotice(
-            "error",
-            isEnigmaKeybookProtocol(target.protocol)
-              ? "В профиле Enigma / Hydra не указан приватный ключ (Private Key). Откройте настройки (✏️)."
-              : "В профиле Amnezia не указан приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
-          );
-          handleOpenEditModal(target);
-          return;
-        }
-        if (
-          isEnigmaKeybookProtocol(target.protocol) &&
-          !(target.enigma_keybook || target.enigma_key_path || "").trim()
-        ) {
-          showNotice(
-            "error",
-            "В профиле Enigma / Hydra отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
-          );
-          handleOpenEditModal(target);
-          return;
-        }
+      if (target && !validateProfileBeforeConnect(target)) {
+        return;
       }
       setConnecting(true);
       try {
@@ -2697,37 +2028,48 @@ export default function App() {
   };
 
   const handleQuickSwitchMode = async (newMode: "tun" | "system_proxy") => {
+    if (toggleBusyRef.current) return;
+    toggleBusyRef.current = true;
+    const prevMode = routing.mode;
     setRouting((r) => ({ ...r, mode: newMode }));
     setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
     try {
       await invoke("set_network_mode", { mode: newMode });
     } catch (err: any) {
-      console.error("Failed to save network mode:", err);
+      setRouting((r) => ({ ...r, mode: prevMode }));
+      showNotice("error", `Не удалось сохранить режим сети: ${String(err)}`);
+      toggleBusyRef.current = false;
+      return;
     }
-    if (status.connected && !connecting && selectedProfile) {
-      setConnecting(true);
-      try {
-        const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId: selectedProfile.id,
-          mode: newMode,
-          splitTunneling: routing.split_tunneling,
-          preserveListenPort: true,
-        });
-        applyStatusUpdate(st);
+    try {
+      const reconnectPid = status.active_profile_id || selectedProfile?.id;
+      if (status.connected && !connecting && reconnectPid) {
+        setConnecting(true);
+        try {
+          const st = await invoke<VpnStatus>("connect_vpn", {
+            profileId: reconnectPid,
+            mode: newMode,
+            splitTunneling: routing.split_tunneling,
+            preserveListenPort: true,
+          });
+          applyStatusUpdate(st);
+          showNotice(
+            "info",
+            `Режим переключен: ${newMode === "tun" ? "TUN (Весь ПК)" : "System Proxy"}`
+          );
+        } catch (err: any) {
+          showNotice("error", String(err));
+        } finally {
+          setConnecting(false);
+        }
+      } else {
         showNotice(
           "info",
-          `Режим переключен: ${newMode === "tun" ? "TUN (Весь ПК)" : "System Proxy"}`
+          `Режим сети установлен: ${newMode === "tun" ? "TUN (Весь ПК)" : "System Proxy"}`
         );
-      } catch (err: any) {
-        showNotice("error", String(err));
-      } finally {
-        setConnecting(false);
       }
-    } else {
-      showNotice(
-        "info",
-        `Режим сети установлен: ${newMode === "tun" ? "TUN (Весь ПК)" : "System Proxy"}`
-      );
+    } finally {
+      toggleBusyRef.current = false;
     }
   };
 
@@ -2850,38 +2192,8 @@ export default function App() {
         setActiveTab("vps");
         return;
       }
-      if (
-        selectedProfile.protocol === "amneziawg" ||
-        selectedProfile.protocol === "awg_quic" ||
-        selectedProfile.protocol === "awg_vless" ||
-        selectedProfile.protocol === "awg2" ||
-        selectedProfile.protocol === "wireguard" ||
-        isEnigmaKeybookProtocol(selectedProfile.protocol)
-      ) {
-        const privKey = (selectedProfile.awg_private_key || selectedProfile.password || "").trim();
-        if (!privKey) {
-          showNotice(
-            "error",
-            isEnigmaKeybookProtocol(selectedProfile.protocol)
-              ? "В профиле Enigma / Hydra отсутствует приватный ключ (Private Key). Откройте настройки (✏️)."
-              : selectedProfile.protocol === "wireguard"
-              ? "В профиле WireGuard отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
-              : "В профиле Amnezia отсутствует приватный ключ (Private Key). Введите ключ в настройках профиля (✏️) или выберите файл .conf."
-          );
-          handleOpenEditModal(selectedProfile);
-          return;
-        }
-        if (
-          isEnigmaKeybookProtocol(selectedProfile.protocol) &&
-          !(selectedProfile.enigma_keybook || selectedProfile.enigma_key_path || "").trim()
-        ) {
-          showNotice(
-            "error",
-            "В профиле Enigma / Hydra отсутствует файл чтения (.nvkey). Импортируйте .nvkey в настройках профиля (✏️)."
-          );
-          handleOpenEditModal(selectedProfile);
-          return;
-        }
+      if (!validateProfileBeforeConnect(selectedProfile)) {
+        return;
       }
       const st = await invoke<VpnStatus>("connect_vpn", {
         profileId: selectedProfile.id,
@@ -3100,18 +2412,6 @@ export default function App() {
       (creds.password && creds.password.trim().length > 0) ||
         (creds.ssh_private_key && creds.ssh_private_key.trim().length > 0)
     );
-  };
-
-  const downloadTextFile = (filename: string, content: string) => {
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleTestMainServer = async () => {
@@ -3501,14 +2801,8 @@ export default function App() {
         profileId: profile.id,
         profile,
       });
-      const blob = new Blob([conf], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
       // Чистое имя устройства без черточек, дефисов и протоколов для корректного имени интерфейса WireGuard/Amnezia
-      a.download = `${cleanName}.conf`;
-      a.click();
-      URL.revokeObjectURL(url);
+      downloadTextFile(`${cleanName}.conf`, conf);
       showNotice("success", `Файл конфигурации ${cleanName}.conf для Amnezia скачан`);
     } catch (err: any) {
       showNotice("error", `Ошибка экспорта .conf: ${String(err)}`);
@@ -3576,8 +2870,20 @@ export default function App() {
         profileId,
         profile: prof,
       });
-      setAwgProbeResults((prev) => ({ ...prev, [profileId]: results }));
-      showNotice("success", `Проверено ${results.length} портов AmneziaWG`);
+      const reachable = results.filter((r) => r.reachable);
+      if (reachable.length > 0) {
+        const portsList = reachable
+          .slice(0, 4)
+          .map((r) => (r.latency_ms != null ? `${r.port} (${r.latency_ms} мс)` : String(r.port)))
+          .join(", ");
+        const more = reachable.length > 4 ? ` +${reachable.length - 4}` : "";
+        showNotice(
+          "success",
+          `Доступно ${reachable.length} из ${results.length} портов: ${portsList}${more}`
+        );
+      } else {
+        showNotice("error", `Из ${results.length} проверенных портов ни один не ответил`);
+      }
     } catch (err: any) {
       showNotice("error", `Ошибка проверки портов: ${String(err)}`);
     } finally {
@@ -4452,6 +3758,11 @@ export default function App() {
     setRoutingAutoSaveState("saving");
     setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
     const isTunnelActive = Boolean(status.connected || status.is_connecting);
+    if (isTunnelActive && deferVpnReload) {
+      deferredMobileRoutingReloadRef.current = true;
+    } else if (!deferVpnReload) {
+      deferredMobileRoutingReloadRef.current = false;
+    }
     try {
       if (isTunnelActive && !deferVpnReload) {
         const newStatus = await invoke<VpnStatus>("apply_routing_on_the_fly", {
@@ -4481,6 +3792,8 @@ export default function App() {
 
   const syncRoutingRef = useRef(syncAndApplyRoutingImmediately);
   syncRoutingRef.current = syncAndApplyRoutingImmediately;
+  const buildCurrentRoutingObjectRef = useRef(buildCurrentRoutingObject);
+  buildCurrentRoutingObjectRef.current = buildCurrentRoutingObject;
 
   const scheduleRoutingTextAutoSave = (nextRouting: RoutingConfig) => {
     pendingRoutingSaveRef.current = nextRouting;
@@ -4509,6 +3822,8 @@ export default function App() {
       await syncRoutingRef.current(toSave);
     }
   };
+  const flushPendingRoutingTextSaveRef = useRef(flushPendingRoutingTextSave);
+  flushPendingRoutingTextSaveRef.current = flushPendingRoutingTextSave;
 
   const addProcessItem = (
     target: "proxy" | "direct",
@@ -4564,51 +3879,6 @@ export default function App() {
     });
     void syncAndApplyRoutingImmediately(nextRouting, deferVpnReload);
   };
-
-  const POPULAR_RU_ANDROID_PACKAGES = [
-    "ru.ozon.app.android",
-    "ru.ozon.fintech.finance",
-    "ru.ozon.fresh",
-    "ru.ozon.ozon_pvz",
-    "com.wildberries.ru",
-    "ru.sberbankmobile",
-    "ru.sberbank.sberbankid",
-    "com.idamob.tinkoff.android",
-    "ru.tinkoff.investing",
-    "ru.alfabank.mobile.android",
-    "ru.vtb24.mobilebanking.android",
-    "ru.gazprombank.android.mobilebank.app",
-    "ru.raiffeisennews",
-    "ru.sovcomcard.halva.v1",
-    "ru.rostel",
-    "ru.gosuslugi.pos",
-    "ru.yandex.searchplugin",
-    "ru.yandex.yandexmaps",
-    "ru.yandex.taxi",
-    "ru.yandex.music",
-    "ru.yandex.mail",
-    "ru.yandex.disk",
-    "ru.beru.android",
-    "ru.kinopoisk",
-    "ru.foodfox.client",
-    "com.vkontakte.android",
-    "com.vk.vkvideo",
-    "com.vk.im",
-    "ru.ok.android",
-    "ru.mail.mailapp",
-    "com.avito.android",
-    "ru.dublgis.dgismobile",
-    "ru.mts.mymts",
-    "ru.megafon.mlk",
-    "ru.beeline.services",
-    "ru.tele2.mytele2",
-    "ru.magnit.app",
-    "ru.pyaterochka.app.browser",
-    "ru.pochta.app",
-    "ru.rzd.pass",
-    "ru.rutube.app",
-    "ru.vk.store",
-  ];
 
   const handleAddInstalledRuApps = async () => {
     try {
@@ -4692,6 +3962,7 @@ export default function App() {
   };
 
   const handleSelectPreset = async (preset: RoutingPreset) => {
+    if (isApplyingPreset) return;
     setActivePresetId(preset.id);
     setProxyProcessesList(preset.proxy_processes);
     setDirectProcessesList(preset.direct_processes);
@@ -4743,7 +4014,6 @@ export default function App() {
     const effectiveOutbound =
       (popupParamsRef.current.submode as "direct" | "proxy" | null) ||
       routing.default_outbound ||
-      newPresetOutbound ||
       "direct";
 
     const newPreset: RoutingPreset = {
@@ -4771,13 +4041,9 @@ export default function App() {
         direct_processes: newPreset.direct_processes,
       });
       setRouting(updatedRouting);
-      if (targetPid) {
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === targetPid ? { ...p, routing: updatedRouting } : p))
-        );
-      }
+      setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
 
-      if (status.connected) {
+      if (status.connected || status.is_connecting) {
         const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
           presetId: newPreset.id,
           profileId: targetPid || null,
@@ -4824,13 +4090,9 @@ export default function App() {
         direct_processes: updatedPreset.direct_processes,
       });
       setRouting(updatedRouting);
-      if (targetPid) {
-        setProfiles((prev) =>
-          prev.map((p) => (p.id === targetPid ? { ...p, routing: updatedRouting } : p))
-        );
-      }
+      setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
 
-      if (status.connected) {
+      if (status.connected || status.is_connecting) {
         const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
           presetId: updatedPreset.id,
           profileId: targetPid || null,
@@ -4906,46 +4168,9 @@ export default function App() {
 
 
 
-  const renderProtocolBadge = (protocol: string, version?: string | null) => {
-    const meta = getProtocolMeta(protocol, version);
-    const shortLabel =
-      meta.id === "veil"
-        ? "VEIL"
-        : meta.id === "obscure"
-        ? "OBSCURE"
-        : meta.id === "enigma_v2"
-        ? "HYDRA v2"
-        : meta.id === "enigma"
-        ? "ENIGMA v1"
-        : meta.id === "awg2"
-        ? "AWG 2.0"
-        : meta.id === "awg_quic"
-        ? "AWG + QUIC"
-        : meta.id === "awg_vless"
-        ? "AWG + Reality"
-        : meta.id === "vless_ws"
-        ? "Cloudflare WS"
-        : meta.id === "webrtc"
-        ? "WebRTC Стелс"
-        : meta.id === "shadowsocks"
-        ? "Shadowsocks"
-        : meta.label;
-
-    return (
-      <span
-        style={getProtocolBadgeStyle(meta, isLightTheme)}
-        className="px-2.5 py-1 rounded-lg border font-mono text-[10px] font-bold tracking-wider uppercase inline-flex items-center gap-1.5 shrink-0 shadow-sm"
-      >
-        <span
-          style={{
-            background: meta.isHybrid ? meta.gradientLine : meta.accent,
-          }}
-          className="w-1.5 h-1.5 rounded-full shrink-0"
-        />
-        {shortLabel}
-      </span>
-    );
-  };
+  const renderProtocolBadge = (protocol: string, version?: string | null) => (
+    <ProtocolBadge protocol={protocol} version={version} lightTheme={isLightTheme} />
+  );
 
   const allPopupModes = [
     "file",
@@ -7069,7 +6294,11 @@ export default function App() {
                               <td className="py-2 pr-2 font-sans font-bold text-white uppercase">
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[10px] border ${
-                                    isHydraProtocol(s.protocol)
+                                    s.protocol === "veil"
+                                      ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
+                                      : s.protocol === "obscure"
+                                      ? "bg-purple-500/15 border-purple-400/50 text-purple-300"
+                                      : isHydraProtocol(s.protocol)
                                       ? "bg-sky-500/15 border-sky-400/45 text-sky-300"
                                       : s.protocol === "enigma"
                                       ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
@@ -7455,30 +6684,7 @@ export default function App() {
                   >
                     <Copy className="w-4 h-4 shrink-0" />
                     <span className="truncate">
-                      Ссылка{" "}
-                      {qrModalProfile.protocol === "veil"
-                        ? "veil://"
-                        : qrModalProfile.protocol === "obscure"
-                        ? "obscure://"
-                        : isHydraProtocol(qrModalProfile.protocol)
-                        ? "hydra://"
-                        : qrModalProfile.protocol === "enigma"
-                        ? "enigma://"
-                        : qrModalProfile.protocol === "vless"
-                        ? "vless://"
-                        : qrModalProfile.protocol === "shadowtls"
-                        ? "shadowtls://"
-                        : qrModalProfile.protocol === "tuic"
-                        ? "tuic://"
-                        : qrModalProfile.protocol === "awg2"
-                        ? "awg2://"
-                        : qrModalProfile.protocol === "wireguard"
-                        ? "wireguard://"
-                        : qrModalProfile.protocol === "amneziawg" ||
-                          qrModalProfile.protocol === "awg_quic" ||
-                          qrModalProfile.protocol === "awg_vless"
-                        ? "awg://"
-                        : "hysteria2://"}
+                      Ссылка {getProtocolUriScheme(qrModalProfile.protocol)}
                     </span>
                   </button>
                   {(qrModalProfile.protocol === "amneziawg" ||
@@ -7791,6 +6997,8 @@ export default function App() {
                           editingProfile.protocol !== "awg_vless" &&
                           editingProfile.protocol !== "awg2" &&
                           editingProfile.protocol !== "wireguard" &&
+                          editingProfile.protocol !== "veil" &&
+                          editingProfile.protocol !== "obscure" &&
                           !isEnigmaKeybookProtocol(editingProfile.protocol) && (
                             <div className={editingProfile.protocol === "tuic" ? "col-span-1" : "col-span-2"}>
                               <label className="block text-xs text-slate-400 mb-1">
@@ -7972,7 +7180,7 @@ export default function App() {
                                 <input
                                   type="number"
                                   value={editForm.awg_jc ?? 5}
-                                  onChange={(e) => setEditForm({ ...editForm, awg_jc: parseInt(e.target.value, 10) || 5 })}
+                                  onChange={(e) => setEditForm({ ...editForm, awg_jc: parseIntOrFallback(e.target.value, 0) })}
                                   className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                 />
                               </div>
@@ -7981,7 +7189,7 @@ export default function App() {
                                 <input
                                   type="number"
                                   value={editForm.awg_jmin ?? 10}
-                                  onChange={(e) => setEditForm({ ...editForm, awg_jmin: parseInt(e.target.value, 10) || 10 })}
+                                  onChange={(e) => setEditForm({ ...editForm, awg_jmin: parseIntOrFallback(e.target.value, 0) })}
                                   className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                 />
                               </div>
@@ -7990,7 +7198,7 @@ export default function App() {
                                 <input
                                   type="number"
                                   value={editForm.awg_jmax ?? 50}
-                                  onChange={(e) => setEditForm({ ...editForm, awg_jmax: parseInt(e.target.value, 10) || 50 })}
+                                  onChange={(e) => setEditForm({ ...editForm, awg_jmax: parseIntOrFallback(e.target.value, 0) })}
                                   className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                 />
                               </div>
@@ -8004,7 +7212,7 @@ export default function App() {
                                     type="number"
                                     placeholder="S1"
                                     value={editForm.awg_s1 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s1: parseInt(e.target.value, 10) || 12 })}
+                                    onChange={(e) => setEditForm({ ...editForm, awg_s1: parseIntOrFallback(e.target.value, 0) })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
                                   />
                                   <span className="text-[9px] text-slate-500 block text-center mt-0.5">S1</span>
@@ -8014,7 +7222,7 @@ export default function App() {
                                     type="number"
                                     placeholder="S2"
                                     value={editForm.awg_s2 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s2: parseInt(e.target.value, 10) || 12 })}
+                                    onChange={(e) => setEditForm({ ...editForm, awg_s2: parseIntOrFallback(e.target.value, 0) })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
                                   />
                                   <span className="text-[9px] text-slate-500 block text-center mt-0.5">S2</span>
@@ -8024,7 +7232,7 @@ export default function App() {
                                     type="number"
                                     placeholder="S3"
                                     value={editForm.awg_s3 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s3: parseInt(e.target.value, 10) || 12 })}
+                                    onChange={(e) => setEditForm({ ...editForm, awg_s3: parseIntOrFallback(e.target.value, 0) })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
                                   />
                                   <span className="text-[9px] text-slate-500 block text-center mt-0.5">S3</span>
@@ -8034,7 +7242,7 @@ export default function App() {
                                     type="number"
                                     placeholder="S4"
                                     value={editForm.awg_s4 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s4: parseInt(e.target.value, 10) || 12 })}
+                                    onChange={(e) => setEditForm({ ...editForm, awg_s4: parseIntOrFallback(e.target.value, 0) })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
                                   />
                                   <span className="text-[9px] text-slate-500 block text-center mt-0.5">S4</span>
@@ -8095,7 +7303,8 @@ export default function App() {
                                   <span className="text-[9px] text-slate-500 block mb-0.5">RekeyAfterTime</span>
                                   <input
                                     type="text"
-                                    value={editForm.awg_rekey_after_time || "100-120"}
+                                    value={editForm.awg_rekey_after_time ?? ""}
+                                    placeholder="100-120"
                                     onChange={(e) => setEditForm({ ...editForm, awg_rekey_after_time: e.target.value })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                   />
@@ -8104,7 +7313,8 @@ export default function App() {
                                   <span className="text-[9px] text-slate-500 block mb-0.5">RekeyTimeout</span>
                                   <input
                                     type="text"
-                                    value={editForm.awg_rekey_timeout || "3-7"}
+                                    value={editForm.awg_rekey_timeout ?? ""}
+                                    placeholder="3-7"
                                     onChange={(e) => setEditForm({ ...editForm, awg_rekey_timeout: e.target.value })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                   />
@@ -8113,7 +7323,8 @@ export default function App() {
                                   <span className="text-[9px] text-slate-500 block mb-0.5">RejectAfterTime</span>
                                   <input
                                     type="text"
-                                    value={editForm.awg_reject_after_time || "150-180"}
+                                    value={editForm.awg_reject_after_time ?? ""}
+                                    placeholder="150-180"
                                     onChange={(e) => setEditForm({ ...editForm, awg_reject_after_time: e.target.value })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                   />
@@ -8122,7 +7333,8 @@ export default function App() {
                                   <span className="text-[9px] text-slate-500 block mb-0.5">KeepaliveTimeout</span>
                                   <input
                                     type="text"
-                                    value={editForm.awg_keepalive_timeout || "5-15"}
+                                    value={editForm.awg_keepalive_timeout ?? ""}
+                                    placeholder="5-15"
                                     onChange={(e) => setEditForm({ ...editForm, awg_keepalive_timeout: e.target.value })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                   />
@@ -8131,7 +7343,8 @@ export default function App() {
                                   <span className="text-[9px] text-slate-500 block mb-0.5">MaxHandshakeAttempts</span>
                                   <input
                                     type="text"
-                                    value={editForm.awg_max_handshake_attempts || "15-20"}
+                                    value={editForm.awg_max_handshake_attempts ?? ""}
+                                    placeholder="15-20"
                                     onChange={(e) => setEditForm({ ...editForm, awg_max_handshake_attempts: e.target.value })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                   />
@@ -8140,7 +7353,8 @@ export default function App() {
                                   <span className="text-[9px] text-slate-500 block mb-0.5">PersistentKeepalive</span>
                                   <input
                                     type="text"
-                                    value={editForm.awg_persistent_keepalive || "25-35"}
+                                    value={editForm.awg_persistent_keepalive ?? ""}
+                                    placeholder="25-35"
                                     onChange={(e) => setEditForm({ ...editForm, awg_persistent_keepalive: e.target.value })}
                                     className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
                                   />
@@ -8359,7 +7573,7 @@ export default function App() {
                               </label>
                               <input
                                 type="text"
-                                value={editForm.sni || "www.microsoft.com"}
+                                value={editForm.sni ?? ""}
                                 placeholder="www.microsoft.com"
                                 onChange={(e) => setEditForm({ ...editForm, sni: e.target.value })}
                                 className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
@@ -12502,8 +11716,9 @@ export default function App() {
                   <button
                     key={pr.id}
                     type="button"
-                    onClick={() => handleSelectPreset(pr)}
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition cursor-pointer shrink-0 flex items-center gap-1.5 ${
+                    disabled={isApplyingPreset}
+                    onClick={() => void handleSelectPreset(pr)}
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition cursor-pointer shrink-0 flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-wait ${
                       isActive
                         ? "bg-cyan-500/20 border-cyan-400 text-white shadow-sm"
                         : "bg-[#0b101d] border-slate-800 text-slate-300 hover:text-white hover:border-slate-700"
@@ -13584,8 +12799,13 @@ export default function App() {
                         return (
                           <div
                             key={pr.id}
-                            onClick={() => handleSelectPreset(pr)}
-                            className={`group relative flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11.5px] font-medium transition cursor-pointer select-none ${
+                            onClick={() => {
+                              if (!isApplyingPreset) void handleSelectPreset(pr);
+                            }}
+                            aria-disabled={isApplyingPreset}
+                            className={`group relative flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11.5px] font-medium transition select-none ${
+                              isApplyingPreset ? "opacity-50 cursor-wait" : "cursor-pointer"
+                            } ${
                               isActive
                                 ? isLightTheme
                                   ? "bg-cyan-600/12 border-cyan-500 text-slate-900 shadow-sm"
@@ -13704,8 +12924,8 @@ export default function App() {
             {/* NETWORK OPERATING MODE SECTION */}
             {isMobilePlatform ? (
               <div
-                className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5 ${currentTheme.styles.cardBorder}`}
-                style={{ backgroundColor: currentTheme.styles.cardBg }}
+                className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5`}
+                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -13727,8 +12947,8 @@ export default function App() {
               </div>
             ) : (
               <div
-                className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3 ${currentTheme.styles.cardBorder}`}
-                style={{ backgroundColor: currentTheme.styles.cardBg }}
+                className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3`}
+                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -13910,8 +13130,8 @@ export default function App() {
 
             {/* SECURITY & KILL SWITCH SECTION (Compact) */}
             <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center gap-2">
                 <ShieldAlert className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
@@ -14029,20 +13249,7 @@ export default function App() {
 
                 {/* TLS ClientHello Splitting Card */}
                 <div
-                  onClick={async () => {
-                    const nextVal = !(routing.tls_fragment ?? true);
-                    const nextR = { ...routing, tls_fragment: nextVal };
-                    setRouting(nextR);
-                    try {
-                      await invoke("save_routing_config", {
-                        routing: nextR,
-                        profileId: selectedProfileId || null,
-                      });
-                      showNotice("success", nextVal ? "TLS фрагментация включена" : "TLS фрагментация отключена");
-                    } catch (e: any) {
-                      showNotice("error", String(e));
-                    }
-                  }}
+                  onClick={() => void handleToggleTlsFragment()}
                   className={`p-2 px-2.5 rounded-lg border cursor-pointer transition flex items-center justify-between gap-2.5 group ${
                     (routing.tls_fragment ?? true)
                       ? "bg-cyan-500/10 border-cyan-500/40"
@@ -14091,8 +13298,8 @@ export default function App() {
             {/* MOBILE QUICK SETTINGS TILE SECTION */}
             {isMobilePlatform && (
               <div
-                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2 ${currentTheme.styles.cardBorder}`}
-                style={{ backgroundColor: currentTheme.styles.cardBg }}
+                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
+                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
               >
                 <div className="flex items-center gap-2">
                   <Sliders className={`w-3.5 h-3.5 shrink-0 ${currentTheme.styles.accentText}`} />
@@ -14133,8 +13340,8 @@ export default function App() {
             {/* MOBILE BATTERY OPTIMIZATION EXEMPTION */}
             {isMobilePlatform && (
               <div
-                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2 ${currentTheme.styles.cardBorder}`}
-                style={{ backgroundColor: currentTheme.styles.cardBg }}
+                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
+                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -14187,8 +13394,8 @@ export default function App() {
 
             {/* SYSTEM AUTOSTART & TRAY BEHAVIOR SECTION (Compact) */}
             <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center gap-2">
                 <Monitor className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
@@ -14336,8 +13543,8 @@ export default function App() {
             {/* DESKTOP WINDOW SCALING SECTION (PC ONLY) */}
             {!isMobilePlatform && (
               <div
-                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5 ${currentTheme.styles.cardBorder}`}
-                style={{ backgroundColor: currentTheme.styles.cardBg }}
+                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5`}
+                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
@@ -14348,8 +13555,8 @@ export default function App() {
                       </h3>
                       <p className="text-[9.5px] text-slate-400">
                         {language === "en"
-                          ? "Shrink or enlarge the desktop client window (65% – 120%)"
-                          : "Уменьшите или увеличьте размер окна клиента на ПК (65% – 120%)"}
+                          ? "Shrink or enlarge the desktop client window (65% – 125%)"
+                          : "Уменьшите или увеличьте размер окна клиента на ПК (65% – 125%)"}
                       </p>
                     </div>
                   </div>
@@ -14383,7 +13590,7 @@ export default function App() {
                   <input
                     type="range"
                     min={65}
-                    max={120}
+                    max={125}
                     step={5}
                     value={Math.round(windowScale * 100)}
                     onChange={(e) => {
@@ -14397,7 +13604,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleSetWindowScale(windowScale + 0.05)}
-                    disabled={windowScale >= 1.2}
+                    disabled={windowScale >= 1.25}
                     className="w-7 h-7 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
                     title={language === "en" ? "Increase (+5%)" : "Увеличить (+5%)"}
                   >
@@ -14429,8 +13636,8 @@ export default function App() {
 
             {/* INTERFACE LANGUAGE SECTION (Compact) */}
             <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center gap-2">
                 <Languages className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
@@ -14513,8 +13720,8 @@ export default function App() {
 
             {/* THEMES & APPEARANCE SECTION (Compact) */}
             <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex items-center gap-2">
@@ -14666,8 +13873,8 @@ export default function App() {
 
             {/* SYSTEM & CORE SECTION */}
             <div
-              className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center gap-2">
                 <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
@@ -14724,8 +13931,12 @@ export default function App() {
                 <button
                   type="button"
                   onClick={async () => {
-                    await invoke("clear_core_logs");
-                    showNotice("info", "Журнал логов ядра очищен");
+                    try {
+                      await invoke("clear_core_logs");
+                      showNotice("info", "Журнал логов ядра очищен");
+                    } catch (err: any) {
+                      showNotice("error", String(err));
+                    }
                   }}
                   className="px-3 py-1.5 rounded-xl bg-slate-800/60 hover:bg-slate-700/60 text-xs font-medium text-slate-400 hover:text-slate-200 transition cursor-pointer"
                 >
@@ -14736,8 +13947,8 @@ export default function App() {
 
             {/* BACKUPS & FACTORY RESET SECTION */}
             <div
-              className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -14853,8 +14064,8 @@ export default function App() {
 
             {/* Brand Hero Banner */}
             <div
-              className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 relative overflow-hidden ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 relative overflow-hidden`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex flex-col md:flex-row items-center gap-6 relative z-10">
                 <div className="w-20 h-20 rounded-2xl overflow-hidden bg-[#0c1220] border-2 border-cyan-500/50 p-2 flex items-center justify-center shadow-xl shadow-cyan-500/20 shrink-0">
@@ -14895,8 +14106,8 @@ export default function App() {
 
             {/* Key Client Capabilities & Functional Modules */}
             <div
-              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center gap-2">
                 <Zap className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
@@ -14968,15 +14179,34 @@ export default function App() {
 
             {/* Architecture & Tech Specs Details */}
             <div
-              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center gap-2">
                 <Cpu className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
-                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (7 режимов)</h3>
+                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (9 режимов)</h3>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1">
+                <div className="p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
+                  <div className="flex items-center gap-2 text-emerald-300 font-bold text-xs">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                    Veil Hybrid (QUIC/H3 • Авто-H2)
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Фирменный гибридный транспорт на базе QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с мгновенным фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS паддингом и HTTPS-фасадом.
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-purple-950/30 border border-purple-500/40 space-y-1.5">
+                  <div className="flex items-center gap-2 text-purple-300 font-bold text-xs">
+                    <span className="w-2 h-2 rounded-full bg-purple-400" />
+                    Obscure Stealth (TLS 1.3 • H2/Split-HTTP)
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Стелс-протокол против 16 КБ отсечки и блокировки UDP: TLS 1.3 HTTP/2 или Split-HTTP (&lt;10 КБ POST + GET), умный паддинг, поддержка CDN/Relay и маскировка под HTTPS.
+                  </p>
+                </div>
                 <div className="p-3.5 rounded-xl bg-violet-950/30 border border-violet-500/40 space-y-1.5">
                   <div className="flex items-center gap-2 text-violet-300 font-bold text-xs">
                     <span className="w-2 h-2 rounded-full bg-violet-400" />
@@ -15059,8 +14289,8 @@ export default function App() {
 
             {/* Developer Card (MoDiE) */}
             <div
-              className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3.5">
@@ -15130,8 +14360,8 @@ export default function App() {
 
             {/* Updates Section */}
             <div
-              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3.5 ${currentTheme.styles.cardBorder}`}
-              style={{ backgroundColor: currentTheme.styles.cardBg }}
+              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3.5`}
+              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">

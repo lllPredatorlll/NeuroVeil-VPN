@@ -11,8 +11,27 @@ target/
 target_*/
 src-tauri/target/
 src-tauri/target_*/
+src-tauri/veil-proto/target/
 src-tauri/WixTools/
-src-tauri/gen/
+# Tauri generated files (игнорируем всё, кроме кастомных Kotlin-сервисов Android VPN)
+src-tauri/gen/*
+!src-tauri/gen/android/
+src-tauri/gen/android/*
+!src-tauri/gen/android/app/
+src-tauri/gen/android/app/*
+!src-tauri/gen/android/app/src/
+src-tauri/gen/android/app/src/*
+!src-tauri/gen/android/app/src/main/
+src-tauri/gen/android/app/src/main/*
+!src-tauri/gen/android/app/src/main/java/
+src-tauri/gen/android/app/src/main/java/*
+!src-tauri/gen/android/app/src/main/java/com/
+src-tauri/gen/android/app/src/main/java/com/*
+!src-tauri/gen/android/app/src/main/java/com/neuroveil/
+src-tauri/gen/android/app/src/main/java/com/neuroveil/*
+!src-tauri/gen/android/app/src/main/java/com/neuroveil/vpn2/
+src-tauri/gen/android/app/src/main/java/com/neuroveil/vpn2/*
+!src-tauri/gen/android/app/src/main/java/com/neuroveil/vpn2/*.kt
 *.pdb
 *.exp
 *.lib
@@ -32,6 +51,8 @@ data/
 /bin/
 state.json
 state.json.*
+telemetry.json
+telemetry.json.*
 active_config.json
 singbox_config*.json
 config.json
