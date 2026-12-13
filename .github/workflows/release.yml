@@ -39,20 +39,21 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.pkg.outputs.tag }}
-          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2310)"
+          name: "NeuroVeil VPN ${{ steps.pkg.outputs.tag }} (Build 2314)"
           body: |
-            ### NeuroVeil VPN v2.3.10 (Build 2310)
+            ### NeuroVeil VPN v2.3.14 (Build 2314)
 
-            #### Исправление создания мульти-протокола (VLESS + Amnezia 3.1 + AWG+Reality) в «Управлении сервером»
-            - **Устранена коллизия `awg-in` с `hydra-in`**: в `find_wg_endpoint_idx` при поиске WireGuard-эндпоинта для Amnezia 3.1 не исключался тег `hydra-in`. На контейнерах с Enigma v2 Hydra без предварительного `awg-in` ключи Amnezia 3.1 и гибрида AWG + Reality записывались поверх `hydra-in` без создания эндпоинта `awg-in`, из-за чего при обновлении списка оставался только один VLESS-профиль.
-            - **Автовосстановление `awg.json`**: при обнаружении старой коллизии порта с `hydra-in`/`enigma-in` и отсутствии `awg-in` параметры `awg.json` автоматически пересоздаются чисто с новым свободным UDP-портом и отдельным эндпоинтом `awg-in`.
-            - **Чистый список профилей для гибрида AWG + Reality**: внутренние резервные пользователи `VLESS (Hybrid)` больше не дублируются отдельным несвязанным VLESS-профилем.
-            - **Полная совместимость с Veil/Obscure-контейнерами и Android**: автоустановка `sing-box` и systemd/Docker юнита при добавлении ключей, а также релизная сборка Android ARM64 APK с встроенным фронтендом (`tauri/custom-protocol`, `versionCode 2003011`).
+            #### Безопасность, стабильность протоколов и исправление ошибок
+            - **Veil Hybrid & Obscure Stealth (`veil-proto`)**: включена криптографическая проверка TLS-подписей (`VeilCertVerifier`), устранены утечки QUIC/UDP-сокетов при остановке, потеря байтов после `STATUS_OK` в H2, гонка переупорядочивания Split-HTTP и ошибки UDP Associate; ограничены буферы фреймов и добавлены таймауты.
+            - **Enigma v2 Hydra & Enigma v1**: исправлена проверка TLS-подписей, устранён DoS через `Content-Length` и добавлена поддержка `Transfer-Encoding: chunked` в Hydra; в `enigma_srv.c` разделены счётчики nonce C2S/S2C (бит 63) со 100% обратной совместимостью.
+            - **Ядро Windows (`lib.rs`, `singbox.rs`, `ssh_deployer.rs`)**: устранены риски командных/PowerShell/SSH-инъекций (`ShellExecuteW`, передача параметров диалогов через env, строгая валидация имён и SNI), атомарная запись состояния и телеметрии, корректный RFC 3986 percent-encoding для Base64-ключей, защита от зомби-процессов `sing-box.exe` и гонок перезапуска.
+            - **Android VPN**: исправлена обрезка WireGuard-пакетов в `HydraClientTunnel`, защита от самозацикливания TUN при пустом include-списке, соблюдение контракта `startForeground()` на Android 12+, атомарные поколения запуска/остановки и восстановление `TrafficStats`-fallback.
+            - **Интерфейс (`src/`)**: исправлен редактор сырого JSON/CONF, гонки SpeedTest и переключателей безопасности, сброс до заводских настроек, восстановление бэкапов, модульный рефакторинг и строгая проверка TypeScript.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`
-            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.10-x64-setup.exe`
-            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.10-arm64.apk`
+            - **Windows (Установщик x64)**: `NeuroVeil-VPN-v2.3.14-x64-setup.exe`
+            - **Android (ARM64)**: `NeuroVeil-VPN-v2.3.14-arm64.apk`
             - **Linux VPS Server (Veil & Obscure)**: `neuroveil-veil-srv-linux-amd64`
           draft: false
           prerelease: false
