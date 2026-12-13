@@ -351,6 +351,86 @@ pub fn install_apk<R: Runtime>(app: &AppHandle<R>, apk_path: String) -> Result<Q
         .map_err(|e| format!("Не удалось запустить установщик APK: {}", e))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartBackgroundUpdatePayload {
+    download_url: String,
+    asset_name: String,
+    expected_size: u64,
+    version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidUpdateStatus {
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub percent: f64,
+    #[serde(default)]
+    pub speed_bps: u64,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub apk_path: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub installer_launched: bool,
+}
+
+pub fn start_background_update<R: Runtime>(
+    app: &AppHandle<R>,
+    download_url: String,
+    asset_name: String,
+    expected_size: u64,
+    version: String,
+) -> Result<AndroidUpdateStatus, String> {
+    let state = vpn_handle(app)?;
+    state
+        .0
+        .run_mobile_plugin::<AndroidUpdateStatus>(
+            "startBackgroundUpdate",
+            StartBackgroundUpdatePayload {
+                download_url,
+                asset_name,
+                expected_size,
+                version,
+            },
+        )
+        .map_err(|e| format!("Не удалось запустить фоновую загрузку обновления: {}", e))
+}
+
+pub fn get_background_update_status<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<AndroidUpdateStatus, String> {
+    let state = vpn_handle(app)?;
+    state
+        .0
+        .run_mobile_plugin::<AndroidUpdateStatus>(
+            "getBackgroundUpdateStatus",
+            serde_json::json!({}),
+        )
+        .map_err(|e| format!("Не удалось получить статус загрузки обновления: {}", e))
+}
+
+pub fn cancel_background_update<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    let state = vpn_handle(app)?;
+    let _: serde_json::Value = state
+        .0
+        .run_mobile_plugin("cancelBackgroundUpdate", serde_json::json!({}))
+        .map_err(|e| format!("Не удалось отменить загрузку обновления: {}", e))?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ScanQrResp {

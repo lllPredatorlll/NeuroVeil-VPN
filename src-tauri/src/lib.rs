@@ -8542,6 +8542,16 @@ struct AppUpdateProgressEvent {
     total: u64,
     percent: f64,
     speed_bps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apk_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<bool>,
 }
 
 fn emit_update_progress(
@@ -8554,7 +8564,7 @@ fn emit_update_progress(
     use tauri::Emitter;
     let percent = if total > 0 {
         ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
-    } else if matches!(stage, "verifying" | "installing" | "restarting") {
+    } else if matches!(stage, "verifying" | "ready" | "installing" | "restarting") {
         100.0
     } else {
         0.0
@@ -8567,10 +8577,16 @@ fn emit_update_progress(
             total,
             percent,
             speed_bps,
+            version: None,
+            asset_name: None,
+            apk_path: None,
+            error: None,
+            active: None,
         },
     );
 }
 
+#[cfg(not(target_os = "android"))]
 fn stream_ureq_response_to_file<F>(
     resp: ureq::Response,
     dest: &std::path::Path,
@@ -8643,6 +8659,7 @@ where
     Ok(downloaded)
 }
 
+#[cfg(not(target_os = "android"))]
 fn download_url_to_file_with_progress<F>(
     url: &str,
     dest: &std::path::Path,
@@ -9040,21 +9057,121 @@ async fn check_app_update() -> Result<AppUpdateInfo, String> {
 }
 
 #[tauri::command]
+async fn get_app_update_progress(app: AppHandle) -> Result<Option<AppUpdateProgressEvent>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let app_clone = app.clone();
+        let st = tauri::async_runtime::spawn_blocking(move || {
+            crate::android_vpn::get_background_update_status(&app_clone)
+        })
+        .await
+        .map_err(|e| format!("Ошибка опроса статуса обновления: {}", e))??;
+
+        if st.stage.is_empty() || st.stage == "idle" {
+            return Ok(None);
+        }
+
+        return Ok(Some(AppUpdateProgressEvent {
+            stage: st.stage,
+            downloaded: st.downloaded,
+            total: st.total,
+            percent: st.percent,
+            speed_bps: st.speed_bps,
+            version: if st.version.is_empty() { None } else { Some(st.version) },
+            asset_name: if st.asset_name.is_empty() { None } else { Some(st.asset_name) },
+            apk_path: if st.apk_path.is_empty() { None } else { Some(st.apk_path) },
+            error: if st.error.is_empty() { None } else { Some(st.error) },
+            active: Some(st.active),
+        }));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn install_downloaded_android_update(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let app_for_status = app.clone();
+        let st = tauri::async_runtime::spawn_blocking(move || {
+            crate::android_vpn::get_background_update_status(&app_for_status)
+        })
+        .await
+        .map_err(|e| format!("Ошибка получения пути APK: {}", e))??;
+
+        let apk_path = if !st.apk_path.trim().is_empty() {
+            st.apk_path
+        } else {
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| get_app_data_dir().join("cache"));
+            cache_dir
+                .join("updates")
+                .join("NeuroVeil-update.apk")
+                .to_string_lossy()
+                .to_string()
+        };
+
+        let app_for_install = app.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            crate::android_vpn::install_apk(&app_for_install, apk_path)
+        })
+        .await
+        .map_err(|e| format!("Ошибка запуска установщика APK: {}", e))??;
+
+        return Ok(res.message);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("Команда доступна только на Android".to_string())
+    }
+}
+
+#[tauri::command]
+async fn cancel_app_update_download(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::android_vpn::cancel_background_update(&app_clone)
+        })
+        .await
+        .map_err(|e| format!("Ошибка отмены загрузки: {}", e))??;
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 async fn download_and_install_update(
     download_url: String,
     asset_name: Option<String>,
     expected_size: Option<u64>,
+    version: Option<String>,
     app: AppHandle,
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
     let expected_total = expected_size.unwrap_or(0);
-    emit_update_progress(&app, "connecting", 0, expected_total, 0);
 
     #[cfg(target_os = "android")]
     {
         let _ = state;
         let trimmed_url = download_url.trim().to_string();
-        let name_lower = asset_name.clone().unwrap_or_default().to_lowercase();
+        let asset_name_clean = asset_name.clone().unwrap_or_default();
+        let version_clean = version.unwrap_or_default();
+        let name_lower = asset_name_clean.to_lowercase();
         let is_direct_apk = !trimmed_url.is_empty()
             && (trimmed_url.to_lowercase().contains(".apk") || name_lower.ends_with(".apk"));
 
@@ -9068,88 +9185,112 @@ async fn download_and_install_update(
             return Ok("Открыта страница загрузки APK в браузере.".to_string());
         }
 
-        let cache_dir = app
-            .path()
-            .app_cache_dir()
-            .unwrap_or_else(|_| get_app_data_dir().join("cache"));
-        let updates_dir = cache_dir.join("updates");
-        let _ = fs::create_dir_all(&updates_dir);
-        let apk_path = updates_dir.join("NeuroVeil-update.apk");
-        let tmp_path = updates_dir.join("NeuroVeil-update.apk.tmp");
-        let _ = fs::remove_file(&tmp_path);
-
-        let url_clone = trimmed_url.clone();
-        let dl_path_clone = tmp_path.clone();
-        let app_for_dl = app.clone();
-        let downloaded_bytes = match tokio::task::spawn_blocking(move || {
-            download_url_to_file_with_progress(
-                &url_clone,
-                &dl_path_clone,
+        let app_for_start = app.clone();
+        let url_for_start = trimmed_url.clone();
+        let name_for_start = asset_name_clean.clone();
+        let ver_for_start = version_clean.clone();
+        let mut status = tauri::async_runtime::spawn_blocking(move || {
+            crate::android_vpn::start_background_update(
+                &app_for_start,
+                url_for_start,
+                name_for_start,
                 expected_total,
-                |downloaded, total, speed| {
-                    emit_update_progress(&app_for_dl, "downloading", downloaded, total, speed);
-                },
+                ver_for_start,
             )
         })
         .await
-        .map_err(|e| format!("Ошибка задачи загрузки APK: {}", e))?
-        {
-            Ok(bytes) => bytes,
-            Err(dl_err) => {
-                let _ = fs::remove_file(&tmp_path);
-                let _ = crate::android_vpn::open_url(&app, trimmed_url);
-                return Err(format!(
-                    "Не удалось скачать APK напрямую ({}). Открыта ссылка в браузере.",
-                    dl_err
-                ));
-            }
+        .map_err(|e| format!("Ошибка запуска фоновой загрузки APK: {}", e))??;
+
+        let initial_stage = if status.stage.is_empty() {
+            "connecting"
+        } else {
+            status.stage.as_str()
         };
+        emit_update_progress(
+            &app,
+            initial_stage,
+            status.downloaded,
+            status.total.max(expected_total),
+            status.speed_bps,
+        );
 
-        let final_total = expected_total.max(downloaded_bytes);
-        emit_update_progress(&app, "verifying", downloaded_bytes, final_total, 0);
-
-        let valid_apk = (|| -> bool {
-            use std::io::Read;
-            let Ok(meta) = fs::metadata(&tmp_path) else {
-                return false;
-            };
-            if meta.len() < 1_000_000 {
-                return false;
+        while status.active {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let app_for_poll = app.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                crate::android_vpn::get_background_update_status(&app_for_poll)
+            })
+            .await
+            {
+                Ok(Ok(next)) => {
+                    status = next;
+                    let stage_str = if status.stage.is_empty() {
+                        "downloading"
+                    } else {
+                        status.stage.as_str()
+                    };
+                    emit_update_progress(
+                        &app,
+                        stage_str,
+                        status.downloaded,
+                        status.total.max(expected_total),
+                        status.speed_bps,
+                    );
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Transient bridge hiccup while resuming/screen toggling — keep polling
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
             }
-            let Ok(mut f) = fs::File::open(&tmp_path) else {
-                return false;
-            };
-            let mut magic = [0u8; 2];
-            f.read_exact(&mut magic).is_ok() && magic == *b"PK"
-        })();
-
-        if !valid_apk {
-            let _ = fs::remove_file(&tmp_path);
-            let _ = crate::android_vpn::open_url(&app, trimmed_url);
-            return Err("Скачанный файл не является корректным APK. Открыта ссылка в браузере.".to_string());
         }
 
-        let _ = fs::remove_file(&apk_path);
-        fs::rename(&tmp_path, &apk_path)
-            .or_else(|_| fs::copy(&tmp_path, &apk_path).map(|_| ()))
-            .map_err(|e| format!("Не удалось сохранить APK для установки: {}", e))?;
-        let _ = fs::remove_file(&tmp_path);
+        match status.stage.as_str() {
+            "ready" | "installing" => {
+                let final_total = status.total.max(status.downloaded).max(expected_total);
+                emit_update_progress(&app, "installing", final_total, final_total, 0);
 
-        emit_update_progress(&app, "installing", final_total, final_total, 0);
+                if status.installer_launched {
+                    return Ok(
+                        "APK загружен. Подтвердите установку обновления в системном окне Android."
+                            .to_string(),
+                    );
+                }
 
-        let apk_str = apk_path.to_string_lossy().to_string();
-        let app_for_install = app.clone();
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            crate::android_vpn::install_apk(&app_for_install, apk_str)
-        })
-        .await
-        .map_err(|e| format!("Ошибка запуска установщика APK: {}", e))??;
+                let apk_str = status.apk_path;
+                if apk_str.trim().is_empty() {
+                    return Err("Путь к загруженному APK пуст.".to_string());
+                }
 
-        return Ok(res.message);
+                let app_for_install = app.clone();
+                let res = tauri::async_runtime::spawn_blocking(move || {
+                    crate::android_vpn::install_apk(&app_for_install, apk_str)
+                })
+                .await
+                .map_err(|e| format!("Ошибка запуска установщика APK: {}", e))??;
+
+                return Ok(res.message);
+            }
+            "idle" => {
+                return Ok("Загрузка обновления отменена.".to_string());
+            }
+            _ => {
+                let err_msg = if status.error.trim().is_empty() {
+                    "Не удалось завершить фоновую загрузку APK".to_string()
+                } else {
+                    status.error
+                };
+                return Err(format!(
+                    "{}. Скачанная часть сохранена — нажмите «Установить обновление», чтобы продолжить докачку.",
+                    err_msg
+                ));
+            }
+        }
     }
 
     #[cfg(not(target_os = "android"))]
     {
+        let _ = version;
+        emit_update_progress(&app, "connecting", 0, expected_total, 0);
         let fname = asset_name
             .unwrap_or_else(|| "NeuroVeil_Update.exe".to_string())
             .to_lowercase();
@@ -12375,6 +12516,9 @@ pub fn run() {
             apply_routing_on_the_fly,
             check_app_update,
             download_and_install_update,
+            get_app_update_progress,
+            install_downloaded_android_update,
+            cancel_app_update_download,
             open_external_url,
             request_add_android_tile,
             is_battery_optimization_ignored,

@@ -467,11 +467,16 @@ export interface AppUpdateInfo {
 }
 
 export interface AppUpdateProgressEvent {
-  stage: "connecting" | "downloading" | "verifying" | "installing" | "restarting" | string;
+  stage: "connecting" | "downloading" | "verifying" | "ready" | "installing" | "restarting" | "error" | string;
   downloaded: number;
   total: number;
   percent: number;
   speed_bps: number;
+  version?: string;
+  asset_name?: string;
+  apk_path?: string;
+  error?: string;
+  active?: boolean;
 }
 
 export interface SpeedTestServiceCheck {

@@ -582,9 +582,12 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
+  const [updateOverlayMinimized, setUpdateOverlayMinimized] = useState(false);
   const [lastUpdateCheck, setLastUpdateCheck] = useState<string | null>(null);
   const checkingUpdateRef = useRef(false);
   const lastNotifiedUpdateVersionRef = useRef<string | null>(null);
+  const installingUpdateRef = useRef(false);
+  installingUpdateRef.current = installingUpdate;
 
   const handleCheckUpdate = async (silent = false) => {
     if (checkingUpdateRef.current) return;
@@ -658,18 +661,25 @@ export default function App() {
       );
       return;
     }
+    setUpdateOverlayMinimized(false);
     setInstallingUpdate(true);
-    setUpdateProgress({
-      stage: "connecting",
-      downloaded: 0,
-      total: updateInfo.asset_size || 0,
-      percent: 0,
-      speed_bps: 0,
-    });
+    setUpdateProgress((prev) =>
+      prev && prev.stage === "downloading" && prev.downloaded > 0
+        ? prev
+        : {
+            stage: "connecting",
+            downloaded: 0,
+            total: updateInfo.asset_size || 0,
+            percent: 0,
+            speed_bps: 0,
+            version: updateInfo.latest_version,
+            asset_name: updateInfo.asset_name ?? undefined,
+          }
+    );
     showNotice(
       "info",
       isMobilePlatform
-        ? `Загрузка APK обновления NeuroVeil VPN v${updateInfo.latest_version} с GitHub...`
+        ? `Загрузка APK обновления NeuroVeil VPN v${updateInfo.latest_version}... Загрузка продолжится даже в фоне.`
         : `Загрузка обновления NeuroVeil VPN v${updateInfo.latest_version} с GitHub... Приложение перезапустится автоматически.`
     );
     try {
@@ -677,18 +687,124 @@ export default function App() {
         downloadUrl: updateInfo.download_url,
         assetName: updateInfo.asset_name ?? null,
         expectedSize: updateInfo.asset_size ?? null,
+        version: updateInfo.latest_version ?? null,
       });
       setInstallingUpdate(false);
+      setUpdateOverlayMinimized(false);
       setUpdateProgress(null);
       if (res) {
         showNotice("success", res);
       }
     } catch (err: any) {
       setInstallingUpdate(false);
+      setUpdateOverlayMinimized(false);
       setUpdateProgress(null);
       showNotice("error", `Не удалось установить обновление: ${String(err)}`);
     }
   };
+
+  const handleInstallDownloadedApk = async () => {
+    try {
+      const msg = await invoke<string>("install_downloaded_android_update");
+      setInstallingUpdate(false);
+      setUpdateOverlayMinimized(false);
+      setUpdateProgress(null);
+      if (msg) showNotice("success", msg);
+    } catch (err: any) {
+      showNotice("error", `Не удалось открыть установщик APK: ${String(err)}`);
+    }
+  };
+
+  const handleCancelBackgroundUpdate = async () => {
+    try {
+      await invoke("cancel_app_update_download");
+    } catch {}
+    setInstallingUpdate(false);
+    setUpdateOverlayMinimized(false);
+    setUpdateProgress(null);
+    showNotice("info", "Загрузка обновления отменена");
+  };
+
+  // На Android: при возврате в приложение / разблокировке экрана синхронизируемся с фоновым сервисом загрузки обновления
+  useEffect(() => {
+    if (!isMobilePlatform) return;
+
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const stopPoll = () => {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const syncBgUpdate = async () => {
+      try {
+        const prog = await invoke<AppUpdateProgressEvent | null>("get_app_update_progress");
+        if (cancelled) return;
+        if (!prog || !prog.stage || prog.stage === "idle") {
+          stopPoll();
+          return;
+        }
+        const isActiveStage =
+          prog.active === true ||
+          prog.stage === "connecting" ||
+          prog.stage === "downloading" ||
+          prog.stage === "verifying";
+
+        if (isActiveStage) {
+          setUpdateProgress(prog);
+          setInstallingUpdate(true);
+          if (pollTimer === null) {
+            pollTimer = setInterval(() => {
+              void syncBgUpdate();
+            }, 500);
+          }
+        } else if (prog.stage === "ready") {
+          stopPoll();
+          setUpdateProgress(prog);
+          setInstallingUpdate(true);
+          setUpdateOverlayMinimized(false);
+        } else if (prog.stage === "installing") {
+          stopPoll();
+          setInstallingUpdate(false);
+          setUpdateOverlayMinimized(false);
+          setUpdateProgress(null);
+        } else if (prog.stage === "error") {
+          stopPoll();
+          if (installingUpdateRef.current) {
+            setInstallingUpdate(false);
+            setUpdateOverlayMinimized(false);
+            setUpdateProgress(null);
+            if (prog.error) {
+              showNotice(
+                "error",
+                `Ошибка фоновой загрузки: ${prog.error}. Скачанная часть сохранена — можно продолжить загрузку.`
+              );
+            }
+          }
+        }
+      } catch {}
+    };
+
+    void syncBgUpdate();
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        void syncBgUpdate();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityOrFocus);
+    window.addEventListener("focus", onVisibilityOrFocus);
+
+    return () => {
+      cancelled = true;
+      stopPoll();
+      document.removeEventListener("visibilitychange", onVisibilityOrFocus);
+      window.removeEventListener("focus", onVisibilityOrFocus);
+    };
+  }, [isMobilePlatform]);
 
   const handleOpenExternalUrl = async (url: string) => {
     try {
@@ -15257,8 +15373,46 @@ export default function App() {
       {/* Mobile Full-Screen Popup Overlay */}
       {isMobilePlatform && popupMode && allPopupModes.includes(popupMode) && renderPopupScreen(true)}
 
+      {/* Minimized Mobile Background Update Pill */}
+      {installingUpdate && isMobilePlatform && updateOverlayMinimized && (() => {
+        const stage = updateProgress?.stage || "downloading";
+        const downloaded = updateProgress?.downloaded ?? 0;
+        const total = (updateProgress?.total && updateProgress.total > 0)
+          ? updateProgress.total
+          : (updateInfo?.asset_size ?? 0);
+        const rawPercent = updateProgress?.percent ?? (total > 0 ? (downloaded / total) * 100 : 0);
+        const clampedPercent = Math.max(0, Math.min(100, rawPercent));
+        return (
+          <button
+            type="button"
+            onClick={() => setUpdateOverlayMinimized(false)}
+            className="fixed left-3 right-3 bottom-16 z-[190] rounded-2xl border border-cyan-500/40 bg-slate-950/95 backdrop-blur-md px-3.5 py-2.5 shadow-xl shadow-cyan-500/20 flex items-center gap-3 text-left"
+          >
+            <div className="w-8 h-8 rounded-xl bg-cyan-500/20 border border-cyan-400/30 flex items-center justify-center shrink-0">
+              <Download className="w-4 h-4 text-cyan-400 animate-bounce" />
+            </div>
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-white truncate">
+                  {stage === "ready" ? "Обновление готово к установке" : "Фоновая загрузка обновления"}
+                </span>
+                <span className="font-mono font-bold text-cyan-400 shrink-0">
+                  {stage === "ready" ? "100%" : `${Math.round(clampedPercent)}%`}
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-indigo-500 transition-all duration-200"
+                  style={{ width: `${Math.max(4, clampedPercent)}%` }}
+                />
+              </div>
+            </div>
+          </button>
+        );
+      })()}
+
       {/* Full-Screen Blurred App Update Overlay */}
-      {installingUpdate && (() => {
+      {installingUpdate && (!isMobilePlatform || !updateOverlayMinimized) && (() => {
         const stage = updateProgress?.stage || "connecting";
         const downloaded = updateProgress?.downloaded ?? 0;
         const total = (updateProgress?.total && updateProgress.total > 0)
@@ -15268,6 +15422,8 @@ export default function App() {
         const rawPercent = updateProgress?.percent ?? (total > 0 ? (downloaded / total) * 100 : 0);
         const clampedPercent = Math.max(0, Math.min(100, rawPercent));
         const isIndeterminate = stage === "connecting" || (stage === "downloading" && total === 0 && downloaded === 0);
+        const displayVersion = updateProgress?.version || updateInfo?.latest_version || APP_VERSION;
+        const displayAssetName = updateProgress?.asset_name || updateInfo?.asset_name || "";
         const stageLabel =
           stage === "connecting"
             ? "Подключение к серверу обновлений..."
@@ -15275,6 +15431,8 @@ export default function App() {
             ? "Скачивание обновления..."
             : stage === "verifying"
             ? "Проверка целостности файла..."
+            : stage === "ready"
+            ? "Обновление скачано и готово к установке"
             : stage === "installing"
             ? "Установка обновления..."
             : stage === "restarting"
@@ -15303,11 +15461,11 @@ export default function App() {
                 </h2>
                 <div className="flex items-center justify-center gap-2 flex-wrap">
                   <span className="update-overlay-accent text-[11px] px-2.5 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-500/35 font-mono font-semibold">
-                    v{updateInfo?.latest_version || APP_VERSION}
+                    v{displayVersion}
                   </span>
-                  {updateInfo?.asset_name && (
+                  {displayAssetName && (
                     <span className="update-overlay-muted text-[11px] font-mono truncate max-w-[220px]">
-                      {updateInfo.asset_name}
+                      {displayAssetName}
                     </span>
                   )}
                 </div>
@@ -15343,9 +15501,53 @@ export default function App() {
                 </div>
               </div>
 
-              <p className="update-overlay-muted text-[10px]">
-                Пожалуйста, не закрывайте окно — приложение перезапустится автоматически
-              </p>
+              {isMobilePlatform && stage === "ready" ? (
+                <div className="w-full flex flex-col gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleInstallDownloadedApk()}
+                    className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 text-slate-950 font-bold text-xs shadow-lg shadow-emerald-500/25 active:scale-[0.99] transition"
+                  >
+                    Установить обновление
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInstallingUpdate(false);
+                      setUpdateOverlayMinimized(false);
+                    }}
+                    className="w-full py-2 px-4 rounded-xl border border-slate-700/80 text-slate-300 text-xs font-medium"
+                  >
+                    Позже
+                  </button>
+                </div>
+              ) : isMobilePlatform ? (
+                <div className="w-full space-y-3 pt-1">
+                  <p className="update-overlay-muted text-[10px] leading-relaxed">
+                    Экран удерживается активным. Если заблокировать телефон или свернуть приложение — загрузка продолжится в фоне.
+                  </p>
+                  <div className="flex items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setUpdateOverlayMinimized(true)}
+                      className="px-3.5 py-1.5 rounded-xl border border-cyan-500/35 bg-cyan-500/10 text-cyan-300 text-xs font-medium active:scale-[0.98] transition"
+                    >
+                      Свернуть в фон
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelBackgroundUpdate()}
+                      className="px-3.5 py-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 text-xs font-medium active:scale-[0.98] transition"
+                    >
+                      Отменить
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="update-overlay-muted text-[10px]">
+                  Пожалуйста, не закрывайте окно — приложение перезапустится автоматически
+                </p>
+              )}
             </div>
           </div>
         );

@@ -16,7 +16,6 @@ import android.provider.Settings
 import android.util.Base64
 import androidx.activity.result.ActivityResult
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -56,6 +55,14 @@ class OpenUrlArgs {
 @InvokeArg
 class InstallApkArgs {
     var apkPath: String = ""
+}
+
+@InvokeArg
+class StartBackgroundUpdateArgs {
+    var downloadUrl: String = ""
+    var assetName: String = ""
+    var expectedSize: Long = 0L
+    var version: String = ""
 }
 
 @TauriPlugin
@@ -566,53 +573,68 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
     fun installApk(invoke: Invoke) {
         val args = invoke.parseArgs(InstallApkArgs::class.java)
         val path = args.apkPath.trim()
-        if (path.isEmpty()) {
-            invoke.reject("Путь к APK-файлу пуст")
-            return
-        }
-        val apkFile = File(path)
-        if (!apkFile.exists() || apkFile.length() < 1024L) {
-            invoke.reject("Скачанный APK-файл повреждён или не найден")
-            return
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
-            try {
-                val permIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${activity.packageName}")
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(permIntent)
-                invoke.resolve(JSObject().apply {
-                    put("status", "permission_needed")
-                    put("message", "Разрешите установку из этого источника в открывшихся настройках и нажмите «Установить обновление» ещё раз.")
-                })
-            } catch (e: Throwable) {
-                invoke.reject("Нужно разрешение на установку APK из неизвестных источников: ${e.message}")
-            }
-            return
-        }
-
-        try {
-            val contentUri = FileProvider.getUriForFile(
-                activity,
-                "${activity.packageName}.fileprovider",
-                apkFile
-            )
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            activity.startActivity(installIntent)
+        val (status, message) = AppUpdateService.launchApkInstaller(activity, path, activity)
+        if (status == "error") {
+            invoke.reject(message)
+        } else {
             invoke.resolve(JSObject().apply {
-                put("status", "installing")
-                put("message", "APK загружен. Подтвердите установку обновления в системном окне Android.")
+                put("status", status)
+                put("message", message)
             })
-        } catch (e: Throwable) {
-            invoke.reject("Не удалось открыть установщик APK: ${e.message}")
         }
+    }
+
+    private fun updateSnapshotToJs(snap: AppUpdateService.UpdateSnapshot): JSObject {
+        return JSObject().apply {
+            put("stage", snap.stage)
+            put("active", snap.active)
+            put("downloaded", snap.downloaded)
+            put("total", snap.total)
+            put("percent", snap.percent)
+            put("speedBps", snap.speedBps)
+            put("downloadUrl", snap.downloadUrl)
+            put("assetName", snap.assetName)
+            put("version", snap.version)
+            put("apkPath", snap.apkPath)
+            put("error", snap.error)
+            put("installerLaunched", snap.installerLaunched)
+        }
+    }
+
+    @Command
+    fun startBackgroundUpdate(invoke: Invoke) {
+        val args = invoke.parseArgs(StartBackgroundUpdateArgs::class.java)
+        val url = args.downloadUrl.trim()
+        if (url.isEmpty()) {
+            invoke.reject("URL загрузки обновления пуст")
+            return
+        }
+        try {
+            val snap = AppUpdateService.startDownload(
+                activity.applicationContext,
+                url,
+                args.assetName,
+                args.expectedSize.coerceAtLeast(0L),
+                args.version,
+            )
+            invoke.resolve(updateSnapshotToJs(snap))
+        } catch (e: Throwable) {
+            invoke.reject("Не удалось запустить фоновую загрузку обновления: ${e.message}")
+        }
+    }
+
+    @Command
+    fun getBackgroundUpdateStatus(invoke: Invoke) {
+        val snap = AppUpdateService.getSnapshot()
+        invoke.resolve(updateSnapshotToJs(snap))
+    }
+
+    @Command
+    fun cancelBackgroundUpdate(invoke: Invoke) {
+        AppUpdateService.cancelDownload(activity.applicationContext)
+        invoke.resolve(JSObject().apply {
+            put("ok", true)
+        })
     }
 
     @Command
