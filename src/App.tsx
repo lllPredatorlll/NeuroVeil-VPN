@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -66,9 +66,11 @@ import {
   MapPin,
   BarChart3,
   Clock,
+  Crown,
 } from "lucide-react";
 import QRCode from "qrcode";
 import appIconLogo from "./assets/app-icon.png";
+import modieSoftwareLogo from "./assets/modie-software-logo.jpg";
 import { THEMES, resolveThemeId } from "./themes";
 import { LOCALES, Language } from "./locales";
 import {
@@ -77,6 +79,7 @@ import {
   AppUpdateProgressEvent,
   DeployResult,
   GeneratedSshKeyPair,
+  PremiumSubscriptionState,
   ReplaceVpsIpResult,
   RoutingConfig,
   RoutingPreset,
@@ -86,6 +89,7 @@ import {
   VpnProfile,
   VpnStatus,
   VpsAdminState,
+  VpsConsoleExecResult,
   VpsContainerInfo,
   VpsCredentials,
   VpsMultiProtocolGroup,
@@ -118,11 +122,34 @@ import {
   POPULAR_RU_ANDROID_PACKAGES,
 } from "./utils/protocols";
 import { ProtocolBadge } from "./components/ProtocolBadge";
+import { PremiumTab } from "./components/PremiumTab";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "vps" | "profiles" | "routing" | "settings" | "about"
+    "dashboard" | "premium" | "vps" | "profiles" | "routing" | "settings" | "about"
   >("dashboard");
+
+  const [premiumState, setPremiumState] = useState<PremiumSubscriptionState>({
+    api_url: "",
+    key_masked: "",
+    device_id: "",
+    status: "none",
+    plan_name: "",
+    expires_at: "",
+    expires_ts: 0,
+    days_left: 0,
+    max_devices: 0,
+    used_devices: 0,
+    devices: [],
+    last_sync_at: "",
+    purchase_url: "https://t.me/neuroveil_vpn_bot",
+    support_url: "https://t.me/neuroveil_support",
+    announcement: "",
+    catalog_version: 0,
+    plans: [],
+    servers: [],
+    safe_profiles: [],
+  });
 
   const [popupParams, setPopupParams] = useState<{
     mode: string | null;
@@ -511,9 +538,26 @@ export default function App() {
   const [expandedMultiGroupIds, setExpandedMultiGroupIds] = useState<string[]>([]);
   const [copiedMultiId, setCopiedMultiId] = useState<string | null>(null);
   const [deletingMultiGroupId, setDeletingMultiGroupId] = useState<string | null>(null);
-  const [vpsAdminSubTab, setVpsAdminSubTab] = useState<"containers" | "configs" | "new_key">("containers");
+  const [vpsAdminView, setVpsAdminView] = useState<"containers" | "container_keys" | "new_key">("containers");
   const [selectedAdminContainerId, setSelectedAdminContainerId] = useState<string>("");
-  const [configsFilterContainerId, setConfigsFilterContainerId] = useState<string>("all");
+  const [showVpsConsolePanel, setShowVpsConsolePanel] = useState(false);
+  const [vpsConsoleCwd, setVpsConsoleCwd] = useState<string>("~");
+  const [vpsConsoleInput, setVpsConsoleInput] = useState<string>("");
+  const [vpsConsoleBusy, setVpsConsoleBusy] = useState<boolean>(false);
+  const [vpsConsoleEntries, setVpsConsoleEntries] = useState<
+    Array<{
+      id: string;
+      command: string;
+      cwd: string;
+      stdout: string;
+      exitCode: number;
+      error?: string;
+      time: string;
+    }>
+  >([]);
+  const [vpsConsoleHistory, setVpsConsoleHistory] = useState<string[]>([]);
+  const [vpsConsoleHistoryIdx, setVpsConsoleHistoryIdx] = useState<number>(-1);
+  const vpsConsoleEndRef = useRef<HTMLDivElement | null>(null);
   const [containerBusyId, setContainerBusyId] = useState<string | null>(null);
   const [confirmDeleteContainerId, setConfirmDeleteContainerId] = useState<string | null>(null);
   const [vpsAntiSleepEnabled, setVpsAntiSleepEnabled] = useState(false);
@@ -1278,6 +1322,9 @@ export default function App() {
           throw lastInitErr || new Error("Не удалось загрузить состояние приложения");
         }
         setProfiles(appState.profiles);
+        if (appState.premium) {
+          setPremiumState(appState.premium);
+        }
         const curParams = popupParamsRef.current;
         const initialPid =
           ((curParams.mode === "routing_rules" || curParams.mode === "save_preset") && curParams.profileId) ||
@@ -1876,24 +1923,72 @@ export default function App() {
   }, [popupParams.mode, popupParams.profileId, profiles]);
 
   // Profiles display logic:
-  // PC dashboard and routing tabs only show profiles designated for this PC
+  // Convert active Premium subscription profiles (safe redacted metadata) into main list entries
+  const premiumDisplayProfiles: VpnProfile[] = useMemo(() => {
+    if (premiumState.status !== "active" || !(premiumState.safe_profiles || []).length) {
+      return [];
+    }
+    const serverPingById: Record<string, number | null | undefined> = {};
+    for (const s of premiumState.servers || []) {
+      serverPingById[s.id] = s.ping_ms;
+    }
+    const ccToFlag = (code: string) => {
+      const clean = (code || "").trim().toUpperCase();
+      if (clean.length !== 2 || !/^[A-Z]{2}$/.test(clean)) return "🌐";
+      return String.fromCodePoint(
+        0x1f1e6 + (clean.charCodeAt(0) - 65),
+        0x1f1e6 + (clean.charCodeAt(1) - 65)
+      );
+    };
+    return (premiumState.safe_profiles || []).map((sp) => {
+      const flag = sp.country_code ? `${ccToFlag(sp.country_code)} ` : "";
+      const locTitle = sp.country_name
+        ? `${flag}${sp.country_name}${sp.city ? ` • ${sp.city}` : ""}`
+        : sp.name || "NeuroVeil Premium";
+      const rawProto = (sp.protocol || "veil").trim().toLowerCase();
+      const normProto = (rawProto === "hydra" ? "enigma_v2" : rawProto) as VpnProfile["protocol"];
+      return {
+        id: sp.id,
+        name: locTitle,
+        protocol: normProto,
+        server: "NeuroVeil Premium",
+        port: 0,
+        sni: "",
+        insecure: false,
+        password: "",
+        up_mbps: 100,
+        down_mbps: 100,
+        uri: "",
+        ping_ms: serverPingById[sp.server_id] ?? null,
+        pinned_on_pc: true,
+        is_premium: true,
+        premium_server_id: sp.server_id,
+        premium_country_code: sp.country_code,
+        premium_country_name: sp.country_name,
+        premium_city: sp.city,
+      };
+    });
+  }, [premiumState.status, premiumState.safe_profiles, premiumState.servers]);
+
+  // PC dashboard and routing tabs show activated Premium protocols + profiles designated for this PC
   const dashboardProfiles = profiles.filter((p) => p.pinned_on_pc !== false);
   const effectiveDashboardProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
-  const visibleDashboardProfiles = effectiveDashboardProfiles;
+  const visibleDashboardProfiles = [...premiumDisplayProfiles, ...effectiveDashboardProfiles];
 
   const effectiveClientProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
-  const visibleClientProfiles = effectiveClientProfiles;
+  const visibleClientProfiles = [...premiumDisplayProfiles, ...effectiveClientProfiles];
+  const allSelectableProfiles = [...premiumDisplayProfiles, ...profiles];
   const totalVisibleTunnelCount = visibleDashboardProfiles.length;
 
   const selectedProfile =
-    dashboardProfiles.find((p) => p.id === selectedProfileId) ||
-    dashboardProfiles[0] ||
-    profiles.find((p) => p.id === selectedProfileId) ||
-    profiles[0] ||
+    visibleDashboardProfiles.find((p) => p.id === selectedProfileId) ||
+    allSelectableProfiles.find((p) => p.id === selectedProfileId) ||
+    visibleDashboardProfiles[0] ||
+    allSelectableProfiles[0] ||
     null;
 
   const hasTunnelsOrVps =
-    effectiveDashboardProfiles.length > 0 ||
+    visibleDashboardProfiles.length > 0 ||
     Boolean(vpsCreds.host && vpsCreds.host.trim().length > 0) ||
     isVpsAdmin;
 
@@ -1946,6 +2041,8 @@ export default function App() {
   };
 
   const validateProfileBeforeConnect = (target: VpnProfile): boolean => {
+    // Premium profiles store credentials securely inside Rust; skip frontend field checks
+    if (target.is_premium) return true;
     if (
       target.protocol === "amneziawg" ||
       target.protocol === "awg_quic" ||
@@ -1986,7 +2083,7 @@ export default function App() {
     setSelectedProfileId(profileId);
     setRoutingProfileId(profileId);
     void invoke("select_profile", { profileId }).catch(() => {});
-    const target = profiles.find((p) => p.id === profileId);
+    const target = allSelectableProfiles.find((p) => p.id === profileId);
 
     if (
       status.connected &&
@@ -2651,6 +2748,9 @@ export default function App() {
       if (created && created.length > 0) {
         const appState = await invoke<AppPersistentState>("get_app_state");
         setProfiles(appState.profiles);
+        if (appState.premium) {
+          setPremiumState(appState.premium);
+        }
         setSelectedProfileId(created[0].id);
         if (created.length === 1) {
           showNotice(
@@ -2676,6 +2776,9 @@ export default function App() {
       if (created && created.length > 0) {
         const appState = await invoke<AppPersistentState>("get_app_state");
         setProfiles(appState.profiles);
+        if (appState.premium) {
+          setPremiumState(appState.premium);
+        }
         setSelectedProfileId(created[0].id);
         if (isMobilePlatform && popupMode === "key") {
           await closePopupWindow();
@@ -2822,6 +2925,9 @@ export default function App() {
         showNotice("success", `Файл чтения .nvkey сохранён: ${savedPath}`);
         const appState = await invoke<AppPersistentState>("get_app_state");
         setProfiles(appState.profiles);
+        if (appState.premium) {
+          setPremiumState(appState.premium);
+        }
         if (editingProfile && editingProfile.id === profile.id) {
           const fresh = appState.profiles.find((p) => p.id === profile.id);
           if (fresh) {
@@ -2843,6 +2949,9 @@ export default function App() {
       if (updated) {
         const appState = await invoke<AppPersistentState>("get_app_state");
         setProfiles(appState.profiles);
+        if (appState.premium) {
+          setPremiumState(appState.premium);
+        }
         if (editingProfile && editingProfile.id === profileId) {
           setEditingProfile(updated);
           setEditForm((prev) => ({
@@ -2948,6 +3057,15 @@ export default function App() {
       setProfiles((prev) =>
         prev.map((p) => (p.id === id ? { ...p, ping_ms: ms } : p))
       );
+      const premMatch = (premiumState.safe_profiles || []).find((sp) => sp.id === id);
+      if (premMatch) {
+        setPremiumState((prev) => ({
+          ...prev,
+          servers: (prev.servers || []).map((s) =>
+            s.id === premMatch.server_id ? { ...s, ping_ms: ms } : s
+          ),
+        }));
+      }
     } catch (err: any) {
       showNotice("error", `Пинг не удался: ${String(err)}`);
     } finally {
@@ -3265,6 +3383,11 @@ export default function App() {
     setVpsDetectedIpv6(null);
     setShowReplaceIpPanel(false);
     setShowSshKeysPanel(false);
+    setShowVpsConsolePanel(false);
+    setVpsConsoleEntries([]);
+    setVpsConsoleInput("");
+    setVpsConsoleCwd("~");
+    setVpsConsoleHistoryIdx(-1);
     setReplaceIpResult(null);
     setVpsAntiSleepEnabled(false);
     setVpsUfwEnabled(false);
@@ -3273,7 +3396,7 @@ export default function App() {
     setVpsSshAuthorizedKeys([]);
     setExpandedMultiGroupIds([]);
     setSelectedAdminContainerId("");
-    setConfigsFilterContainerId("all");
+    setVpsAdminView("containers");
     setConfirmDeleteContainerId(null);
     setLastCreatedKeys(null);
     setVpsCreds((prev) => ({ ...prev, password: "", ssh_key_passphrase: "" }));
@@ -3623,8 +3746,8 @@ export default function App() {
         action,
       });
       setConfirmDeleteContainerId(null);
-      if (action === "delete" && configsFilterContainerId === containerId) {
-        setConfigsFilterContainerId("all");
+      if (action === "delete" && selectedAdminContainerId === containerId) {
+        setVpsAdminView("containers");
       }
       showNotice("success", msg);
       await handleLoginVpsAdmin(true);
@@ -3632,6 +3755,83 @@ export default function App() {
       showNotice("error", String(err));
     } finally {
       setContainerBusyId(null);
+    }
+  };
+
+  const handleRunVpsConsoleCmd = async (cmdOverride?: string) => {
+    const rawCmd = (cmdOverride ?? vpsConsoleInput).trim();
+    if (!rawCmd || vpsConsoleBusy) return;
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    const usedCwd = vpsConsoleCwd;
+    const nowTime = new Date().toLocaleTimeString("ru-RU", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    if (cmdOverride === undefined) {
+      setVpsConsoleInput("");
+    }
+    setVpsConsoleHistory((prev) =>
+      prev[prev.length - 1] === rawCmd ? prev : [...prev.slice(-49), rawCmd]
+    );
+    setVpsConsoleHistoryIdx(-1);
+    setVpsConsoleBusy(true);
+    try {
+      const res = await invoke<VpsConsoleExecResult>("exec_vps_console_cmd", {
+        creds: vpsCreds,
+        command: rawCmd,
+        cwd: usedCwd && usedCwd !== "~" ? usedCwd : null,
+      });
+      if (res.cwd) {
+        setVpsConsoleCwd(res.cwd);
+      }
+      setVpsConsoleEntries((prev) => [
+        ...prev.slice(-79),
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          command: rawCmd,
+          cwd: usedCwd,
+          stdout: res.stdout,
+          exitCode: res.exit_code,
+          time: nowTime,
+        },
+      ]);
+    } catch (err: any) {
+      setVpsConsoleEntries((prev) => [
+        ...prev.slice(-79),
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          command: rawCmd,
+          cwd: usedCwd,
+          stdout: "",
+          exitCode: 1,
+          error: String(err),
+          time: nowTime,
+        },
+      ]);
+    } finally {
+      setVpsConsoleBusy(false);
+      setTimeout(() => {
+        vpsConsoleEndRef.current?.scrollIntoView({ behavior: "smooth" });
+      }, 40);
+    }
+  };
+
+  const handleOpenVpsSystemTerminal = async () => {
+    if (!vpsCreds.host.trim()) {
+      showNotice("error", "Укажите IP-адрес сервера");
+      return;
+    }
+    try {
+      const msg = await invoke<string>("open_vps_system_terminal_cmd", {
+        creds: vpsCreds,
+      });
+      showNotice("info", msg);
+    } catch (err: any) {
+      showNotice("error", String(err));
     }
   };
 
@@ -9186,6 +9386,21 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setShowVpsConsolePanel((v) => !v);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
+                        showVpsConsolePanel
+                          ? "bg-emerald-500/25 border-emerald-400/60 text-emerald-200"
+                          : "bg-slate-800/90 hover:bg-slate-700/90 border-slate-600/60 text-emerald-300"
+                      }`}
+                      title="Открыть SSH-консоль сервера"
+                    >
+                      <Terminal className="w-3.5 h-3.5 shrink-0" />
+                      <span>Консоль</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void openPopupWindow("vps")}
                       className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                       title="Развернуть новый изолированный контейнер на этом или другом VPS"
@@ -9214,6 +9429,177 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* Inline VPS SSH Console Panel */}
+                {showVpsConsolePanel && (
+                  <div className="p-3.5 rounded-2xl bg-[#090e1a] border border-emerald-500/35 space-y-2.5 shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span className="text-xs font-bold text-emerald-200 truncate">
+                          SSH-консоль: {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
+                        </span>
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700 truncate max-w-[160px]">
+                          {vpsConsoleCwd}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {!isMobilePlatform && (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenVpsSystemTerminal()}
+                            className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10.5px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer transition"
+                            title="Открыть интерактивную SSH-сессию в системном терминале (Windows Terminal / CMD / Terminal)"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Системный терминал</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setVpsConsoleEntries([])}
+                          disabled={vpsConsoleEntries.length === 0}
+                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] text-slate-300 disabled:opacity-40 cursor-pointer transition"
+                        >
+                          Очистить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowVpsConsolePanel(false)}
+                          className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded-lg bg-slate-800/80 cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {(
+                        [
+                          { label: "docker ps", cmd: "docker ps -a --format 'table {{.Names}}\\t{{.Status}}'" },
+                          { label: "neuroveil сервисы", cmd: "systemctl list-units --type=service --all 'neuroveil-*' --no-pager" },
+                          { label: "порты (ss)", cmd: "ss -tulnp | head -n 35" },
+                          { label: "диск (df)", cmd: "df -h" },
+                          { label: "память (free)", cmd: "free -h" },
+                          { label: "uptime", cmd: "uptime && uname -a" },
+                          { label: "контейнеры (ls)", cmd: "ls -la /opt/neuroveil/containers" },
+                        ] as const
+                      ).map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          disabled={vpsConsoleBusy}
+                          onClick={() => void handleRunVpsConsoleCmd(chip.cmd)}
+                          className="px-2 py-0.5 rounded-md bg-slate-800/80 hover:bg-emerald-500/20 border border-slate-700 hover:border-emerald-500/40 text-[10px] font-mono text-slate-300 hover:text-emerald-200 transition cursor-pointer disabled:opacity-40"
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="rounded-xl bg-[#050811] border border-slate-800 p-2.5 max-h-60 min-h-[120px] overflow-y-auto font-mono text-[11px] space-y-2 custom-scrollbar select-text">
+                      {vpsConsoleEntries.length === 0 ? (
+                        <div className="text-slate-500 text-[11px] leading-relaxed">
+                          Введите Linux-команду ниже и нажмите Enter (поддерживается переход <code>cd</code>, история команд клавишами ↑/↓ и быстрые кнопки диагностики).
+                        </div>
+                      ) : (
+                        vpsConsoleEntries.map((item) => (
+                          <div key={item.id} className="space-y-0.5">
+                            <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                              <div className="text-emerald-400 break-all">
+                                <span className="text-slate-500 mr-1.5">[{item.time}]</span>
+                                <span className="text-cyan-400">
+                                  {vpsCreds.username || "root"}@{vpsCreds.host}:{item.cwd}#
+                                </span>{" "}
+                                <span className="text-white font-semibold">{item.command}</span>
+                              </div>
+                              <span
+                                className={`text-[9.5px] px-1.5 py-0.2 rounded shrink-0 ${
+                                  item.exitCode === 0 && !item.error
+                                    ? "bg-emerald-500/15 text-emerald-300"
+                                    : "bg-rose-500/20 text-rose-300"
+                                }`}
+                              >
+                                exit {item.exitCode}
+                              </span>
+                            </div>
+                            {item.error ? (
+                              <pre className="whitespace-pre-wrap break-words text-rose-300 text-[10.5px] leading-snug pl-2 border-l-2 border-rose-500/50">
+                                {item.error}
+                              </pre>
+                            ) : item.stdout ? (
+                              <pre className="whitespace-pre-wrap break-words text-slate-200 text-[10.5px] leading-snug pl-2 border-l-2 border-slate-700/80">
+                                {item.stdout}
+                              </pre>
+                            ) : (
+                              <div className="text-slate-500 text-[10px] pl-2">(вывод пуст)</div>
+                            )}
+                          </div>
+                        ))
+                      )}
+                      {vpsConsoleBusy && (
+                        <div className="text-emerald-400/80 text-[10.5px] flex items-center gap-1.5">
+                          <RefreshCw className="w-3 h-3 animate-spin" />
+                          <span>Выполнение команды на VPS...</span>
+                        </div>
+                      )}
+                      <div ref={vpsConsoleEndRef} />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#050811] border border-slate-700 focus-within:border-emerald-500">
+                        <span className="text-[11px] font-mono text-emerald-400 shrink-0 select-none">
+                          #
+                        </span>
+                        <input
+                          type="text"
+                          value={vpsConsoleInput}
+                          onChange={(e) => setVpsConsoleInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !vpsConsoleBusy) {
+                              e.preventDefault();
+                              void handleRunVpsConsoleCmd();
+                            } else if (e.key === "ArrowUp") {
+                              if (vpsConsoleHistory.length > 0) {
+                                e.preventDefault();
+                                const nextIdx =
+                                  vpsConsoleHistoryIdx === -1
+                                    ? vpsConsoleHistory.length - 1
+                                    : Math.max(0, vpsConsoleHistoryIdx - 1);
+                                setVpsConsoleHistoryIdx(nextIdx);
+                                setVpsConsoleInput(vpsConsoleHistory[nextIdx] || "");
+                              }
+                            } else if (e.key === "ArrowDown") {
+                              if (vpsConsoleHistoryIdx !== -1) {
+                                e.preventDefault();
+                                if (vpsConsoleHistoryIdx >= vpsConsoleHistory.length - 1) {
+                                  setVpsConsoleHistoryIdx(-1);
+                                  setVpsConsoleInput("");
+                                } else {
+                                  const nextIdx = vpsConsoleHistoryIdx + 1;
+                                  setVpsConsoleHistoryIdx(nextIdx);
+                                  setVpsConsoleInput(vpsConsoleHistory[nextIdx] || "");
+                                }
+                              }
+                            }
+                          }}
+                          placeholder="Введите команду (например: docker logs --tail 30 neuroveil-c_...)"
+                          disabled={vpsConsoleBusy}
+                          className="w-full bg-transparent text-xs font-mono text-white placeholder-slate-500 focus:outline-none select-text"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRunVpsConsoleCmd()}
+                        disabled={vpsConsoleBusy || !vpsConsoleInput.trim()}
+                        className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-45 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white shrink-0"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Выполнить</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Inline SSH Key Manager Panel */}
                 {showSshKeysPanel && (
@@ -9621,50 +10007,10 @@ export default function App() {
                   );
                 })()}
 
-                {/* Subtabs */}
-                <div className="grid grid-cols-3 gap-1.5 sm:gap-2 p-1 rounded-xl bg-[#0d1322] border shrink-0 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setVpsAdminSubTab("containers")}
-                    className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer min-w-0 ${
-                      vpsAdminSubTab === "containers"
-                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 shadow-sm"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    <Box className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">Контейнеры ({vpsContainers.length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVpsAdminSubTab("configs")}
-                    className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer min-w-0 ${
-                      vpsAdminSubTab === "configs"
-                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 shadow-sm"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    <Key className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">Конфигурации ({buildVpsConfigEntries(syncedServerProfiles).length})</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVpsAdminSubTab("new_key")}
-                    className={`py-2 px-2 sm:px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer min-w-0 ${
-                      vpsAdminSubTab === "new_key"
-                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35 shadow-sm"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">Новый ключ</span>
-                  </button>
-                </div>
-
-                {/* Subtab Content */}
+                {/* Container-Centric Workspace */}
                 <div className="flex-1 overflow-y-auto overflow-x-hidden space-y-2.5 pr-1 custom-scrollbar min-h-0 min-w-0">
-                  {/* SUBTAB 1: CONTAINERS */}
-                  {vpsAdminSubTab === "containers" && (
+                  {/* VIEW 1: CONTAINERS LIST */}
+                  {vpsAdminView === "containers" && (
                     <>
                       {vpsContainers.length === 0 ? (
                         <div className="p-6 rounded-2xl bg-[#111827] border text-center space-y-3">
@@ -9672,37 +10018,28 @@ export default function App() {
                           <div>
                             <div className="text-xs font-bold text-white">На сервере пока нет контейнеров VPN</div>
                             <p className="text-[11px] text-slate-400 mt-1">
-                              Разверните первый контейнер в окне «Добавить VPS» — каждый повторный деплой автоматически создаст новый изолированный контейнер со свободными портами.
+                              Нажмите «+ Новый контейнер» вверху панели — каждый деплой создаёт изолированный контейнер со свободными портами и выбранными протоколами.
                             </p>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => void openPopupWindow("vps")}
-                            className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-xs font-bold text-white cursor-pointer keep-white"
-                          >
-                            Развернуть мульти-контейнер на VPS
-                          </button>
                         </div>
                       ) : (
                         <>
                           <div className="flex flex-wrap items-center justify-between gap-2 px-1 min-w-0">
-                            <span className="text-[11px] text-slate-400 min-w-0">
-                              Изолированные контейнеры со своими портами и набором протоколов
+                            <span className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                              <Box className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                              <span>Контейнеры на VPS ({vpsContainers.length})</span>
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => void openPopupWindow("vps")}
-                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-[11px] font-bold text-white flex items-center gap-1.5 shrink-0 transition cursor-pointer keep-white shadow-sm shadow-emerald-600/20 whitespace-nowrap"
-                              title="Развернуть новый изолированный мульти-протокольный контейнер на этом VPS"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>Новый мульти-контейнер</span>
-                            </button>
+                            <span className="text-[10.5px] text-slate-400">
+                              Откройте ключи нужного контейнера или выпустите новый ключ
+                            </span>
                           </div>
                           {vpsContainers.map((c) => {
                             const isBusy = containerBusyId === c.id;
                             const isRunning = c.status === "running";
                             const confirmingDelete = confirmDeleteContainerId === c.id;
+                            const containerEntryCount = buildVpsConfigEntries(
+                              syncedServerProfiles.filter((p) => p.container_id === c.id)
+                            ).length;
                             return (
                               <div
                                 key={c.id}
@@ -9749,6 +10086,33 @@ export default function App() {
                                   <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
                                     <button
                                       type="button"
+                                      onClick={() => {
+                                        setSelectedAdminContainerId(c.id);
+                                        setVpsAdminView("container_keys");
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-[11px] font-bold text-indigo-200 flex items-center gap-1 transition cursor-pointer"
+                                      title="Просмотреть все ключи и конфигурации в этом контейнере"
+                                    >
+                                      <Key className="w-3 h-3" />
+                                      <span>Ключи ({containerEntryCount})</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedAdminContainerId(c.id);
+                                        selectContainerAvailableProtocols(c.id);
+                                        setVpsAdminView("new_key");
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                      title="Выпустить ключи в этом контейнере"
+                                    >
+                                      <UserPlus className="w-3 h-3" />
+                                      <span>+ Ключ</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
                                       disabled={isBusy}
                                       onClick={() =>
                                         void handleManageContainer(c.id, isRunning ? "stop" : "start")
@@ -9781,20 +10145,6 @@ export default function App() {
                                     >
                                       <RotateCcw className={`w-3 h-3 ${isBusy ? "animate-spin" : ""}`} />
                                       <span>Рестарт</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedAdminContainerId(c.id);
-                                        selectContainerAvailableProtocols(c.id);
-                                        setVpsAdminSubTab("new_key");
-                                      }}
-                                      className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
-                                      title="Выпустить ключи в этом контейнере"
-                                    >
-                                      <UserPlus className="w-3 h-3" />
-                                      <span>+ Ключ</span>
                                     </button>
 
                                   {confirmingDelete ? (
@@ -9851,56 +10201,83 @@ export default function App() {
                     </>
                   )}
 
-                  {/* SUBTAB 2: CONFIGS / CLIENT KEYS */}
-                  {vpsAdminSubTab === "configs" && (() => {
-                    const allEntries = buildVpsConfigEntries(syncedServerProfiles);
+                  {/* VIEW 2: SELECTED CONTAINER KEYS */}
+                  {vpsAdminView === "container_keys" && (() => {
+                    const activeContainer =
+                      vpsContainers.find((c) => c.id === selectedAdminContainerId) ||
+                      vpsContainers[0];
+                    const activeCid = activeContainer?.id || selectedAdminContainerId;
                     const filteredRaw = syncedServerProfiles.filter(
-                      (p) =>
-                        configsFilterContainerId === "all" ||
-                        p.container_id === configsFilterContainerId
+                      (p) => !activeCid || p.container_id === activeCid
                     );
                     const filteredEntries = buildVpsConfigEntries(filteredRaw);
 
                     return (
                       <div className="space-y-2.5">
-                        {vpsContainers.length > 1 && (
-                          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 custom-scrollbar">
+                        <div className="p-3 rounded-2xl bg-[#111827] border border-indigo-500/30 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0 flex-wrap">
                             <button
                               type="button"
-                              onClick={() => setConfigsFilterContainerId("all")}
-                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold shrink-0 cursor-pointer transition ${
-                                configsFilterContainerId === "all"
-                                  ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-200"
-                                  : "bg-[#0d1322] text-slate-400 hover:text-white"
-                              }`}
+                              onClick={() => setVpsAdminView("containers")}
+                              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition shrink-0"
                             >
-                              Все ({allEntries.length})
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <span>Контейнеры</span>
                             </button>
-                            {vpsContainers.map((c) => {
-                              const count = buildVpsConfigEntries(
-                                syncedServerProfiles.filter((p) => p.container_id === c.id)
-                              ).length;
-                              return (
-                                <button
-                                  key={c.id}
-                                  type="button"
-                                  onClick={() => setConfigsFilterContainerId(c.id)}
-                                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold shrink-0 cursor-pointer transition ${
-                                    configsFilterContainerId === c.id
-                                      ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-200"
-                                      : "bg-[#0d1322] text-slate-400 hover:text-white"
-                                  }`}
-                                >
-                                  {c.name} ({count})
-                                </button>
-                              );
-                            })}
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
+                                <span>{activeContainer?.name || "Ключи контейнера"}</span>
+                                {activeContainer && (
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border">
+                                    {activeContainer.id}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10.5px] text-slate-400">
+                                Конфигураций в контейнере: <b className="text-cyan-300">{filteredEntries.length}</b>
+                                {activeContainer && activeContainer.ports.length > 0 && (
+                                  <span className="ml-2 font-mono">
+                                    Порты: {activeContainer.ports.join(", ")}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                        )}
+
+                          {activeContainer && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedAdminContainerId(activeContainer.id);
+                                selectContainerAvailableProtocols(activeContainer.id);
+                                setVpsAdminView("new_key");
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white shrink-0"
+                            >
+                              <UserPlus className="w-3.5 h-3.5" />
+                              <span>+ Ключ в этот контейнер</span>
+                            </button>
+                          )}
+                        </div>
 
                         {filteredEntries.length === 0 ? (
-                          <div className="p-6 rounded-2xl bg-[#111827] border text-center text-xs text-slate-400">
-                            Конфигурации не найдены. Создайте новый ключ во вкладке «Новый ключ» или разверните контейнер.
+                          <div className="p-6 rounded-2xl bg-[#111827] border text-center space-y-3">
+                            <div className="text-xs text-slate-400">
+                              В этом контейнере пока нет ключей.
+                            </div>
+                            {activeContainer && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedAdminContainerId(activeContainer.id);
+                                  selectContainerAvailableProtocols(activeContainer.id);
+                                  setVpsAdminView("new_key");
+                                }}
+                                className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-bold text-white cursor-pointer keep-white"
+                              >
+                                + Создать первый ключ
+                              </button>
+                            )}
                           </div>
                         ) : (
                           filteredEntries.map((entry) => {
@@ -10350,11 +10727,16 @@ export default function App() {
                     );
                   })()}
 
-                  {/* SUBTAB 3: CREATE NEW DEVICE KEY (MULTI-PROTOCOL) */}
-                  {vpsAdminSubTab === "new_key" && (() => {
+                  {/* VIEW 3: CREATE NEW DEVICE KEY (IN CONTAINER) */}
+                  {vpsAdminView === "new_key" && (() => {
                     const activeContainer = vpsContainers.find(
                       (c) => c.id === selectedAdminContainerId
                     );
+                    const activeContainerKeyCount = activeContainer
+                      ? buildVpsConfigEntries(
+                          syncedServerProfiles.filter((p) => p.container_id === activeContainer.id)
+                        ).length
+                      : 0;
                     const availableCount = activeContainer
                       ? VPS_DEVICE_PROTOCOLS.filter((pk) =>
                           isProtocolAvailableInContainer(pk, activeContainer)
@@ -10379,6 +10761,26 @@ export default function App() {
 
                     return (
                       <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setVpsAdminView("containers")}
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                            <span>Контейнеры</span>
+                          </button>
+                          {activeContainer && (
+                            <button
+                              type="button"
+                              onClick={() => setVpsAdminView("container_keys")}
+                              className="px-2.5 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-[11px] font-semibold text-indigo-200 flex items-center gap-1 cursor-pointer transition"
+                            >
+                              <Key className="w-3.5 h-3.5" />
+                              <span>Ключи контейнера ({activeContainerKeyCount})</span>
+                            </button>
+                          )}
+                        </div>
                         <div className="p-4 rounded-2xl bg-[#111827] border space-y-3.5">
                           <div className="flex items-center gap-2.5">
                             <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
@@ -10822,90 +11224,137 @@ export default function App() {
       {!isMobilePlatform && (
         <aside
           style={{ borderRightColor: "var(--color-accent-border)" }}
-          className="w-[60px] px-1.5 bg-[#0d1322] border-r flex flex-col justify-between py-2.5 shrink-0 z-30 select-none"
+          className="w-[60px] px-1.5 bg-[#0d1322] border-r flex flex-col justify-between pt-[18px] pb-2.5 shrink-0 z-30 select-none"
         >
-          <div className="flex flex-col items-center gap-2">
-            {/* App Brand Icon (Draggable) */}
-            <div
-              onMouseDown={handleMouseDownDrag}
-              data-tauri-drag-region
-              onClick={() => {
-                setActiveTab("dashboard");
-              }}
-              className="w-10 h-10 rounded-xl overflow-hidden bg-[#0c1220] border border-cyan-500/40 p-1 flex items-center justify-center shadow-lg shrink-0 cursor-pointer hover:border-cyan-400 transition"
-              title={`NeuroVeil VPN v${APP_VERSION} — Главная`}
-            >
-              <img
-                src={appIconLogo}
-                alt="NeuroVeil VPN"
-                className="w-full h-full object-cover rounded-lg pointer-events-none"
-              />
-            </div>
-
-            <div className="w-7 h-px bg-slate-800/90 my-0.5" />
-
-            {/* Compact Vertical Icon Buttons Column (6 sections) */}
+          <div className="flex flex-col items-center">
+            {/* Compact Vertical Icon Buttons Column (Logo = Home + 6 sections) */}
             <nav className="relative flex flex-col items-center gap-1.5 w-full">
-              {/* Seamless Sliding Active Tab Connector (merges into Main Window) */}
-              <div
-                style={{
-                  transform: `translateY(${
-                    Math.max(
-                      0,
-                      ["dashboard", "profiles", "routing", "vps", "settings", "about"].indexOf(
-                        activeTab
-                      )
-                    ) * 46
-                  }px)`,
-                  transition: "transform 340ms cubic-bezier(0.22, 1, 0.36, 1)",
-                }}
-                className="pointer-events-none absolute top-0 left-0 -right-[7px] h-10 z-0"
-              >
-                {/* Single seamless SVG silhouette (no overlapping div/SVG borders, larger 18px rounding) */}
-                <svg
-                  className="pointer-events-none absolute -top-[18px] left-0 w-full h-[76px] overflow-visible"
-                  viewBox="0 0 54 76"
-                  fill="none"
-                  shapeRendering="geometricPrecision"
-                >
-                  <path
-                    d="M54 0H53.5A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76H54V0Z"
-                    fill="var(--bg-app)"
-                  />
-                  <path
-                    d="M53.5 0A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76"
-                    stroke="var(--color-accent-border)"
-                    strokeWidth="1"
-                    strokeLinecap="butt"
-                  />
-                </svg>
-              </div>
+              {/* Seamless Sliding & Resizing Active Tab Connector (tall 58px cutout with even breathing room on Home) */}
+              {(() => {
+                const navOrder = [
+                  "dashboard",
+                  "premium",
+                  "profiles",
+                  "routing",
+                  "vps",
+                  "settings",
+                  "about",
+                ];
+                const idx = Math.max(0, navOrder.indexOf(activeTab));
+                const isHome = idx === 0;
+                // Home slot is 58px tall (40px logo + 9px top/bottom air); other slots are 40px with 6px gap
+                const topOffset = isHome ? 0 : 58 + 6 + (idx - 1) * 46;
+                const svgW = isHome ? 58 : 54;
+                const svgH = isHome ? 94 : 76;
+                const fillPath = isHome
+                  ? "M58 0H57.5A18 18 0 0 1 39.5 18H20.5A20 20 0 0 0 0.5 38V56A20 20 0 0 0 20.5 76H39.5A18 18 0 0 1 57.5 94H58V0Z"
+                  : "M54 0H53.5A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76H54V0Z";
+                const strokePath = isHome
+                  ? "M57.5 0A18 18 0 0 1 39.5 18H20.5A20 20 0 0 0 0.5 38V56A20 20 0 0 0 20.5 76H39.5A18 18 0 0 1 57.5 94"
+                  : "M53.5 0A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76";
+                return (
+                  <div
+                    style={{
+                      transform: `translateY(${topOffset}px)`,
+                      height: isHome ? "58px" : "40px",
+                      left: isHome ? "-4px" : "0px",
+                      transition:
+                        "transform 340ms cubic-bezier(0.22, 1, 0.36, 1), height 280ms cubic-bezier(0.22, 1, 0.36, 1), left 280ms cubic-bezier(0.22, 1, 0.36, 1)",
+                    }}
+                    className="pointer-events-none absolute top-0 -right-[7px] z-0"
+                  >
+                    <svg
+                      style={{ height: `${svgH}px` }}
+                      className="pointer-events-none absolute -top-[18px] left-0 w-full overflow-visible"
+                      viewBox={`0 0 ${svgW} ${svgH}`}
+                      fill="none"
+                      shapeRendering="geometricPrecision"
+                    >
+                      <path d={fillPath} fill="var(--bg-app)" />
+                      <path
+                        d={strokePath}
+                        stroke="var(--color-accent-border)"
+                        strokeWidth="1"
+                        strokeLinecap="butt"
+                      />
+                    </svg>
+                  </div>
+                );
+              })()}
 
-              {/* 1. Подключение (Главная страница) */}
+              {/* 0. App Brand Logo = Home Button (no border when off; protocol-colored glow border when connected) */}
+              {(() => {
+                const isLive = status.connected || status.is_connecting;
+                const isPulsing =
+                  status.is_connecting || (status.connected && status.is_handshaking);
+                const protoMeta = getProtocolMeta(
+                  status.active_protocol || selectedProfile?.protocol || ""
+                );
+                const ringBg = isLive
+                  ? protoMeta.isHybrid && protoMeta.gradientLine
+                    ? protoMeta.gradientLine
+                    : protoMeta.accent
+                  : "transparent";
+                const ringGlow = isLive ? `0 0 14px ${protoMeta.accent}b3` : "none";
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab("dashboard");
+                    }}
+                    className="relative z-10 w-12 h-[58px] rounded-xl flex items-center justify-center shrink-0 cursor-pointer transition-all duration-200"
+                    title={`NeuroVeil VPN v${APP_VERSION} — Главная (${
+                      status.connected
+                        ? status.is_handshaking
+                          ? `Рукопожатие (${protoMeta.label})...`
+                          : `Подключён • ${protoMeta.label}`
+                        : status.is_connecting
+                        ? `Подключение (${protoMeta.label})...`
+                        : "Отключён"
+                    })`}
+                  >
+                    <span
+                      style={{
+                        background: ringBg,
+                        boxShadow: ringGlow,
+                      }}
+                      className={`w-10 h-10 rounded-xl p-[2px] flex items-center justify-center transition-all duration-200 ${
+                        isPulsing ? "animate-pulse" : ""
+                      }`}
+                    >
+                      <span className="w-full h-full rounded-[10px] overflow-hidden bg-[#0c1220] flex items-center justify-center">
+                        <img
+                          src={appIconLogo}
+                          alt="NeuroVeil VPN"
+                          className="w-full h-full object-cover pointer-events-none"
+                        />
+                      </span>
+                    </span>
+                  </button>
+                );
+              })()}
+
+              {/* 1. Премиум подписка */}
               <button
                 type="button"
                 onClick={() => {
-                  setActiveTab("dashboard");
+                  setActiveTab("premium");
                 }}
-                title="Подключение (Главная страница)"
+                title={
+                  premiumState.status === "active"
+                    ? `Премиум (${premiumState.plan_name || "Активен"} • ${premiumState.days_left} дн.)`
+                    : "Премиум подписка"
+                }
                 className={`relative z-10 w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-150 cursor-pointer ${
-                  activeTab === "dashboard"
-                    ? "text-cyan-300"
-                    : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
+                  activeTab === "premium"
+                    ? "text-amber-300"
+                    : "text-amber-400/80 hover:text-amber-300 hover:bg-amber-500/10"
                 }`}
               >
-                <Power className="w-4 h-4 shrink-0" />
-                <span
-                  className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
-                    status.connected
-                      ? status.is_handshaking
-                        ? "bg-amber-400 shadow-[0_0_6px_#fbbf24] animate-ping"
-                        : "bg-emerald-400 shadow-[0_0_6px_#34d399]"
-                      : status.is_connecting
-                      ? "bg-amber-400 shadow-[0_0_6px_#fbbf24] animate-ping"
-                      : "bg-slate-600"
-                  }`}
-                />
+                <Crown className="w-4 h-4 shrink-0" />
+                {premiumState.status === "active" && (
+                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 shadow-[0_0_6px_#fbbf24]" />
+                )}
               </button>
 
               {/* 2. Настройка конфигураций (Неактивна, если нет добавленных туннелей или VPS) */}
@@ -10930,11 +11379,6 @@ export default function App() {
                 }`}
               >
                 <Layers className="w-4 h-4 shrink-0" />
-                {totalVisibleTunnelCount > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-cyan-600 text-[9px] font-bold text-white flex items-center justify-center border border-[#0d1322]">
-                    {totalVisibleTunnelCount}
-                  </span>
-                )}
               </button>
 
               {/* 3. Раздельное туннелирование (Неактивна, если нет добавленных туннелей или VPS) */}
@@ -11003,17 +11447,20 @@ export default function App() {
                 onClick={() => {
                   setActiveTab("about");
                 }}
-                title={t.navAbout}
+                title={
+                  updateInfo?.has_update
+                    ? `${t.navAbout} — Доступно обновление v${updateInfo.latest_version}`
+                    : t.navAbout
+                }
                 className={`relative z-10 w-10 h-10 rounded-xl flex items-center justify-center transition-all duration-150 cursor-pointer ${
-                  activeTab === "about"
+                  updateInfo?.has_update
+                    ? "text-amber-400 animate-pulse drop-shadow-[0_0_8px_rgba(251,191,36,0.85)]"
+                    : activeTab === "about"
                     ? "text-cyan-300"
                     : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
                 }`}
               >
                 <Info className="w-4 h-4 shrink-0" />
-                {updateInfo?.has_update && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-                )}
               </button>
             </nav>
           </div>
@@ -11074,13 +11521,39 @@ export default function App() {
               onClick={() => setActiveTab("dashboard")}
               className="flex items-center gap-2 min-w-0 cursor-pointer"
             >
-              <div className="w-8 h-8 rounded-xl overflow-hidden bg-[#0c1220] border border-cyan-500/40 p-0.5 flex items-center justify-center shrink-0">
-                <img
-                  src={appIconLogo}
-                  alt="NeuroVeil VPN"
-                  className="w-full h-full object-cover rounded-lg pointer-events-none"
-                />
-              </div>
+              {(() => {
+                const isLive = status.connected || status.is_connecting;
+                const isPulsing =
+                  status.is_connecting || (status.connected && status.is_handshaking);
+                const protoMeta = getProtocolMeta(
+                  status.active_protocol || selectedProfile?.protocol || ""
+                );
+                const ringBg = isLive
+                  ? protoMeta.isHybrid && protoMeta.gradientLine
+                    ? protoMeta.gradientLine
+                    : protoMeta.accent
+                  : "transparent";
+                const ringGlow = isLive ? `0 0 10px ${protoMeta.accent}b3` : "none";
+                return (
+                  <div
+                    style={{
+                      background: ringBg,
+                      boxShadow: ringGlow,
+                    }}
+                    className={`w-8 h-8 rounded-xl p-[2px] flex items-center justify-center shrink-0 transition-all duration-200 ${
+                      isPulsing ? "animate-pulse" : ""
+                    }`}
+                  >
+                    <div className="w-full h-full rounded-[9px] overflow-hidden bg-[#0c1220] flex items-center justify-center">
+                      <img
+                        src={appIconLogo}
+                        alt="NeuroVeil VPN"
+                        className="w-full h-full object-cover pointer-events-none"
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <span className="text-xs font-extrabold tracking-tight text-white truncate">
@@ -11344,7 +11817,7 @@ export default function App() {
             {(() => {
               const powerProfile =
                 ((status.connected || status.is_connecting) && status.active_profile_id
-                  ? profiles.find((p) => p.id === status.active_profile_id)
+                  ? allSelectableProfiles.find((p) => p.id === status.active_profile_id)
                   : null) || selectedProfile;
               const powerProtoMeta = powerProfile
                 ? getProtocolMeta(powerProfile.protocol, powerProfile.awg_version)
@@ -11808,17 +12281,62 @@ export default function App() {
                       : p.listen_port;
                   const shownServerPort =
                     isLiveActive && status.active_port ? status.active_port : p.port;
+                  const isPrem = Boolean(p.is_premium);
+                  const protoMeta = isPrem ? getProtocolMeta(p.protocol, p.awg_version) : null;
 
                   return (
                     <div
                       key={p.id}
                       onClick={() => handleQuickSwitchProfile(p.id)}
-                      className={`p-2 rounded-xl border cursor-pointer transition flex items-center justify-between gap-2 group ${
-                        isCurrentSelected
+                      style={
+                        isPrem && protoMeta
+                          ? {
+                              borderColor: isCurrentSelected
+                                ? protoMeta.accent
+                                : protoMeta.border,
+                              background: isCurrentSelected
+                                ? protoMeta.bg
+                                : isLightTheme
+                                ? protoMeta.bg
+                                : `linear-gradient(135deg, ${protoMeta.bg} 0%, rgba(11, 16, 29, 0.94) 100%)`,
+                              boxShadow: isCurrentSelected
+                                ? `0 0 14px ${protoMeta.accent}33`
+                                : undefined,
+                            }
+                          : undefined
+                      }
+                      className={`relative overflow-hidden p-2 rounded-xl border cursor-pointer transition flex items-center justify-between gap-2 group ${
+                        isPrem
+                          ? "hover:brightness-110"
+                          : isCurrentSelected
                           ? "bg-cyan-500/10 border-cyan-500/60 shadow-sm ring-1 ring-cyan-500/30"
                           : "bg-[#0b101d] border-slate-800/80 hover:border-slate-700 hover:bg-slate-800/40"
                       }`}
                     >
+                      {isPrem && (
+                        <svg
+                          className="absolute top-0 right-0 w-6 h-6 pointer-events-none z-10"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
+                        >
+                          <defs>
+                            <linearGradient id={`nv-gold-dash-${p.id}`} x1="0" y1="0" x2="1" y2="1">
+                              <stop offset="0%" stopColor="#fef08a" />
+                              <stop offset="45%" stopColor="#f59e0b" />
+                              <stop offset="100%" stopColor="#b45309" />
+                            </linearGradient>
+                          </defs>
+                          <polygon points="0,0 24,0 24,24" fill={`url(#nv-gold-dash-${p.id})`} />
+                          <line
+                            x1="0"
+                            y1="0"
+                            x2="24"
+                            y2="24"
+                            stroke="rgba(255,255,255,0.45)"
+                            strokeWidth="0.7"
+                          />
+                        </svg>
+                      )}
                       <div className="flex items-center gap-2 min-w-0 flex-1">
                         {renderProtocolBadge(p.protocol, p.awg_version)}
 
@@ -11838,45 +12356,54 @@ export default function App() {
                             )}
                           </div>
                           <div className="text-[10px] text-slate-400 font-mono truncate flex items-center gap-1.5">
-                            <span className="truncate">
-                              {formatHostPort(p.server, shownServerPort)}
-                            </span>
-                            {(p.protocol === "amneziawg" ||
-                              p.protocol === "awg_quic" ||
-                              p.protocol === "awg2" ||
-                              isEnigmaKeybookProtocol(p.protocol) ||
-                              p.protocol === "wireguard") &&
-                              shownListenPort && (
-                                <span
-                                  className={`text-[9px] px-1 py-0.2 rounded border font-mono shrink-0 ${
-                                    isLightTheme
-                                      ? "bg-emerald-600/10 text-emerald-700 border-emerald-600/35"
-                                      : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
-                                  }`}
-                                  title="Локальный порт прослушивания (ListenPort)"
-                                >
-                                  :{shownListenPort}
+                            {isPrem ? (
+                              <span className="truncate inline-flex items-center gap-1 text-amber-300/90 font-sans font-semibold">
+                                <Lock className="w-2.5 h-2.5 shrink-0" />
+                                Премиум • Защищённый конфиг
+                              </span>
+                            ) : (
+                              <>
+                                <span className="truncate">
+                                  {formatHostPort(p.server, shownServerPort)}
                                 </span>
-                              )}
-                            {isEnigmaKeybookProtocol(p.protocol) &&
-                              !(p.enigma_keybook || p.enigma_key_path)?.trim() && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleImportEnigmaKeybook(p.id);
-                                  }}
-                                  className="text-[9px] px-1.5 py-0.2 rounded border bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300 font-semibold shrink-0 cursor-pointer"
-                                  title="Нет .nvkey ключ-книги — нажмите, чтобы импортировать"
-                                >
-                                  Нет .nvkey
-                                </button>
-                              )}
+                                {(p.protocol === "amneziawg" ||
+                                  p.protocol === "awg_quic" ||
+                                  p.protocol === "awg2" ||
+                                  isEnigmaKeybookProtocol(p.protocol) ||
+                                  p.protocol === "wireguard") &&
+                                  shownListenPort && (
+                                    <span
+                                      className={`text-[9px] px-1 py-0.2 rounded border font-mono shrink-0 ${
+                                        isLightTheme
+                                          ? "bg-emerald-600/10 text-emerald-700 border-emerald-600/35"
+                                          : "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                                      }`}
+                                      title="Локальный порт прослушивания (ListenPort)"
+                                    >
+                                      :{shownListenPort}
+                                    </span>
+                                  )}
+                                {isEnigmaKeybookProtocol(p.protocol) &&
+                                  !(p.enigma_keybook || p.enigma_key_path)?.trim() && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleImportEnigmaKeybook(p.id);
+                                      }}
+                                      className="text-[9px] px-1.5 py-0.2 rounded border bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300 font-semibold shrink-0 cursor-pointer"
+                                      title="Нет .nvkey ключ-книги — нажмите, чтобы импортировать"
+                                    >
+                                      Нет .nvkey
+                                    </button>
+                                  )}
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0 pr-2">
                         {p.ping_ms != null ? (
                           <span
                             onClick={(e) => {
@@ -11904,23 +12431,27 @@ export default function App() {
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenEditModal(p);
-                          }}
-                          className="p-1 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition"
-                          title="Настроить параметры туннеля"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                        {!isPrem && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenEditModal(p);
+                            }}
+                            className="p-1 rounded-lg text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition"
+                            title="Настроить параметры туннеля"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
 
                         <div
                           className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center transition-colors ${
                             isCurrentSelected
                               ? isLiveConnected
                                 ? "border-emerald-400 bg-emerald-500"
+                                : isPrem
+                                ? "border-amber-400 bg-amber-500"
                                 : "border-cyan-400 bg-cyan-500"
                               : "border-slate-600 bg-transparent group-hover:border-slate-500"
                           }`}
@@ -11938,6 +12469,40 @@ export default function App() {
           )
         )}
 
+
+        {/* TAB 2: ПРЕМИУМ ПОДПИСКА */}
+        {activeTab === "premium" && (
+          <PremiumTab
+            premium={premiumState}
+            status={status}
+            routing={routing}
+            isLightTheme={isLightTheme}
+            onPremiumUpdated={(next) => {
+              setPremiumState(next);
+              if (next.status === "active" && (next.safe_profiles || []).length > 0) {
+                const alreadyPremSelected = next.safe_profiles.some(
+                  (sp) => sp.id === selectedProfileId
+                );
+                if (!alreadyPremSelected) {
+                  const firstId = next.safe_profiles[0].id;
+                  setSelectedProfileId(firstId);
+                  setRoutingProfileId(firstId);
+                  void invoke("select_profile", { profileId: firstId }).catch(() => {});
+                }
+              } else if (next.status !== "active") {
+                const stillRegular = profiles.some((p) => p.id === selectedProfileId);
+                if (!stillRegular) {
+                  setSelectedProfileId(profiles[0]?.id || "");
+                }
+              }
+            }}
+            onStatusUpdated={(next) => setStatus(next)}
+            onDisconnect={async () => {
+              await handleToggleConnect();
+            }}
+            showNotice={showNotice}
+          />
+        )}
 
         {/* TAB 4: ДОБАВЛЕНИЕ КОНФИГУРАЦИЙ И АВТОДЕПЛОЙ VPS */}
         {activeTab === "vps" && (
@@ -12187,25 +12752,68 @@ export default function App() {
                   </div>
                 ) : (
                   <>
-                    {visibleClientProfiles.map((prof) => (
+                    {visibleClientProfiles.map((prof) => {
+                    const isPrem = Boolean(prof.is_premium);
+                    const premMeta = isPrem ? getProtocolMeta(prof.protocol, prof.awg_version) : null;
+                    return (
                     <div
                       key={prof.id}
                       style={
-                        selectedProfileId === prof.id
+                        isPrem && premMeta
+                          ? {
+                              borderColor:
+                                selectedProfileId === prof.id
+                                  ? premMeta.accent
+                                  : premMeta.border,
+                              background: isLightTheme
+                                ? premMeta.bg
+                                : `linear-gradient(135deg, ${premMeta.bg} 0%, rgba(7, 11, 20, 0.96) 100%)`,
+                              boxShadow:
+                                selectedProfileId === prof.id
+                                  ? `0 0 18px ${premMeta.accent}44`
+                                  : undefined,
+                            }
+                          : selectedProfileId === prof.id
                           ? {
                               borderColor: "rgba(16, 185, 129, 0.65)",
                               boxShadow: "0 0 18px rgba(16, 185, 129, 0.30)",
                             }
                           : undefined
                       }
-                      className={`p-3 rounded-xl border transition flex flex-col gap-2 ${
-                        selectedProfileId === prof.id
+                      className={`relative overflow-hidden p-3 rounded-xl border transition flex flex-col gap-2 ${
+                        isPrem
+                          ? ""
+                          : selectedProfileId === prof.id
                           ? "bg-[#131d33]"
                           : "bg-[#070b14] border-slate-800/90 hover:border-slate-700"
                       }`}
                     >
+                      {isPrem && (
+                        <svg
+                          className="absolute top-0 right-0 w-7 h-7 pointer-events-none z-10"
+                          viewBox="0 0 28 28"
+                          aria-hidden="true"
+                        >
+                          <defs>
+                            <linearGradient id={`nv-gold-list-${prof.id}`} x1="0" y1="0" x2="1" y2="1">
+                              <stop offset="0%" stopColor="#fef08a" />
+                              <stop offset="45%" stopColor="#f59e0b" />
+                              <stop offset="100%" stopColor="#b45309" />
+                            </linearGradient>
+                          </defs>
+                          <polygon points="0,0 28,0 28,28" fill={`url(#nv-gold-list-${prof.id})`} />
+                          <line
+                            x1="0"
+                            y1="0"
+                            x2="28"
+                            y2="28"
+                            stroke="rgba(255,255,255,0.45)"
+                            strokeWidth="0.7"
+                          />
+                        </svg>
+                      )}
                       {/* Row 1: Protocol Badge + Name + Ping */}
-                      <div className="flex items-center justify-between gap-2 min-w-0">
+                      <div className="flex items-center justify-between gap-2 min-w-0 pr-3">
                         <div className="flex items-center gap-1.5 min-w-0 flex-1">
                           {renderProtocolBadge(prof.protocol, prof.awg_version)}
                           {prof.multi_group_id && (
@@ -12249,7 +12857,7 @@ export default function App() {
                       </div>
 
                       {/* Missing Private Key Warning (if applicable) */}
-                      {(prof.protocol === "amneziawg" ||
+                      {!isPrem && (prof.protocol === "amneziawg" ||
                         prof.protocol === "awg_quic" ||
                         prof.protocol === "awg_vless" ||
                         prof.protocol === "awg2" ||
@@ -12280,7 +12888,7 @@ export default function App() {
                         )}
 
                       {/* Missing .nvkey Keybook Warning for Enigma / Hydra */}
-                      {isEnigmaKeybookProtocol(prof.protocol) &&
+                      {!isPrem && isEnigmaKeybookProtocol(prof.protocol) &&
                         !(prof.enigma_keybook || prof.enigma_key_path)?.trim() && (
                           <div className="flex items-center">
                             <span
@@ -12307,21 +12915,30 @@ export default function App() {
 
                       {/* Row 2: Server Endpoint & Ports */}
                       <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono">
-                        <span className="tunnel-meta-chip font-semibold px-2 py-0.5 rounded truncate max-w-[195px]">
-                          {formatHostPort(prof.server, prof.port)}
-                        </span>
-                        {prof.listen_port && (
-                          <span className="tunnel-meta-chip px-1.5 py-0.5 rounded shrink-0">
-                            :{prof.listen_port}
+                        {isPrem ? (
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 font-sans font-semibold inline-flex items-center gap-1">
+                            <Crown className="w-3 h-3 text-amber-400" />
+                            <span>Премиум-подписка • Конфиг защищён</span>
                           </span>
-                        )}
-                        {(prof.awg_hop_ports || prof.hop_ports) && (
-                          <span
-                            className="tunnel-hop-chip px-1.5 py-0.5 rounded truncate max-w-[130px]"
-                            title={`Hop: ${prof.awg_hop_ports || prof.hop_ports}`}
-                          >
-                            Hop: {prof.awg_hop_ports || prof.hop_ports}
-                          </span>
+                        ) : (
+                          <>
+                            <span className="tunnel-meta-chip font-semibold px-2 py-0.5 rounded truncate max-w-[195px]">
+                              {formatHostPort(prof.server, prof.port)}
+                            </span>
+                            {prof.listen_port && (
+                              <span className="tunnel-meta-chip px-1.5 py-0.5 rounded shrink-0">
+                                :{prof.listen_port}
+                              </span>
+                            )}
+                            {(prof.awg_hop_ports || prof.hop_ports) && (
+                              <span
+                                className="tunnel-hop-chip px-1.5 py-0.5 rounded truncate max-w-[130px]"
+                                title={`Hop: ${prof.awg_hop_ports || prof.hop_ports}`}
+                              >
+                                Hop: {prof.awg_hop_ports || prof.hop_ports}
+                              </span>
+                            )}
+                          </>
                         )}
                       </div>
 
@@ -12329,9 +12946,12 @@ export default function App() {
                       <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-slate-800/80 flex-nowrap">
                         <button
                           onClick={async () => {
-                            await handlePinProfileOnPc(prof.id);
+                            if (!isPrem) {
+                              await handlePinProfileOnPc(prof.id);
+                            }
                             handleQuickSwitchProfile(prof.id);
                             if (
+                              !isPrem &&
                               (prof.protocol === "amneziawg" ||
                                 prof.protocol === "awg_quic" ||
                                 prof.protocol === "awg_vless" ||
@@ -12345,6 +12965,7 @@ export default function App() {
                                 "Внимание: в профиле не указан приватный ключ (Private Key). Введите ключ в настройках (✏️) или выберите .conf / .nvkey файл."
                               );
                             } else if (
+                              !isPrem &&
                               isEnigmaKeybookProtocol(prof.protocol) &&
                               !(prof.enigma_keybook || prof.enigma_key_path)?.trim()
                             ) {
@@ -12370,6 +12991,17 @@ export default function App() {
                             : "Выбрать на ПК"}
                         </button>
 
+                        {isPrem ? (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab("premium")}
+                            className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[10px] font-semibold text-amber-200 flex items-center gap-1 cursor-pointer transition shrink-0"
+                            title="Управление премиум-подпиской"
+                          >
+                            <Crown className="w-3 h-3 text-amber-400" />
+                            <span>Подписка</span>
+                          </button>
+                        ) : (
                         <div className="flex items-center gap-[3px] flex-nowrap justify-end shrink-0">
                           <button
                             onClick={() => handleOpenQrModal(prof)}
@@ -12468,9 +13100,11 @@ export default function App() {
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
+                        )}
                       </div>
                     </div>
-                    ))}
+                    );
+                    })}
                   </>
                 )}
               </div>
@@ -14287,21 +14921,25 @@ export default function App() {
               </div>
             </div>
 
-            {/* Developer Card (MoDiE) */}
+            {/* Developer Card (MoDiE Software) */}
             <div
               className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
               style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3.5">
-                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500 via-purple-600 to-pink-500 flex items-center justify-center text-white font-black text-xl shadow-lg shadow-indigo-500/30 shrink-0">
-                    M
+                  <div className="w-16 h-16 rounded-2xl overflow-hidden bg-[#141414] border border-blue-500/40 shadow-lg shadow-blue-500/20 shrink-0 flex items-center justify-center">
+                    <img
+                      src={modieSoftwareLogo}
+                      alt="MoDiE Software"
+                      className="w-full h-full object-cover pointer-events-none"
+                    />
                   </div>
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-base font-bold text-white">Разработчик: MoDiE</h3>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">
-                        Lead Developer & System Architect
+                      <h3 className="text-base font-bold text-white">Разработчик: MoDiE Software</h3>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/35 font-semibold">
+                        Software Studio & System Architecture
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
@@ -14345,14 +14983,14 @@ export default function App() {
                       handleOpenExternalUrl("https://discord.com/users/618406757731008515");
                       showNotice(
                         "success",
-                        "Открыт профиль MoDiE в Discord (ID: 618406757731008515 скопирован в буфер обмена)"
+                        "Открыт профиль MoDiE Software в Discord (ID: 618406757731008515 скопирован в буфер обмена)"
                       );
                     }}
                     title="Discord ID: 618406757731008515"
                     className="flex-1 md:flex-initial px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
-                    Написать MoDiE
+                    Написать MoDiE Software
                   </button>
                 </div>
               </div>
@@ -14487,31 +15125,23 @@ export default function App() {
           >
             <button
               type="button"
-              onClick={() => setActiveTab("dashboard")}
+              onClick={() => setActiveTab("premium")}
               style={
-                activeTab === "dashboard"
-                  ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
+                activeTab === "premium"
+                  ? { color: "#fbbf24", backgroundColor: "rgba(245, 158, 11, 0.14)" }
                   : undefined
               }
               className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-                activeTab === "dashboard" ? "font-bold" : "text-slate-400"
+                activeTab === "premium" ? "font-bold text-amber-300" : "text-amber-400/80"
               }`}
             >
               <div className="relative">
-                <Power className="w-4 h-4 shrink-0" />
-                <span
-                  className={`absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full ${
-                    status.connected
-                      ? status.is_handshaking
-                        ? "bg-amber-400 animate-ping"
-                        : "bg-emerald-400 shadow-[0_0_5px_#34d399]"
-                      : status.is_connecting
-                      ? "bg-amber-400 animate-ping"
-                      : "bg-slate-600"
-                  }`}
-                />
+                <Crown className="w-4 h-4 shrink-0" />
+                {premiumState.status === "active" && (
+                  <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_5px_#fbbf24]" />
+                )}
               </div>
-              <span className="text-[9.5px] leading-none truncate">Связь</span>
+              <span className="text-[9.5px] leading-none truncate">Премиум</span>
             </button>
 
             <button
@@ -14534,14 +15164,7 @@ export default function App() {
                   : "text-slate-400 cursor-pointer"
               }`}
             >
-              <div className="relative">
-                <Layers className="w-4 h-4 shrink-0" />
-                {totalVisibleTunnelCount > 0 && (
-                  <span className="absolute -top-1.5 -right-2 min-w-[14px] h-[14px] px-0.5 rounded-full bg-cyan-600 text-[8px] font-bold text-white flex items-center justify-center">
-                    {totalVisibleTunnelCount}
-                  </span>
-                )}
-              </div>
+              <Layers className="w-4 h-4 shrink-0" />
               <span className="text-[9.5px] leading-none truncate">Профили</span>
             </button>
 
@@ -14611,20 +15234,19 @@ export default function App() {
               type="button"
               onClick={() => setActiveTab("about")}
               style={
-                activeTab === "about"
+                !updateInfo?.has_update && activeTab === "about"
                   ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
                   : undefined
               }
               className={`relative py-1.5 px-1 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-                activeTab === "about" ? "font-bold" : "text-slate-400"
+                updateInfo?.has_update
+                  ? "text-amber-400 font-bold animate-pulse"
+                  : activeTab === "about"
+                  ? "font-bold"
+                  : "text-slate-400"
               }`}
             >
-              <div className="relative">
-                <Info className="w-4 h-4 shrink-0" />
-                {updateInfo?.has_update && (
-                  <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
-                )}
-              </div>
+              <Info className="w-4 h-4 shrink-0" />
               <span className="text-[9.5px] leading-none truncate">О нас</span>
             </button>
           </nav>

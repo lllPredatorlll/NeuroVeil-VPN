@@ -1,9 +1,9 @@
 pub mod enigma;
 pub mod hydra;
 pub use veil_proto::{obscure, veil, veil_core, veil_server};
-mod models;
-mod singbox;
-mod ssh_deployer;
+pub mod models;
+pub mod singbox;
+pub mod ssh_deployer;
 #[cfg(target_os = "android")]
 mod android_veil_jni;
 #[cfg(target_os = "android")]
@@ -14,10 +14,11 @@ use models::{
     is_veil_family_protocol, is_veil_protocol, strip_ip_brackets, AppPersistentState,
     AppUpdateInfo, BridgeClientConfig, BridgeConfig, BridgePairDeployRequest,
     BridgePairDeployResult, BridgePairPreset, CreateBridgeClientRequest, DeleteBridgeClientRequest,
-    DeployResult, PortProbeResult, ReplaceVpsIpResult, RoutingConfig, RoutingPreset,
+    DeployResult, PortProbeResult, PremiumDeviceInfo, PremiumPlan, PremiumServerPublic,
+    PremiumSubscriptionState, ReplaceVpsIpResult, RoutingConfig, RoutingPreset,
     RunningProcessInfo, SpeedTestHistoryRecord, SpeedTestProgressEvent, SpeedTestServiceCheck,
     TelemetryProtocolSummary, TelemetryReportResponse, TelemetrySessionRecord, TelemetryStore,
-    VpnProfile, VpnStatus, VpsAdminState, VpsCredentials,
+    VpnProfile, VpnStatus, VpsAdminState, VpsConsoleExecResult, VpsCredentials,
 };
 #[allow(unused_imports)]
 use singbox::{
@@ -1628,7 +1629,9 @@ fn sync_android_tile_from_state(rt: &RuntimeState) {
 fn get_app_state(state: State<'_, SharedState>) -> Result<AppPersistentState, String> {
     let rt = state.lock().map_err(|_| "Lock error".to_string())?;
     sync_android_tile_from_state(&rt);
-    Ok(rt.persistent.clone())
+    let mut out = rt.persistent.clone();
+    out.premium = out.premium.redacted_for_ui();
+    Ok(out)
 }
 
 #[tauri::command]
@@ -3433,12 +3436,29 @@ async fn connect_vpn_internal(
         {
             let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
             sync_awg_vless_sibling(&mut rt.persistent.profiles, &profile_id);
-            let prof = rt
+            let prof = if let Some(p) = rt.persistent.profiles.iter().find(|p| p.id == profile_id) {
+                p
+            } else if let Some(pp) = rt
                 .persistent
+                .premium
                 .profiles
                 .iter()
                 .find(|p| p.id == profile_id)
-                .ok_or_else(|| "Выбранный профиль не найден".to_string())?;
+            {
+                let now_ts = chrono::Utc::now().timestamp();
+                if rt.persistent.premium.status != "active"
+                    || (rt.persistent.premium.expires_ts > 0
+                        && rt.persistent.premium.expires_ts <= now_ts)
+                {
+                    return Err(
+                        "Премиум-подписка неактивна или её срок действия истёк. Обновите или продлите подписку в разделе «Премиум»."
+                            .to_string(),
+                    );
+                }
+                pp
+            } else {
+                return Err("Выбранный профиль не найден".to_string());
+            };
             validate_profile_credentials(prof, "VPN")?;
         }
 
@@ -3478,6 +3498,13 @@ async fn connect_vpn_internal(
                 .profiles
                 .iter()
                 .find(|p| p.id == profile_id)
+                .or_else(|| {
+                    rt.persistent
+                        .premium
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id)
+                })
                 .cloned()
                 .ok_or_else(|| "Выбранный профиль не найден".to_string())?;
             let prof_routing = rt.persistent.routing.clone();
@@ -4296,6 +4323,7 @@ async fn reconnect_vpn(
             .or_else(|| rt.active_profile_id.clone())
             .or_else(|| rt.persistent.selected_profile_id.clone())
             .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()))
+            .or_else(|| rt.persistent.premium.profiles.first().map(|p| p.id.clone()))
             .ok_or_else(|| "Не найден профиль для переподключения".to_string())?;
         let prof_routing = &rt.persistent.routing;
         let bridge_entry = if rt.bridge_active
@@ -4488,12 +4516,16 @@ async fn apply_routing_preset(
             for prof in rt.persistent.profiles.iter_mut() {
                 prof.routing = None;
             }
+            for prof in rt.persistent.premium.profiles.iter_mut() {
+                prof.routing = None;
+            }
 
             let target_pid = profile_id
                 .clone()
                 .or_else(|| rt.active_profile_id.clone())
                 .or_else(|| rt.persistent.selected_profile_id.clone())
-                .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()));
+                .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()))
+                .or_else(|| rt.persistent.premium.profiles.first().map(|p| p.id.clone()));
 
             let resolved_routing = rt.persistent.routing.clone();
             let prof_opt = target_pid.as_ref().and_then(|pid| {
@@ -4501,6 +4533,13 @@ async fn apply_routing_preset(
                     .profiles
                     .iter()
                     .find(|p| &p.id == pid)
+                    .or_else(|| {
+                        rt.persistent
+                            .premium
+                            .profiles
+                            .iter()
+                            .find(|p| &p.id == pid)
+                    })
                     .cloned()
             });
 
@@ -4518,6 +4557,13 @@ async fn apply_routing_preset(
                     .profiles
                     .iter()
                     .find(|p| Some(&p.id) == rt.persistent.selected_profile_id.as_ref())
+                    .or_else(|| {
+                        rt.persistent
+                            .premium
+                            .profiles
+                            .iter()
+                            .find(|p| Some(&p.id) == rt.persistent.selected_profile_id.as_ref())
+                    })
                     .cloned()
             });
 
@@ -4575,18 +4621,29 @@ async fn apply_routing_on_the_fly(
             for prof in rt.persistent.profiles.iter_mut() {
                 prof.routing = None;
             }
+            for prof in rt.persistent.premium.profiles.iter_mut() {
+                prof.routing = None;
+            }
 
             let target_pid = profile_id
                 .clone()
                 .or_else(|| rt.active_profile_id.clone())
                 .or_else(|| rt.persistent.selected_profile_id.clone())
-                .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()));
+                .or_else(|| rt.persistent.profiles.first().map(|p| p.id.clone()))
+                .or_else(|| rt.persistent.premium.profiles.first().map(|p| p.id.clone()));
 
             let prof_opt = target_pid.as_ref().and_then(|pid| {
                 rt.persistent
                     .profiles
                     .iter()
                     .find(|p| &p.id == pid)
+                    .or_else(|| {
+                        rt.persistent
+                            .premium
+                            .profiles
+                            .iter()
+                            .find(|p| &p.id == pid)
+                    })
                     .cloned()
             });
 
@@ -4603,6 +4660,13 @@ async fn apply_routing_on_the_fly(
                     .profiles
                     .iter()
                     .find(|p| Some(&p.id) == rt.persistent.selected_profile_id.as_ref())
+                    .or_else(|| {
+                        rt.persistent
+                            .premium
+                            .profiles
+                            .iter()
+                            .find(|p| Some(&p.id) == rt.persistent.selected_profile_id.as_ref())
+                    })
                     .cloned()
             });
 
@@ -4766,6 +4830,7 @@ async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, 
             .profiles
             .iter()
             .find(|p| p.id == id)
+            .or_else(|| rt.persistent.premium.profiles.iter().find(|p| p.id == id))
             .ok_or_else(|| "Профиль не найден".to_string())?;
         (prof.server.clone(), prof.port)
     };
@@ -4836,6 +4901,13 @@ async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, 
         if let Ok(mut rt) = state_clone.lock() {
             if let Some(p) = rt.persistent.profiles.iter_mut().find(|p| p.id == id) {
                 p.ping_ms = Some(ms);
+            } else if let Some(pp) = rt.persistent.premium.profiles.iter_mut().find(|p| p.id == id) {
+                pp.ping_ms = Some(ms);
+                if let Some(sid) = pp.premium_server_id.clone() {
+                    if let Some(srv) = rt.persistent.premium.servers.iter_mut().find(|s| s.id == sid) {
+                        srv.ping_ms = Some(ms);
+                    }
+                }
             }
             save_persistent_state(&rt.persistent);
         }
@@ -6909,6 +6981,95 @@ async fn manage_vps_container_cmd(
     }
 
     Ok(msg)
+}
+
+#[tauri::command]
+async fn exec_vps_console_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    command: String,
+    cwd: Option<String>,
+) -> Result<VpsConsoleExecResult, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::exec_vps_console_command(&app, &creds, &command, cwd.as_deref()).await
+}
+
+#[tauri::command]
+async fn open_vps_system_terminal_cmd(creds: VpsCredentials) -> Result<String, String> {
+    let host = strip_ip_brackets(creds.host.trim());
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '&' | '|' | ';' | '$' | '`' | '"' | '\'' | '<' | '>'))
+    {
+        return Err("Некорректный адрес VPS для запуска системного терминала".to_string());
+    }
+    let raw_user = creds.username.trim();
+    let user = if raw_user.is_empty() { "root" } else { raw_user };
+    if user
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '&' | '|' | ';' | '$' | '`' | '"' | '\'' | '<' | '>'))
+    {
+        return Err("Некорректное имя пользователя SSH".to_string());
+    }
+    let port = if creds.ssh_port == 0 { 22 } else { creds.ssh_port };
+    let target = format!("{}@{}", user, host);
+    let port_str = port.to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        let wt_spawn = Command::new("wt.exe")
+            .args(["new-tab", "--title", &format!("SSH {}", host), "ssh", "-p", &port_str, &target])
+            .spawn();
+        if wt_spawn.is_ok() {
+            return Ok(format!("Открыт Windows Terminal: ssh -p {} {}", port_str, target));
+        }
+        let title = format!("SSH {}", host);
+        Command::new("cmd.exe")
+            .args(["/C", "start", &title, "ssh", "-p", &port_str, &target])
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть системный терминал: {}", e))?;
+        Ok(format!("Открыт системный терминал: ssh -p {} {}", port_str, target))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: &[(&str, Vec<&str>)] = &[
+            ("x-terminal-emulator", vec!["-e", "ssh", "-p", &port_str, &target]),
+            ("gnome-terminal", vec!["--", "ssh", "-p", &port_str, &target]),
+            ("konsole", vec!["-e", "ssh", "-p", &port_str, &target]),
+            ("xterm", vec!["-e", "ssh", "-p", &port_str, &target]),
+        ];
+        for (bin, args) in candidates {
+            if Command::new(bin).args(args).spawn().is_ok() {
+                return Ok(format!("Открыт терминал {}: ssh -p {} {}", bin, port_str, target));
+            }
+        }
+        Err("Не найден системный терминал (x-terminal-emulator / gnome-terminal / konsole / xterm). Используйте встроенную SSH-консоль.".to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ssh_cmd = format!("ssh -p {} {}", port_str, target);
+        Command::new("osascript")
+            .args([
+                "-e",
+                &format!("tell application \"Terminal\" to do script \"{}\"", ssh_cmd),
+                "-e",
+                "tell application \"Terminal\" to activate",
+            ])
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть Terminal.app: {}", e))?;
+        Ok(format!("Открыт Terminal: {}", ssh_cmd))
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = (&target, &port_str);
+        Err("На Android используйте встроенную SSH-консоль прямо в панели управления VPS.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -10878,6 +11039,864 @@ async fn export_telemetry_file(
     }
 }
 
+fn normalize_premium_api_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Укажите адрес Premium API-сервера (например: http://IP:8448 или https://api.domain.com)".to_string());
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{}", trimmed)
+    };
+    let parsed = url::Url::parse(&with_scheme)
+        .map_err(|_| format!("Некорректный URL Premium API: {}", raw))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Поддерживаются только http:// и https:// адреса Premium API".to_string());
+    }
+    Ok(with_scheme)
+}
+
+fn premium_client_platform_tag() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "android"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+}
+
+fn compute_hardware_identity() -> (String, String, String) {
+    let platform = premium_client_platform_tag();
+    let arch = std::env::consts::ARCH;
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    #[cfg(target_os = "windows")]
+    let raw_machine_id = {
+        let mut cmd = Command::new("reg");
+        cmd.args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let guid = cmd
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .and_then(|out| {
+                out.lines()
+                    .find(|l| l.contains("MachineGuid"))
+                    .and_then(|l| l.split_whitespace().last())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default();
+        let cpu_id = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+        format!("win|{}|{}|{}|{}|{}", guid, host, cpu_id.trim(), arch, cores)
+    };
+
+    #[cfg(target_os = "linux")]
+    let raw_machine_id = {
+        let mid = fs::read_to_string("/etc/machine-id")
+            .or_else(|_| fs::read_to_string("/var/lib/dbus/machine-id"))
+            .unwrap_or_default();
+        format!("lnx|{}|{}|{}|{}", mid.trim(), host, arch, cores)
+    };
+
+    #[cfg(target_os = "macos")]
+    let raw_machine_id = {
+        let uuid = Command::new("ioreg")
+            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .and_then(|out| {
+                out.lines()
+                    .find(|l| l.contains("IOPlatformUUID"))
+                    .and_then(|l| l.split('"').nth(3))
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default();
+        format!("mac|{}|{}|{}|{}", uuid, host, arch, cores)
+    };
+
+    #[cfg(target_os = "android")]
+    let raw_machine_id = {
+        let model = Command::new("getprop")
+            .arg("ro.product.model")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let fp = Command::new("getprop")
+            .arg("ro.build.fingerprint")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        format!("and|{}|{}|{}|{}", model, fp, arch, cores)
+    };
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    )))]
+    let raw_machine_id = format!("{}|{}|{}|{}", platform, host, arch, cores);
+
+    let digest = ring::digest::digest(&ring::digest::SHA256, raw_machine_id.as_bytes());
+    let hash_hex: String = digest
+        .as_ref()
+        .iter()
+        .take(6)
+        .map(|b| format!("{:02X}", b))
+        .collect();
+
+    let plat_prefix = match platform {
+        "windows" => "WIN",
+        "android" => "AND",
+        "macos" => "MAC",
+        "linux" => "LNX",
+        _ => "DEV",
+    };
+    let hw_id = format!("HW-{}-{}", plat_prefix, hash_hex);
+
+    let device_name = if host.is_empty() {
+        format!("NeuroVeil ({})", platform)
+    } else {
+        format!("{} ({})", host, platform)
+    };
+
+    let host_label = if host.is_empty() {
+        "Device".to_string()
+    } else {
+        host
+    };
+    let client_note = format!(
+        "{} | {} ({} {}, {} CPU)",
+        hw_id, host_label, platform, arch, cores
+    );
+
+    (hw_id, device_name, client_note)
+}
+
+fn premium_default_device_name() -> String {
+    compute_hardware_identity().1
+}
+
+fn premium_http_call(
+    method: &str,
+    full_url: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(20))
+        .build();
+
+    let req = match method {
+        "GET" => agent.get(full_url),
+        "POST" => agent.post(full_url),
+        "PUT" => agent.put(full_url),
+        "DELETE" => agent.delete(full_url),
+        _ => agent.get(full_url),
+    }
+    .set("X-Client-Token", models::PREMIUM_CLIENT_APP_TOKEN);
+
+    let res = match body {
+        Some(json_body) => req.send_json(json_body),
+        None => req.call(),
+    };
+
+    match res {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.into_string().unwrap_or_default();
+            let val = serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": text }));
+            Ok((status, val))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            let val = serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": text }));
+            Ok((code, val))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format!("Не удалось связаться с Premium API ({}): {}", full_url, t))
+        }
+    }
+}
+
+fn apply_premium_payload_to_state(
+    prem: &mut PremiumSubscriptionState,
+    val: &serde_json::Value,
+    api_url: &str,
+    raw_key: Option<&str>,
+) {
+    prem.api_url = api_url.to_string();
+    if let Some(k) = raw_key {
+        prem.subscription_key = k.trim().to_uppercase();
+    }
+    if let Some(plans_val) = val.get("plans") {
+        if let Ok(plans) = serde_json::from_value::<Vec<PremiumPlan>>(plans_val.clone()) {
+            if !plans.is_empty() {
+                prem.plans = plans;
+            }
+        }
+    }
+    if let Some(pu) = val.get("purchase_url").and_then(|v| v.as_str()) {
+        if !pu.trim().is_empty() {
+            prem.purchase_url = pu.trim().to_string();
+        }
+    }
+    if let Some(su) = val.get("support_url").and_then(|v| v.as_str()) {
+        if !su.trim().is_empty() {
+            prem.support_url = su.trim().to_string();
+        }
+    }
+    if let Some(ann) = val.get("announcement").and_then(|v| v.as_str()) {
+        prem.announcement = ann.trim().to_string();
+    }
+    if let Some(cv) = val.get("catalog_version").and_then(|v| v.as_u64()) {
+        prem.catalog_version = cv as u32;
+    }
+
+    if let Some(sub) = val.get("subscription") {
+        prem.status = sub
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none")
+            .to_string();
+        prem.plan_name = sub
+            .get("plan_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        prem.key_masked = sub
+            .get("key_masked")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        prem.expires_at = sub
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        prem.expires_ts = sub
+            .get("expires_ts")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        prem.days_left = sub
+            .get("days_left")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        prem.max_devices = sub
+            .get("max_devices")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        prem.used_devices = sub
+            .get("used_devices")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if let Some(devs_val) = sub.get("devices") {
+            if let Ok(devs) = serde_json::from_value::<Vec<PremiumDeviceInfo>>(devs_val.clone()) {
+                prem.devices = devs;
+            }
+        }
+    }
+
+    if prem.status == "active" {
+        let norm_proto = |raw: &str| -> String {
+            match raw.trim().to_lowercase().as_str() {
+                "veil" | "veil_quic" | "veil_hybrid" => "veil".to_string(),
+                "obscure" | "obscure_h2" | "obscure_split" | "obscure_stealth" => {
+                    "obscure".to_string()
+                }
+                "hydra" | "enigma2" | "enigma_v2" => "enigma_v2".to_string(),
+                "amneziawg" | "awg" => "amneziawg".to_string(),
+                "hysteria2" | "hy2" => "hysteria2".to_string(),
+                "wireguard" | "wg" => "wireguard".to_string(),
+                other => other.to_string(),
+            }
+        };
+        let allowed_server_ids: std::collections::HashSet<String> = val
+            .get("subscription")
+            .and_then(|s| s.get("server_ids"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let allowed_protocols: std::collections::HashSet<String> = val
+            .get("subscription")
+            .and_then(|s| s.get("protocols"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(norm_proto))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(profs_val) = val.get("profiles") {
+            if let Ok(raw_profs) = serde_json::from_value::<Vec<VpnProfile>>(profs_val.clone()) {
+                let mut filtered_profs = Vec::new();
+                let mut seen_keys: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                for mut p in raw_profs {
+                    let sid = p.premium_server_id.clone().unwrap_or_default();
+                    let np = norm_proto(&p.protocol);
+                    if !allowed_server_ids.is_empty() && !sid.is_empty() && !allowed_server_ids.contains(&sid) {
+                        continue;
+                    }
+                    if !allowed_protocols.is_empty() && !allowed_protocols.contains(&np) {
+                        continue;
+                    }
+                    if !seen_keys.insert((sid, np)) {
+                        continue;
+                    }
+                    p.is_premium = Some(true);
+                    p.pinned_on_pc = Some(false);
+                    filtered_profs.push(p);
+                }
+                prem.profiles = filtered_profs;
+            }
+        }
+        if let Some(srvs_val) = val.get("servers") {
+            if let Ok(mut srvs) = serde_json::from_value::<Vec<PremiumServerPublic>>(srvs_val.clone()) {
+                // Filter servers & their protocols strictly to match allowed subscription scope
+                srvs.retain(|s| {
+                    if !allowed_server_ids.is_empty() && !allowed_server_ids.contains(&s.id) {
+                        return false;
+                    }
+                    prem.profiles
+                        .iter()
+                        .any(|p| p.premium_server_id.as_deref() == Some(s.id.as_str()))
+                });
+                // Preserve previous ping measurements by server id and sync protocol tags
+                for s in &mut srvs {
+                    if !allowed_protocols.is_empty() {
+                        s.protocols.retain(|pr| allowed_protocols.contains(&norm_proto(pr)));
+                    }
+                    if let Some(prev) = prem.servers.iter().find(|old| old.id == s.id) {
+                        if s.ping_ms.is_none() {
+                            s.ping_ms = prev.ping_ms;
+                        }
+                    }
+                }
+                prem.servers = srvs;
+            }
+        }
+    } else {
+        prem.servers.clear();
+        prem.profiles.clear();
+    }
+
+    prem.last_sync_at = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+}
+
+#[tauri::command]
+fn premium_get_state(state: State<'_, SharedState>) -> Result<PremiumSubscriptionState, String> {
+    let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+    Ok(rt.persistent.premium.redacted_for_ui())
+}
+
+#[tauri::command]
+async fn premium_fetch_plans(
+    app: AppHandle,
+    api_url: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<PremiumSubscriptionState, String> {
+    use tauri::Emitter;
+    let resolved_url = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        let candidate = api_url
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rt.persistent.premium.api_url.trim());
+        normalize_premium_api_url(candidate)?
+    };
+
+    let endpoint = format!("{}/api/v1/public/plans", resolved_url);
+    let (status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call("GET", &endpoint, None)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if status >= 400 {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Ошибка загрузки тарифов");
+        return Err(msg.to_string());
+    }
+
+    let redacted = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        apply_premium_payload_to_state(&mut rt.persistent.premium, &val, &resolved_url, None);
+        save_persistent_state(&rt.persistent);
+        rt.persistent.premium.redacted_for_ui()
+    };
+    let _ = app.emit("state-updated", ());
+    Ok(redacted)
+}
+
+#[tauri::command]
+async fn premium_activate(
+    app: AppHandle,
+    api_url: String,
+    key: String,
+    device_name: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<PremiumSubscriptionState, String> {
+    use tauri::Emitter;
+    let normalized_url = normalize_premium_api_url(&api_url)?;
+    let clean_key = key.trim().to_uppercase();
+    if clean_key.is_empty() {
+        return Err("Введите ключ премиум-подписки".to_string());
+    }
+
+    let (hw_id, default_dev_name, _) = compute_hardware_identity();
+    let device_id = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        if rt.persistent.premium.device_id.trim().is_empty()
+            || rt.persistent.premium.device_id.starts_with("nvdev_")
+        {
+            rt.persistent.premium.device_id = hw_id.clone();
+            save_persistent_state(&rt.persistent);
+        }
+        rt.persistent.premium.device_id.clone()
+    };
+
+    let dev_name = device_name
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or(default_dev_name);
+
+    let endpoint = format!("{}/api/v1/subscription/activate", normalized_url);
+    let body = serde_json::json!({
+        "key": clean_key,
+        "device_id": device_id,
+        "device_name": dev_name,
+        "platform": premium_client_platform_tag(),
+    });
+
+    let (status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call("POST", &endpoint, Some(body))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if status >= 400 || val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Не удалось активировать премиум-подписку");
+        return Err(msg.to_string());
+    }
+
+    let redacted = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        apply_premium_payload_to_state(
+            &mut rt.persistent.premium,
+            &val,
+            &normalized_url,
+            Some(&clean_key),
+        );
+        save_persistent_state(&rt.persistent);
+        rt.persistent.premium.redacted_for_ui()
+    };
+    let _ = app.emit("state-updated", ());
+    Ok(redacted)
+}
+
+#[tauri::command]
+async fn premium_sync(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<PremiumSubscriptionState, String> {
+    use tauri::Emitter;
+    let (api_url, sub_key, device_id) = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        if rt.persistent.premium.device_id.trim().is_empty() {
+            rt.persistent.premium.device_id = format!("nvdev_{}", Uuid::new_v4().simple());
+        }
+        (
+            rt.persistent.premium.api_url.clone(),
+            rt.persistent.premium.subscription_key.clone(),
+            rt.persistent.premium.device_id.clone(),
+        )
+    };
+
+    let normalized_url = normalize_premium_api_url(&api_url)?;
+    if sub_key.trim().is_empty() {
+        return premium_fetch_plans(app, Some(normalized_url), state).await;
+    }
+
+    let endpoint = format!("{}/api/v1/subscription/sync", normalized_url);
+    let body = serde_json::json!({
+        "key": sub_key,
+        "device_id": device_id,
+        "device_name": premium_default_device_name(),
+        "platform": premium_client_platform_tag(),
+    });
+
+    let (status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call("POST", &endpoint, Some(body))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut stop_app = None;
+    let mut err_after_stop: Option<String> = None;
+    let redacted = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        if status == 403 || status == 404 {
+            apply_premium_payload_to_state(&mut rt.persistent.premium, &val, &normalized_url, None);
+            if status == 404 {
+                rt.persistent.premium.status = "revoked".to_string();
+                rt.persistent.premium.servers.clear();
+                rt.persistent.premium.profiles.clear();
+            }
+            let active_is_premium = rt.active_profile_id.as_ref().is_some_and(|aid| {
+                !rt.persistent.profiles.iter().any(|p| p.id == *aid)
+            });
+            if active_is_premium {
+                stop_app = stop_singbox_in_memory(&mut rt);
+            }
+            save_persistent_state(&rt.persistent);
+            let msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Подписка неактивна")
+                .to_string();
+            err_after_stop = Some(msg);
+            None
+        } else if status >= 400 {
+            let msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Ошибка синхронизации подписки");
+            return Err(msg.to_string());
+        } else {
+            apply_premium_payload_to_state(&mut rt.persistent.premium, &val, &normalized_url, None);
+            save_persistent_state(&rt.persistent);
+            Some(rt.persistent.premium.redacted_for_ui())
+        }
+    };
+    if let Some(msg) = err_after_stop {
+        stop_android_vpn_if_needed(stop_app).await;
+        let _ = app.emit("state-updated", ());
+        return Err(msg);
+    }
+    let _ = app.emit("state-updated", ());
+    Ok(redacted.unwrap_or_default())
+}
+
+#[tauri::command]
+async fn premium_logout(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<PremiumSubscriptionState, String> {
+    use tauri::Emitter;
+    let (api_url, sub_key, device_id) = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        (
+            rt.persistent.premium.api_url.clone(),
+            rt.persistent.premium.subscription_key.clone(),
+            rt.persistent.premium.device_id.clone(),
+        )
+    };
+
+    if !api_url.trim().is_empty() && !sub_key.trim().is_empty() && !device_id.trim().is_empty() {
+        if let Ok(norm) = normalize_premium_api_url(&api_url) {
+            let endpoint = format!("{}/api/v1/subscription/logout", norm);
+            let body = serde_json::json!({
+                "key": sub_key,
+                "device_id": device_id,
+            });
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                premium_http_call("POST", &endpoint, Some(body))
+            })
+            .await;
+        }
+    }
+
+    let mut stop_app = None;
+    let redacted = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        let active_is_premium = rt.active_profile_id.as_ref().is_some_and(|aid| {
+            rt.persistent.premium.profiles.iter().any(|p| p.id == *aid)
+        });
+        if active_is_premium {
+            stop_app = stop_singbox_in_memory(&mut rt);
+        }
+        let keep_url = rt.persistent.premium.api_url.clone();
+        let keep_dev = rt.persistent.premium.device_id.clone();
+        let keep_plans = rt.persistent.premium.plans.clone();
+        let keep_purchase = rt.persistent.premium.purchase_url.clone();
+        let keep_support = rt.persistent.premium.support_url.clone();
+        rt.persistent.premium = PremiumSubscriptionState {
+            api_url: keep_url,
+            device_id: keep_dev,
+            plans: keep_plans,
+            purchase_url: keep_purchase,
+            support_url: keep_support,
+            ..Default::default()
+        };
+        save_persistent_state(&rt.persistent);
+        rt.persistent.premium.redacted_for_ui()
+    };
+    stop_android_vpn_if_needed(stop_app).await;
+    let _ = app.emit("state-updated", ());
+    Ok(redacted)
+}
+
+#[tauri::command]
+async fn premium_ping_servers(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<PremiumSubscriptionState, String> {
+    use tauri::Emitter;
+    let targets: Vec<(String, String, u16)> = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        rt.persistent
+            .premium
+            .servers
+            .iter()
+            .filter_map(|srv| {
+                let first_prof = rt
+                    .persistent
+                    .premium
+                    .profiles
+                    .iter()
+                    .find(|p| p.premium_server_id.as_deref() == Some(srv.id.as_str()));
+                let host = srv
+                    .ping_host
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| first_prof.map(|p| p.server.as_str()))?
+                    .trim()
+                    .to_string();
+                let port = srv
+                    .ping_port
+                    .filter(|&p| p > 0)
+                    .or_else(|| first_prof.map(|p| p.port))
+                    .unwrap_or(443);
+                Some((srv.id.clone(), host, port))
+            })
+            .collect()
+    };
+
+    let measured: Vec<(String, Option<u32>)> = tauri::async_runtime::spawn_blocking(move || {
+        let handles: Vec<_> = targets
+            .into_iter()
+            .map(|(sid, host, port)| {
+                thread::spawn(move || {
+                    let clean_host = strip_ip_brackets(&host);
+                    let addr_str = if clean_host.contains(':') {
+                        format!("[{}]:{}", clean_host, port)
+                    } else {
+                        format!("{}:{}", clean_host, port)
+                    };
+                    let latency = addr_str
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut it| it.next())
+                        .and_then(|sock| {
+                            let start = Instant::now();
+                            TcpStream::connect_timeout(&sock, Duration::from_millis(1800))
+                                .ok()
+                                .map(|_| start.elapsed().as_millis().max(1) as u32)
+                        });
+                    (sid, latency)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let redacted = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        for (sid, ms) in measured {
+            if let Some(srv) = rt.persistent.premium.servers.iter_mut().find(|s| s.id == sid) {
+                srv.ping_ms = ms;
+            }
+        }
+        rt.persistent.premium.redacted_for_ui()
+    };
+    let _ = app.emit("state-updated", ());
+    Ok(redacted)
+}
+
+#[tauri::command]
+async fn premium_fetch_catalog(
+    api_url: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<Vec<PremiumServerPublic>, String> {
+    let resolved_url = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        let candidate = api_url
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rt.persistent.premium.api_url.trim());
+        normalize_premium_api_url(candidate)?
+    };
+
+    let endpoint = format!("{}/api/v1/public/plans", resolved_url);
+    let (status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call("GET", &endpoint, None)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if status >= 400 || val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Ошибка загрузки доступных локаций с Premium API");
+        return Err(msg.to_string());
+    }
+
+    let servers: Vec<PremiumServerPublic> = val
+        .get("servers")
+        .and_then(|v| serde_json::from_value::<Vec<PremiumServerPublic>>(v.clone()).ok())
+        .unwrap_or_default();
+
+    if let Ok(mut rt) = state.lock() {
+        if rt.persistent.premium.api_url.trim().is_empty() {
+            rt.persistent.premium.api_url = resolved_url;
+            save_persistent_state(&rt.persistent);
+        }
+    }
+
+    Ok(servers)
+}
+
+#[tauri::command]
+async fn premium_order_and_activate(
+    app: AppHandle,
+    api_url: Option<String>,
+    plan_name: String,
+    duration_days: u32,
+    server_id: String,
+    protocol: String,
+    state: State<'_, SharedState>,
+) -> Result<PremiumSubscriptionState, String> {
+    use tauri::Emitter;
+    let resolved_url = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        let candidate = api_url
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rt.persistent.premium.api_url.trim());
+        normalize_premium_api_url(candidate)?
+    };
+
+    let clean_server_id = server_id.trim().to_string();
+    let clean_protocol = protocol.trim().to_lowercase();
+    if clean_server_id.is_empty() {
+        return Err("Выберите локацию".to_string());
+    }
+    if clean_protocol.is_empty() {
+        return Err("Выберите протокол".to_string());
+    }
+
+    let (hw_id, dev_name, client_note) = compute_hardware_identity();
+    let endpoint = format!("{}/api/v1/subscription/order", resolved_url);
+    let body = serde_json::json!({
+        "plan_name": if plan_name.trim().is_empty() { "Premium" } else { plan_name.trim() },
+        "duration_days": duration_days.clamp(1, 3650),
+        "server_id": clean_server_id,
+        "protocol": clean_protocol,
+        "device_id": hw_id,
+        "device_name": dev_name,
+        "platform": premium_client_platform_tag(),
+        "client_note": client_note,
+    });
+
+    let (status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call("POST", &endpoint, Some(body))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if status >= 400 || val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Не удалось оформить и активировать подписку (обновите Premium API до v1.4)");
+        return Err(msg.to_string());
+    }
+
+    let raw_key = val
+        .get("raw_sub_key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty());
+
+    let redacted = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        rt.persistent.premium.device_id = hw_id;
+        apply_premium_payload_to_state(
+            &mut rt.persistent.premium,
+            &val,
+            &resolved_url,
+            raw_key.as_deref(),
+        );
+        save_persistent_state(&rt.persistent);
+        rt.persistent.premium.redacted_for_ui()
+    };
+    let _ = app.emit("state-updated", ());
+    Ok(redacted)
+}
+
+#[tauri::command]
+async fn premium_connect(
+    profile_id: String,
+    mode: String,
+    split_tunneling: bool,
+    state: State<'_, SharedState>,
+) -> Result<VpnStatus, String> {
+    connect_vpn_internal(state.inner().clone(), profile_id, mode, split_tunneling, true).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -11323,6 +12342,8 @@ pub fn run() {
             login_vps_admin,
             get_vps_admin_state,
             manage_vps_container_cmd,
+            exec_vps_console_cmd,
+            open_vps_system_terminal_cmd,
             toggle_vps_antisleep_cmd,
             toggle_vps_ufw_cmd,
             toggle_vps_block_ru_cmd,
@@ -11363,7 +12384,16 @@ pub fn run() {
             get_telemetry_report,
             set_passive_telemetry_enabled,
             clear_telemetry_history,
-            export_telemetry_file
+            export_telemetry_file,
+            premium_get_state,
+            premium_fetch_plans,
+            premium_fetch_catalog,
+            premium_order_and_activate,
+            premium_activate,
+            premium_sync,
+            premium_logout,
+            premium_ping_servers,
+            premium_connect
         ])
         .run(tauri::generate_context!())
         .expect("Ошибка запуска Tauri-приложения NeuroVeil VPN");

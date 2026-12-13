@@ -84,6 +84,11 @@ export interface VpnProfile {
   obscure_relay_url?: string | null;
   obscure_chunk_kb?: number | null;
   obscure_pool_size?: number | null;
+  is_premium?: boolean | null;
+  premium_server_id?: string | null;
+  premium_country_code?: string | null;
+  premium_country_name?: string | null;
+  premium_city?: string | null;
 }
 
 export interface RoutingConfig {
@@ -332,6 +337,7 @@ export interface AppPersistentState {
   window_scale?: number;
   passive_telemetry_enabled?: boolean;
   bridge?: BridgeConfig;
+  premium?: PremiumSubscriptionState;
 }
 
 export interface VpnStatus {
@@ -428,6 +434,12 @@ export interface VpsAdminState {
   ssh_authorized_keys?: VpsSshKeyInfo[];
   detected_ipv4?: string | null;
   detected_ipv6?: string | null;
+}
+
+export interface VpsConsoleExecResult {
+  stdout: string;
+  exit_code: number;
+  cwd: string;
 }
 
 export interface ReplaceVpsIpResult {
@@ -591,5 +603,69 @@ export interface TelemetryReportResponse {
   summaries: TelemetryProtocolSummary[];
   sessions: TelemetrySessionRecord[];
   speedtests: SpeedTestHistoryRecord[];
+}
+
+export interface PremiumPlan {
+  id: string;
+  name: string;
+  price: string;
+  period: string;
+  duration_days: number;
+  max_devices: number;
+  badge: string;
+  features: string[];
+}
+
+export interface PremiumDeviceInfo {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface PremiumServerPublic {
+  id: string;
+  name: string;
+  country_code: string;
+  country_name: string;
+  city: string;
+  online: boolean;
+  load_percent: number;
+  priority: number;
+  protocols: string[];
+  ping_ms?: number | null;
+}
+
+export interface PremiumProfileSafeView {
+  id: string;
+  name: string;
+  protocol: string;
+  server_id: string;
+  country_code: string;
+  country_name: string;
+  city: string;
+}
+
+export interface PremiumSubscriptionState {
+  api_url: string;
+  key_masked: string;
+  device_id: string;
+  status: "none" | "active" | "expired" | "revoked" | string;
+  plan_name: string;
+  expires_at: string;
+  expires_ts: number;
+  days_left: number;
+  max_devices: number;
+  used_devices: number;
+  devices: PremiumDeviceInfo[];
+  last_sync_at: string;
+  purchase_url: string;
+  support_url: string;
+  announcement: string;
+  catalog_version: number;
+  plans: PremiumPlan[];
+  servers: PremiumServerPublic[];
+  safe_profiles: PremiumProfileSafeView[];
 }
 

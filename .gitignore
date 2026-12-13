@@ -15,6 +15,11 @@ src-tauri/veil-proto/target/
 src-tauri/WixTools/
 # Автогенерируемые схемы Tauri (сам src-tauri/gen/android/ управляется локальными .gitignore)
 src-tauri/gen/schemas/
+# Админ-клиент и все его файлы разработки (никогда не выгружать на GitHub)
+admin-client/
+/admin-client/
+NeuroVeil-Admin*.exe
+admin_config.json
 .kotlin/
 .gradle/
 src-tauri/gen/android/buildSrc/build/

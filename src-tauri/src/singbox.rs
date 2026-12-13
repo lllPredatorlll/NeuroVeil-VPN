@@ -5892,6 +5892,7 @@ pub mod urlencoding {
     }
 
     /// RFC 3986 percent-decoding (preserves `+`, `=`, `&` in Base64 keys, passwords, and fragments).
+    #[allow(clippy::result_unit_err)]
     pub fn decode(input: &str) -> Result<String, ()> {
         let bytes = input.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());

@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.14"
-description = "NeuroVeil VPN Client 2.3.14 (Security, stability and protocol bugfixes across Veil/Obscure/Hydra/Enigma, Rust core, Android VPN and UI)"
+version = "2.3.15"
+description = "NeuroVeil VPN Client 2.3.15 by MoDiE Software (Premium subscriptions, VPS control panel overhaul, new NV brand icon)"
 authors = ["vlad"]
 edition = "2021"
 

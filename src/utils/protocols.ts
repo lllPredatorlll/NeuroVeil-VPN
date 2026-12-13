@@ -594,6 +594,8 @@ export function getProtocolUriScheme(protocol?: string | null): string {
 }
 
 export type VpsDeviceProtocolId =
+  | "veil"
+  | "obscure"
   | "enigma_v2"
   | "vless"
   | "enigma"
@@ -603,6 +605,8 @@ export type VpsDeviceProtocolId =
   | "hysteria2";
 
 export const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
+  "veil",
+  "obscure",
   "enigma_v2",
   "vless",
   "enigma",
@@ -621,6 +625,19 @@ export function isProtocolAvailableInContainer(
   const hasAwg31 = labels.includes("Amnezia 3.1");
   const hasVless = labels.includes("VLESS Reality");
   switch (protoKey) {
+    case "veil":
+      return (
+        labels.includes("Veil") ||
+        labels.includes("Veil Hybrid") ||
+        labels.includes("Veil QUIC")
+      );
+    case "obscure":
+      return (
+        labels.includes("Obscure") ||
+        labels.includes("Obscure Stealth") ||
+        labels.includes("Obscure Stealth H2") ||
+        labels.includes("Obscure Split-HTTP")
+      );
     case "enigma_v2":
       return labels.includes("Hydra v2") || labels.includes("Enigma v2 Hydra");
     case "vless":

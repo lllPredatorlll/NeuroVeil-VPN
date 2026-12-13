@@ -15,6 +15,7 @@ pub struct VpnProfile {
     pub auto_rotate_listen_port: Option<bool>, // Rotate local ListenPort on every connect/reconnect (Amnezia behavior)
     #[serde(default)]
     pub original_port: Option<u16>,
+    #[serde(default = "default_sni")]
     pub sni: String,
     pub insecure: bool,
     pub password: String,
@@ -158,6 +159,16 @@ pub struct VpnProfile {
     pub obscure_chunk_kb: Option<u16>,
     #[serde(default)]
     pub obscure_pool_size: Option<u16>,
+    #[serde(default)]
+    pub is_premium: Option<bool>,
+    #[serde(default)]
+    pub premium_server_id: Option<String>,
+    #[serde(default)]
+    pub premium_country_code: Option<String>,
+    #[serde(default)]
+    pub premium_country_name: Option<String>,
+    #[serde(default)]
+    pub premium_city: Option<String>,
 }
 
 impl Default for VpnProfile {
@@ -248,6 +259,11 @@ impl Default for VpnProfile {
             obscure_relay_url: None,
             obscure_chunk_kb: None,
             obscure_pool_size: None,
+            is_premium: None,
+            premium_server_id: None,
+            premium_country_code: None,
+            premium_country_name: None,
+            premium_city: None,
         }
     }
 }
@@ -762,6 +778,8 @@ pub struct AppPersistentState {
     pub passive_telemetry_enabled: bool,
     #[serde(default)]
     pub bridge: BridgeConfig,
+    #[serde(default)]
+    pub premium: PremiumSubscriptionState,
 }
 
 fn default_window_scale() -> f64 {
@@ -789,6 +807,7 @@ impl Default for AppPersistentState {
             window_scale: 1.0,
             passive_telemetry_enabled: true,
             bridge: BridgeConfig::default(),
+            premium: PremiumSubscriptionState::default(),
         }
     }
 }
@@ -917,7 +936,9 @@ pub struct VpsCredentials {
     pub password: String,
     #[serde(default = "default_vless_port")]
     pub vless_port: u16,
+    #[serde(default = "default_hy2_port")]
     pub hy2_port: u16,
+    #[serde(default = "default_tuic_port")]
     pub tuic_port: u16,
     #[serde(default = "default_ss_port")]
     pub ss_port: u16,
@@ -1005,6 +1026,7 @@ pub struct VpsCredentials {
     pub awg2_h3: Option<String>,
     #[serde(default)]
     pub awg2_h4: Option<String>,
+    #[serde(default = "default_sni")]
     pub sni: String,
     #[serde(default = "default_reality_sni")]
     pub reality_sni: String,
@@ -1076,6 +1098,7 @@ pub struct VpsCredentials {
     pub ipv6_host: Option<String>,
     #[serde(default = "default_true")]
     pub enable_ipv6_tunnel: bool,
+    #[serde(default)]
     pub enable_salamander: bool,
     #[serde(default)]
     pub enable_port_hopping: bool,
@@ -1099,6 +1122,18 @@ pub struct VpsCredentials {
 
 fn default_ssh_auth_mode() -> String {
     "password".to_string()
+}
+
+fn default_hy2_port() -> u16 {
+    8443
+}
+
+fn default_tuic_port() -> u16 {
+    8444
+}
+
+fn default_sni() -> String {
+    "www.bing.com".to_string()
 }
 
 fn default_enigma_port() -> u16 {
@@ -1254,6 +1289,13 @@ pub struct VpsAdminState {
     pub detected_ipv4: Option<String>,
     #[serde(default)]
     pub detected_ipv6: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpsConsoleExecResult {
+    pub stdout: String,
+    pub exit_code: i32,
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1466,5 +1508,262 @@ pub struct TelemetryReportResponse {
     pub summaries: Vec<TelemetryProtocolSummary>,
     pub sessions: Vec<TelemetrySessionRecord>,
     pub speedtests: Vec<SpeedTestHistoryRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PremiumPlan {
+    pub id: String,
+    pub name: String,
+    pub price: String,
+    pub period: String,
+    #[serde(default)]
+    pub duration_days: u32,
+    #[serde(default = "default_premium_max_devices")]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+fn default_premium_max_devices() -> u32 {
+    3
+}
+
+pub fn default_premium_plans() -> Vec<PremiumPlan> {
+    vec![
+        PremiumPlan {
+            id: "plan_1m".to_string(),
+            name: "1 месяц".to_string(),
+            price: "299 ₽".to_string(),
+            period: "30 дней".to_string(),
+            duration_days: 30,
+            max_devices: 3,
+            badge: String::new(),
+            features: vec![
+                "Все премиум-локации без ограничений".to_string(),
+                "Veil Hybrid, Obscure Stealth, Hydra v2, VLESS".to_string(),
+                "До 3 устройств одновременно".to_string(),
+                "Высокая скорость без лимита трафика".to_string(),
+            ],
+        },
+        PremiumPlan {
+            id: "plan_3m".to_string(),
+            name: "3 месяца".to_string(),
+            price: "749 ₽".to_string(),
+            period: "90 дней".to_string(),
+            duration_days: 90,
+            max_devices: 5,
+            badge: "Популярный".to_string(),
+            features: vec![
+                "Экономия 17% от базового тарифа".to_string(),
+                "Приоритетные каналы и автообход DPI".to_string(),
+                "До 5 устройств (ПК + Android)".to_string(),
+                "Мгновенное переключение стран в 1 клик".to_string(),
+            ],
+        },
+        PremiumPlan {
+            id: "plan_12m".to_string(),
+            name: "1 год".to_string(),
+            price: "2 490 ₽".to_string(),
+            period: "365 дней".to_string(),
+            duration_days: 365,
+            max_devices: 7,
+            badge: "Выгодно -30%".to_string(),
+            features: vec![
+                "Максимальная скидка на весь год".to_string(),
+                "До 7 устройств одновременно".to_string(),
+                "Доступ ко всем новым серверам и протоколам".to_string(),
+                "Приоритетная поддержка в Telegram".to_string(),
+            ],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PremiumDeviceInfo {
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub first_seen_at: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PremiumServerPublic {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub country_code: String,
+    #[serde(default)]
+    pub country_name: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default = "default_true")]
+    pub online: bool,
+    #[serde(default)]
+    pub load_percent: u8,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub ping_ms: Option<u32>,
+    #[serde(default)]
+    pub ping_host: Option<String>,
+    #[serde(default)]
+    pub ping_port: Option<u16>,
+}
+
+/// Safe metadata-only view of a Premium VPN profile exposed to the frontend UI.
+/// Never includes server IP, port, password, UUID, keybook, or raw URI.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PremiumProfileSafeView {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub country_code: String,
+    #[serde(default)]
+    pub country_name: String,
+    #[serde(default)]
+    pub city: String,
+}
+
+/// Unique built-in client sync token shared between the official NeuroVeil VPN client
+/// and the Premium API deployed by NeuroVeil Admin (`NV_CLIENT_TOKEN` / `X-Client-Token`).
+pub const PREMIUM_CLIENT_APP_TOKEN: &str =
+    "nv_cli_9d38109c164137dc90f8b9dde799daa7a56646b726411e47a85e7527459d2d8b";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PremiumSubscriptionState {
+    #[serde(default)]
+    pub api_url: String,
+    #[serde(default)]
+    pub subscription_key: String,
+    #[serde(default)]
+    pub key_masked: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default = "default_premium_status")]
+    pub status: String, // "none" | "active" | "expired" | "revoked"
+    #[serde(default)]
+    pub plan_name: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub expires_ts: i64,
+    #[serde(default)]
+    pub days_left: u32,
+    #[serde(default)]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub used_devices: u32,
+    #[serde(default)]
+    pub devices: Vec<PremiumDeviceInfo>,
+    #[serde(default)]
+    pub last_sync_at: String,
+    #[serde(default = "default_purchase_url")]
+    pub purchase_url: String,
+    #[serde(default = "default_support_url")]
+    pub support_url: String,
+    #[serde(default)]
+    pub announcement: String,
+    #[serde(default)]
+    pub catalog_version: u32,
+    #[serde(default = "default_premium_plans")]
+    pub plans: Vec<PremiumPlan>,
+    #[serde(default)]
+    pub servers: Vec<PremiumServerPublic>,
+    /// Internal full VPN profiles used strictly inside Rust backend for connecting.
+    /// Cleared before sending to frontend UI so secrets/URIs cannot be extracted.
+    #[serde(default)]
+    pub profiles: Vec<VpnProfile>,
+    /// Safe metadata-only list exposed to the UI.
+    #[serde(default)]
+    pub safe_profiles: Vec<PremiumProfileSafeView>,
+}
+
+fn default_premium_status() -> String {
+    "none".to_string()
+}
+
+fn default_purchase_url() -> String {
+    "https://t.me/neuroveil_vpn_bot".to_string()
+}
+
+fn default_support_url() -> String {
+    "https://t.me/neuroveil_support".to_string()
+}
+
+impl Default for PremiumSubscriptionState {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            subscription_key: String::new(),
+            key_masked: String::new(),
+            device_id: String::new(),
+            status: default_premium_status(),
+            plan_name: String::new(),
+            expires_at: String::new(),
+            expires_ts: 0,
+            days_left: 0,
+            max_devices: 0,
+            used_devices: 0,
+            devices: vec![],
+            last_sync_at: String::new(),
+            purchase_url: default_purchase_url(),
+            support_url: default_support_url(),
+            announcement: String::new(),
+            catalog_version: 0,
+            plans: default_premium_plans(),
+            servers: vec![],
+            profiles: vec![],
+            safe_profiles: vec![],
+        }
+    }
+}
+
+impl PremiumSubscriptionState {
+    /// Returns a UI-safe clone with all raw VPN secrets, hostnames, ports, URIs, and keybooks stripped.
+    pub fn redacted_for_ui(&self) -> Self {
+        let mut out = self.clone();
+        out.safe_profiles = self
+            .profiles
+            .iter()
+            .map(|p| PremiumProfileSafeView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                protocol: p.protocol.clone(),
+                server_id: p.premium_server_id.clone().unwrap_or_default(),
+                country_code: p.premium_country_code.clone().unwrap_or_default(),
+                country_name: p.premium_country_name.clone().unwrap_or_default(),
+                city: p.premium_city.clone().unwrap_or_default(),
+            })
+            .collect();
+        out.profiles.clear();
+        // Strip ping_host/ping_port from UI server cards so raw IPs aren't exposed
+        for s in &mut out.servers {
+            s.ping_host = None;
+            s.ping_port = None;
+        }
+        // Mask subscription key in UI state (keep raw key only in Rust persistent state)
+        if !out.subscription_key.is_empty() && out.key_masked.is_empty() {
+            let k = out.subscription_key.trim();
+            out.key_masked = if k.len() > 8 {
+                format!("{}-••••-{}", &k[..7], &k[k.len() - 4..])
+            } else {
+                "****".to_string()
+            };
+        }
+        out.subscription_key.clear();
+        out
+    }
 }
 
