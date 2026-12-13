@@ -9366,19 +9366,27 @@ async fn download_and_install_update(
             emit_update_progress(&app, "restarting", final_total, final_total, 0);
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
-            let installer_str = installer_path.to_string_lossy().to_string();
-            let mut cmd = Command::new("cmd");
-            if ext == "msi" {
-                cmd.args([
-                    "/C",
-                    &format!("ping 127.0.0.1 -n 2 > nul & msiexec /i \"{}\"", installer_str),
-                ]);
+            let pid = std::process::id();
+            let inst_escaped = installer_path.to_string_lossy().replace('\'', "''");
+            let ps_cmd = if ext == "msi" {
+                format!(
+                    "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                     Start-Sleep -Milliseconds 300; \
+                     Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '{inst}')",
+                    pid = pid,
+                    inst = inst_escaped,
+                )
             } else {
-                cmd.args([
-                    "/C",
-                    &format!("ping 127.0.0.1 -n 2 > nul & start \"\" \"{}\"", installer_str),
-                ]);
-            }
+                format!(
+                    "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                     Start-Sleep -Milliseconds 300; \
+                     Start-Process -FilePath '{inst}'",
+                    pid = pid,
+                    inst = inst_escaped,
+                )
+            };
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd]);
             #[cfg(target_os = "windows")]
             cmd.creation_flags(CREATE_NO_WINDOW);
             let _ = cmd.spawn();
@@ -9428,14 +9436,14 @@ async fn download_and_install_update(
                 })?;
 
                 let ps1_escaped = ps1_path.to_string_lossy().replace('\'', "''");
-                let mut elev = Command::new("powershell");
+                let mut elev = Command::new("powershell.exe");
                 elev.args([
                     "-NoProfile",
                     "-WindowStyle",
                     "Hidden",
                     "-Command",
                     &format!(
-                        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"'",
+                        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', '{}')",
                         ps1_escaped
                     ),
                 ]);
@@ -9478,16 +9486,20 @@ async fn download_and_install_update(
         emit_update_progress(&app, "restarting", final_total, final_total, 0);
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
-        let current_exe_str = current_exe.to_string_lossy().to_string();
-        let old_exe_str = old_exe.to_string_lossy().to_string();
-        let mut cmd = Command::new("cmd");
-        cmd.args([
-            "/C",
-            &format!(
-                "ping 127.0.0.1 -n 2 > nul & del /F /Q \"{}\" > nul 2>&1 & start \"\" \"{}\"",
-                old_exe_str, current_exe_str
-            ),
-        ]);
+        let pid = std::process::id();
+        let current_exe_escaped = current_exe.to_string_lossy().replace('\'', "''");
+        let old_exe_escaped = old_exe.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+             Start-Sleep -Milliseconds 300; \
+             Remove-Item -LiteralPath '{old}' -Force -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath '{cur}'",
+            pid = pid,
+            old = old_exe_escaped,
+            cur = current_exe_escaped,
+        );
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd]);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = cmd.spawn();
