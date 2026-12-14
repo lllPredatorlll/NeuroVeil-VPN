@@ -160,10 +160,53 @@ jobs:
           name: android-apk
           path: NeuroVeil-VPN-*-arm64.apk
 
+  build-windows:
+    name: Build Windows Portable & NSIS Installer
+    runs-on: windows-latest
+    needs: [build-veil-srv]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows portable & NSIS installer
+        env:
+          VERSION: ${{ needs.build-veil-srv.outputs.version }}
+        shell: pwsh
+        run: |
+          npx tauri build --bundles nsis
+          Copy-Item -Force "src-tauri/target/release/neuroveil-vpn-v2.exe" "NeuroVeil.exe"
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $setup) {
+            throw "NSIS setup installer was not produced!"
+          }
+          $outSetup = "NeuroVeil-VPN-v$($env:VERSION)-x64-setup.exe"
+          Copy-Item -Force $setup.FullName $outSetup
+          Get-Item "NeuroVeil.exe", $outSetup | Select-Object Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist
+          path: |
+            NeuroVeil.exe
+            NeuroVeil-VPN-*-x64-setup.exe
+
   release:
     name: Create or Update Release
     runs-on: ubuntu-latest
-    needs: [build-veil-srv, build-android]
+    needs: [build-veil-srv, build-android, build-windows]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
