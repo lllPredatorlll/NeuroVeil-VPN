@@ -109,6 +109,7 @@ import {
   generateRandomAwg31Params,
   downloadTextFile,
   parseIntOrFallback,
+  parseRoutingListText,
 } from "./utils/formatters";
 import {
   LIGHT_PROTOCOL_COLORS,
@@ -888,7 +889,6 @@ export default function App() {
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [newPresetName, setNewPresetName] = useState("");
   const [isApplyingPreset, setIsApplyingPreset] = useState(false);
-  const [confirmResetPresets, setConfirmResetPresets] = useState(false);
 
   // Backup & Factory Reset state
   const [backupBusy, setBackupBusy] = useState<"idle" | "export" | "import">("idle");
@@ -2292,22 +2292,10 @@ export default function App() {
     const nextRouting: RoutingConfig = {
       ...routing,
       split_tunneling: nextSplit,
-      direct_domains: directDomainsText
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      proxy_domains: proxyDomainsText
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      direct_ips: directIpsText
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      proxy_ips: proxyIpsText
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean),
+      direct_domains: parseRoutingListText(directDomainsText),
+      proxy_domains: parseRoutingListText(proxyDomainsText),
+      direct_ips: parseRoutingListText(directIpsText),
+      proxy_ips: parseRoutingListText(proxyIpsText),
       direct_processes: directProcessesList,
       proxy_processes: proxyProcessesList,
     };
@@ -4039,22 +4027,10 @@ export default function App() {
     override?: Partial<RoutingConfig>
   ): RoutingConfig => ({
     ...routing,
-    direct_domains: directDomainsText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    proxy_domains: proxyDomainsText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    direct_ips: directIpsText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
-    proxy_ips: proxyIpsText
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    direct_domains: parseRoutingListText(directDomainsText),
+    proxy_domains: parseRoutingListText(proxyDomainsText),
+    direct_ips: parseRoutingListText(directIpsText),
+    proxy_ips: parseRoutingListText(proxyIpsText),
     direct_processes: directProcessesList,
     proxy_processes: proxyProcessesList,
     ...override,
@@ -4282,10 +4258,31 @@ export default function App() {
     setActivePresetId(preset.id);
     setProxyProcessesList(preset.proxy_processes);
     setDirectProcessesList(preset.direct_processes);
+    const nextProxyDomains = Array.isArray(preset.proxy_domains)
+      ? preset.proxy_domains
+      : parseRoutingListText(proxyDomainsText);
+    const nextDirectDomains = Array.isArray(preset.direct_domains)
+      ? preset.direct_domains
+      : parseRoutingListText(directDomainsText);
+    const nextProxyIps = Array.isArray(preset.proxy_ips)
+      ? preset.proxy_ips
+      : parseRoutingListText(proxyIpsText);
+    const nextDirectIps = Array.isArray(preset.direct_ips)
+      ? preset.direct_ips
+      : parseRoutingListText(directIpsText);
+    if (Array.isArray(preset.proxy_domains)) setProxyDomainsText(nextProxyDomains.join("\n"));
+    if (Array.isArray(preset.direct_domains)) setDirectDomainsText(nextDirectDomains.join("\n"));
+    if (Array.isArray(preset.proxy_ips)) setProxyIpsText(nextProxyIps.join("\n"));
+    if (Array.isArray(preset.direct_ips)) setDirectIpsText(nextDirectIps.join("\n"));
+
     const updatedRouting = buildCurrentRoutingObject({
       default_outbound: preset.default_outbound,
       proxy_processes: preset.proxy_processes,
       direct_processes: preset.direct_processes,
+      proxy_domains: nextProxyDomains,
+      direct_domains: nextDirectDomains,
+      proxy_ips: nextProxyIps,
+      direct_ips: nextDirectIps,
       split_tunneling: true,
     });
     setRouting(updatedRouting);
@@ -4332,13 +4329,22 @@ export default function App() {
       routing.default_outbound ||
       "direct";
 
+    const curProxyDomains = parseRoutingListText(proxyDomainsText);
+    const curDirectDomains = parseRoutingListText(directDomainsText);
+    const curProxyIps = parseRoutingListText(proxyIpsText);
+    const curDirectIps = parseRoutingListText(directIpsText);
+
     const newPreset: RoutingPreset = {
       id: `custom-preset-${Date.now()}`,
       name: trimmed,
-      description: `Пользовательский набор (${proxyProcessesList.length} через VPN, ${directProcessesList.length} мимо VPN)`,
+      description: `Пользовательский набор (${proxyProcessesList.length} прог. VPN, ${directProcessesList.length} прог. мимо, ${curProxyDomains.length + curDirectDomains.length} доменов, ${curProxyIps.length + curDirectIps.length} IP)`,
       default_outbound: effectiveOutbound,
       proxy_processes: [...proxyProcessesList],
       direct_processes: [...directProcessesList],
+      proxy_domains: curProxyDomains,
+      direct_domains: curDirectDomains,
+      proxy_ips: curProxyIps,
+      direct_ips: curDirectIps,
       is_builtin: false,
     };
 
@@ -4386,11 +4392,20 @@ export default function App() {
     const current = routingPresets.find((p) => p.id === activePresetId);
     if (!current) return;
 
+    const curProxyDomains = parseRoutingListText(proxyDomainsText);
+    const curDirectDomains = parseRoutingListText(directDomainsText);
+    const curProxyIps = parseRoutingListText(proxyIpsText);
+    const curDirectIps = parseRoutingListText(directIpsText);
+
     const updatedPreset: RoutingPreset = {
       ...current,
       default_outbound: routing.default_outbound || current.default_outbound,
       proxy_processes: [...proxyProcessesList],
       direct_processes: [...directProcessesList],
+      proxy_domains: curProxyDomains,
+      direct_domains: curDirectDomains,
+      proxy_ips: curProxyIps,
+      direct_ips: curDirectIps,
       is_builtin: false,
     };
 
@@ -4404,6 +4419,10 @@ export default function App() {
         default_outbound: updatedPreset.default_outbound,
         proxy_processes: updatedPreset.proxy_processes,
         direct_processes: updatedPreset.direct_processes,
+        proxy_domains: curProxyDomains,
+        direct_domains: curDirectDomains,
+        proxy_ips: curProxyIps,
+        direct_ips: curDirectIps,
       });
       setRouting(updatedRouting);
       setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
@@ -4414,16 +4433,16 @@ export default function App() {
           profileId: targetPid || null,
         });
         setStatus(newStatus);
-        showNotice("success", `⚡ Предустановка «${updatedPreset.name}» обновлена и применена на лету!`);
+        showNotice("success", `⚡ Предустановка «${updatedPreset.name}» сохранена и применена на лету!`);
       } else {
         await invoke<RoutingConfig>("save_routing_config", {
           routing: updatedRouting,
           profileId: targetPid || null,
         });
-        showNotice("success", `Предустановка «${updatedPreset.name}» обновлена`);
+        showNotice("success", `Изменения сохранены в предустановку «${updatedPreset.name}»`);
       }
     } catch (err: any) {
-      showNotice("error", `Ошибка обновления: ${String(err)}`);
+      showNotice("error", `Ошибка сохранения: ${String(err)}`);
     }
   };
 
@@ -4441,48 +4460,6 @@ export default function App() {
       showNotice("error", `Ошибка удаления: ${String(err)}`);
     }
   };
-
-  const handleResetPresets = async () => {
-    try {
-      const updatedList = await invoke<RoutingPreset[]>("reset_routing_presets");
-      setRoutingPresets(updatedList);
-      showNotice("success", "Стандартные предустановки восстановлены");
-    } catch (err: any) {
-      showNotice("error", `Ошибка: ${String(err)}`);
-    }
-  };
-
-  const handleApplyOnTheFly = async () => {
-    const targetPid = routingProfileId || selectedProfileId || profiles[0]?.id;
-    const updatedRouting = buildCurrentRoutingObject();
-    setRouting(updatedRouting);
-    setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
-    setIsApplyingPreset(true);
-    try {
-      if (status.connected || status.is_connecting) {
-        const newStatus = await invoke<VpnStatus>("apply_routing_on_the_fly", {
-          routing: updatedRouting,
-          profileId: targetPid || null,
-          presetId: activePresetId || null,
-        });
-        setStatus(newStatus);
-        showNotice("success", "⚡ Правила маршрутизации применены к VPN на лету!");
-      } else {
-        const saved = await invoke<RoutingConfig>("save_routing_config", {
-          routing: updatedRouting,
-          profileId: targetPid || null,
-        });
-        setRouting(saved);
-        showNotice("success", "Правила сохранены");
-      }
-    } catch (err: any) {
-      showNotice("error", `Ошибка: ${String(err)}`);
-    } finally {
-      setIsApplyingPreset(false);
-    }
-  };
-
-
 
   const renderProtocolBadge = (protocol: string, version?: string | null) => (
     <ProtocolBadge protocol={protocol} version={version} lightTheme={isLightTheme} />
@@ -8484,23 +8461,25 @@ export default function App() {
                   </div>
 
                   <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                      <Globe className="w-3.5 h-3.5" />
-                      <span>Домены ЧЕРЕЗ VPN (по одному на строку)</span>
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 shrink-0" />
+                        <span>Домены ЧЕРЕЗ VPN (через запятую или с новой строки)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-cyan-300/80">
+                        {parseRoutingListText(proxyDomainsText).length}
+                      </span>
                     </label>
                     <textarea
                       rows={3}
                       value={proxyDomainsText}
-                      placeholder="youtube.com&#10;discord.com&#10;openai.com"
+                      placeholder="youtube.com, discord.com, openai.com&#10;или по одному на строку"
                       onChange={(e) => {
                         const val = e.target.value;
                         setProxyDomainsText(val);
                         scheduleRoutingTextAutoSave(
                           buildCurrentRoutingObject({
-                            proxy_domains: val
-                              .split("\n")
-                              .map((s) => s.trim())
-                              .filter(Boolean),
+                            proxy_domains: parseRoutingListText(val),
                           })
                         );
                       }}
@@ -8510,23 +8489,25 @@ export default function App() {
                   </div>
 
                   <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>IP-адреса и подсети CIDR ЧЕРЕЗ VPN</span>
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 shrink-0" />
+                        <span>IP-адреса и подсети CIDR ЧЕРЕЗ VPN (через запятую или с новой строки)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-cyan-300/80">
+                        {parseRoutingListText(proxyIpsText).length}
+                      </span>
                     </label>
                     <textarea
                       rows={3}
                       value={proxyIpsText}
-                      placeholder="1.1.1.1&#10;8.8.8.8&#10;149.154.160.0/20"
+                      placeholder="1.1.1.1, 8.8.8.8, 149.154.160.0/20"
                       onChange={(e) => {
                         const val = e.target.value;
                         setProxyIpsText(val);
                         scheduleRoutingTextAutoSave(
                           buildCurrentRoutingObject({
-                            proxy_ips: val
-                              .split("\n")
-                              .map((s) => s.trim())
-                              .filter(Boolean),
+                            proxy_ips: parseRoutingListText(val),
                           })
                         );
                       }}
@@ -8664,23 +8645,25 @@ export default function App() {
                   </div>
 
                   <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                      <Globe className="w-3.5 h-3.5" />
-                      <span>Домены МИМО VPN (по одному на строку)</span>
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 shrink-0" />
+                        <span>Домены МИМО VPN (через запятую или с новой строки)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-emerald-300/80">
+                        {parseRoutingListText(directDomainsText).length}
+                      </span>
                     </label>
                     <textarea
                       rows={3}
                       value={directDomainsText}
-                      placeholder=".ru&#10;vk.com&#10;yandex.ru"
+                      placeholder=".ru, vk.com, yandex.ru&#10;или по одному на строку"
                       onChange={(e) => {
                         const val = e.target.value;
                         setDirectDomainsText(val);
                         scheduleRoutingTextAutoSave(
                           buildCurrentRoutingObject({
-                            direct_domains: val
-                              .split("\n")
-                              .map((s) => s.trim())
-                              .filter(Boolean),
+                            direct_domains: parseRoutingListText(val),
                           })
                         );
                       }}
@@ -8690,23 +8673,25 @@ export default function App() {
                   </div>
 
                   <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>IP-адреса и подсети CIDR МИМО VPN</span>
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between gap-1.5">
+                      <span className="flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 shrink-0" />
+                        <span>IP-адреса и подсети CIDR МИМО VPN (через запятую или с новой строки)</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-emerald-300/80">
+                        {parseRoutingListText(directIpsText).length}
+                      </span>
                     </label>
                     <textarea
                       rows={3}
                       value={directIpsText}
-                      placeholder="192.168.0.0/16&#10;10.0.0.0/8"
+                      placeholder="192.168.0.0/16, 10.0.0.0/8"
                       onChange={(e) => {
                         const val = e.target.value;
                         setDirectIpsText(val);
                         scheduleRoutingTextAutoSave(
                           buildCurrentRoutingObject({
-                            direct_ips: val
-                              .split("\n")
-                              .map((s) => s.trim())
-                              .filter(Boolean),
+                            direct_ips: parseRoutingListText(val),
                           })
                         );
                       }}
@@ -13235,16 +13220,51 @@ export default function App() {
           const activeProcessesCount = isOnlySelectedMode
             ? proxyProcessesList.length
             : directProcessesList.length;
-          const activeDomainsCount = (isOnlySelectedMode ? proxyDomainsText : directDomainsText)
-            .split("\n")
-            .map((s) => s.trim())
-            .filter(Boolean).length;
-          const activeIpsCount = (isOnlySelectedMode ? proxyIpsText : directIpsText)
-            .split("\n")
-            .map((s) => s.trim())
-            .filter(Boolean).length;
+          const activeDomainsCount = parseRoutingListText(
+            isOnlySelectedMode ? proxyDomainsText : directDomainsText
+          ).length;
+          const activeIpsCount = parseRoutingListText(
+            isOnlySelectedMode ? proxyIpsText : directIpsText
+          ).length;
           const currentActivePreset = routingPresets.find((p) => p.id === activePresetId) || null;
           const canUpdatePreset = Boolean(currentActivePreset && !currentActivePreset.is_builtin);
+          const presetHasUnsavedChanges = (() => {
+            if (!canUpdatePreset || !currentActivePreset) return false;
+            const sameArr = (a: string[], b: string[]) =>
+              a.length === b.length && a.every((v, i) => v === b[i]);
+            if (
+              (routing.default_outbound || "proxy") !== currentActivePreset.default_outbound ||
+              !sameArr(proxyProcessesList, currentActivePreset.proxy_processes || []) ||
+              !sameArr(directProcessesList, currentActivePreset.direct_processes || [])
+            ) {
+              return true;
+            }
+            if (
+              Array.isArray(currentActivePreset.proxy_domains) &&
+              !sameArr(parseRoutingListText(proxyDomainsText), currentActivePreset.proxy_domains)
+            ) {
+              return true;
+            }
+            if (
+              Array.isArray(currentActivePreset.direct_domains) &&
+              !sameArr(parseRoutingListText(directDomainsText), currentActivePreset.direct_domains)
+            ) {
+              return true;
+            }
+            if (
+              Array.isArray(currentActivePreset.proxy_ips) &&
+              !sameArr(parseRoutingListText(proxyIpsText), currentActivePreset.proxy_ips)
+            ) {
+              return true;
+            }
+            if (
+              Array.isArray(currentActivePreset.direct_ips) &&
+              !sameArr(parseRoutingListText(directIpsText), currentActivePreset.direct_ips)
+            ) {
+              return true;
+            }
+            return false;
+          })();
 
           return (
             <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 animate-tab-enter">
@@ -13466,29 +13486,31 @@ export default function App() {
                     isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
-                        <span>Предустановки маршрутизации</span>
-                        {status.connected && (
-                          <span
-                            className={`text-[9.5px] px-1.5 py-0.5 rounded-full border font-semibold normal-case tracking-normal ${
-                              isLightTheme
-                                ? "bg-emerald-600/12 text-emerald-700 border-emerald-600/35"
-                                : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                            }`}
-                          >
-                            На лету
-                          </span>
-                        )}
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
+                          <span>Предустановки маршрутизации</span>
+                          {status.connected && (
+                            <span
+                              className={`text-[9.5px] px-1.5 py-0.5 rounded-full border font-semibold normal-case tracking-normal ${
+                                isLightTheme
+                                  ? "bg-emerald-600/12 text-emerald-700 border-emerald-600/35"
+                                  : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                              }`}
+                            >
+                              На лету
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Переключение наборов программ, доменов и IP в один клик
+                        </p>
                       </div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        Переключение готовых списков программ в один клик
-                      </p>
                     </div>
 
-                    {/* Панель действий: [ + ] слева от [ ↻ ], [ Применить ] справа от [ ↻ ] */}
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    {/* Панель действий: [ + Новый ] [ 💾 Сохранить ] */}
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         type="button"
                         onClick={() => {
@@ -13498,42 +13520,32 @@ export default function App() {
                             routing.default_outbound || "direct"
                           );
                         }}
-                        className="routing-icon-btn w-8 h-8 rounded-xl flex items-center justify-center transition cursor-pointer shrink-0"
-                        title="Создать предустановку"
+                        className="routing-icon-btn h-8 px-2.5 rounded-xl text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer shrink-0"
+                        title="Создать новую предустановку из текущих правил"
                       >
-                        <Plus className="w-4 h-4" />
+                        <Plus className="w-3.5 h-3.5 shrink-0" />
+                        <span>Новый</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={handleUpdateCurrentPreset}
                         disabled={!canUpdatePreset}
-                        className="routing-icon-btn w-8 h-8 rounded-xl flex items-center justify-center transition cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed"
-                        title={
-                          canUpdatePreset
-                            ? `Обновить предустановку «${currentActivePreset?.name}»`
-                            : "Выберите пользовательскую предустановку, чтобы обновить её"
-                        }
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handleApplyOnTheFly}
-                        disabled={isApplyingPreset}
-                        className={`h-8 px-3 rounded-xl border text-[11.5px] font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 shrink-0 ${
-                          isLightTheme
-                            ? "bg-emerald-600/15 hover:bg-emerald-600/25 border-emerald-600/40 text-emerald-700"
-                            : "bg-emerald-500/18 hover:bg-emerald-500/28 border-emerald-500/45 text-emerald-300"
+                        className={`h-8 px-2.5 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${
+                          canUpdatePreset && presetHasUnsavedChanges
+                            ? isLightTheme
+                              ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/50 text-amber-700"
+                              : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/50 text-amber-300"
+                            : "routing-icon-btn"
                         }`}
                         title={
-                          status.connected
-                            ? "Применить текущие списки программ к работающему VPN"
-                            : "Сохранить текущие списки программ"
+                          canUpdatePreset
+                            ? `Сохранить текущие правила в предустановку «${currentActivePreset?.name}»`
+                            : "Выберите предустановку, чтобы сохранить в неё изменения"
                         }
                       >
-                        <span>{isApplyingPreset ? "Применяю..." : "Применить"}</span>
+                        <Save className="w-3.5 h-3.5 shrink-0" />
+                        <span>Сохранить</span>
                       </button>
                     </div>
                   </div>
@@ -13544,7 +13556,12 @@ export default function App() {
                       {routingPresets.map((pr) => {
                         const isActive = activePresetId === pr.id;
                         const totalCount =
-                          (pr.proxy_processes || []).length + (pr.direct_processes || []).length;
+                          (pr.proxy_processes || []).length +
+                          (pr.direct_processes || []).length +
+                          (pr.proxy_domains || []).length +
+                          (pr.direct_domains || []).length +
+                          (pr.proxy_ips || []).length +
+                          (pr.direct_ips || []).length;
                         return (
                           <div
                             key={pr.id}
@@ -13604,11 +13621,11 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="text-[11.5px] text-slate-400 py-1">
-                      Предустановок пока нет — нажмите «+», чтобы сохранить текущие списки.
+                      Предустановок пока нет — нажмите «Новый», чтобы сохранить текущие списки.
                     </div>
                   )}
 
-                  {/* Нижняя строка: активный пресет и сброс стандартных */}
+                  {/* Нижняя строка: активный пресет */}
                   <div
                     className={`pt-2.5 text-[11px] text-slate-400 flex items-center justify-between gap-2 flex-wrap border-t ${
                       isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
@@ -13619,37 +13636,16 @@ export default function App() {
                       <span className="font-semibold text-white truncate">
                         {currentActivePreset?.name || "Пользовательская"}
                       </span>
+                      {presetHasUnsavedChanges && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-400/35 text-amber-300 font-semibold shrink-0">
+                          есть изменения
+                        </span>
+                      )}
                     </div>
-
-                    {confirmResetPresets ? (
-                      <div className="flex items-center gap-1.5 bg-rose-500/10 border border-rose-500/35 rounded-lg px-2 py-0.5">
-                        <span className="text-[10.5px] text-rose-300 font-semibold">Сбросить?</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConfirmResetPresets(false);
-                            void handleResetPresets();
-                          }}
-                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer keep-white"
-                        >
-                          Да
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmResetPresets(false)}
-                          className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-medium transition cursor-pointer"
-                        >
-                          Отмена
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmResetPresets(true)}
-                        className="text-[11px] text-slate-400 hover:text-cyan-300 transition shrink-0 cursor-pointer"
-                      >
-                        Сбросить пресеты
-                      </button>
+                    {isApplyingPreset && (
+                      <span className="text-[10.5px] text-emerald-400 font-semibold animate-pulse">
+                        Применение...
+                      </span>
                     )}
                   </div>
                 </div>

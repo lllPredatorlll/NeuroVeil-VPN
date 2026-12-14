@@ -155,6 +155,11 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
             .collect();
         merged_presets.extend(user_presets);
         state.routing_presets = merged_presets;
+        if let Some(ref active_id) = state.active_preset_id {
+            if !state.routing_presets.iter().any(|p| &p.id == active_id) {
+                state.active_preset_id = None;
+            }
+        }
         return Some(state);
     }
     None
@@ -4396,10 +4401,15 @@ fn get_routing_presets(state: State<'_, SharedState>) -> Result<Vec<RoutingPrese
 #[tauri::command]
 fn save_routing_preset(
     app: AppHandle,
-    preset: RoutingPreset,
+    mut preset: RoutingPreset,
     state: State<'_, SharedState>,
 ) -> Result<Vec<RoutingPreset>, String> {
     use tauri::Emitter;
+    preset.proxy_domains = preset.proxy_domains.map(|v| models::normalize_routing_list(&v));
+    preset.direct_domains = preset.direct_domains.map(|v| models::normalize_routing_list(&v));
+    preset.proxy_ips = preset.proxy_ips.map(|v| models::normalize_routing_list(&v));
+    preset.direct_ips = preset.direct_ips.map(|v| models::normalize_routing_list(&v));
+
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
     let preset_clone = preset.clone();
     if let Some(pos) = rt.persistent.routing_presets.iter().position(|p| p.id == preset.id) {
@@ -4413,6 +4423,18 @@ fn save_routing_preset(
     rt.persistent.routing.default_outbound = preset_clone.default_outbound.clone();
     rt.persistent.routing.proxy_processes = preset_clone.proxy_processes.clone();
     rt.persistent.routing.direct_processes = preset_clone.direct_processes.clone();
+    if let Some(v) = preset_clone.proxy_domains {
+        rt.persistent.routing.proxy_domains = v;
+    }
+    if let Some(v) = preset_clone.direct_domains {
+        rt.persistent.routing.direct_domains = v;
+    }
+    if let Some(v) = preset_clone.proxy_ips {
+        rt.persistent.routing.proxy_ips = v;
+    }
+    if let Some(v) = preset_clone.direct_ips {
+        rt.persistent.routing.direct_ips = v;
+    }
 
     // Unified split-tunneling: clear legacy per-profile routing overrides so every VPN profile
     // shares the active routing mode, lists, and presets seamlessly.
@@ -4512,6 +4534,18 @@ async fn apply_routing_preset(
             rt.persistent.routing.default_outbound = preset.default_outbound.clone();
             rt.persistent.routing.proxy_processes = preset.proxy_processes.clone();
             rt.persistent.routing.direct_processes = preset.direct_processes.clone();
+            if let Some(ref v) = preset.proxy_domains {
+                rt.persistent.routing.proxy_domains = models::normalize_routing_list(v);
+            }
+            if let Some(ref v) = preset.direct_domains {
+                rt.persistent.routing.direct_domains = models::normalize_routing_list(v);
+            }
+            if let Some(ref v) = preset.proxy_ips {
+                rt.persistent.routing.proxy_ips = models::normalize_routing_list(v);
+            }
+            if let Some(ref v) = preset.direct_ips {
+                rt.persistent.routing.direct_ips = models::normalize_routing_list(v);
+            }
 
             for prof in rt.persistent.profiles.iter_mut() {
                 prof.routing = None;
@@ -4604,12 +4638,13 @@ async fn apply_routing_preset(
 #[tauri::command]
 async fn apply_routing_on_the_fly(
     app: AppHandle,
-    routing: RoutingConfig,
+    mut routing: RoutingConfig,
     profile_id: Option<String>,
     preset_id: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<VpnStatus, String> {
     use tauri::Emitter;
+    models::normalize_routing_config(&mut routing);
     let state_clone = state.inner().clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let (profile, routing_snapshot, is_running, old_routing) = {
@@ -5531,12 +5566,13 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 #[tauri::command]
 fn save_routing_config(
     app: AppHandle,
-    routing: RoutingConfig,
+    mut routing: RoutingConfig,
     profile_id: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<RoutingConfig, String> {
     use tauri::Emitter;
     let _ = profile_id;
+    models::normalize_routing_config(&mut routing);
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
     for prof in rt.persistent.profiles.iter_mut() {
         prof.routing = None;

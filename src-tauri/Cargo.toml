@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.18"
-description = "NeuroVeil VPN Client 2.3.18 by MoDiE Software (Windows self-updater fix, Android background APK updater, mobile Home tab)"
+version = "2.3.19"
+description = "NeuroVeil VPN Client 2.3.19 by MoDiE Software (Redesigned routing presets with instant apply, comma-separated domains/IPs, clean defaults)"
 authors = ["vlad"]
 edition = "2021"
 

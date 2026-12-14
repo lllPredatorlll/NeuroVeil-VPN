@@ -128,6 +128,10 @@ export interface RoutingPreset {
   default_outbound: "proxy" | "direct";
   proxy_processes: string[];
   direct_processes: string[];
+  proxy_domains?: string[] | null;
+  direct_domains?: string[] | null;
+  proxy_ips?: string[] | null;
+  direct_ips?: string[] | null;
   is_builtin?: boolean;
 }
 

@@ -123,3 +123,18 @@ export function parseIntOrFallback(raw: string, fallback: number): number {
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isNaN(parsed) ? fallback : parsed;
 }
+
+export function parseRoutingListText(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\n\r,;]+/)) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+}

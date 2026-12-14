@@ -339,200 +339,46 @@ pub struct RoutingPreset {
     pub proxy_processes: Vec<String>,
     #[serde(default)]
     pub direct_processes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_ips: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_ips: Option<Vec<String>>,
     #[serde(default)]
     pub is_builtin: bool,
 }
 
-#[cfg(target_os = "android")]
-pub fn default_routing_presets() -> Vec<RoutingPreset> {
-    vec![
-        RoutingPreset {
-            id: "builtin-android-ru-direct".to_string(),
-            name: "РУ-сервисы мимо VPN (Весь трафик через VPN)".to_string(),
-            description: Some("Весь трафик телефона идёт через VPN, а популярные российские приложения (Ozon, Wildberries, Сбер, Т-Банк, Альфа, ВТБ, Госуслуги, Яндекс, VK, Авито, операторы) исключены на уровне Android VpnService и работают напрямую.".to_string()),
-            default_outbound: "proxy".to_string(),
-            proxy_processes: vec![],
-            direct_processes: vec![
-                "ru.ozon.app.android".to_string(),
-                "ru.ozon.fintech.finance".to_string(),
-                "ru.ozon.fresh".to_string(),
-                "ru.ozon.ozon_pvz".to_string(),
-                "com.wildberries.ru".to_string(),
-                "ru.sberbankmobile".to_string(),
-                "ru.sberbank.sberbankid".to_string(),
-                "com.idamob.tinkoff.android".to_string(),
-                "ru.tinkoff.investing".to_string(),
-                "ru.alfabank.mobile.android".to_string(),
-                "ru.vtb24.mobilebanking.android".to_string(),
-                "ru.gazprombank.android.mobilebank.app".to_string(),
-                "ru.raiffeisennews".to_string(),
-                "ru.sovcomcard.halva.v1".to_string(),
-                "ru.rostel".to_string(),
-                "ru.gosuslugi.pos".to_string(),
-                "ru.yandex.searchplugin".to_string(),
-                "ru.yandex.yandexmaps".to_string(),
-                "ru.yandex.taxi".to_string(),
-                "ru.yandex.music".to_string(),
-                "ru.yandex.mail".to_string(),
-                "ru.yandex.disk".to_string(),
-                "ru.beru.android".to_string(),
-                "ru.kinopoisk".to_string(),
-                "ru.foodfox.client".to_string(),
-                "com.vkontakte.android".to_string(),
-                "com.vk.vkvideo".to_string(),
-                "com.vk.im".to_string(),
-                "ru.ok.android".to_string(),
-                "ru.mail.mailapp".to_string(),
-                "com.avito.android".to_string(),
-                "ru.dublgis.dgismobile".to_string(),
-                "ru.mts.mymts".to_string(),
-                "ru.megafon.mlk".to_string(),
-                "ru.beeline.services".to_string(),
-                "ru.tele2.mytele2".to_string(),
-                "ru.magnit.app".to_string(),
-                "ru.pyaterochka.app.browser".to_string(),
-                "ru.pochta.app".to_string(),
-                "ru.rzd.pass".to_string(),
-                "ru.rutube.app".to_string(),
-                "ru.vk.store".to_string(),
-            ],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-android-social".to_string(),
-            name: "Telegram + Discord + YouTube (Только они)".to_string(),
-            description: Some("Через VPN идут только Telegram, Discord, YouTube, Instagram, X и ChatGPT. Все остальные приложения (включая Ozon, банки и Госуслуги) работают напрямую.".to_string()),
-            default_outbound: "direct".to_string(),
-            proxy_processes: vec![
-                "org.telegram.messenger".to_string(),
-                "org.telegram.messenger.web".to_string(),
-                "org.thunderdog.challegram".to_string(),
-                "com.discord".to_string(),
-                "com.google.android.youtube".to_string(),
-                "app.revanced.android.youtube".to_string(),
-                "com.instagram.android".to_string(),
-                "com.twitter.android".to_string(),
-                "com.openai.chatgpt".to_string(),
-            ],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-android-browsers".to_string(),
-            name: "Только браузеры".to_string(),
-            description: Some("Через VPN идут только браузеры (Chrome, Firefox, Brave, Opera, Edge, Samsung Internet). Все остальные приложения работают напрямую.".to_string()),
-            default_outbound: "direct".to_string(),
-            proxy_processes: vec![
-                "com.android.chrome".to_string(),
-                "org.mozilla.firefox".to_string(),
-                "com.brave.browser".to_string(),
-                "com.opera.browser".to_string(),
-                "com.microsoft.emmx".to_string(),
-                "com.sec.android.app.sbrowser".to_string(),
-            ],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-all-vpn".to_string(),
-            name: "Полный VPN (Весь трафик)".to_string(),
-            description: Some("Абсолютно весь трафик устройства направляется в защищённый туннель без исключений по приложениям.".to_string()),
-            default_outbound: "proxy".to_string(),
-            proxy_processes: vec![],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-    ]
+/// Splits domain/IP entries on commas, semicolons, or newlines, trims whitespace,
+/// and removes empty or duplicate entries (case-insensitive).
+pub fn normalize_routing_list(items: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        for part in raw.split([',', ';', '\n', '\r']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_lowercase()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
 }
 
-#[cfg(not(target_os = "android"))]
+pub fn normalize_routing_config(cfg: &mut RoutingConfig) {
+    cfg.direct_domains = normalize_routing_list(&cfg.direct_domains);
+    cfg.proxy_domains = normalize_routing_list(&cfg.proxy_domains);
+    cfg.direct_ips = normalize_routing_list(&cfg.direct_ips);
+    cfg.proxy_ips = normalize_routing_list(&cfg.proxy_ips);
+}
+
 pub fn default_routing_presets() -> Vec<RoutingPreset> {
-    vec![
-        RoutingPreset {
-            id: "builtin-games-direct".to_string(),
-            name: "Игры мимо VPN (Весь ПК через VPN)".to_string(),
-            description: Some("Весь интернет и программы идут через VPN, а игры (Мир Танков, Steam, CS2, Dota 2, Riot, Epic, War Thunder) и торренты работают напрямую без пинга.".to_string()),
-            default_outbound: "proxy".to_string(),
-            proxy_processes: vec![],
-            direct_processes: vec![
-                "Tanki.exe".to_string(),
-                "WorldOfTanks.exe".to_string(),
-                "lgc.exe".to_string(),
-                "wgc.exe".to_string(),
-                "wotlauncher.exe".to_string(),
-                "aces.exe".to_string(),
-                "steam.exe".to_string(),
-                "steamwebhelper.exe".to_string(),
-                "cs2.exe".to_string(),
-                "dota2.exe".to_string(),
-                "valorant.exe".to_string(),
-                "riotclientservices.exe".to_string(),
-                "leagueclient.exe".to_string(),
-                "epicgameslauncher.exe".to_string(),
-                "gta5.exe".to_string(),
-                "battle.net.exe".to_string(),
-                "genshinimpact.exe".to_string(),
-                "qbittorrent.exe".to_string(),
-                "utorrent.exe".to_string(),
-            ],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-discord-tg".to_string(),
-            name: "Discord + Telegram (Только они)".to_string(),
-            description: Some("Только мессенджеры Discord и Telegram шифруются через VPN. Весь остальной ПК, браузеры и игры работают через провайдера напрямую.".to_string()),
-            default_outbound: "direct".to_string(),
-            proxy_processes: vec![
-                "Discord.exe".to_string(),
-                "Telegram.exe".to_string(),
-                "DiscordCanary.exe".to_string(),
-                "DiscordPTB.exe".to_string(),
-            ],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-browsers".to_string(),
-            name: "Только браузеры".to_string(),
-            description: Some("Веб-браузеры (Chrome, Edge, Firefox, Brave, Opera, Яндекс) идут через VPN. Любые другие приложения и игры работают напрямую.".to_string()),
-            default_outbound: "direct".to_string(),
-            proxy_processes: vec![
-                "chrome.exe".to_string(),
-                "msedge.exe".to_string(),
-                "firefox.exe".to_string(),
-                "brave.exe".to_string(),
-                "browser.exe".to_string(),
-                "opera.exe".to_string(),
-            ],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-media-social".to_string(),
-            name: "Discord + YouTube + Spotify".to_string(),
-            description: Some("Маршрутизация Discord, YouTube (браузеры) и Spotify через туннель, весь остальной ПК работает напрямую.".to_string()),
-            default_outbound: "direct".to_string(),
-            proxy_processes: vec![
-                "Discord.exe".to_string(),
-                "Telegram.exe".to_string(),
-                "Spotify.exe".to_string(),
-                "chrome.exe".to_string(),
-                "msedge.exe".to_string(),
-                "firefox.exe".to_string(),
-            ],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-        RoutingPreset {
-            id: "builtin-all-vpn".to_string(),
-            name: "Полный VPN (Весь трафик ПК)".to_string(),
-            description: Some("Абсолютно весь трафик ПК направляется в защищенный туннель без каких-либо исключений.".to_string()),
-            default_outbound: "proxy".to_string(),
-            proxy_processes: vec![],
-            direct_processes: vec![],
-            is_builtin: true,
-        },
-    ]
+    Vec::new()
 }
 
 impl Default for RoutingConfig {
