@@ -92,6 +92,8 @@ import {
   VpsConsoleExecResult,
   VpsContainerInfo,
   VpsCredentials,
+  VpsLiveProfileStat,
+  VpsLiveProfileTarget,
   VpsMultiProtocolGroup,
   VpsSshKeyInfo,
 } from "./types";
@@ -407,7 +409,7 @@ export default function App() {
   const [profiles, setProfiles] = useState<VpnProfile[]>([]);
   const [selectedProfileId, setSelectedProfileId] = useState<string>("");
   const [routing, setRouting] = useState<RoutingConfig>({
-    mode: "system_proxy",
+    mode: "tun",
     split_tunneling: true,
     bypass_ru: true,
     bypass_lan: true,
@@ -429,7 +431,7 @@ export default function App() {
     active_profile_id: null,
     active_profile_name: null,
     active_protocol: null,
-    mode: "system_proxy",
+    mode: "tun",
     split_tunneling: true,
     up_bytes: 0,
     down_bytes: 0,
@@ -542,6 +544,14 @@ export default function App() {
   const [deletingMultiGroupId, setDeletingMultiGroupId] = useState<string | null>(null);
   const [vpsAdminView, setVpsAdminView] = useState<"containers" | "container_keys" | "new_key">("containers");
   const [selectedAdminContainerId, setSelectedAdminContainerId] = useState<string>("");
+  const [vpsLiveMonitor, setVpsLiveMonitor] = useState<boolean>(false);
+  const [vpsLiveTicking, setVpsLiveTicking] = useState<boolean>(false);
+  const [vpsRefreshDeltaBps, setVpsRefreshDeltaBps] = useState<Record<string, number>>({});
+  const prevVpsTrafficRef = useRef<Record<string, { total: number; ts: number }>>({});
+  const vpsAdminRefreshInFlightRef = useRef<boolean>(false);
+  const vpsLivePollInFlightRef = useRef<boolean>(false);
+  const vpsCredsRef = useRef<VpsCredentials>(vpsCreds);
+  const syncedServerProfilesRef = useRef<VpnProfile[]>([]);
   const [showVpsConsolePanel, setShowVpsConsolePanel] = useState(false);
   const [vpsConsoleCwd, setVpsConsoleCwd] = useState<string>("~");
   const [vpsConsoleInput, setVpsConsoleInput] = useState<string>("");
@@ -2889,6 +2899,9 @@ export default function App() {
           `Мульти-протокол «${gName}» (${created.length} шт.) успешно импортирован!`
         );
       }
+      if (created.length > 0 && popupParamsRef.current.mode === "key") {
+        await closePopupWindow();
+      }
     } catch (err: any) {
       showNotice("error", String(err));
     }
@@ -2932,7 +2945,7 @@ export default function App() {
           setPremiumState(appState.premium);
         }
         setSelectedProfileId(created[0].id);
-        if (isMobilePlatform && popupMode === "key") {
+        if (popupParamsRef.current.mode === "key") {
           await closePopupWindow();
         }
         const needsKeybook =
@@ -3032,6 +3045,9 @@ export default function App() {
       }
       setShowNewProfileForm(false);
       showNotice("success", "Профиль сохранен");
+      if (popupParamsRef.current.mode === "key") {
+        await closePopupWindow();
+      }
     } catch (err: any) {
       showNotice("error", String(err));
     }
@@ -3454,6 +3470,16 @@ export default function App() {
     return entries;
   };
 
+  const getVpsProfileStableKey = (p: VpnProfile): string =>
+    [
+      p.container_id || "",
+      p.protocol,
+      p.server,
+      String(p.port),
+      p.awg_local_address || p.uuid || p.password || "",
+      p.name,
+    ].join("|");
+
   const isServerProfilePinnedOnPc = (p: VpnProfile): boolean =>
     profiles.some(
       (lp) =>
@@ -3462,21 +3488,131 @@ export default function App() {
           (lp.server === p.server &&
             lp.port === p.port &&
             lp.protocol === p.protocol &&
-            lp.password === p.password))
+            (p.awg_local_address
+              ? lp.awg_local_address === p.awg_local_address
+              : p.uuid
+                ? lp.uuid === p.uuid
+                : lp.password === p.password && lp.name === p.name)))
     );
+
+  const isServerProfileActiveLocally = (p: VpnProfile): boolean => {
+    if (!status.connected) return false;
+    const activeLocal =
+      profiles.find((lp) => lp.id === status.active_profile_id) ||
+      profiles.find((lp) => lp.id === selectedProfileId);
+    if (!activeLocal) return false;
+    if (
+      activeLocal.server !== p.server ||
+      activeLocal.port !== p.port ||
+      activeLocal.protocol !== p.protocol
+    ) {
+      return false;
+    }
+    if (p.awg_local_address) {
+      return activeLocal.awg_local_address === p.awg_local_address;
+    }
+    if (p.uuid) {
+      return activeLocal.uuid === p.uuid;
+    }
+    return activeLocal.password === p.password && activeLocal.name === p.name;
+  };
+
+  const getVpsKeyActivity = (p: VpnProfile) => {
+    const isLocalMatch = isServerProfileActiveLocally(p);
+    const localBps = isLocalMatch ? (status.down_speed || 0) + (status.up_speed || 0) : 0;
+    const serverBps = p.vps_active_bps || 0;
+    const refreshBps = vpsRefreshDeltaBps[getVpsProfileStableKey(p)] || 0;
+    const bps = Math.max(localBps, serverBps, refreshBps);
+    const dataFlowing = Boolean(p.vps_data_flowing) || bps > 0;
+    const isActive = Boolean(p.vps_is_active) || dataFlowing || isLocalMatch;
+    const handshakeSecs =
+      typeof p.vps_last_handshake_secs === "number" ? p.vps_last_handshake_secs : null;
+    const activeConns = Math.max(p.vps_active_conns || 0, isLocalMatch ? 1 : 0);
+    return { isActive, dataFlowing, bps, isLocalMatch, handshakeSecs, activeConns };
+  };
+
+  const renderVpsKeyLiveBadge = (p: VpnProfile) => {
+    const act = getVpsKeyActivity(p);
+    if (!act.isActive) return null;
+
+    const tipParts: string[] = [];
+    if (act.dataFlowing) {
+      tipParts.push(
+        act.bps >= 512
+          ? `Через ключ идут данные (${formatBytes(act.bps)}/с)`
+          : "Через ключ прямо сейчас идёт трафик"
+      );
+    } else {
+      tipParts.push("Ключ подключён и активен");
+    }
+    if (act.handshakeSecs !== null) {
+      tipParts.push(`Handshake ${act.handshakeSecs}с назад`);
+    }
+    if (act.activeConns > 0 && !p.awg_local_address) {
+      tipParts.push(`Активных соединений на порту: ${act.activeConns}`);
+    }
+    if (act.isLocalMatch) {
+      tipParts.push("Подключён с этого устройства");
+    }
+
+    const label = act.dataFlowing
+      ? act.bps >= 512
+        ? `${formatBytes(act.bps)}/с`
+        : "Данные идут"
+      : "Онлайн";
+
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 whitespace-nowrap ${
+          act.dataFlowing
+            ? "bg-emerald-500/18 text-emerald-300"
+            : "bg-emerald-500/12 text-emerald-300/90"
+        }`}
+        title={tipParts.join(" • ")}
+      >
+        <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+          {act.dataFlowing && (
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+          )}
+          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+        </span>
+        <span>{label}</span>
+      </span>
+    );
+  };
 
   const handleLoginVpsAdmin = async (silent = false, credsOverride?: VpsCredentials) => {
     const activeCreds = credsOverride || vpsCreds;
     if (!activeCreds.host.trim() || !hasVpsSshAuth(activeCreds)) {
-      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      if (!silent) {
+        showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      }
       return;
     }
+    if (vpsAdminRefreshInFlightRef.current) return;
+    vpsAdminRefreshInFlightRef.current = true;
     setAdminLoginLoading(true);
     try {
       const adminState = await invoke<VpsAdminState>("get_vps_admin_state", {
         creds: activeCreds,
       });
       const appState = await invoke<AppPersistentState>("get_app_state");
+      const nowTs = Date.now();
+      const nextDeltaBps: Record<string, number> = {};
+      const nextTrafficMap: Record<string, { total: number; ts: number }> = {};
+      for (const sp of adminState.profiles) {
+        const sk = getVpsProfileStableKey(sp);
+        const total = (sp.total_up_bytes || 0) + (sp.total_down_bytes || 0);
+        const prev = prevVpsTrafficRef.current[sk];
+        if (prev && nowTs > prev.ts && nowTs - prev.ts <= 90_000 && total > prev.total) {
+          const dtSec = Math.max(0.5, (nowTs - prev.ts) / 1000);
+          nextDeltaBps[sk] = Math.round((total - prev.total) / dtSec);
+        }
+        nextTrafficMap[sk] = { total, ts: nowTs };
+      }
+      prevVpsTrafficRef.current = nextTrafficMap;
+      setVpsRefreshDeltaBps(nextDeltaBps);
+
       setProfiles(appState.profiles);
       setVpsContainers(adminState.containers);
       setSyncedServerProfiles(adminState.profiles);
@@ -3520,14 +3656,127 @@ export default function App() {
         );
       }
     } catch (err: any) {
-      showNotice("error", `Ошибка авторизации на VPS: ${String(err)}`);
+      if (!silent) {
+        showNotice("error", `Ошибка авторизации на VPS: ${String(err)}`);
+      }
     } finally {
+      vpsAdminRefreshInFlightRef.current = false;
       setAdminLoginLoading(false);
     }
   };
 
+  useEffect(() => {
+    vpsCredsRef.current = vpsCreds;
+  }, [vpsCreds]);
+
+  useEffect(() => {
+    syncedServerProfilesRef.current = syncedServerProfiles;
+  }, [syncedServerProfiles]);
+
+  useEffect(() => {
+    if (
+      !isVpsAdmin ||
+      !vpsLiveMonitor ||
+      (vpsAdminView !== "container_keys" && vpsAdminView !== "containers")
+    ) {
+      setVpsLiveTicking(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const runLivePoll = async () => {
+      if (cancelled || vpsLivePollInFlightRef.current || vpsAdminRefreshInFlightRef.current) {
+        return;
+      }
+      const activeCreds = vpsCredsRef.current;
+      const currentProfiles = syncedServerProfilesRef.current;
+      if (
+        !activeCreds.host.trim() ||
+        !hasVpsSshAuth(activeCreds) ||
+        currentProfiles.length === 0
+      ) {
+        return;
+      }
+
+      vpsLivePollInFlightRef.current = true;
+      setVpsLiveTicking(true);
+      try {
+        const targets: VpsLiveProfileTarget[] = currentProfiles.map((p) => ({
+          key: getVpsProfileStableKey(p),
+          protocol: p.protocol,
+          port: p.port,
+          awg_local_address: p.awg_local_address || null,
+        }));
+        const stats = await invoke<VpsLiveProfileStat[]>("poll_vps_live_traffic_cmd", {
+          creds: activeCreds,
+          targets,
+        });
+        if (cancelled) return;
+
+        const statByKey = new Map<string, VpsLiveProfileStat>();
+        const nowTs = Date.now();
+        const nextDeltaBps: Record<string, number> = {};
+        const nextTrafficMap: Record<string, { total: number; ts: number }> = {
+          ...prevVpsTrafficRef.current,
+        };
+
+        for (const st of stats) {
+          statByKey.set(st.key, st);
+          const total = (st.total_up_bytes || 0) + (st.total_down_bytes || 0);
+          const prev = prevVpsTrafficRef.current[st.key];
+          if (prev && nowTs > prev.ts && nowTs - prev.ts <= 30_000 && total > prev.total) {
+            const dtSec = Math.max(0.5, (nowTs - prev.ts) / 1000);
+            nextDeltaBps[st.key] = Math.round((total - prev.total) / dtSec);
+          }
+          nextTrafficMap[st.key] = { total, ts: nowTs };
+        }
+
+        prevVpsTrafficRef.current = nextTrafficMap;
+        setVpsRefreshDeltaBps(nextDeltaBps);
+        setSyncedServerProfiles((prev) =>
+          prev.map((p) => {
+            const st = statByKey.get(getVpsProfileStableKey(p));
+            if (!st) return p;
+            return {
+              ...p,
+              total_up_bytes: st.total_up_bytes,
+              total_down_bytes: st.total_down_bytes,
+              vps_is_active: st.vps_is_active,
+              vps_data_flowing: st.vps_data_flowing,
+              vps_active_bps: st.vps_active_bps,
+              vps_last_handshake_secs: st.vps_last_handshake_secs ?? null,
+              vps_active_conns: st.vps_active_conns,
+            };
+          })
+        );
+      } catch {
+        // Silent retry on next Live tick without disrupting the UI
+      } finally {
+        vpsLivePollInFlightRef.current = false;
+        if (!cancelled) {
+          setVpsLiveTicking(false);
+        }
+      }
+    };
+
+    void runLivePoll();
+    const timer = window.setInterval(() => {
+      void runLivePoll();
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isVpsAdmin, vpsLiveMonitor, vpsAdminView]);
+
   const handleLogoutVpsAdmin = () => {
     setIsVpsAdmin(false);
+    setVpsLiveMonitor(false);
+    setVpsLiveTicking(false);
+    prevVpsTrafficRef.current = {};
+    setVpsRefreshDeltaBps({});
     setVpsContainers([]);
     setSyncedServerProfiles([]);
     setVpsMultiGroups([]);
@@ -5127,16 +5376,6 @@ export default function App() {
                   </div>
                 )}
               </div>
-            </div>
-
-            <div className="flex justify-end pt-2 border-t border-slate-800/80">
-              <button
-                type="button"
-                onClick={() => void closePopupWindow()}
-                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
-              >
-                Закрыть окно
-              </button>
             </div>
           </div>
         )}
@@ -9472,223 +9711,269 @@ export default function App() {
               </div>
             ) : (
               <>
-                {/* Connected VPS Banner */}
-                <div className="p-3 rounded-2xl bg-[#111827] border flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 shrink-0 min-w-0 w-full">
-                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center text-emerald-400 shrink-0">
-                      <Server className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
-                        <span className="font-mono truncate">
-                          {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
-                        </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold whitespace-nowrap">
-                          SSH Активен
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5">
-                        <span>
-                          Контейнеров: <b className="text-slate-200">{vpsContainers.length}</b> • Конфигураций:{" "}
-                          <b className="text-slate-200">{buildVpsConfigEntries(syncedServerProfiles).length}</b>
-                        </span>
-                        {vpsDetectedIpv4 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(vpsDetectedIpv4).catch(() => {});
-                              showNotice("info", `IPv4 скопирован: ${vpsDetectedIpv4}`);
-                            }}
-                            className="px-1.5 py-0.2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-cyan-300 cursor-pointer"
-                            title="Публичный IPv4 VPS (нажмите, чтобы скопировать)"
-                          >
-                            IPv4: {vpsDetectedIpv4}
-                          </button>
-                        )}
-                        {vpsDetectedIpv6 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(vpsDetectedIpv6).catch(() => {});
-                              showNotice("info", `IPv6 скопирован: ${vpsDetectedIpv6}`);
-                            }}
-                            className="px-1.5 py-0.2 rounded bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-[10px] font-mono text-indigo-300 cursor-pointer"
-                            title="Публичный IPv6 VPS (нажмите, чтобы скопировать)"
-                          >
-                            IPv6: {vpsDetectedIpv6}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+                {/* Connected VPS Banner — Modern Borderless Dashboard Style */}
+                {(() => {
+                  const totalActiveKeys = syncedServerProfiles.filter(
+                    (p) => getVpsKeyActivity(p).isActive
+                  ).length;
+                  const totalFlowingKeys = syncedServerProfiles.filter(
+                    (p) => getVpsKeyActivity(p).dataFlowing
+                  ).length;
+                  return (
+                    <div className="p-3.5 rounded-2xl nv-vps-card space-y-3 shrink-0 min-w-0 w-full">
+                      {/* Top Row: Server Identity + Primary Session Actions */}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="w-10 h-10 rounded-xl bg-emerald-500/12 flex items-center justify-center text-emerald-400 shrink-0">
+                            <Server className="w-4.5 h-4.5" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                              <span className="text-[13px] font-bold text-white font-mono truncate">
+                                {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
+                              </span>
+                              <span className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-semibold whitespace-nowrap shrink-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
+                                SSH Активен
+                              </span>
+                              {totalActiveKeys > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/14 text-cyan-300 font-semibold whitespace-nowrap shrink-0"
+                                  title={
+                                    totalFlowingKeys > 0
+                                      ? `Через ${totalFlowingKeys} ключ(ей) прямо сейчас идут данные`
+                                      : `Активных ключей на сервере: ${totalActiveKeys}`
+                                  }
+                                >
+                                  <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
+                                    {totalFlowingKeys > 0 && (
+                                      <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-cyan-400 opacity-70" />
+                                    )}
+                                    <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-cyan-400" />
+                                  </span>
+                                  Активно: {totalActiveKeys}
+                                </span>
+                              )}
+                            </div>
 
-                  <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !showReplaceIpPanel;
-                        setShowReplaceIpPanel(next);
-                        if (next) {
-                          if (!replaceOldIp.trim()) {
-                            const otherServer = profiles
-                              .map((p) => (p.server || "").trim())
-                              .find((s) => s && s !== vpsCreds.host.trim());
-                            setReplaceOldIp(otherServer || vpsCreds.host.trim());
+                            <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
+                              <span>
+                                Контейнеров: <b className="text-slate-200">{vpsContainers.length}</b>
+                              </span>
+                              <span className="text-slate-600">•</span>
+                              <span>
+                                Ключей: <b className="text-slate-200">{buildVpsConfigEntries(syncedServerProfiles).length}</b>
+                              </span>
+                              {vpsDetectedIpv4 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(vpsDetectedIpv4).catch(() => {});
+                                    showNotice("info", `IPv4 скопирован: ${vpsDetectedIpv4}`);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg nv-tonal-btn text-[10px] font-mono text-cyan-300 cursor-pointer"
+                                  title="Публичный IPv4 VPS (нажмите, чтобы скопировать)"
+                                >
+                                  <span>{vpsDetectedIpv4}</span>
+                                  <Copy className="w-2.5 h-2.5 opacity-60" />
+                                </button>
+                              )}
+                              {vpsDetectedIpv6 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(vpsDetectedIpv6).catch(() => {});
+                                    showNotice("info", `IPv6 скопирован: ${vpsDetectedIpv6}`);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg nv-tonal-btn text-[10px] font-mono text-indigo-300 cursor-pointer"
+                                  title="Публичный IPv6 VPS (нажмите, чтобы скопировать)"
+                                >
+                                  <span>IPv6: {vpsDetectedIpv6}</span>
+                                  <Copy className="w-2.5 h-2.5 opacity-60" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() => void openPopupWindow("vps")}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-500/16 hover:bg-emerald-500/26 text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                            title="Развернуть новый изолированный контейнер на этом или другом VPS"
+                          >
+                            <Plus className="w-3.5 h-3.5 shrink-0" />
+                            <span>Новый контейнер</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleLoginVpsAdmin()}
+                            disabled={adminLoginLoading}
+                            className="px-2.5 py-1.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            title="Обновить состояние контейнеров, ключей и активности с VPS"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${adminLoginLoading ? "animate-spin" : ""}`} />
+                            <span>Обновить</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleLogoutVpsAdmin}
+                            className="px-2.5 py-1.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/22 text-[11px] font-semibold text-rose-300 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                            title="Завершить сессию администрирования"
+                          >
+                            <LogOut className="w-3.5 h-3.5 shrink-0" />
+                            <span>Выйти</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Bottom Unified Toolbar Strip: Server Toggles & Utilities */}
+                      <div className="nv-stats-strip rounded-xl p-1.5 flex items-center flex-wrap gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleVpsAntiSleep()}
+                          disabled={vpsAntiSleepBusy}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                            vpsAntiSleepEnabled ? "is-on" : "is-warn"
+                          }`}
+                          title={
+                            vpsAntiSleepEnabled
+                              ? "Фоновый анти-слип на VPS активен (keepalive 35с + защита от swap). Нажмите для отключения."
+                              : "Установить и включить лёгкий фоновый анти-слип на этом VPS (ARP/UDP keepalive 35с + защита от swap)."
                           }
-                          if (!replaceNewIp.trim() && vpsDetectedIpv4 && vpsDetectedIpv4 !== replaceOldIp.trim()) {
-                            setReplaceNewIp(vpsDetectedIpv4);
+                        >
+                          <Zap className={`w-3.5 h-3.5 shrink-0 ${vpsAntiSleepBusy ? "animate-pulse" : ""}`} />
+                          <span>
+                            {vpsAntiSleepBusy
+                              ? "Применение..."
+                              : vpsAntiSleepEnabled
+                                ? "Анти-слип"
+                                : "Анти-слип: ВЫКЛ"}
+                          </span>
+                          {!vpsAntiSleepBusy && vpsAntiSleepEnabled && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleVpsUfw()}
+                          disabled={vpsUfwBusy}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                            vpsUfwEnabled ? "is-on" : ""
+                          }`}
+                          title={
+                            vpsUfwEnabled
+                              ? "Фаервол UFW активен: открыты только SSH и порты контейнеров VPN. Нажмите для отключения."
+                              : "Включить автоматический фаервол UFW (закроет все входящие порты, кроме SSH и активных портов VPN)."
                           }
-                        }
-                      }}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
-                        showReplaceIpPanel
-                          ? "bg-indigo-500/25 border-indigo-400/55 text-indigo-200"
-                          : "bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-500/35 text-indigo-300"
-                      }`}
-                      title="Массово заменить IP-адрес VPS на всех созданных конфигах без пересоздания контейнеров"
-                    >
-                      <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Сменить IP</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleVpsAntiSleep()}
-                      disabled={vpsAntiSleepBusy}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                        vpsAntiSleepEnabled
-                          ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
-                          : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
-                      }`}
-                      title={
-                        vpsAntiSleepEnabled
-                          ? "Фоновый анти-слип на VPS активен (keepalive 35с + защита от swap). Нажмите для отключения."
-                          : "Установить и включить лёгкий фоновый анти-слип на этом VPS (ARP/UDP keepalive 35с + защита от swap)."
-                      }
-                    >
-                      <Zap className={`w-3.5 h-3.5 shrink-0 ${vpsAntiSleepBusy ? "animate-pulse" : ""}`} />
-                      <span>
-                        {vpsAntiSleepBusy
-                          ? "Применение..."
-                          : vpsAntiSleepEnabled
-                            ? "Анти-слип: ВКЛ"
-                            : "Анти-слип: ВЫКЛ"}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleVpsUfw()}
-                      disabled={vpsUfwBusy}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                        vpsUfwEnabled
-                          ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
-                          : "bg-slate-800/80 hover:bg-slate-700/80 border-slate-600/50 text-slate-300"
-                      }`}
-                      title={
-                        vpsUfwEnabled
-                          ? "Фаервол UFW активен: открыты только SSH и порты контейнеров VPN. Нажмите для отключения."
-                          : "Включить автоматический фаервол UFW (закроет все входящие порты, кроме SSH и активных портов VPN)."
-                      }
-                    >
-                      <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${vpsUfwBusy ? "animate-pulse" : ""}`} />
-                      <span>
-                        {vpsUfwBusy
-                          ? "UFW..."
-                          : vpsUfwEnabled
-                            ? "UFW: ВКЛ"
-                            : "UFW: ВЫКЛ"}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleVpsBlockRu()}
-                      disabled={vpsBlockRuBusy}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                        vpsBlockRuEnabled
-                          ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
-                          : "bg-slate-800/80 hover:bg-slate-700/80 border-slate-600/50 text-slate-300"
-                      }`}
-                      title={
-                        vpsBlockRuEnabled
-                          ? "Серверная блокировка RU-трафика активна (geoip:ru + .ru / .рф / .su). Нажмите для отключения."
-                          : "Включить жёсткую серверную блокировку RU-трафика (geoip:ru + .ru / .рф / .su) на всех контейнерах VPS."
-                      }
-                    >
-                      <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${vpsBlockRuBusy ? "animate-pulse" : ""}`} />
-                      <span>
-                        {vpsBlockRuBusy
-                          ? "Блок RU..."
-                          : vpsBlockRuEnabled
-                            ? "Блок RU: ВКЛ"
-                            : "Блок RU: ВЫКЛ"}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowSshKeysPanel((v) => !v)}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
-                        showSshKeysPanel
-                          ? "bg-cyan-500/25 border-cyan-400/55 text-cyan-200"
-                          : !vpsSshPasswordAuthEnabled
-                            ? "bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/40 text-emerald-300"
-                            : "bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/35 text-cyan-300"
-                      }`}
-                      title={
-                        !vpsSshPasswordAuthEnabled
-                          ? `SSH-ключи (${vpsSshAuthorizedKeys.length}): вход по паролю отключён, работает только вход по ключу`
-                          : `Управление SSH-ключами на VPS (установлено: ${vpsSshAuthorizedKeys.length}, вход по паролю включён)`
-                      }
-                    >
-                      <Key className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        SSH-ключи ({vpsSshAuthorizedKeys.length})
-                        {!vpsSshPasswordAuthEnabled ? " • Ключ" : ""}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowVpsConsolePanel((v) => !v);
-                      }}
-                      className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
-                        showVpsConsolePanel
-                          ? "bg-emerald-500/25 border-emerald-400/60 text-emerald-200"
-                          : "bg-slate-800/90 hover:bg-slate-700/90 border-slate-600/60 text-emerald-300"
-                      }`}
-                      title="Открыть SSH-консоль сервера"
-                    >
-                      <Terminal className="w-3.5 h-3.5 shrink-0" />
-                      <span>Консоль</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void openPopupWindow("vps")}
-                      className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                      title="Развернуть новый изолированный контейнер на этом или другом VPS"
-                    >
-                      <Plus className="w-3.5 h-3.5 shrink-0" />
-                      <span>Новый контейнер</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleLoginVpsAdmin()}
-                      disabled={adminLoginLoading}
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                      title="Обновить состояние контейнеров и ключей с VPS"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${adminLoginLoading ? "animate-spin" : ""}`} />
-                      <span>Обновить</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleLogoutVpsAdmin}
-                      className="px-2.5 py-1.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-[11px] font-semibold text-rose-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                      title="Завершить сессию администрирования"
-                    >
-                      <LogOut className="w-3.5 h-3.5 shrink-0" />
-                      <span>Выйти</span>
-                    </button>
-                  </div>
-                </div>
+                        >
+                          <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${vpsUfwBusy ? "animate-pulse" : ""}`} />
+                          <span>
+                            {vpsUfwBusy
+                              ? "UFW..."
+                              : vpsUfwEnabled
+                                ? "UFW"
+                                : "UFW: ВЫКЛ"}
+                          </span>
+                          {!vpsUfwBusy && vpsUfwEnabled && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleVpsBlockRu()}
+                          disabled={vpsBlockRuBusy}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                            vpsBlockRuEnabled ? "is-on" : ""
+                          }`}
+                          title={
+                            vpsBlockRuEnabled
+                              ? "Серверная блокировка RU-трафика активна (geoip:ru + .ru / .рф / .su). Нажмите для отключения."
+                              : "Включить жёсткую серверную блокировку RU-трафика (geoip:ru + .ru / .рф / .su) на всех контейнерах VPS."
+                          }
+                        >
+                          <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${vpsBlockRuBusy ? "animate-pulse" : ""}`} />
+                          <span>
+                            {vpsBlockRuBusy
+                              ? "Блок RU..."
+                              : vpsBlockRuEnabled
+                                ? "Блок RU"
+                                : "Блок RU: ВЫКЛ"}
+                          </span>
+                          {!vpsBlockRuBusy && vpsBlockRuEnabled && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          )}
+                        </button>
+
+                        <span className="hidden sm:inline-block w-px h-4 bg-white/10 mx-1" />
+
+                        <button
+                          type="button"
+                          onClick={() => setShowSshKeysPanel((v) => !v)}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                            showSshKeysPanel
+                              ? "is-open"
+                              : !vpsSshPasswordAuthEnabled
+                                ? "is-on"
+                                : ""
+                          }`}
+                          title={
+                            !vpsSshPasswordAuthEnabled
+                              ? `SSH-ключи (${vpsSshAuthorizedKeys.length}): вход по паролю отключён, работает только вход по ключу`
+                              : `Управление SSH-ключами на VPS (установлено: ${vpsSshAuthorizedKeys.length}, вход по паролю включён)`
+                          }
+                        >
+                          <Key className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            SSH-ключи ({vpsSshAuthorizedKeys.length})
+                            {!vpsSshPasswordAuthEnabled ? " • Ключ" : ""}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !showReplaceIpPanel;
+                            setShowReplaceIpPanel(next);
+                            if (next) {
+                              if (!replaceOldIp.trim()) {
+                                const otherServer = profiles
+                                  .map((p) => (p.server || "").trim())
+                                  .find((s) => s && s !== vpsCreds.host.trim());
+                                setReplaceOldIp(otherServer || vpsCreds.host.trim());
+                              }
+                              if (!replaceNewIp.trim() && vpsDetectedIpv4 && vpsDetectedIpv4 !== replaceOldIp.trim()) {
+                                setReplaceNewIp(vpsDetectedIpv4);
+                              }
+                            }
+                          }}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                            showReplaceIpPanel ? "is-open" : ""
+                          }`}
+                          title="Массово заменить IP-адрес VPS на всех созданных конфигах без пересоздания контейнеров"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Сменить IP</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setShowVpsConsolePanel((v) => !v)}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                            showVpsConsolePanel ? "is-on" : ""
+                          }`}
+                          title="Открыть SSH-консоль сервера"
+                        >
+                          <Terminal className="w-3.5 h-3.5 shrink-0" />
+                          <span>Консоль</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Inline VPS SSH Console Panel */}
                 {showVpsConsolePanel && (
@@ -10285,75 +10570,112 @@ export default function App() {
                       ) : (
                         <>
                           <div className="flex flex-wrap items-center justify-between gap-2 px-1 min-w-0">
-                            <span className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                               <Box className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                              <span>Контейнеры на VPS ({vpsContainers.length})</span>
+                              <span>Контейнеры ({vpsContainers.length})</span>
                             </span>
-                            <span className="text-[10.5px] text-slate-400">
-                              Откройте ключи нужного контейнера или выпустите новый ключ
+                            <span className="text-[10.5px] text-slate-500">
+                              Выберите контейнер для просмотра ключей и живой активности
                             </span>
                           </div>
+                          <div className="p-2.5 rounded-2xl nv-vps-card space-y-2 min-w-0">
                           {vpsContainers.map((c) => {
                             const isBusy = containerBusyId === c.id;
                             const isRunning = c.status === "running";
                             const confirmingDelete = confirmDeleteContainerId === c.id;
-                            const containerEntryCount = buildVpsConfigEntries(
-                              syncedServerProfiles.filter((p) => p.container_id === c.id)
+                            const containerProfiles = syncedServerProfiles.filter(
+                              (p) => p.container_id === c.id
+                            );
+                            const containerEntryCount = buildVpsConfigEntries(containerProfiles).length;
+                            const activeCount = containerProfiles.filter(
+                              (p) => getVpsKeyActivity(p).isActive
+                            ).length;
+                            const flowingCount = containerProfiles.filter(
+                              (p) => getVpsKeyActivity(p).dataFlowing
                             ).length;
                             return (
                               <div
                                 key={c.id}
-                                className="p-3.5 rounded-2xl bg-[#111827] border space-y-2.5 min-w-0"
+                                className={`p-3 rounded-xl nv-key-row space-y-2.5 min-w-0 ${
+                                  flowingCount > 0 ? "is-live" : activeCount > 0 ? "is-online" : ""
+                                }`}
                               >
-                                <div className="flex flex-wrap items-start justify-between gap-2 min-w-0">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
                                   <div className="min-w-0 flex-1 space-y-1">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="text-xs font-bold text-white">{c.name}</span>
-                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border">
+                                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                                      <span
+                                        className={`w-2 h-2 rounded-full shrink-0 ${
+                                          isRunning
+                                            ? "bg-emerald-400 shadow-[0_0_7px_rgba(52,211,153,0.85)]"
+                                            : "bg-slate-500"
+                                        }`}
+                                        title={isRunning ? "Контейнер запущен" : "Контейнер остановлен"}
+                                      />
+                                      <span className="text-[13px] font-bold text-white truncate">
+                                        {c.name}
+                                      </span>
+                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md nv-vps-chip shrink-0">
                                         {c.id}
                                       </span>
-                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 uppercase">
+                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-indigo-500/14 text-indigo-300 uppercase shrink-0">
                                         {c.runtime}
                                       </span>
                                       <span
-                                        className={`text-[10px] px-2 py-0.5 rounded-full font-semibold flex items-center gap-1 border ${
+                                        className={`text-[10px] px-2 py-0.5 rounded-full font-semibold shrink-0 ${
                                           isRunning
-                                            ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                                            : "bg-slate-800 text-slate-400"
+                                            ? "bg-emerald-500/14 text-emerald-300"
+                                            : "nv-vps-chip text-slate-400"
                                         }`}
                                       >
-                                        <span
-                                          className={`w-1.5 h-1.5 rounded-full ${
-                                            isRunning ? "bg-emerald-400" : "bg-slate-500"
-                                          }`}
-                                        />
                                         {isRunning ? "Запущен" : "Остановлен"}
                                       </span>
+                                      {activeCount > 0 && (
+                                        <span
+                                          className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/18 text-emerald-300 font-semibold shrink-0"
+                                          title={
+                                            flowingCount > 0
+                                              ? `Через ${flowingCount} ключ(ей) прямо сейчас идёт трафик`
+                                              : `Активных ключей: ${activeCount}`
+                                          }
+                                        >
+                                          <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
+                                            {flowingCount > 0 && (
+                                              <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 opacity-75" />
+                                            )}
+                                            <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+                                          </span>
+                                          <span>
+                                            {flowingCount > 0
+                                              ? `Трафик (${flowingCount})`
+                                              : `Онлайн (${activeCount})`}
+                                          </span>
+                                        </span>
+                                      )}
                                     </div>
-                                    <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                                    <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-4">
                                       <span>
                                         Ключей: <b className="text-slate-200">{c.client_count}</b>
                                       </span>
                                       {c.ports.length > 0 && (
                                         <span className="font-mono break-all">
-                                          Порты: <b className="text-cyan-300">{c.ports.join(", ")}</b>
+                                          • Порты: <b className="text-cyan-300">{c.ports.join(", ")}</b>
                                         </span>
                                       )}
-                                      {c.created_at && <span>Создан: {c.created_at}</span>}
+                                      {c.created_at && <span>• Создан: {c.created_at}</span>}
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
+                                  <div className="flex items-center gap-1 shrink-0 flex-wrap sm:flex-nowrap">
                                     <button
                                       type="button"
                                       onClick={() => {
                                         setSelectedAdminContainerId(c.id);
                                         setVpsAdminView("container_keys");
                                       }}
-                                      className="px-2.5 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-[11px] font-bold text-indigo-200 flex items-center gap-1 transition cursor-pointer"
+                                      className="h-7 px-2.5 rounded-lg bg-indigo-500/18 hover:bg-indigo-500/28 text-[11px] font-bold text-indigo-200 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                                       title="Просмотреть все ключи и конфигурации в этом контейнере"
                                     >
-                                      <Key className="w-3 h-3" />
+                                      <Key className="w-3 h-3 shrink-0" />
                                       <span>Ключи ({containerEntryCount})</span>
                                     </button>
 
@@ -10364,10 +10686,10 @@ export default function App() {
                                         selectContainerAvailableProtocols(c.id);
                                         setVpsAdminView("new_key");
                                       }}
-                                      className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                      className="h-7 px-2.5 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                       title="Выпустить ключи в этом контейнере"
                                     >
-                                      <UserPlus className="w-3 h-3" />
+                                      <UserPlus className="w-3 h-3 shrink-0" />
                                       <span>+ Ключ</span>
                                     </button>
 
@@ -10377,20 +10699,20 @@ export default function App() {
                                       onClick={() =>
                                         void handleManageContainer(c.id, isRunning ? "stop" : "start")
                                       }
-                                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 ${
+                                      className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
                                         isRunning
-                                          ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/30 text-amber-300"
-                                          : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300"
+                                          ? "bg-amber-500/14 hover:bg-amber-500/24 text-amber-300"
+                                          : "bg-emerald-500/14 hover:bg-emerald-500/24 text-emerald-300"
                                       }`}
                                     >
                                       {isRunning ? (
                                         <>
-                                          <Square className="w-3 h-3" />
+                                          <Square className="w-3 h-3 shrink-0" />
                                           <span>Стоп</span>
                                         </>
                                       ) : (
                                         <>
-                                          <Play className="w-3 h-3" />
+                                          <Play className="w-3 h-3 shrink-0" />
                                           <span>Старт</span>
                                         </>
                                       )}
@@ -10400,68 +10722,68 @@ export default function App() {
                                       type="button"
                                       disabled={isBusy}
                                       onClick={() => void handleManageContainer(c.id, "restart")}
-                                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                                      className="h-7 px-2.5 rounded-lg nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                                       title="Перезапустить контейнер"
                                     >
-                                      <RotateCcw className={`w-3 h-3 ${isBusy ? "animate-spin" : ""}`} />
+                                      <RotateCcw className={`w-3 h-3 shrink-0 ${isBusy ? "animate-spin" : ""}`} />
                                       <span>Рестарт</span>
                                     </button>
 
-                                  {confirmingDelete ? (
-                                    <div className="flex items-center gap-1">
+                                    {confirmingDelete ? (
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() => void handleManageContainer(c.id, "delete")}
+                                          className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white cursor-pointer disabled:opacity-50 keep-white whitespace-nowrap"
+                                        >
+                                          Удалить?
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() => setConfirmDeleteContainerId(null)}
+                                          className="h-7 px-2 rounded-lg nv-tonal-btn text-[11px] text-slate-300 cursor-pointer whitespace-nowrap"
+                                        >
+                                          Отмена
+                                        </button>
+                                      </div>
+                                    ) : (
                                       <button
                                         type="button"
                                         disabled={isBusy}
-                                        onClick={() => void handleManageContainer(c.id, "delete")}
-                                        className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white cursor-pointer disabled:opacity-50 keep-white"
+                                        onClick={() => setConfirmDeleteContainerId(c.id)}
+                                        className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer disabled:opacity-50 shrink-0"
+                                        title="Удалить контейнер с VPS и убрать связанные профили"
                                       >
-                                        Подтвердить
+                                        <Trash2 className="w-3.5 h-3.5" />
                                       </button>
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() => setConfirmDeleteContainerId(null)}
-                                        className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 cursor-pointer"
-                                      >
-                                        Отмена
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => setConfirmDeleteContainerId(c.id)}
-                                      className="px-2.5 py-1.5 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-[11px] font-semibold text-rose-300 flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                                      title="Удалить контейнер с VPS и убрать связанные профили"
-                                    >
-                                      <Trash2 className="w-3 h-3" />
-                                      <span>Удалить</span>
-                                    </button>
-                                  )}
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
 
-                              {c.protocols.length > 0 && (
-                                <div className="flex flex-wrap gap-1.5 pt-1">
-                                  {c.protocols.map((proto, idx) => (
-                                    <span
-                                      key={idx}
-                                      className="px-2 py-0.5 rounded-md bg-[#0b101d] border text-[10px] font-mono text-slate-300"
-                                    >
-                                      {proto}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
+                                {c.protocols.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5 pl-4">
+                                    {c.protocols.map((proto, idx) => (
+                                      <span
+                                        key={idx}
+                                        className="px-2 py-0.5 rounded-md nv-vps-chip text-[10px] font-mono"
+                                      >
+                                        {proto}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                          </div>
                         </>
                       )}
                     </>
                   )}
 
-                  {/* VIEW 2: SELECTED CONTAINER KEYS */}
+                  {/* VIEW 2: SELECTED CONTAINER KEYS — Modern Aligned Rows + Live Activity */}
                   {vpsAdminView === "container_keys" && (() => {
                     const activeContainer =
                       vpsContainers.find((c) => c.id === selectedAdminContainerId) ||
@@ -10471,57 +10793,119 @@ export default function App() {
                       (p) => !activeCid || p.container_id === activeCid
                     );
                     const filteredEntries = buildVpsConfigEntries(filteredRaw);
+                    const containerActiveKeys = filteredRaw.filter(
+                      (p) => getVpsKeyActivity(p).isActive
+                    ).length;
+                    const containerFlowingKeys = filteredRaw.filter(
+                      (p) => getVpsKeyActivity(p).dataFlowing
+                    ).length;
 
                     return (
                       <div className="space-y-2.5">
-                        <div className="p-3 rounded-2xl bg-[#111827] border border-indigo-500/30 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                        {/* Container Header Strip */}
+                        <div className="p-3 rounded-2xl nv-vps-card flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
                             <button
                               type="button"
                               onClick={() => setVpsAdminView("containers")}
-                              className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition shrink-0"
+                              className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
                             >
                               <ChevronLeft className="w-3.5 h-3.5" />
                               <span>Контейнеры</span>
                             </button>
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
-                                <span>{activeContainer?.name || "Ключи контейнера"}</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[13px] font-bold text-white flex items-center gap-2 flex-wrap min-w-0">
+                                <span className="truncate">
+                                  {activeContainer?.name || "Ключи контейнера"}
+                                </span>
                                 {activeContainer && (
-                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border">
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md nv-vps-chip shrink-0">
                                     {activeContainer.id}
                                   </span>
                                 )}
+                                {containerActiveKeys > 0 && (
+                                  <span
+                                    className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/16 text-emerald-300 font-semibold shrink-0"
+                                    title={
+                                      containerFlowingKeys > 0
+                                        ? `Через ${containerFlowingKeys} ключ(ей) прямо сейчас идут данные`
+                                        : `Онлайн ключей: ${containerActiveKeys}`
+                                    }
+                                  >
+                                    <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
+                                      {containerFlowingKeys > 0 && (
+                                        <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 opacity-75" />
+                                      )}
+                                      <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+                                    </span>
+                                    Онлайн: {containerActiveKeys}
+                                  </span>
+                                )}
                               </div>
-                              <div className="text-[10.5px] text-slate-400">
-                                Конфигураций в контейнере: <b className="text-cyan-300">{filteredEntries.length}</b>
+                              <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 mt-0.5">
+                                <span>
+                                  Ключей: <b className="text-slate-200">{filteredEntries.length}</b>
+                                </span>
                                 {activeContainer && activeContainer.ports.length > 0 && (
-                                  <span className="ml-2 font-mono">
-                                    Порты: {activeContainer.ports.join(", ")}
+                                  <span className="font-mono text-slate-400">
+                                    • Порты: <span className="text-cyan-300">{activeContainer.ports.join(", ")}</span>
                                   </span>
                                 )}
                               </div>
                             </div>
                           </div>
 
-                          {activeContainer && (
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedAdminContainerId(activeContainer.id);
-                                selectContainerAvailableProtocols(activeContainer.id);
-                                setVpsAdminView("new_key");
-                              }}
-                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white shrink-0"
+                              onClick={() => setVpsLiveMonitor((v) => !v)}
+                              className={`h-8 px-2.5 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                                vpsLiveMonitor
+                                  ? "bg-emerald-500/18 text-emerald-300"
+                                  : "nv-tonal-btn text-slate-300"
+                              }`}
+                              title={
+                                vpsLiveMonitor
+                                  ? "Live-мониторинг включён (лёгкий опрос активности и скорости каждые 4с)"
+                                  : "Включить автообновление активности и трафика ключей каждые 4 секунды"
+                              }
                             >
-                              <UserPlus className="w-3.5 h-3.5" />
-                              <span>+ Ключ в этот контейнер</span>
+                              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                                {vpsLiveMonitor && (
+                                  <span
+                                    className={`animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 ${
+                                      vpsLiveTicking ? "opacity-90" : "opacity-55"
+                                    }`}
+                                  />
+                                )}
+                                <span
+                                  className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                                    vpsLiveMonitor ? "bg-emerald-400" : "bg-slate-400"
+                                  }`}
+                                />
+                              </span>
+                              <span>Live</span>
                             </button>
-                          )}
+
+                            {activeContainer && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedAdminContainerId(activeContainer.id);
+                                  selectContainerAvailableProtocols(activeContainer.id);
+                                  setVpsAdminView("new_key");
+                                }}
+                                className="h-8 px-3 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white shrink-0 whitespace-nowrap"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>+ Ключ</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {filteredEntries.length === 0 ? (
-                          <div className="p-6 rounded-2xl bg-[#111827] border text-center space-y-3">
+                          <div className="p-6 rounded-2xl nv-vps-card text-center space-y-3">
                             <div className="text-xs text-slate-400">
                               В этом контейнере пока нет ключей.
                             </div>
@@ -10540,7 +10924,8 @@ export default function App() {
                             )}
                           </div>
                         ) : (
-                          filteredEntries.map((entry) => {
+                          <div className="p-2.5 rounded-2xl nv-vps-card space-y-1.5">
+                          {filteredEntries.map((entry) => {
                             if (entry.kind === "multi") {
                               const isExpanded = expandedMultiGroupIds.includes(entry.keyId);
                               const allPinnedOnPc = entry.profiles.every((sub) =>
@@ -10557,34 +10942,58 @@ export default function App() {
                               const uniquePorts = Array.from(
                                 new Set(entry.profiles.map((sub) => sub.port))
                               );
-                              const containerLabel = vpsContainers.find(
-                                (c) => c.id === entry.containerId
-                              )?.name;
                               const isDeleting = deletingMultiGroupId === entry.keyId;
+                              const groupActs = entry.profiles.map((sub) => getVpsKeyActivity(sub));
+                              const groupFlowing = groupActs.some((a) => a.dataFlowing);
+                              const groupActive = groupActs.some((a) => a.isActive);
+                              const groupMaxBps = groupActs.reduce((m, a) => Math.max(m, a.bps), 0);
 
                               return (
                                 <div
                                   key={entry.keyId}
-                                  className="p-3 rounded-2xl bg-[#111827] border space-y-2.5"
+                                  className={`p-3 rounded-xl nv-key-row space-y-2.5 ${
+                                    groupFlowing ? "is-live" : groupActive ? "is-online" : ""
+                                  }`}
                                 >
-                                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
-                                    <div className="min-w-0 space-y-1.5">
-                                      <div className="flex items-center gap-2 flex-wrap">
-                                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 font-bold inline-flex items-center gap-1 shrink-0">
+                                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
+                                    <div className="min-w-0 flex-1 space-y-1.5">
+                                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 font-bold inline-flex items-center gap-1 shrink-0">
                                           <Layers className="w-3 h-3" />
                                           <span>МУЛЬТИ ×{entry.profiles.length}</span>
                                         </span>
-                                        <span className="text-xs font-bold text-white truncate">
+                                        <span className="text-[12.5px] font-bold text-white truncate min-w-0">
                                           {entry.groupName}
                                         </span>
-                                        {containerLabel && (
-                                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border font-mono">
-                                            {containerLabel}
+                                        {groupActive && (
+                                          <span
+                                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/18 text-emerald-300 text-[10px] font-semibold shrink-0 whitespace-nowrap"
+                                            title={
+                                              groupFlowing
+                                                ? groupMaxBps >= 512
+                                                  ? `Через мульти-ключ идут данные (${formatBytes(groupMaxBps)}/с)`
+                                                  : "Через мульти-ключ прямо сейчас идёт трафик"
+                                                : "Один или несколько протоколов в группе активны"
+                                            }
+                                          >
+                                            <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
+                                              {groupFlowing && (
+                                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                                              )}
+                                              <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+                                            </span>
+                                            <span>
+                                              {groupFlowing
+                                                ? groupMaxBps >= 512
+                                                  ? `${formatBytes(groupMaxBps)}/с`
+                                                  : "Данные идут"
+                                                : "Онлайн"}
+                                            </span>
                                           </span>
                                         )}
                                         {allPinnedOnPc && (
-                                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
-                                            {isMobilePlatform ? "В списке" : "На этом ПК"}
+                                          <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-300 font-semibold shrink-0 whitespace-nowrap">
+                                            {isMobilePlatform ? "В списке" : "На ПК"}
                                           </span>
                                         )}
                                       </div>
@@ -10597,17 +11006,16 @@ export default function App() {
                                         ))}
                                       </div>
 
-                                      <div className="text-[11px] text-slate-400 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                                      <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                                         <span>{entry.profiles[0]?.server}</span>
-                                        <span>Порты: {uniquePorts.join(", ")}</span>
-                                        <span>
-                                          Трафик: ↑ {formatBytes(totalUp)} / ↓{" "}
-                                          {formatBytes(totalDown)}
+                                        <span>• Порты: {uniquePorts.join(", ")}</span>
+                                        <span className={groupFlowing ? "text-emerald-300" : ""}>
+                                          • ↑ {formatBytes(totalUp)} / ↓ {formatBytes(totalDown)}
                                         </span>
                                       </div>
                                     </div>
 
-                                    <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
+                                    <div className="flex items-center gap-1 shrink-0 flex-wrap sm:flex-nowrap">
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -10617,13 +11025,13 @@ export default function App() {
                                             entry.keyId
                                           )
                                         }
-                                        className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                        className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                         title="Скопировать все URI мульти-протокола"
                                       >
                                         {copiedMultiId === entry.keyId ? (
-                                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                          <Check className="w-3 h-3 text-emerald-400" />
                                         ) : (
-                                          <Copy className="w-3.5 h-3.5" />
+                                          <Copy className="w-3 h-3" />
                                         )}
                                         <span>URI</span>
                                       </button>
@@ -10636,10 +11044,10 @@ export default function App() {
                                             entry.groupName
                                           )
                                         }
-                                        className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300 flex items-center gap-1 transition cursor-pointer"
+                                        className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                         title="Скачать единый мульти-протокол (.json для sing-box / NeuroVeil)"
                                       >
-                                        <FileCode className="w-3.5 h-3.5" />
+                                        <FileCode className="w-3 h-3" />
                                         <span>.json</span>
                                       </button>
 
@@ -10651,10 +11059,10 @@ export default function App() {
                                             entry.groupName
                                           )
                                         }
-                                        className="px-2 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                                        className="h-7 px-2 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                         title="Скачать полный пакет мульти-протокола (.zip: .conf + .json + URI)"
                                       >
-                                        <Archive className="w-3.5 h-3.5" />
+                                        <Archive className="w-3 h-3" />
                                         <span>.zip</span>
                                       </button>
 
@@ -10667,10 +11075,10 @@ export default function App() {
                                               entry.groupName
                                             )
                                           }
-                                          className="px-2 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                          className="h-7 px-2 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                           title={isMobilePlatform ? "Добавить все ключи мульти-протокола в список" : "Добавить все ключи мульти-протокола на этот ПК"}
                                         >
-                                          <Monitor className="w-3.5 h-3.5" />
+                                          <Monitor className="w-3 h-3" />
                                           <span>{isMobilePlatform ? "Добавить" : "На ПК"}</span>
                                         </button>
                                       )}
@@ -10684,15 +11092,15 @@ export default function App() {
                                               : [...prev, entry.keyId]
                                           )
                                         }
-                                        className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border text-[11px] font-semibold text-slate-200 flex items-center gap-1 transition cursor-pointer"
+                                        className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                         title="Показать или скрыть отдельные протоколы в составе мульти-ключа"
                                       >
                                         {isExpanded ? (
-                                          <ChevronUp className="w-3.5 h-3.5" />
+                                          <ChevronUp className="w-3 h-3" />
                                         ) : (
-                                          <ChevronDown className="w-3.5 h-3.5" />
+                                          <ChevronDown className="w-3 h-3" />
                                         )}
-                                        <span>Состав ({entry.profiles.length})</span>
+                                        <span>({entry.profiles.length})</span>
                                       </button>
 
                                       <button
@@ -10706,7 +11114,7 @@ export default function App() {
                                             entry.keyId
                                           )
                                         }
-                                        className="p-1.5 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-rose-300 transition cursor-pointer disabled:opacity-50"
+                                        className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer disabled:opacity-50 shrink-0"
                                         title="Удалить весь мульти-протокол с VPS"
                                       >
                                         <Trash2 className="w-3.5 h-3.5" />
@@ -10715,7 +11123,7 @@ export default function App() {
                                   </div>
 
                                   {isExpanded && (
-                                    <div className="pt-2 border-t space-y-1.5">
+                                    <div className="pt-2 border-t border-white/5 space-y-1.5">
                                       {entry.profiles.map((sub) => {
                                         const subAwgConfSupported =
                                           sub.protocol === "amneziawg" ||
@@ -10724,43 +11132,51 @@ export default function App() {
                                           sub.protocol === "awg_vless" ||
                                           sub.protocol === "wireguard";
                                         const subPinnedOnPc = isServerProfilePinnedOnPc(sub);
+                                        const subAct = getVpsKeyActivity(sub);
 
                                         return (
                                           <div
-                                            key={sub.id}
-                                            className="p-2.5 rounded-xl bg-[#0b101d] border flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                                            key={getVpsProfileStableKey(sub)}
+                                            className={`px-2.5 py-2 rounded-lg nv-stats-strip flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                                              subAct.dataFlowing
+                                                ? "ring-1 ring-emerald-400/35"
+                                                : subAct.isActive
+                                                  ? "ring-1 ring-emerald-500/20"
+                                                  : ""
+                                            }`}
                                           >
-                                            <div className="min-w-0 space-y-0.5">
-                                              <div className="flex items-center gap-2 flex-wrap">
+                                            <div className="min-w-0 flex-1 space-y-0.5">
+                                              <div className="flex items-center gap-2 min-w-0 flex-wrap">
                                                 {renderProtocolBadge(sub.protocol, sub.awg_version)}
-                                                <span className="text-[11px] font-bold text-white truncate">
+                                                <span className="text-[11.5px] font-bold text-white truncate min-w-0">
                                                   {sub.name}
                                                 </span>
+                                                {renderVpsKeyLiveBadge(sub)}
                                                 {subPinnedOnPc && (
-                                                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
-                                                    {isMobilePlatform ? "В списке" : "На этом ПК"}
+                                                  <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-emerald-500/12 text-emerald-300 font-semibold shrink-0 whitespace-nowrap">
+                                                    {isMobilePlatform ? "В списке" : "На ПК"}
                                                   </span>
                                                 )}
                                               </div>
-                                              <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                                              <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                                                 <span>
-                                                  {sub.server}:{sub.port}
+                                                  {formatHostPort(sub.server, sub.port)}
                                                 </span>
                                                 {sub.awg_local_address && (
-                                                  <span>IP: {sub.awg_local_address}</span>
+                                                  <span>• {sub.awg_local_address}</span>
                                                 )}
-                                                <span>
-                                                  Трафик: ↑ {formatBytes(sub.total_up_bytes || 0)} / ↓{" "}
+                                                <span className={subAct.dataFlowing ? "text-emerald-300" : ""}>
+                                                  • ↑ {formatBytes(sub.total_up_bytes || 0)} / ↓{" "}
                                                   {formatBytes(sub.total_down_bytes || 0)}
                                                 </span>
                                               </div>
                                             </div>
 
-                                            <div className="flex items-center gap-1 flex-wrap min-w-0 max-w-full">
+                                            <div className="flex items-center gap-1 shrink-0 flex-nowrap">
                                               <button
                                                 type="button"
                                                 onClick={() => handleCopyUri(sub)}
-                                                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                                className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                                 title="Скопировать ссылку-ключ"
                                               >
                                                 {copiedId === sub.id ? (
@@ -10774,7 +11190,7 @@ export default function App() {
                                               <button
                                                 type="button"
                                                 onClick={() => void handleOpenQrModal(sub)}
-                                                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold text-purple-300 flex items-center gap-1 transition cursor-pointer"
+                                                className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-purple-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                                 title="Показать QR-код для телефона"
                                               >
                                                 <QrCode className="w-3 h-3" />
@@ -10785,7 +11201,7 @@ export default function App() {
                                                 <button
                                                   type="button"
                                                   onClick={() => void handleDownloadAwgConf(sub)}
-                                                  className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                                                  className="h-7 px-2 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                                   title="Скачать .conf файл"
                                                 >
                                                   <FileDown className="w-3 h-3" />
@@ -10797,10 +11213,10 @@ export default function App() {
                                                 <button
                                                   type="button"
                                                   onClick={() => void handleExportEnigmaKeybook(sub)}
-                                                  className={`px-2 py-1 rounded-lg border text-[10.5px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                                                  className={`h-7 px-2 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
                                                     isHydraProtocol(sub.protocol)
-                                                      ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
-                                                      : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
+                                                      ? "bg-sky-500/14 hover:bg-sky-500/24 text-sky-300"
+                                                      : "bg-amber-500/14 hover:bg-amber-500/24 text-amber-300"
                                                   }`}
                                                   title="Скачать .nvkey ключ-книгу (ZIP)"
                                                 >
@@ -10812,7 +11228,7 @@ export default function App() {
                                               <button
                                                 type="button"
                                                 onClick={() => void handleExportJson(sub)}
-                                                className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 transition cursor-pointer"
+                                                className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                                 title="Сохранить .json конфиг"
                                               >
                                                 <FileCode className="w-3 h-3" />
@@ -10823,7 +11239,7 @@ export default function App() {
                                                 <button
                                                   type="button"
                                                   onClick={() => void handlePinProfileOnPc(sub.id)}
-                                                  className="px-2 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                                  className="h-7 px-2 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                                   title={isMobilePlatform ? "Добавить этот ключ в список подключений" : "Добавить этот ключ в список подключений на этом ПК"}
                                                 >
                                                   <Monitor className="w-3 h-3" />
@@ -10834,7 +11250,7 @@ export default function App() {
                                               <button
                                                 type="button"
                                                 onClick={() => void handleDeleteProfile(sub.id, true)}
-                                                className="p-1 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-rose-300 transition cursor-pointer"
+                                                className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer shrink-0"
                                                 title="Удалить этот протокол с VPS"
                                               >
                                                 <Trash2 className="w-3 h-3" />
@@ -10857,55 +11273,57 @@ export default function App() {
                               p.protocol === "awg_vless" ||
                               p.protocol === "wireguard";
                             const isPinnedOnPc = isServerProfilePinnedOnPc(p);
-                            const containerLabel = vpsContainers.find(
-                              (c) => c.id === p.container_id
-                            )?.name;
+                            const keyAct = getVpsKeyActivity(p);
 
                             return (
                               <div
-                                key={p.id}
-                                className="p-3 rounded-2xl bg-[#111827] border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                                key={getVpsProfileStableKey(p)}
+                                className={`px-3 py-2.5 rounded-xl nv-key-row flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                                  keyAct.dataFlowing
+                                    ? "is-live"
+                                    : keyAct.isActive
+                                      ? "is-online"
+                                      : ""
+                                }`}
                               >
-                                <div className="min-w-0 space-y-1">
-                                  <div className="flex items-center gap-2 flex-wrap">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-center gap-2 min-w-0">
                                     {renderProtocolBadge(p.protocol, p.awg_version)}
-                                    <span className="text-xs font-bold text-white truncate">
+                                    <span className="text-[12.5px] font-bold text-white truncate min-w-0">
                                       {p.name}
                                     </span>
-                                    {containerLabel && (
-                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border font-mono">
-                                        {containerLabel}
-                                      </span>
-                                    )}
+                                    {renderVpsKeyLiveBadge(p)}
                                     {isPinnedOnPc && (
-                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
-                                        {isMobilePlatform ? "В списке" : "На этом ПК"}
+                                      <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-300 font-semibold shrink-0 whitespace-nowrap">
+                                        {isMobilePlatform ? "В списке" : "На ПК"}
                                       </span>
                                     )}
                                   </div>
-                                  <div className="text-[11px] text-slate-400 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                                  <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                                     <span>
                                       {formatHostPort(p.server, p.port)}
                                     </span>
-                                    {p.awg_local_address && <span>IP: {p.awg_local_address}</span>}
-                                    <span>
-                                      Трафик: ↑ {formatBytes(p.total_up_bytes || 0)} / ↓{" "}
+                                    {p.awg_local_address && (
+                                      <span>• {p.awg_local_address}</span>
+                                    )}
+                                    <span className={keyAct.dataFlowing ? "text-emerald-300" : ""}>
+                                      • ↑ {formatBytes(p.total_up_bytes || 0)} / ↓{" "}
                                       {formatBytes(p.total_down_bytes || 0)}
                                     </span>
                                   </div>
                                 </div>
 
-                                <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
+                                <div className="flex items-center gap-1 shrink-0 flex-wrap sm:flex-nowrap">
                                   <button
                                     type="button"
                                     onClick={() => handleCopyUri(p)}
-                                    className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                    className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                     title="Скопировать ссылку-ключ"
                                   >
                                     {copiedId === p.id ? (
-                                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                      <Check className="w-3 h-3 text-emerald-400" />
                                     ) : (
-                                      <Copy className="w-3.5 h-3.5" />
+                                      <Copy className="w-3 h-3" />
                                     )}
                                     <span>URI</span>
                                   </button>
@@ -10913,10 +11331,10 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => void handleOpenQrModal(p)}
-                                    className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-purple-300 flex items-center gap-1 transition cursor-pointer"
+                                    className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-purple-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                     title="Показать QR-код для телефона"
                                   >
-                                    <QrCode className="w-3.5 h-3.5" />
+                                    <QrCode className="w-3 h-3" />
                                     <span>QR</span>
                                   </button>
 
@@ -10924,10 +11342,10 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => void handleDownloadAwgConf(p)}
-                                      className="px-2 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                                      className="h-7 px-2 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                       title="Скачать .conf файл"
                                     >
-                                      <FileDown className="w-3.5 h-3.5" />
+                                      <FileDown className="w-3 h-3" />
                                       <span>.conf</span>
                                     </button>
                                   )}
@@ -10936,14 +11354,14 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => void handleExportEnigmaKeybook(p)}
-                                      className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                                      className={`h-7 px-2 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
                                         isHydraProtocol(p.protocol)
-                                          ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
-                                          : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
+                                          ? "bg-sky-500/14 hover:bg-sky-500/24 text-sky-300"
+                                          : "bg-amber-500/14 hover:bg-amber-500/24 text-amber-300"
                                       }`}
                                       title="Скачать .nvkey ключ-книгу (ZIP)"
                                     >
-                                      <Key className="w-3.5 h-3.5" />
+                                      <Key className="w-3 h-3" />
                                       <span>.nvkey</span>
                                     </button>
                                   )}
@@ -10951,10 +11369,10 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => void handleExportJson(p)}
-                                    className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300 flex items-center gap-1 transition cursor-pointer"
+                                    className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                     title="Сохранить .json конфиг"
                                   >
-                                    <FileCode className="w-3.5 h-3.5" />
+                                    <FileCode className="w-3 h-3" />
                                     <span>.json</span>
                                   </button>
 
@@ -10962,10 +11380,10 @@ export default function App() {
                                     <button
                                       type="button"
                                       onClick={() => void handlePinProfileOnPc(p.id)}
-                                      className="px-2 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                                      className="h-7 px-2 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
                                       title={isMobilePlatform ? "Добавить этот ключ в список подключений" : "Добавить этот ключ в список подключений на этом ПК"}
                                     >
-                                      <Monitor className="w-3.5 h-3.5" />
+                                      <Monitor className="w-3 h-3" />
                                       <span>{isMobilePlatform ? "Добавить" : "На ПК"}</span>
                                     </button>
                                   )}
@@ -10973,7 +11391,7 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => void handleDeleteProfile(p.id, true)}
-                                    className="p-1.5 rounded-lg bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/30 text-rose-300 transition cursor-pointer"
+                                    className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer shrink-0"
                                     title="Удалить ключ с VPS"
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
@@ -10981,7 +11399,8 @@ export default function App() {
                                 </div>
                               </div>
                             );
-                          })
+                          })}
+                          </div>
                         )}
                       </div>
                     );
@@ -11025,7 +11444,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setVpsAdminView("containers")}
-                            className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
+                            className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
                           >
                             <ChevronLeft className="w-3.5 h-3.5" />
                             <span>Контейнеры</span>
@@ -11034,16 +11453,16 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => setVpsAdminView("container_keys")}
-                              className="px-2.5 py-1.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-[11px] font-semibold text-indigo-200 flex items-center gap-1 cursor-pointer transition"
+                              className="h-8 px-3 rounded-xl bg-indigo-500/18 hover:bg-indigo-500/28 text-[11px] font-semibold text-indigo-200 flex items-center gap-1.5 cursor-pointer transition"
                             >
                               <Key className="w-3.5 h-3.5" />
                               <span>Ключи контейнера ({activeContainerKeyCount})</span>
                             </button>
                           )}
                         </div>
-                        <div className="p-4 rounded-2xl bg-[#111827] border space-y-3.5">
+                        <div className="p-4 rounded-2xl nv-vps-card space-y-3.5">
                           <div className="flex items-center gap-2.5">
-                            <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+                            <div className="w-9 h-9 rounded-xl bg-cyan-500/14 flex items-center justify-center text-cyan-400 shrink-0">
                               <UserPlus className="w-4 h-4" />
                             </div>
                             <div>
@@ -12824,30 +13243,30 @@ export default function App() {
             <div className="space-y-3">
               {/* Section Header */}
               <div>
-                <h2 className="text-base font-bold text-white flex items-center gap-2">
-                  <Server className="w-5 h-5 text-cyan-400" />
+                <h2 className="text-[15px] font-bold text-white flex items-center gap-2 tracking-tight">
+                  <Server className="w-4.5 h-4.5 text-cyan-400 shrink-0" />
                   Добавление конфигураций и Автодеплой
                 </h2>
-                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
                   Выберите способ добавления туннеля, развертывания или управления сервером.
                 </p>
               </div>
 
-              {/* Main Action Buttons */}
-              <div className="space-y-2.5 pt-0.5">
-                {/* 0. Сканировать QR-код (Android) -> Цветной (Cyan/Teal) */}
+              {/* Main Action Buttons — Clean Borderless Surface */}
+              <div className="p-2.5 rounded-2xl nv-vps-card space-y-1.5">
+                {/* 0. Сканировать QR-код (Android) */}
                 {isMobilePlatform && (
                   <button
                     type="button"
                     onClick={() => void handleScanQrCode()}
-                    className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-cyan-950/35 border border-cyan-500/50 hover:border-cyan-400/80 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-cyan-500/15"
+                    className="w-full p-3 rounded-xl nv-key-row flex items-center justify-between gap-3 text-left group cursor-pointer"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-400/50 flex items-center justify-center text-cyan-400 group-hover:scale-105 transition shrink-0">
+                      <div className="w-10 h-10 rounded-xl bg-cyan-500/14 flex items-center justify-center text-cyan-400 group-hover:scale-105 transition shrink-0">
                         <ScanLine className="w-5 h-5" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-sm font-bold text-white group-hover:text-cyan-300 transition">
+                        <div className="text-[13px] font-bold text-white group-hover:text-cyan-300 transition">
                           Сканировать QR-код
                         </div>
                         <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
@@ -12855,30 +13274,30 @@ export default function App() {
                         </div>
                       </div>
                     </div>
-                    <div
-                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
+                    <span
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 ${
                         isLightTheme
-                          ? "bg-cyan-600/15 border-cyan-600/40 text-cyan-700"
-                          : "bg-cyan-500/20 border-cyan-400/40 text-cyan-300"
+                          ? "bg-cyan-600/14 text-cyan-700"
+                          : "bg-cyan-500/16 text-cyan-300"
                       }`}
                     >
                       Камера
-                    </div>
+                    </span>
                   </button>
                 )}
 
-                {/* 1. Добавить из файла -> Цветной (Sky) */}
+                {/* 1. Добавить из файла */}
                 <button
                   type="button"
                   onClick={handlePickConfigFile}
-                  className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-sky-950/30 border border-sky-500/40 hover:border-sky-400/75 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-sky-500/10"
+                  className="w-full p-3 rounded-xl nv-key-row flex items-center justify-between gap-3 text-left group cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-sky-500/20 border border-sky-400/50 flex items-center justify-center text-sky-400 group-hover:scale-105 transition shrink-0">
+                    <div className="w-10 h-10 rounded-xl bg-sky-500/14 flex items-center justify-center text-sky-400 group-hover:scale-105 transition shrink-0">
                       <FolderOpen className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-white group-hover:text-sky-300 transition">
+                      <div className="text-[13px] font-bold text-white group-hover:text-sky-300 transition">
                         Добавить из файла
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
@@ -12888,59 +13307,29 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                  <div
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 ${
                       isLightTheme
-                        ? "bg-sky-600/15 border-sky-600/40 text-sky-700"
-                        : "bg-sky-500/20 border-sky-400/40 text-sky-300"
+                        ? "bg-sky-600/14 text-sky-700"
+                        : "bg-sky-500/16 text-sky-300"
                     }`}
                   >
                     Выбрать
-                  </div>
+                  </span>
                 </button>
 
-                {/* 2. Добавить VPS -> Цветной (Emerald) */}
-                <button
-                  type="button"
-                  onClick={() => void openPopupWindow("vps")}
-                  className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-emerald-950/30 border border-emerald-500/40 hover:border-emerald-400/75 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-emerald-500/10"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-emerald-400 group-hover:scale-105 transition shrink-0">
-                      <Server className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-bold text-white group-hover:text-emerald-300 transition">
-                        Добавить VPS
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Автодеплой нового контейнера на Linux VPS по SSH (без перезаписи старых)
-                      </div>
-                    </div>
-                  </div>
-                  <div
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
-                      isLightTheme
-                        ? "bg-emerald-600/15 border-emerald-600/40 text-emerald-700"
-                        : "bg-emerald-500/20 border-emerald-400/40 text-emerald-300"
-                    }`}
-                  >
-                    Открыть
-                  </div>
-                </button>
-
-                {/* 3. Вставить ключ -> Цветной (Violet) */}
+                {/* 2. Вставить ключ */}
                 <button
                   type="button"
                   onClick={() => void openPopupWindow("key")}
-                  className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-violet-950/30 border border-violet-500/40 hover:border-violet-400/75 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-violet-500/10"
+                  className="w-full p-3 rounded-xl nv-key-row flex items-center justify-between gap-3 text-left group cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-violet-500/20 border border-violet-400/50 flex items-center justify-center text-violet-400 group-hover:scale-105 transition shrink-0">
+                    <div className="w-10 h-10 rounded-xl bg-violet-500/14 flex items-center justify-center text-violet-400 group-hover:scale-105 transition shrink-0">
                       <Key className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-white group-hover:text-violet-300 transition">
+                      <div className="text-[13px] font-bold text-white group-hover:text-violet-300 transition">
                         Вставить ключ
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
@@ -12948,29 +13337,59 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                  <div
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 ${
                       isLightTheme
-                        ? "bg-violet-600/15 border-violet-600/40 text-violet-700"
-                        : "bg-violet-500/20 border-violet-400/40 text-violet-300"
+                        ? "bg-violet-600/14 text-violet-700"
+                        : "bg-violet-500/16 text-violet-300"
                     }`}
                   >
                     Открыть
-                  </div>
+                  </span>
                 </button>
 
-                {/* 4. Управление VPS -> Цветной */}
+                {/* 3. Добавить VPS */}
+                <button
+                  type="button"
+                  onClick={() => void openPopupWindow("vps")}
+                  className="w-full p-3 rounded-xl nv-key-row flex items-center justify-between gap-3 text-left group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-500/14 flex items-center justify-center text-emerald-400 group-hover:scale-105 transition shrink-0">
+                      <Server className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-bold text-white group-hover:text-emerald-300 transition">
+                        Добавить VPS
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                        Автодеплой нового контейнера на Linux VPS по SSH (без перезаписи старых)
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 ${
+                      isLightTheme
+                        ? "bg-emerald-600/14 text-emerald-700"
+                        : "bg-emerald-500/16 text-emerald-300"
+                    }`}
+                  >
+                    Открыть
+                  </span>
+                </button>
+
+                {/* 4. Управление VPS */}
                 <button
                   type="button"
                   onClick={() => void openPopupWindow("vps_admin")}
-                  className="w-full p-3.5 rounded-2xl bg-[#111827] hover:bg-amber-950/30 border border-amber-500/40 hover:border-amber-400/75 soft-edge-block transition-all duration-150 flex items-center justify-between gap-3 text-left group cursor-pointer shadow-lg shadow-amber-500/10"
+                  className="w-full p-3 rounded-xl nv-key-row flex items-center justify-between gap-3 text-left group cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/50 flex items-center justify-center text-amber-400 group-hover:scale-105 transition shrink-0">
+                    <div className="w-10 h-10 rounded-xl bg-amber-500/14 flex items-center justify-center text-amber-400 group-hover:scale-105 transition shrink-0">
                       <Sliders className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-sm font-bold text-white group-hover:text-amber-300 transition">
+                      <div className="text-[13px] font-bold text-white group-hover:text-amber-300 transition">
                         Управление VPS
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
@@ -12978,21 +13397,21 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                  <div
-                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold shrink-0 ${
+                  <span
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0 ${
                       isLightTheme
-                        ? "bg-amber-600/15 border-amber-600/40 text-amber-700"
-                        : "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                        ? "bg-amber-600/14 text-amber-700"
+                        : "bg-amber-500/16 text-amber-300"
                     }`}
                   >
                     Открыть
-                  </div>
+                  </span>
                 </button>
               </div>
             </div>
 
             {/* Footer status indicator inside section */}
-            <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800/90 soft-edge-block flex items-center justify-between gap-2">
+            <div className="px-3.5 py-2.5 rounded-2xl nv-vps-card flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <Layers className="w-4 h-4 text-cyan-400 shrink-0" />
                 <span className="text-xs text-slate-300 truncate">
@@ -13003,7 +13422,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveTab("dashboard")}
-                  className="px-3 py-1 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-[11px] font-semibold text-cyan-300 transition cursor-pointer shrink-0"
+                  className="h-7 px-3 rounded-lg nv-tonal-btn text-[11px] font-semibold text-cyan-300 cursor-pointer shrink-0"
                 >
                   Перейти к подключению
                 </button>
@@ -13018,49 +13437,46 @@ export default function App() {
             {/* Header */}
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <h2 className="text-[15px] font-bold text-white flex items-center gap-2 tracking-tight">
                   <Sliders className="w-4 h-4 text-cyan-400" />
                   Настройка конфигураций
                 </h2>
-                <p className="text-[10px] text-slate-400 mt-0.5">
+                <p className="text-[11px] text-slate-400 mt-0.5">
                   Управление установленными туннелями, редактирование параметров и экспорт (.conf / QR).
                 </p>
               </div>
             </div>
 
-            {/* ========================================================================= */}
-            {/* ТУННЕЛИ, УСТАНОВЛЕННЫЕ В ПРИЛОЖЕНИИ (ЭТОТ ПК)                             */}
-            {/* ========================================================================= */}
-            <div className="p-3.5 rounded-2xl bg-[#0e1526] border border-slate-800/90 soft-edge-block space-y-3 shadow-sm">
+            {/* ТУННЕЛИ, УСТАНОВЛЕННЫЕ В ПРИЛОЖЕНИИ */}
+            <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-sm shrink-0">
+                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center text-cyan-400 shrink-0">
                     <Monitor className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
                     <h3 className="text-xs font-bold text-white flex items-center gap-2">
                       <span>Установленные туннели</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-semibold font-mono">
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/16 text-cyan-300 font-semibold font-mono">
                         {visibleClientProfiles.length}
                       </span>
                     </h3>
-                    <p className="text-[10px] text-slate-400 truncate">
+                    <p className="text-[10.5px] text-slate-400 truncate">
                       Конфигурации для защиты и маршрутизации трафика на этом ПК
                     </p>
                   </div>
                 </div>
               </div>
 
-
               {/* Client Tunnels List */}
-              <div className="space-y-2.5">
+              <div className="space-y-2">
                 {visibleClientProfiles.length === 0 ? (
-                  <div className="p-5 rounded-xl bg-[#070b14] border border-slate-800/80 text-center space-y-2">
+                  <div className="p-5 rounded-xl nv-stats-strip text-center space-y-2">
                     <Monitor className="w-7 h-7 text-slate-500 mx-auto" />
                     <div className="text-xs font-semibold text-slate-300">
                       Нет установленных туннелей в приложении
                     </div>
-                    <p className="text-[10px] text-slate-400 max-w-xs mx-auto">
+                    <p className="text-[10.5px] text-slate-400 max-w-xs mx-auto">
                       Добавьте конфигурацию из файла, по ключу или через Автодеплой VPS в соответствующем разделе.
                     </p>
                   </div>
@@ -13068,39 +13484,34 @@ export default function App() {
                   <>
                     {visibleClientProfiles.map((prof) => {
                     const isPrem = Boolean(prof.is_premium);
-                    const premMeta = isPrem ? getProtocolMeta(prof.protocol, prof.awg_version) : null;
+                    const protoMeta = getProtocolMeta(prof.protocol, prof.awg_version);
+                    const isSelected = selectedProfileId === prof.id;
                     return (
                     <div
                       key={prof.id}
                       style={
-                        isPrem && premMeta
+                        isSelected
                           ? {
-                              borderColor:
-                                selectedProfileId === prof.id
-                                  ? premMeta.accent
-                                  : premMeta.border,
-                              background: isLightTheme
-                                ? premMeta.bg
-                                : `linear-gradient(135deg, ${premMeta.bg} 0%, rgba(7, 11, 20, 0.96) 100%)`,
-                              boxShadow:
-                                selectedProfileId === prof.id
-                                  ? `0 0 18px ${premMeta.accent}44`
-                                  : undefined,
+                              borderColor: protoMeta.accent,
+                              boxShadow: `0 0 14px -4px ${protoMeta.accent}55`,
+                              ...(isPrem
+                                ? {
+                                    background: isLightTheme
+                                      ? protoMeta.bg
+                                      : `linear-gradient(135deg, ${protoMeta.bg} 0%, rgba(12, 16, 26, 0.94) 100%)`,
+                                  }
+                                : {}),
                             }
-                          : selectedProfileId === prof.id
+                          : isPrem
                           ? {
-                              borderColor: "rgba(16, 185, 129, 0.65)",
-                              boxShadow: "0 0 18px rgba(16, 185, 129, 0.30)",
+                              borderColor: protoMeta.border,
+                              background: isLightTheme
+                                ? protoMeta.bg
+                                : `linear-gradient(135deg, ${protoMeta.bg} 0%, rgba(10, 14, 22, 0.92) 100%)`,
                             }
                           : undefined
                       }
-                      className={`relative overflow-hidden p-3 rounded-xl border transition flex flex-col gap-2 ${
-                        isPrem
-                          ? ""
-                          : selectedProfileId === prof.id
-                          ? "bg-[#131d33]"
-                          : "bg-[#070b14] border-slate-800/90 hover:border-slate-700"
-                      }`}
+                      className="relative overflow-hidden p-3 rounded-xl nv-key-row flex flex-col gap-2"
                     >
                       {isPrem && (
                         <svg
@@ -13126,13 +13537,13 @@ export default function App() {
                           />
                         </svg>
                       )}
-                      {/* Row 1: Protocol Badge + Full Name (truncated with ... only if overflows) */}
+                      {/* Row 1: Protocol Badge + Full Name */}
                       <div className="flex items-center gap-2 min-w-0 pr-4">
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
                           {renderProtocolBadge(prof.protocol, prof.awg_version)}
                           {prof.multi_group_id && (
                             <span
-                              className="text-[9.5px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 font-bold inline-flex items-center gap-1 shrink-0 max-w-[120px]"
+                              className="text-[9.5px] px-1.5 py-0.5 rounded-md bg-indigo-500/18 text-indigo-300 font-bold inline-flex items-center gap-1 shrink-0 max-w-[120px]"
                               title={`Мульти-протокол: ${prof.multi_group_name || "Пакет"}`}
                             >
                               <Layers className="w-2.5 h-2.5 shrink-0" />
@@ -13142,7 +13553,7 @@ export default function App() {
                             </span>
                           )}
                           <span
-                            className="text-xs font-bold text-white truncate min-w-0 flex-1"
+                            className="text-[12.5px] font-bold text-white truncate min-w-0 flex-1"
                             title={prof.name}
                           >
                             {prof.name}
@@ -13164,10 +13575,10 @@ export default function App() {
                                 e.stopPropagation();
                                 handleOpenEditModal(prof);
                               }}
-                              className={`text-[10px] px-2 py-0.5 rounded-md border font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/25 ${
+                              className={`text-[10px] px-2 py-0.5 rounded-md font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/25 ${
                                 isLightTheme
-                                  ? "bg-amber-500/15 text-amber-800 border-amber-600/35"
-                                  : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                  ? "bg-amber-500/16 text-amber-800"
+                                  : "bg-amber-500/16 text-amber-300"
                               }`}
                               title="Нажмите для ввода ключа"
                             >
@@ -13190,10 +13601,10 @@ export default function App() {
                                 e.stopPropagation();
                                 void handleImportEnigmaKeybook(prof.id);
                               }}
-                              className={`text-[10px] px-2 py-0.5 rounded-md border font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/25 ${
+                              className={`text-[10px] px-2 py-0.5 rounded-md font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-amber-500/25 ${
                                 isLightTheme
-                                  ? "bg-amber-500/15 text-amber-800 border-amber-600/35"
-                                  : "bg-amber-500/15 text-amber-300 border-amber-500/35"
+                                  ? "bg-amber-500/16 text-amber-800"
+                                  : "bg-amber-500/16 text-amber-300"
                               }`}
                               title="Нажмите, чтобы импортировать .nvkey или .zip ключ-книгу"
                             >
@@ -13208,25 +13619,25 @@ export default function App() {
                         )}
 
                       {/* Row 2: Server Endpoint & Ports */}
-                      <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono">
+                      <div className="flex items-center gap-1.5 flex-wrap text-[10.5px] font-mono">
                         {isPrem ? (
-                          <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 font-sans font-semibold inline-flex items-center gap-1">
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500/14 text-amber-200 font-sans font-semibold inline-flex items-center gap-1">
                             <Crown className="w-3 h-3 text-amber-400" />
                             <span>Премиум-подписка • Конфиг защищён</span>
                           </span>
                         ) : (
                           <>
-                            <span className="tunnel-meta-chip font-semibold px-2 py-0.5 rounded truncate max-w-[195px]">
+                            <span className="tunnel-meta-chip font-semibold px-2 py-0.5 rounded-md truncate max-w-[195px]">
                               {formatHostPort(prof.server, prof.port)}
                             </span>
                             {prof.listen_port && (
-                              <span className="tunnel-meta-chip px-1.5 py-0.5 rounded shrink-0">
+                              <span className="tunnel-meta-chip px-1.5 py-0.5 rounded-md shrink-0">
                                 :{prof.listen_port}
                               </span>
                             )}
                             {(prof.awg_hop_ports || prof.hop_ports) && (
                               <span
-                                className="tunnel-hop-chip px-1.5 py-0.5 rounded truncate max-w-[130px]"
+                                className="tunnel-hop-chip px-1.5 py-0.5 rounded-md truncate max-w-[130px]"
                                 title={`Hop: ${prof.awg_hop_ports || prof.hop_ports}`}
                               >
                                 Hop: {prof.awg_hop_ports || prof.hop_ports}
@@ -13236,8 +13647,8 @@ export default function App() {
                         )}
                       </div>
 
-                      {/* Row 3: Action Toolbar (single row) */}
-                      <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-slate-800/80 flex-nowrap">
+                      {/* Row 3: Action Toolbar (single clean borderless row) */}
+                      <div className="flex items-center justify-between gap-1.5 pt-1 flex-nowrap">
                         <button
                           onClick={async () => {
                             if (!isPrem) {
@@ -13270,13 +13681,13 @@ export default function App() {
                             }
                             setActiveTab("dashboard");
                           }}
-                          className={`px-2 py-1 rounded-lg text-[10px] font-semibold transition shrink-0 whitespace-nowrap cursor-pointer ${
-                            selectedProfileId === prof.id
+                          className={`h-7 px-2.5 rounded-lg text-[10.5px] font-semibold transition shrink-0 whitespace-nowrap cursor-pointer ${
+                            isSelected
                               ? "bg-emerald-600 text-white shadow-sm shadow-emerald-600/25 keep-white"
-                              : "bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/70"
+                              : "nv-tonal-btn text-slate-200"
                           }`}
                         >
-                          {selectedProfileId === prof.id
+                          {isSelected
                             ? isMobilePlatform
                               ? "Выбран"
                               : "Выбран на ПК"
@@ -13289,17 +13700,17 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setActiveTab("premium")}
-                            className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-[10px] font-semibold text-amber-200 flex items-center gap-1 cursor-pointer transition shrink-0"
+                            className="h-7 px-2.5 rounded-lg bg-amber-500/14 hover:bg-amber-500/24 text-[10.5px] font-semibold text-amber-200 flex items-center gap-1 cursor-pointer transition shrink-0"
                             title="Управление премиум-подпиской"
                           >
                             <Crown className="w-3 h-3 text-amber-400" />
                             <span>Подписка</span>
                           </button>
                         ) : (
-                        <div className="flex items-center gap-[3px] flex-nowrap justify-end shrink-0">
+                        <div className="flex items-center gap-0.5 flex-nowrap justify-end shrink-0">
                           <button
                             onClick={() => handleOpenQrModal(prof)}
-                            className="p-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 flex items-center justify-center transition shrink-0 cursor-pointer"
+                            className="w-7 h-7 rounded-lg nv-icon-ghost text-purple-300 flex items-center justify-center shrink-0 cursor-pointer"
                             title="Показать QR-код для телефона"
                           >
                             <QrCode className="w-3.5 h-3.5" />
@@ -13321,12 +13732,12 @@ export default function App() {
                                 handleExportJson(prof);
                               }
                             }}
-                            className={`p-1 rounded-lg flex items-center justify-center transition shrink-0 cursor-pointer border ${
+                            className={`w-7 h-7 rounded-lg nv-icon-ghost flex items-center justify-center shrink-0 cursor-pointer ${
                               isHydraProtocol(prof.protocol)
-                                ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
+                                ? "text-sky-300"
                                 : prof.protocol === "enigma"
-                                ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
-                                : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/30 text-emerald-300"
+                                ? "text-amber-300"
+                                : "text-emerald-300"
                             }`}
                             title={
                               isEnigmaKeybookProtocol(prof.protocol)
@@ -13347,11 +13758,11 @@ export default function App() {
                             <button
                               onClick={() => handleProbeAwgPorts(prof.id)}
                               disabled={probingAwgId === prof.id}
-                              className="p-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 flex items-center justify-center transition shrink-0 cursor-pointer"
+                              className="w-7 h-7 rounded-lg nv-icon-ghost text-cyan-300 flex items-center justify-center shrink-0 cursor-pointer"
                               title="Тест портов AWG"
                             >
                               <Zap
-                                className={`w-3.5 h-3.5 text-cyan-400 ${
+                                className={`w-3.5 h-3.5 ${
                                   probingAwgId === prof.id ? "animate-pulse" : ""
                                 }`}
                               />
@@ -13360,35 +13771,27 @@ export default function App() {
 
                           <button
                             onClick={() => handleCopyUri(prof)}
-                            className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700/70 text-slate-200 flex items-center justify-center transition shrink-0 cursor-pointer"
+                            className="w-7 h-7 rounded-lg nv-icon-ghost text-cyan-300 flex items-center justify-center shrink-0 cursor-pointer"
                             title="Скопировать ссылку"
                           >
                             {copiedId === prof.id ? (
                               <Check className="w-3.5 h-3.5 text-emerald-400" />
                             ) : (
-                              <Copy className="w-3.5 h-3.5 text-cyan-400" />
+                              <Copy className="w-3.5 h-3.5" />
                             )}
                           </button>
 
                           <button
                             onClick={() => handleOpenEditModal(prof)}
-                            className="p-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-300 flex items-center justify-center transition shrink-0 cursor-pointer"
+                            className="w-7 h-7 rounded-lg nv-icon-ghost text-slate-200 flex items-center justify-center shrink-0 cursor-pointer"
                             title="Изменить конфигурацию в приложении"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
                           </button>
 
                           <button
-                            onClick={() => handleOpenEditModal(prof, "text")}
-                            className="p-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 flex items-center justify-center transition shrink-0 cursor-pointer"
-                            title="Текст конфига (.conf / JSON)"
-                          >
-                            <FileText className="w-3.5 h-3.5" />
-                          </button>
-
-                          <button
                             onClick={() => handleDeleteProfile(prof.id)}
-                            className="p-1 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500/30 text-rose-400 flex items-center justify-center transition shrink-0 cursor-pointer"
+                            className="w-7 h-7 rounded-lg nv-icon-ghost hover:bg-rose-500/18 text-rose-400 flex items-center justify-center shrink-0 cursor-pointer"
                             title="Удалить профиль"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -13403,8 +13806,6 @@ export default function App() {
                 )}
               </div>
             </div>
-
-
           </div>
         )}
 
@@ -13424,36 +13825,30 @@ export default function App() {
 
           return (
             <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 animate-tab-enter">
-              {/* 1. ВЫКЛЮЧАТЕЛЬ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ — В САМОМ ВЕРХУ, НА ФОНЕ (БЕЗ БЛОКА) */}
-              <div
-                className={`flex items-center justify-between gap-3 pb-3 border-b ${
-                  isLightTheme ? "border-slate-200/90" : "border-slate-800/75"
-                }`}
-              >
+              {/* 1. ВЫКЛЮЧАТЕЛЬ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ */}
+              <div className="flex items-center justify-between gap-3 pb-2">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="text-[15px] font-bold text-white tracking-tight">
                       Раздельное туннелирование
                     </h2>
                     <span
-                      className={`text-[9.5px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wide border shrink-0 ${
+                      className={`text-[9.5px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wide shrink-0 ${
                         routing.split_tunneling
                           ? isLightTheme
-                            ? "bg-cyan-600/12 border-cyan-600/35 text-cyan-700"
-                            : "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
-                          : isLightTheme
-                          ? "bg-slate-200/80 border-slate-300 text-slate-600"
-                          : "bg-slate-800/80 border-slate-700 text-slate-400"
+                            ? "bg-cyan-600/14 text-cyan-700"
+                            : "bg-cyan-500/16 text-cyan-300"
+                          : "nv-vps-chip text-slate-400"
                       }`}
                     >
                       {routing.split_tunneling ? "ВКЛ" : "ВЫКЛ"}
                     </span>
                     {routingAutoSaveState !== "idle" && (
                       <span
-                        className={`text-[9.5px] px-2 py-0.5 rounded-full font-semibold border shrink-0 ${
+                        className={`text-[9.5px] px-2 py-0.5 rounded-full font-semibold shrink-0 ${
                           routingAutoSaveState === "saving"
-                            ? "bg-amber-500/15 border-amber-500/35 text-amber-300"
-                            : "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                            ? "bg-amber-500/15 text-amber-300"
+                            : "bg-emerald-500/15 text-emerald-300"
                         }`}
                       >
                         {routingAutoSaveState === "saving" ? "Сохраняю..." : "Сохранено"}
@@ -13472,12 +13867,10 @@ export default function App() {
                     type="button"
                     onClick={handleToggleSplitForProfile}
                     aria-pressed={routing.split_tunneling}
-                    className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer border flex items-center ${
+                    className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 cursor-pointer flex items-center ${
                       routing.split_tunneling
                         ? "theme-toggle-on"
-                        : isLightTheme
-                        ? "bg-slate-300 border-slate-400/50"
-                        : "bg-slate-700/90 border-slate-600/60"
+                        : "nv-toggle-track"
                     }`}
                     title={
                       routing.split_tunneling
@@ -13497,7 +13890,7 @@ export default function App() {
               {/* Уведомление при выключенном раздельном туннелировании */}
               {!routing.split_tunneling && (
                 <div
-                  className={`px-3 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] leading-relaxed flex items-center gap-2.5 ${
+                  className={`px-3 py-2.5 rounded-xl bg-amber-500/10 text-[11px] leading-relaxed flex items-center gap-2.5 ${
                     isLightTheme ? "text-amber-800" : "text-amber-200"
                   }`}
                 >
@@ -13512,7 +13905,7 @@ export default function App() {
 
               {/* 2. ЕДИНЫЙ БЛОК: РЕЖИМ МАРШРУТИЗАЦИИ + СПИСКИ + ПРЕДУСТАНОВКИ */}
               <div
-                className={`routing-section-tile rounded-2xl p-3.5 space-y-3 transition-all duration-200 ${
+                className={`nv-vps-card rounded-2xl p-3.5 space-y-3.5 transition-all duration-200 ${
                   !routing.split_tunneling
                     ? "opacity-40 pointer-events-none select-none filter grayscale-[30%]"
                     : ""
@@ -13529,8 +13922,8 @@ export default function App() {
                   </span>
                 </div>
 
-                {/* Два режима в одной плитке: слева «Только выбранное», справа «Весь трафик через VPN» */}
-                <div className="routing-segment-shell grid grid-cols-2 gap-1.5 p-1 rounded-xl">
+                {/* Два режима в одной мягкой плитке */}
+                <div className="nv-stats-strip grid grid-cols-2 gap-1.5 p-1.5 rounded-xl">
                   <button
                     type="button"
                     onClick={() => {
@@ -13550,12 +13943,12 @@ export default function App() {
                         Только выбранное через VPN
                       </span>
                       <span
-                        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 border transition ${
+                        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 transition ${
                           isOnlySelectedMode
-                            ? "bg-cyan-500 border-cyan-400 text-white"
+                            ? "bg-cyan-500 text-white"
                             : isLightTheme
-                            ? "border-slate-300"
-                            : "border-slate-700"
+                            ? "bg-slate-200"
+                            : "bg-white/10"
                         }`}
                       >
                         {isOnlySelectedMode && <Check className="w-2.5 h-2.5 stroke-[3]" />}
@@ -13585,12 +13978,12 @@ export default function App() {
                         Весь трафик через VPN
                       </span>
                       <span
-                        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 border transition ${
+                        className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 transition ${
                           !isOnlySelectedMode
-                            ? "bg-cyan-500 border-cyan-400 text-white"
+                            ? "bg-cyan-500 text-white"
                             : isLightTheme
-                            ? "border-slate-300"
-                            : "border-slate-700"
+                            ? "bg-slate-200"
+                            : "bg-white/10"
                         }`}
                       >
                         {!isOnlySelectedMode && <Check className="w-2.5 h-2.5 stroke-[3]" />}
@@ -13602,75 +13995,64 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Сводка активных правил */}
-                <div
-                  className={`flex items-center gap-1.5 flex-wrap pt-2.5 border-t text-[11px] font-mono ${
-                    isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
-                  }`}
-                >
-                  <span className="routing-mode-counter px-2.5 py-1 rounded-lg">
-                    Программ: <b>{activeProcessesCount}</b>
-                  </span>
-                  <span className="routing-mode-counter px-2.5 py-1 rounded-lg">
-                    Доменов: <b>{activeDomainsCount}</b>
-                  </span>
-                  <span className="routing-mode-counter px-2.5 py-1 rounded-lg">
-                    IP / CIDR: <b>{activeIpsCount}</b>
-                  </span>
+                {/* Единая полоса счётчиков активных правил */}
+                <div className="nv-stats-strip rounded-xl px-3 py-2 grid grid-cols-3 divide-x divide-white/8 text-[11px] font-mono">
+                  <div className="flex items-center justify-center gap-1.5 pr-2">
+                    <span className="text-slate-400">Программ</span>
+                    <b className="text-white">{activeProcessesCount}</b>
+                  </div>
+                  <div className="flex items-center justify-center gap-1.5 px-2">
+                    <span className="text-slate-400">Доменов</span>
+                    <b className="text-white">{activeDomainsCount}</b>
+                  </div>
+                  <div className="flex items-center justify-center gap-1.5 pl-2">
+                    <span className="text-slate-400">IP / CIDR</span>
+                    <b className="text-white">{activeIpsCount}</b>
+                  </div>
                 </div>
 
-                {/* Предустановки маршрутизации (объединены с режимом маршрутизации) */}
-                <div
-                  className={`pt-3 space-y-3 border-t ${
-                    isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
-                  }`}
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2">
-                          <span>Предустановки маршрутизации</span>
-                          {status.connected && (
-                            <span
-                              className={`text-[9.5px] px-1.5 py-0.5 rounded-full border font-semibold normal-case tracking-normal ${
-                                isLightTheme
-                                  ? "bg-emerald-600/12 text-emerald-700 border-emerald-600/35"
-                                  : "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                              }`}
-                            >
-                              На лету
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-slate-400 mt-0.5">
-                          Переключение наборов программ, доменов и IP в один клик
-                        </p>
+                {/* Предустановки маршрутизации */}
+                <div className="pt-2 space-y-3 border-t border-white/6">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2 flex-wrap">
+                        <span>Предустановки маршрутизации</span>
+                        {status.connected && (
+                          <span
+                            className={`text-[9.5px] px-2 py-0.5 rounded-full font-semibold normal-case tracking-normal whitespace-nowrap shrink-0 ${
+                              isLightTheme
+                                ? "bg-emerald-600/14 text-emerald-700"
+                                : "bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            На лету
+                          </span>
+                        )}
                       </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Переключение наборов программ, доменов и IP в один клик
+                      </p>
                     </div>
-
-                    {/* Панель действий: только [ + Добавить ] */}
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void openPopupWindow(
-                            "routing_rules",
-                            routingProfileId || selectedProfileId || null,
-                            isOnlySelectedMode ? "proxy" : "direct"
-                          );
-                        }}
-                        className="routing-icon-btn h-8 px-3 rounded-xl text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer shrink-0"
-                        title="Создать новую предустановку (программы, домены, IP)"
-                      >
-                        <Plus className="w-3.5 h-3.5 shrink-0" />
-                        <span>Добавить</span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void openPopupWindow(
+                          "routing_rules",
+                          routingProfileId || selectedProfileId || null,
+                          isOnlySelectedMode ? "proxy" : "direct"
+                        );
+                      }}
+                      className="h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                      title="Создать новую предустановку (программы, домены, IP)"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Добавить</span>
+                    </button>
                   </div>
 
-                  {/* Чипы предустановок */}
+                  {/* Бесшовные чипы предустановок */}
                   {routingPresets.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {routingPresets.map((pr) => {
                         const isActive = activePresetId === pr.id;
                         const totalCount =
@@ -13688,17 +14070,9 @@ export default function App() {
                               if (!isApplyingPreset) void handleSelectPreset(pr);
                             }}
                             aria-disabled={isApplyingPreset}
-                            className={`group relative flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11.5px] font-medium transition select-none ${
-                              isApplyingPreset ? "opacity-50 cursor-wait" : "cursor-pointer"
-                            } ${
-                              isActive
-                                ? isLightTheme
-                                  ? "bg-cyan-600/12 border-cyan-500 text-slate-900 shadow-sm"
-                                  : "bg-cyan-500/20 border-cyan-400 text-white shadow-sm"
-                                : isLightTheme
-                                ? "bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300 hover:text-slate-900"
-                                : "bg-[#0b101d] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white"
-                            }`}
+                            className={`group relative flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-medium select-none nv-preset-chip ${
+                              isActive ? "is-active" : ""
+                            } ${isApplyingPreset ? "opacity-50 cursor-wait" : "cursor-pointer"}`}
                           >
                             {pr.id.includes("games") ? (
                               <Gamepad2
@@ -13733,7 +14107,7 @@ export default function App() {
                                   `${prTarget}|${pr.id}`
                                 );
                               }}
-                              className="text-slate-500 hover:text-cyan-300 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
+                              className="text-slate-400 hover:text-cyan-300 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
                               title="Редактировать предустановку"
                             >
                               <Edit3 className="w-3 h-3" />
@@ -13744,7 +14118,7 @@ export default function App() {
                                 e.stopPropagation();
                                 handleDeletePreset(pr.id);
                               }}
-                              className="text-slate-500 hover:text-rose-400 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
+                              className="text-slate-400 hover:text-rose-400 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
                               title="Удалить пресет"
                             >
                               <X className="w-3 h-3" />
@@ -13760,11 +14134,7 @@ export default function App() {
                   )}
 
                   {/* Нижняя строка: активный пресет */}
-                  <div
-                    className={`pt-2.5 text-[11px] text-slate-400 flex items-center justify-between gap-2 flex-wrap border-t ${
-                      isLightTheme ? "border-slate-200/80" : "border-slate-800/80"
-                    }`}
-                  >
+                  <div className="pt-2 text-[11px] text-slate-400 flex items-center justify-between gap-2 flex-wrap border-t border-white/6">
                     <div className="flex items-center gap-1.5 truncate min-w-0">
                       <span className="text-slate-400">Активна:</span>
                       <span className="font-semibold text-white truncate">
@@ -13785,11 +14155,11 @@ export default function App() {
 
         {/* TAB 5: SETTINGS & THEMES */}
         {activeTab === "settings" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-4 animate-tab-enter">
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
             {/* Header */}
             <div>
-              <h2 className="text-base font-bold text-white flex items-center gap-2">
-                <Settings className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
+              <h2 className="text-[15px] font-bold text-white flex items-center gap-2 tracking-tight">
+                <Settings className={`w-4.5 h-4.5 ${currentTheme.styles.accentText}`} />
                 {t.settingsTitle}
               </h2>
               <p className="text-[11px] text-slate-400 mt-0.5">{t.settingsSubtitle}</p>
@@ -13797,21 +14167,20 @@ export default function App() {
 
             {/* NETWORK OPERATING MODE SECTION */}
             {isMobilePlatform ? (
-              <div
-                className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5`}
-                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-              >
+              <div className="p-4 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                      <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                    </div>
                     <div>
                       <h3 className="text-xs font-bold text-white">Режим работы сети</h3>
-                      <p className="text-[10px] text-slate-400">
+                      <p className="text-[10.5px] text-slate-400">
                         Системный VpnService (Layer-3 TUN через libbox)
                       </p>
                     </div>
                   </div>
-                  <span className="text-[9px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-semibold font-mono">
+                  <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 font-semibold font-mono">
                     Android TUN
                   </span>
                 </div>
@@ -13820,30 +14189,29 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div
-                className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3`}
-                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-              >
+              <div className="p-4 rounded-2xl nv-vps-card space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                      <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                    </div>
                     <div>
                       <h3 className="text-xs font-bold text-white">Режим работы сети</h3>
-                      <p className="text-[10px] text-slate-400">
+                      <p className="text-[10.5px] text-slate-400">
                         Выбор способа перехвата сетевого трафика в Windows
                       </p>
                     </div>
                   </div>
-                  <span className="text-[9px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-semibold font-mono">
+                  <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 font-semibold font-mono">
                     {routing.mode === "tun" ? "TUN-режим" : "System Proxy"}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="nv-stats-strip p-1.5 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={() => handleQuickSwitchMode("system_proxy")}
-                    className={`network-mode-card p-3 rounded-xl text-left transition-all cursor-pointer ${
+                    className={`routing-segment-btn p-3 rounded-lg text-left transition-all cursor-pointer ${
                       routing.mode === "system_proxy" ? "is-active" : ""
                     }`}
                   >
@@ -13851,7 +14219,7 @@ export default function App() {
                       <span className="text-xs font-bold">System Proxy</span>
                       <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
                     </div>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                    <p className="text-[11px] opacity-75 leading-relaxed">
                       Легкий режим без прав администратора (браузеры, Telegram, Discord).
                     </p>
                   </button>
@@ -13859,7 +14227,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => handleQuickSwitchMode("tun")}
-                    className={`network-mode-card p-3 rounded-xl text-left transition-all cursor-pointer ${
+                    className={`routing-segment-btn p-3 rounded-lg text-left transition-all cursor-pointer ${
                       routing.mode === "tun" ? "is-active" : ""
                     }`}
                   >
@@ -13867,32 +14235,32 @@ export default function App() {
                       <span className="text-xs font-bold">TUN-режим (Вирт. адаптер)</span>
                       <Zap className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
                     </div>
-                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                    <p className="text-[11px] opacity-75 leading-relaxed">
                       Перехватывает весь трафик ПК, включая игры и любые приложения.
                     </p>
                   </button>
                 </div>
 
                 {routing.mode === "tun" && (
-                  <div className="pt-2.5 mt-1 border-t border-slate-800/80 space-y-2.5">
+                  <div className="pt-3 mt-1 border-t border-white/6 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <div className="text-[11px] font-bold text-white">
+                        <div className="text-[11.5px] font-bold text-white">
                           Параметры виртуального адаптера (neuroveil-tun)
                         </div>
-                        <div className="text-[9.5px] text-slate-400">
+                        <div className="text-[10px] text-slate-400">
                           Full Cone NAT • Без фрагментации UDP-игр • Обход LAN мимо Wintun
                         </div>
                       </div>
-                      <span className="text-[9px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                      <span className="text-[9.5px] font-mono px-2.5 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-semibold">
                         {(routing.tun_stack || "gvisor").toUpperCase()} · MTU {routing.tun_mtu || 1500} · UDP {Math.round((routing.udp_timeout_secs || 1200) / 60)}m
                       </span>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       {/* TUN Stack */}
-                      <div className="p-2 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                        <div className="text-[10px] font-semibold text-slate-300">Стек TUN</div>
+                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-2">
+                        <div className="text-[10.5px] font-semibold text-slate-300">Стек TUN</div>
                         <div className="grid grid-cols-3 gap-1">
                           {(
                             [
@@ -13912,10 +14280,8 @@ export default function App() {
                                     `Стек TUN: ${opt.label}`
                                   )
                                 }
-                                className={`px-1.5 py-1 rounded-lg text-[10px] font-semibold transition cursor-pointer border ${
-                                  active
-                                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50"
-                                    : "bg-slate-950/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                                className={`px-1.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer nv-seg-btn ${
+                                  active ? "is-active" : ""
                                 }`}
                               >
                                 {opt.label}
@@ -13923,14 +14289,14 @@ export default function App() {
                             );
                           })}
                         </div>
-                        <div className="text-[9px] text-slate-500 leading-tight">
+                        <div className="text-[9.5px] text-slate-400 leading-tight">
                           gVisor стабильнее в Windows 11 и онлайн-играх
                         </div>
                       </div>
 
                       {/* TUN MTU */}
-                      <div className="p-2 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                        <div className="text-[10px] font-semibold text-slate-300">MTU адаптера</div>
+                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-2">
+                        <div className="text-[10.5px] font-semibold text-slate-300">MTU адаптера</div>
                         <div className="grid grid-cols-4 gap-1">
                           {[1500, 1400, 1280, 9000].map((mtuVal) => {
                             const active = (routing.tun_mtu || 1500) === mtuVal;
@@ -13944,10 +14310,8 @@ export default function App() {
                                     `MTU адаптера: ${mtuVal}`
                                   )
                                 }
-                                className={`px-1 py-1 rounded-lg text-[10px] font-mono font-semibold transition cursor-pointer border ${
-                                  active
-                                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50"
-                                    : "bg-slate-950/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                                className={`px-1 py-1.5 rounded-lg text-[10px] font-mono font-semibold cursor-pointer nv-seg-btn ${
+                                  active ? "is-active" : ""
                                 }`}
                               >
                                 {mtuVal}
@@ -13955,14 +14319,14 @@ export default function App() {
                             );
                           })}
                         </div>
-                        <div className="text-[9px] text-slate-500 leading-tight">
+                        <div className="text-[9.5px] text-slate-400 leading-tight">
                           1500 — стандарт Ethernet (не режет UDP-пакеты игр)
                         </div>
                       </div>
 
                       {/* UDP NAT Timeout */}
-                      <div className="p-2 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
-                        <div className="text-[10px] font-semibold text-slate-300">Таймаут UDP NAT</div>
+                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-2">
+                        <div className="text-[10.5px] font-semibold text-slate-300">Таймаут UDP NAT</div>
                         <div className="grid grid-cols-4 gap-1">
                           {[
                             { secs: 300, label: "5м" },
@@ -13981,10 +14345,8 @@ export default function App() {
                                     `Таймаут UDP NAT: ${opt.label}`
                                   )
                                 }
-                                className={`px-1 py-1 rounded-lg text-[10px] font-mono font-semibold transition cursor-pointer border ${
-                                  active
-                                    ? "bg-cyan-500/20 text-cyan-200 border-cyan-500/50"
-                                    : "bg-slate-950/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                                className={`px-1 py-1.5 rounded-lg text-[10px] font-mono font-semibold cursor-pointer nv-seg-btn ${
+                                  active ? "is-active" : ""
                                 }`}
                               >
                                 {opt.label}
@@ -13992,7 +14354,7 @@ export default function App() {
                             );
                           })}
                         </div>
-                        <div className="text-[9px] text-slate-500 leading-tight">
+                        <div className="text-[9.5px] text-slate-400 leading-tight">
                           20м удерживает сессии игр и голоса в долгих боях
                         </div>
                       </div>
@@ -14002,18 +14364,17 @@ export default function App() {
               </div>
             )}
 
-            {/* SECURITY & KILL SWITCH SECTION (Compact) */}
-            <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center gap-2">
-                <ShieldAlert className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
+            {/* SECURITY & KILL SWITCH SECTION */}
+            <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                  <ShieldAlert className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                </div>
                 <div>
-                  <h3 className="text-[11px] font-bold text-white">
+                  <h3 className="text-xs font-bold text-white">
                     Сетевая безопасность, Kill Switch и защита от утечек
                   </h3>
-                  <p className="text-[9.5px] text-slate-400">
+                  <p className="text-[10px] text-slate-400">
                     Защита от утечек IP, DNS и аварийная блокировка трафика
                   </p>
                 </div>
@@ -14023,30 +14384,28 @@ export default function App() {
                 {/* Kill Switch Toggle */}
                 <div
                   onClick={handleToggleKillSwitch}
-                  className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                 >
                   <div className="min-w-0 pr-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         Kill Switch (Аварийная блокировка)
                       </span>
-                      <span className="text-[8.5px] px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-semibold">
+                      <span className="text-[8.5px] px-1.5 py-0.5 rounded-md bg-cyan-500/16 text-cyan-300 font-semibold">
                         PRO
                       </span>
                     </div>
-                    <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                       {isMobilePlatform
                         ? "Изолирует маршруты и блокирует утечку трафика мимо туннеля при обрыве VPN"
                         : "Блокирует исходящий трафик в Windows при обрыве VPN"}
                     </div>
                   </div>
                   <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                       routing.kill_switch
                         ? "theme-toggle-on"
-                        : isLightTheme
-                        ? "bg-slate-300 border border-slate-400/40"
-                        : "bg-slate-700 border border-white/10"
+                        : "nv-toggle-track"
                     }`}
                   >
                     <div
@@ -14060,25 +14419,23 @@ export default function App() {
                 {/* DNS Leak Protection Toggle */}
                 <div
                   onClick={handleToggleDnsLeakProtect}
-                  className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                 >
                   <div className="min-w-0 pr-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         Защита от утечек DNS (DNS Leak Protection)
                       </span>
                     </div>
-                    <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                       Шифрует DNS-запросы (53 порт) через Cloudflare DoH (1.1.1.1)
                     </div>
                   </div>
                   <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                       (routing.dns_leak_protect ?? true)
                         ? "theme-toggle-on"
-                        : isLightTheme
-                        ? "bg-slate-300 border border-slate-400/40"
-                        : "bg-slate-700 border border-white/10"
+                        : "nv-toggle-track"
                     }`}
                   >
                     <div
@@ -14092,25 +14449,23 @@ export default function App() {
                 {/* IPv6 Leak Shield Toggle */}
                 <div
                   onClick={handleToggleBlockIpv6}
-                  className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                 >
                   <div className="min-w-0 pr-1">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         Блокировка протокола IPv6 (IPv6 Shield)
                       </span>
                     </div>
-                    <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                       Предотвращает утечку реального IPv6 мимо VPN-туннеля
                     </div>
                   </div>
                   <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                       (routing.block_ipv6 ?? true)
                         ? "theme-toggle-on"
-                        : isLightTheme
-                        ? "bg-slate-300 border border-slate-400/40"
-                        : "bg-slate-700 border border-white/10"
+                        : "nv-toggle-track"
                     }`}
                   >
                     <div
@@ -14124,39 +14479,33 @@ export default function App() {
                 {/* TLS ClientHello Splitting Card */}
                 <div
                   onClick={() => void handleToggleTlsFragment()}
-                  className={`p-2 px-2.5 rounded-lg border cursor-pointer transition flex items-center justify-between gap-2.5 group ${
-                    (routing.tls_fragment ?? true)
-                      ? "bg-cyan-500/10 border-cyan-500/40"
-                      : "bg-slate-900/60 border-slate-800/80 hover:border-slate-700"
-                  }`}
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                 >
                   <div className="min-w-0 pr-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         Фрагментация TLS-рукопожатия (ClientHello)
                       </span>
                       <span
-                        className={`text-[8.5px] font-bold px-1.5 py-0.2 rounded-full border ${
+                        className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
                           (routing.tls_fragment ?? true)
-                            ? "bg-cyan-500/20 border-cyan-500/40 text-cyan-300"
-                            : "bg-slate-800 border-slate-700 text-slate-400"
+                            ? "bg-cyan-500/16 text-cyan-300"
+                            : "nv-vps-chip text-slate-400"
                         }`}
                       >
                         {(routing.tls_fragment ?? true) ? "Активно" : "Выкл"}
                       </span>
                     </div>
-                    <p className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                    <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                       Разбивает ClientHello на фрагменты для VLESS Reality и Hysteria 2
                     </p>
                   </div>
 
                   <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                       (routing.tls_fragment ?? true)
                         ? "theme-toggle-on"
-                        : isLightTheme
-                        ? "bg-slate-300 border border-slate-400/40"
-                        : "bg-slate-700 border border-white/10"
+                        : "nv-toggle-track"
                     }`}
                   >
                     <div
@@ -14171,17 +14520,16 @@ export default function App() {
 
             {/* MOBILE QUICK SETTINGS TILE SECTION */}
             {isMobilePlatform && (
-              <div
-                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
-                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-              >
-                <div className="flex items-center gap-2">
-                  <Sliders className={`w-3.5 h-3.5 shrink-0 ${currentTheme.styles.accentText}`} />
+              <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                    <Sliders className={`w-4 h-4 shrink-0 ${currentTheme.styles.accentText}`} />
+                  </div>
                   <div>
-                    <h3 className="text-[11px] font-bold text-white">
+                    <h3 className="text-xs font-bold text-white">
                       Значок в верхней панели Android
                     </h3>
-                    <p className="text-[9.5px] text-slate-400">
+                    <p className="text-[10px] text-slate-400">
                       Переключатель туннеля вкл/выкл прямо в верхней шторке быстрых настроек
                     </p>
                   </div>
@@ -14203,7 +14551,7 @@ export default function App() {
                       showNotice("error", String(err));
                     }
                   }}
-                  className="w-full py-2 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-[11px] font-bold text-cyan-200 flex items-center justify-center gap-2 transition cursor-pointer"
+                  className="w-full py-2 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/24 text-[11px] font-bold text-cyan-200 flex items-center justify-center gap-2 transition cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5 text-cyan-300" />
                   <span>Добавить значок туннеля в верхнюю панель</span>
@@ -14213,31 +14561,30 @@ export default function App() {
 
             {/* MOBILE BATTERY OPTIMIZATION EXEMPTION */}
             {isMobilePlatform && (
-              <div
-                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
-                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-              >
+              <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <ShieldCheck
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        batteryOptIgnored ? "text-emerald-400" : "text-amber-400"
-                      }`}
-                    />
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-emerald-500/12 flex items-center justify-center shrink-0">
+                      <ShieldCheck
+                        className={`w-4 h-4 shrink-0 ${
+                          batteryOptIgnored ? "text-emerald-400" : "text-amber-400"
+                        }`}
+                      />
+                    </div>
                     <div>
-                      <h3 className="text-[11px] font-bold text-white">
+                      <h3 className="text-xs font-bold text-white">
                         Фоновая работа (оптимизация батареи)
                       </h3>
-                      <p className="text-[9.5px] text-slate-400">
+                      <p className="text-[10px] text-slate-400">
                         Защита от автоматического отключения VPN системой Android / OneUI в фоне
                       </p>
                     </div>
                   </div>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[9.5px] font-bold shrink-0 border ${
+                    className={`px-2 py-0.5 rounded-full text-[9.5px] font-bold shrink-0 ${
                       batteryOptIgnored
-                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                        : "bg-amber-500/15 text-amber-300 border-amber-500/35"
+                        ? "bg-emerald-500/16 text-emerald-300"
+                        : "bg-amber-500/16 text-amber-300"
                     }`}
                   >
                     {batteryOptIgnored ? "Без ограничений" : "Ограничено"}
@@ -14257,7 +14604,7 @@ export default function App() {
                         showNotice("error", String(err));
                       }
                     }}
-                    className="w-full py-2 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-bold text-amber-200 flex items-center justify-center gap-2 transition cursor-pointer"
+                    className="w-full py-2 px-3 rounded-xl bg-amber-500/16 hover:bg-amber-500/24 text-[11px] font-bold text-amber-200 flex items-center justify-center gap-2 transition cursor-pointer"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
                     <span>Отключить ограничение батареи для NeuroVeil VPN</span>
@@ -14266,18 +14613,17 @@ export default function App() {
               </div>
             )}
 
-            {/* SYSTEM AUTOSTART & TRAY BEHAVIOR SECTION (Compact) */}
-            <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center gap-2">
-                <Monitor className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
+            {/* SYSTEM AUTOSTART & TRAY BEHAVIOR SECTION */}
+            <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                  <Monitor className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                </div>
                 <div>
-                  <h3 className="text-[11px] font-bold text-white">
+                  <h3 className="text-xs font-bold text-white">
                     {isMobilePlatform ? "Поведение при запуске" : t.systemSectionTitle}
                   </h3>
-                  <p className="text-[9.5px] text-slate-400">
+                  <p className="text-[10px] text-slate-400">
                     {isMobilePlatform
                       ? "Автоматическое подключение к активному профилю при открытии приложения"
                       : t.systemSectionSubtitle}
@@ -14290,23 +14636,21 @@ export default function App() {
                 {!isMobilePlatform && (
                   <div
                     onClick={() => handleUpdateSystemSettings({ autostart: !autostart })}
-                    className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                   >
                     <div className="min-w-0 pr-1">
-                      <div className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         {t.autostartTitle}
                       </div>
-                      <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                         {t.autostartDesc}
                       </div>
                     </div>
                     <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                         autostart
                           ? "theme-toggle-on"
-                          : isLightTheme
-                          ? "bg-slate-300 border border-slate-400/40"
-                          : "bg-slate-700 border border-white/10"
+                          : "nv-toggle-track"
                       }`}
                     >
                       <div
@@ -14322,23 +14666,21 @@ export default function App() {
                 {!isMobilePlatform && (
                   <div
                     onClick={() => handleUpdateSystemSettings({ startMinimized: !startMinimized })}
-                    className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                   >
                     <div className="min-w-0 pr-1">
-                      <div className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         {t.startMinimizedTitle}
                       </div>
-                      <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                         {t.startMinimizedDesc}
                       </div>
                     </div>
                     <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                         startMinimized
                           ? "theme-toggle-on"
-                          : isLightTheme
-                          ? "bg-slate-300 border border-slate-400/40"
-                          : "bg-slate-700 border border-white/10"
+                          : "nv-toggle-track"
                       }`}
                     >
                       <div
@@ -14354,23 +14696,21 @@ export default function App() {
                 {!isMobilePlatform && (
                   <div
                     onClick={() => handleUpdateSystemSettings({ closeToTray: !closeToTray })}
-                    className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                   >
                     <div className="min-w-0 pr-1">
-                      <div className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                         {t.closeToTrayTitle}
                       </div>
-                      <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                         {t.closeToTrayDesc}
                       </div>
                     </div>
                     <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                         closeToTray
                           ? "theme-toggle-on"
-                          : isLightTheme
-                          ? "bg-slate-300 border border-slate-400/40"
-                          : "bg-slate-700 border border-white/10"
+                          : "nv-toggle-track"
                       }`}
                     >
                       <div
@@ -14385,23 +14725,21 @@ export default function App() {
                 {/* Auto-connect on startup Toggle */}
                 <div
                   onClick={() => handleUpdateSystemSettings({ autoConnect: !autoConnect })}
-                  className="p-2 px-2.5 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 cursor-pointer flex items-center justify-between gap-2.5 transition group"
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
                 >
                   <div className="min-w-0 pr-1">
-                    <div className="text-[11px] font-bold text-white group-hover:text-cyan-200 transition">
+                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
                       {t.autoConnectTitle}
                     </div>
-                    <div className="text-[9.5px] text-slate-400 mt-0.5 leading-snug">
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                       {t.autoConnectDesc}
                     </div>
                   </div>
                   <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 ${
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
                       autoConnect
                         ? "theme-toggle-on"
-                        : isLightTheme
-                        ? "bg-slate-300 border border-slate-400/40"
-                        : "bg-slate-700 border border-white/10"
+                        : "nv-toggle-track"
                     }`}
                   >
                     <div
@@ -14416,18 +14754,17 @@ export default function App() {
 
             {/* DESKTOP WINDOW SCALING SECTION (PC ONLY) */}
             {!isMobilePlatform && (
-              <div
-                className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5`}
-                style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-              >
+              <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Sliders className={`w-3.5 h-3.5 shrink-0 ${currentTheme.styles.accentText}`} />
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                      <Sliders className={`w-4 h-4 shrink-0 ${currentTheme.styles.accentText}`} />
+                    </div>
                     <div className="min-w-0">
-                      <h3 className="text-[11px] font-bold text-white">
+                      <h3 className="text-xs font-bold text-white">
                         {language === "en" ? "Window scale" : "Масштаб окна приложения"}
                       </h3>
-                      <p className="text-[9.5px] text-slate-400">
+                      <p className="text-[10px] text-slate-400">
                         {language === "en"
                           ? "Shrink or enlarge the desktop client window (65% – 125%)"
                           : "Уменьшите или увеличьте размер окна клиента на ПК (65% – 125%)"}
@@ -14435,14 +14772,14 @@ export default function App() {
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 font-mono font-bold">
+                    <span className="text-[10.5px] px-2.5 py-0.5 rounded-full bg-cyan-500/16 text-cyan-300 font-mono font-bold">
                       {Math.round(windowScale * 100)}%
                     </span>
                     {Math.round(windowScale * 100) !== 100 && (
                       <button
                         type="button"
                         onClick={() => void handleSetWindowScale(1.0)}
-                        className="p-1 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition cursor-pointer"
+                        className="w-6 h-6 rounded-lg nv-tonal-btn text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
                         title={language === "en" ? "Reset to 100%" : "Сбросить до 100%"}
                       >
                         <RotateCcw className="w-3 h-3" />
@@ -14456,7 +14793,7 @@ export default function App() {
                     type="button"
                     onClick={() => void handleSetWindowScale(windowScale - 0.05)}
                     disabled={windowScale <= 0.65}
-                    className="w-7 h-7 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                    className="w-7 h-7 rounded-lg nv-tonal-btn text-slate-200 flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
                     title={language === "en" ? "Decrease (-5%)" : "Уменьшить (-5%)"}
                   >
                     <Minus className="w-3.5 h-3.5" />
@@ -14479,14 +14816,14 @@ export default function App() {
                     type="button"
                     onClick={() => void handleSetWindowScale(windowScale + 0.05)}
                     disabled={windowScale >= 1.25}
-                    className="w-7 h-7 rounded-lg bg-slate-900/70 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
+                    className="w-7 h-7 rounded-lg nv-tonal-btn text-slate-200 flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
                     title={language === "en" ? "Increase (+5%)" : "Увеличить (+5%)"}
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 </div>
 
-                <div className="grid grid-cols-5 gap-1.5">
+                <div className="nv-stats-strip p-1 rounded-xl grid grid-cols-5 gap-1">
                   {[70, 80, 90, 100, 110].map((pct) => {
                     const isActive = Math.round(windowScale * 100) === pct;
                     return (
@@ -14494,10 +14831,8 @@ export default function App() {
                         key={pct}
                         type="button"
                         onClick={() => void handleSetWindowScale(pct / 100)}
-                        className={`py-1 rounded-lg text-[10.5px] font-mono font-semibold border transition cursor-pointer ${
-                          isActive
-                            ? "bg-cyan-500/20 text-cyan-200 border-cyan-400/60"
-                            : "bg-slate-900/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200"
+                        className={`py-1 rounded-lg text-[10.5px] font-mono font-semibold cursor-pointer nv-seg-btn ${
+                          isActive ? "is-active" : ""
                         }`}
                       >
                         {pct}%
@@ -14508,110 +14843,100 @@ export default function App() {
               </div>
             )}
 
-            {/* INTERFACE LANGUAGE SECTION (Compact) */}
-            <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center gap-2">
-                <Languages className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
+            {/* INTERFACE LANGUAGE SECTION */}
+            <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                  <Languages className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                </div>
                 <div>
-                  <h3 className="text-[11px] font-bold text-white">{t.languageSectionTitle}</h3>
-                  <p className="text-[9.5px] text-slate-400">{t.languageSectionSubtitle}</p>
+                  <h3 className="text-xs font-bold text-white">{t.languageSectionTitle}</h3>
+                  <p className="text-[10px] text-slate-400">{t.languageSectionSubtitle}</p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+              <div className="nv-stats-strip p-1.5 rounded-xl grid grid-cols-2 gap-1.5">
                 {/* Russian Card */}
-                <div
+                <button
+                  type="button"
                   onClick={() => handleUpdateSystemSettings({ language: "ru" })}
-                  style={
-                    language === "ru"
-                      ? { boxShadow: "0 0 10px -2px var(--color-accent-glow)" }
-                      : undefined
-                  }
-                  className={`p-2 rounded-lg cursor-pointer border transition-all flex items-center justify-between ${
-                    language === "ru"
-                      ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/50"
-                      : "border-slate-800 bg-slate-900/50 hover:border-slate-700"
+                  className={`routing-segment-btn p-2.5 rounded-lg cursor-pointer transition-all flex items-center justify-between ${
+                    language === "ru" ? "is-active" : ""
                   }`}
                 >
                   <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-md bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center font-black font-mono text-[10px] text-cyan-300 shrink-0">
+                    <div className="w-6 h-6 rounded-md bg-cyan-500/14 flex items-center justify-center font-black font-mono text-[10px] text-cyan-300 shrink-0">
                       RU
                     </div>
-                    <div>
-                      <div className="text-[11px] font-bold text-white">{t.langRu}</div>
-                      <div className="text-[9px] text-slate-400">Русский</div>
+                    <div className="text-left">
+                      <div className="text-[11.5px] font-bold">{t.langRu}</div>
+                      <div className="text-[9.5px] opacity-70">Русский</div>
                     </div>
                   </div>
-                  <div
-                    className={`w-3 h-3 rounded-full border flex items-center justify-center ${
+                  <span
+                    className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
                       language === "ru"
-                        ? "border-cyan-400 bg-cyan-500"
-                        : "border-slate-600 bg-transparent"
+                        ? "bg-cyan-500 text-white"
+                        : isLightTheme
+                        ? "bg-slate-200"
+                        : "bg-white/10"
                     }`}
                   >
-                    {language === "ru" && <div className="w-1 h-1 rounded-full bg-white" />}
-                  </div>
-                </div>
+                    {language === "ru" && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                  </span>
+                </button>
 
                 {/* English Card */}
-                <div
+                <button
+                  type="button"
                   onClick={() => handleUpdateSystemSettings({ language: "en" })}
-                  style={
-                    language === "en"
-                      ? { boxShadow: "0 0 10px -2px var(--color-accent-glow)" }
-                      : undefined
-                  }
-                  className={`p-2 rounded-lg cursor-pointer border transition-all flex items-center justify-between ${
-                    language === "en"
-                      ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/50"
-                      : "border-slate-800 bg-slate-900/50 hover:border-slate-700"
+                  className={`routing-segment-btn p-2.5 rounded-lg cursor-pointer transition-all flex items-center justify-between ${
+                    language === "en" ? "is-active" : ""
                   }`}
                 >
                   <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-md bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center font-black font-mono text-[10px] text-cyan-300 shrink-0">
+                    <div className="w-6 h-6 rounded-md bg-cyan-500/14 flex items-center justify-center font-black font-mono text-[10px] text-cyan-300 shrink-0">
                       EN
                     </div>
-                    <div>
-                      <div className="text-[11px] font-bold text-white">{t.langEn}</div>
-                      <div className="text-[9px] text-slate-400">English</div>
+                    <div className="text-left">
+                      <div className="text-[11.5px] font-bold">{t.langEn}</div>
+                      <div className="text-[9.5px] opacity-70">English</div>
                     </div>
                   </div>
-                  <div
-                    className={`w-3 h-3 rounded-full border flex items-center justify-center ${
+                  <span
+                    className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
                       language === "en"
-                        ? "border-cyan-400 bg-cyan-500"
-                        : "border-slate-600 bg-transparent"
+                        ? "bg-cyan-500 text-white"
+                        : isLightTheme
+                        ? "bg-slate-200"
+                        : "bg-white/10"
                     }`}
                   >
-                    {language === "en" && <div className="w-1 h-1 rounded-full bg-white" />}
-                  </div>
-                </div>
+                    {language === "en" && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                  </span>
+                </button>
               </div>
             </div>
 
-            {/* THEMES & APPEARANCE SECTION (Compact) */}
-            <div
-              className={`p-3 rounded-2xl border soft-edge-block transition-all duration-300 space-y-2.5`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
+            {/* THEMES & APPEARANCE SECTION */}
+            <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <div className="flex items-center gap-2">
-                  <Palette className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                    <Palette className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                  </div>
                   <div>
-                    <h3 className="text-[11px] font-bold text-white">{t.themesSectionTitle}</h3>
-                    <p className="text-[9.5px] text-slate-400">{t.themesSectionSubtitle}</p>
+                    <h3 className="text-xs font-bold text-white">{t.themesSectionTitle}</h3>
+                    <p className="text-[10px] text-slate-400">{t.themesSectionSubtitle}</p>
                   </div>
                 </div>
-                <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 font-medium">
+                <span className="text-[10px] px-2.5 py-0.5 rounded-full nv-vps-chip font-medium">
                   {t.activeTheme}: <b className="text-white">{currentTheme.name}</b>
                 </span>
               </div>
 
-              {/* Theme Grid Cards (Smaller) */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 pt-0.5">
+              {/* Theme Grid Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-0.5">
                 {THEMES.map((theme) => {
                   const isSelected = theme.id === currentThemeId;
                   return (
@@ -14620,61 +14945,62 @@ export default function App() {
                       onClick={() => handleSelectTheme(theme.id)}
                       style={
                         isSelected
-                          ? { boxShadow: "0 0 12px -2px var(--color-accent-glow)" }
+                          ? {
+                              borderColor: "var(--color-accent-border)",
+                              boxShadow: "0 0 12px -2px var(--color-accent-glow)",
+                            }
                           : undefined
                       }
-                      className={`p-1.5 rounded-lg cursor-pointer border transition-all text-left relative group flex flex-col justify-between ${
-                        isSelected
-                          ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/50"
-                          : "border-slate-800 hover:border-slate-600 bg-slate-900/50 hover:bg-slate-800/30"
+                      className={`p-2 rounded-xl cursor-pointer nv-key-row text-left relative group flex flex-col justify-between ${
+                        isSelected ? "is-selected" : ""
                       }`}
                     >
                       <div>
                         {/* Swatch Previews */}
-                        <div className="flex items-center justify-between gap-1 mb-1">
-                          <div className="flex items-center gap-0.5">
+                        <div className="flex items-center justify-between gap-1 mb-1.5">
+                          <div className="flex items-center gap-1">
                             <div
-                              className={`w-2.5 h-2.5 rounded-sm border ${
-                                theme.isLight ? "border-slate-400/50" : "border-white/15"
+                              className={`w-2.5 h-2.5 rounded-full ${
+                                theme.isLight ? "ring-1 ring-slate-400/50" : "ring-1 ring-white/15"
                               }`}
                               style={{ backgroundColor: theme.preview.bg }}
                               title="Background"
                             />
                             <div
-                              className={`w-2.5 h-2.5 rounded-sm border ${
-                                theme.isLight ? "border-slate-400/50" : "border-white/15"
+                              className={`w-2.5 h-2.5 rounded-full ${
+                                theme.isLight ? "ring-1 ring-slate-400/50" : "ring-1 ring-white/15"
                               }`}
                               style={{ backgroundColor: theme.preview.card }}
                               title="Cards"
                             />
                             <div
-                              className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                              className="w-2.5 h-2.5 rounded-full ring-1 ring-white/15"
                               style={{ backgroundColor: theme.preview.accent }}
                               title="Color Note Accent"
                             />
                             <div
-                              className="w-2.5 h-2.5 rounded-sm border border-white/15"
+                              className="w-2.5 h-2.5 rounded-full ring-1 ring-white/15"
                               style={{ backgroundColor: theme.preview.secondary }}
                               title="Secondary Accent"
                             />
                           </div>
                           {isSelected ? (
-                            <span className="w-3.5 h-3.5 rounded-full bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center shrink-0">
-                              <Check className="w-2 h-2 text-cyan-400" />
+                            <span className="w-4 h-4 rounded-full bg-cyan-500/20 flex items-center justify-center shrink-0">
+                              <Check className="w-2.5 h-2.5 text-cyan-400" />
                             </span>
                           ) : (
-                            <span className="text-[7.5px] px-1 py-0.2 rounded bg-slate-800/80 text-slate-400 font-medium shrink-0">
+                            <span className="text-[8px] px-1.5 py-0.2 rounded-md nv-vps-chip font-medium shrink-0">
                               {theme.isLight ? "Light" : "Dark"}
                             </span>
                           )}
                         </div>
 
-                        <div className="text-[10px] font-bold text-white group-hover:text-cyan-200 transition truncate mb-0.5">
+                        <div className="text-[10.5px] font-bold text-white group-hover:text-cyan-200 transition truncate mb-0.5">
                           {theme.name}
                         </div>
 
                         <p
-                          className="text-[8.5px] text-slate-400 leading-tight line-clamp-1 mb-1.5"
+                          className="text-[9px] text-slate-400 leading-tight line-clamp-1 mb-2"
                           title={theme.description}
                         >
                           {theme.description}
@@ -14687,10 +15013,8 @@ export default function App() {
                           e.stopPropagation();
                           handleSelectTheme(theme.id);
                         }}
-                        className={`w-full py-0.5 px-1.5 rounded text-[9px] font-semibold flex items-center justify-center gap-1 transition ${
-                          isSelected
-                            ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                            : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                        className={`w-full py-1 px-1.5 rounded-lg text-[9.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer nv-preset-chip ${
+                          isSelected ? "is-active" : ""
                         }`}
                       >
                         {isSelected ? (
@@ -14707,22 +15031,20 @@ export default function App() {
                 })}
               </div>
 
-              {/* Window Opacity Slider (Внешний вид и прозрачность окна) — только для Desktop */}
+              {/* Window Opacity Slider — только для Desktop */}
               {!isMobilePlatform && (
-                <div className="pt-2.5 border-t border-slate-800/80 space-y-1.5">
+                <div className="pt-3 border-t border-white/6 space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Sliders className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
-                      <div>
-                        <h4 className="text-[11px] font-bold text-white">Прозрачность окна приложения</h4>
-                      </div>
+                      <h4 className="text-[11.5px] font-bold text-white">Прозрачность окна приложения</h4>
                     </div>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-mono font-bold">
+                    <span className="text-[10.5px] px-2.5 py-0.5 rounded-full bg-cyan-500/16 text-cyan-300 font-mono font-bold">
                       {windowOpacity}%
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2 pt-0.5">
+                  <div className="flex items-center gap-2">
                     <span className="text-[10px] text-slate-400 font-mono">70%</span>
                     <input
                       type="range"
@@ -14735,8 +15057,9 @@ export default function App() {
                     />
                     <span className="text-[10px] text-slate-400 font-mono">100%</span>
                     <button
+                      type="button"
                       onClick={() => handleUpdateOpacity(100)}
-                      className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-[10px] font-medium text-slate-300 transition"
+                      className="px-2 py-1 rounded-lg nv-tonal-btn text-[10px] font-semibold text-slate-300 cursor-pointer"
                     >
                       100%
                     </button>
@@ -14746,12 +15069,11 @@ export default function App() {
             </div>
 
             {/* SYSTEM & CORE SECTION */}
-            <div
-              className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center gap-2">
-                <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                  <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                </div>
                 <div>
                   <h3 className="text-xs font-bold text-white">{t.coreSectionTitle}</h3>
                   <p className="text-[10px] text-slate-400">
@@ -14762,33 +15084,35 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 pt-1">
-                <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1">
+              <div className="nv-stats-strip rounded-xl p-3 space-y-2.5 divide-y divide-white/6">
+                <div className="space-y-1">
                   <span className="text-[10px] text-slate-400">{t.coreVersionLabel}</span>
                   <div className="text-xs font-mono font-semibold text-white flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
-                    {status.singbox_version || "sing-box (готов)"}
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] shrink-0" />
+                    <span className="truncate">{status.singbox_version || "sing-box (готов)"}</span>
                   </div>
                 </div>
 
-                <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1">
+                <div className="pt-2.5 space-y-1">
                   <span className="text-[10px] text-slate-400">{t.coreDriverLabel}</span>
                   <div className="text-xs font-mono font-semibold text-white flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399]" />
-                    {isMobilePlatform
-                      ? "Android VpnService (libbox Layer-3 TUN)"
-                      : "wintun.dll (High-performance Layer-3 TUN)"}
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] shrink-0" />
+                    <span className="truncate">
+                      {isMobilePlatform
+                        ? "Android VpnService (libbox Layer-3 TUN)"
+                        : "wintun.dll (High-performance Layer-3 TUN)"}
+                    </span>
                   </div>
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-2 pt-1">
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
                 {!isMobilePlatform && (
                   <button
                     type="button"
                     onClick={handleDownloadCore}
                     disabled={downloadingCore}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${downloadingCore ? "animate-spin" : ""}`} />
                     {downloadingCore ? "Проверка..." : t.reinstallCoreBtn}
@@ -14797,7 +15121,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void openPopupWindow("logs")}
-                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-300 border border-slate-700 flex items-center gap-1.5 transition cursor-pointer"
+                  className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer"
                 >
                   <Terminal className="w-3.5 h-3.5" />
                   Журнал ядра
@@ -14812,7 +15136,7 @@ export default function App() {
                       showNotice("error", String(err));
                     }
                   }}
-                  className="px-3 py-1.5 rounded-xl bg-slate-800/60 hover:bg-slate-700/60 text-xs font-medium text-slate-400 hover:text-slate-200 transition cursor-pointer"
+                  className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-medium text-slate-400 hover:text-slate-200 cursor-pointer"
                 >
                   {t.clearLogsBtn}
                 </button>
@@ -14820,30 +15144,27 @@ export default function App() {
             </div>
 
             {/* BACKUPS & FACTORY RESET SECTION */}
-            <div
-              className={`p-4 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
                   <Save className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                  <div>
-                    <h3 className="text-xs font-bold text-white">
-                      Резервные копии и сброс настроек
-                    </h3>
-                    <p className="text-[10px] text-slate-400">
-                      Экспорт и восстановление профилей ({profiles.length}), правил и параметров или полный сброс
-                    </p>
-                  </div>
+                </div>
+                <div>
+                  <h3 className="text-xs font-bold text-white">
+                    Резервные копии и сброс настроек
+                  </h3>
+                  <p className="text-[10px] text-slate-400">
+                    Экспорт и восстановление профилей ({profiles.length}), правил и параметров или полный сброс
+                  </p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={handleExportBackup}
                   disabled={backupBusy !== "idle" || resetBusy}
-                  className="py-2 px-3 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 disabled:opacity-50 border border-cyan-500/35 text-xs font-semibold text-cyan-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  className="h-9 px-3 rounded-xl bg-cyan-500/16 hover:bg-cyan-500/24 disabled:opacity-50 border border-cyan-500/45 text-xs font-semibold text-cyan-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   {backupBusy === "export" ? "Сохранение..." : "Создать бэкап"}
@@ -14853,14 +15174,14 @@ export default function App() {
                   type="button"
                   onClick={handleImportBackup}
                   disabled={backupBusy !== "idle" || resetBusy}
-                  className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  className="h-9 px-3 rounded-xl nv-tonal-btn disabled:opacity-50 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Upload className="w-3.5 h-3.5" />
                   {backupBusy === "import" ? "Восстановление..." : "Восстановить из файла"}
                 </button>
               </div>
 
-              <div className="pt-2.5 border-t border-slate-800/70 space-y-2">
+              <div className="pt-3 border-t border-white/6 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
@@ -14876,7 +15197,7 @@ export default function App() {
                       type="button"
                       onClick={() => setConfirmFactoryReset(true)}
                       disabled={resetBusy || backupBusy !== "idle"}
-                      className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-xs font-semibold text-rose-300 flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                      className="h-8 px-3 rounded-xl bg-rose-500/14 hover:bg-rose-500/24 border border-rose-500/45 text-xs font-semibold text-rose-300 flex items-center gap-1.5 transition cursor-pointer shrink-0"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       Сбросить
@@ -14885,7 +15206,7 @@ export default function App() {
                 </div>
 
                 {confirmFactoryReset && (
-                  <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/40 flex flex-wrap items-center justify-between gap-2">
+                  <div className="p-2.5 rounded-xl bg-rose-500/12 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-rose-200">
                       Точно удалить все данные и сбросить настройки?
                     </span>
@@ -14894,7 +15215,7 @@ export default function App() {
                         type="button"
                         onClick={handleFactoryReset}
                         disabled={resetBusy}
-                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-[11px] font-bold text-white transition cursor-pointer"
+                        className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-[11px] font-bold text-white transition cursor-pointer keep-white"
                       >
                         {resetBusy ? "Сброс..." : "Подтвердить сброс"}
                       </button>
@@ -14902,7 +15223,7 @@ export default function App() {
                         type="button"
                         onClick={() => setConfirmFactoryReset(false)}
                         disabled={resetBusy}
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-300 transition cursor-pointer"
+                        className="h-7 px-2.5 rounded-lg nv-tonal-btn text-[11px] font-medium text-slate-300 cursor-pointer"
                       >
                         Отмена
                       </button>
@@ -14913,7 +15234,7 @@ export default function App() {
             </div>
 
             {/* Bottom Footer Bar */}
-            <div className="p-3 rounded-xl bg-slate-900/40 border border-slate-800/60 text-[10px] text-slate-400 text-center">
+            <div className="py-2.5 px-3 rounded-xl nv-stats-strip text-[10.5px] text-slate-400 text-center">
               <span className="font-semibold text-slate-300">NeuroVeil VPN v{APP_VERSION} (Build {APP_BUILD})</span>
             </div>
 
@@ -14922,15 +15243,15 @@ export default function App() {
 
         {/* TAB 6: ABOUT & DEVELOPER (MoDiE) */}
         {activeTab === "about" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-4 animate-tab-enter">
+          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
             {/* Header + Top Update Actions */}
             <div className="flex items-start justify-between gap-3 flex-wrap">
               <div className="min-w-0">
-                <h2 className="text-xl font-bold text-white flex items-center gap-2.5">
-                  <Info className={`w-6 h-6 shrink-0 ${currentTheme.styles.accentText}`} />
+                <h2 className="text-[16px] font-bold text-white flex items-center gap-2 tracking-tight">
+                  <Info className={`w-5 h-5 shrink-0 ${currentTheme.styles.accentText}`} />
                   <span>О программе NeuroVeil VPN</span>
                 </h2>
-                <p className="text-xs text-slate-400 mt-1">
+                <p className="text-[11px] text-slate-400 mt-0.5">
                   Архитектура безопасности, специальные протоколы защиты соединения, функционал клиента и центр обновлений
                 </p>
               </div>
@@ -14939,7 +15260,7 @@ export default function App() {
                   type="button"
                   disabled={checkingUpdate || installingUpdate}
                   onClick={() => handleCheckUpdate(false)}
-                  className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-cyan-600/20 keep-white"
+                  className="h-8 px-3.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-cyan-600/20 keep-white"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
                   <span>{checkingUpdate ? "Проверка..." : "Проверить обновления"}</span>
@@ -14949,7 +15270,7 @@ export default function App() {
                     type="button"
                     disabled={installingUpdate}
                     onClick={handleInstallUpdate}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-emerald-600/25 keep-white"
+                    className="h-8 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-600/25 keep-white"
                   >
                     <Download className={`w-3.5 h-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
                     <span>
@@ -14963,41 +15284,38 @@ export default function App() {
             </div>
 
             {/* Brand Hero Banner */}
-            <div
-              className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 relative overflow-hidden`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex flex-col md:flex-row items-center gap-6 relative z-10">
-                <div className="w-20 h-20 rounded-2xl overflow-hidden bg-[#0c1220] border-2 border-cyan-500/50 p-2 flex items-center justify-center shadow-xl shadow-cyan-500/20 shrink-0">
+            <div className="p-5 rounded-2xl nv-vps-card relative overflow-hidden">
+              <div className="flex flex-col md:flex-row items-center gap-5 relative z-10">
+                <div className="w-18 h-18 rounded-2xl overflow-hidden bg-[#0c1220] p-1.5 flex items-center justify-center shadow-lg shadow-cyan-500/15 shrink-0">
                   <img
                     src={appIconLogo}
                     alt="NeuroVeil VPN"
                     className="w-full h-full object-cover rounded-xl pointer-events-none"
                   />
                 </div>
-                <div className="text-center md:text-left flex-1">
-                  <div className="flex items-center justify-center md:justify-start gap-2 flex-wrap">
-                    <h3 className="text-xl font-bold text-white tracking-tight">NeuroVeil VPN Client</h3>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 font-semibold">
+                <div className="text-center md:text-left flex-1 min-w-0">
+                  <div className="flex items-center justify-center md:justify-start gap-1.5 flex-wrap">
+                    <h3 className="text-lg font-bold text-white tracking-tight mr-1">NeuroVeil VPN Client</h3>
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/16 text-emerald-300 font-semibold">
                       Stable v{APP_VERSION}
                     </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-mono">
-                      sing-box-lx 1.14+ Core
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/14 text-cyan-300 font-mono">
+                      sing-box-lx 1.14+
                     </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono">
-                      Veil Hybrid (QUIC/H3)
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-mono">
+                      Veil Hybrid
                     </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30 font-mono">
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-fuchsia-500/14 text-fuchsia-300 font-mono">
                       Obscure Stealth
                     </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/30 font-mono">
-                      Enigma v2 Hydra
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-violet-500/14 text-violet-300 font-mono">
+                      Hydra v2
                     </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">
-                      Enigma v1 Rotor
+                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-amber-500/14 text-amber-300 font-mono">
+                      Enigma v1
                     </span>
                   </div>
-                  <p className="text-xs text-slate-300 mt-2 leading-relaxed">
+                  <p className="text-xs text-slate-300 mt-2.5 leading-relaxed">
                     NeuroVeil VPN — кроссплатформенный защищённый клиент нового поколения для Windows и Android. Объединяет 9 актуальных криптографических протоколов — включая фирменные <b>Veil Hybrid</b> (QUIC/H3 BBR + авто-фоллбэк TLS/H2) и <b>Obscure Stealth</b> (TLS/H2 + Split-HTTP &lt;10 КБ + CDN/Relay), многопортовый <b>Enigma v2 «Hydra»</b>, роторный <b>Enigma v1</b> и гибрид <b>AWG + VLESS Reality</b> — поддержку IPv4/IPv6 (NAT6), развёртывание на VPS в 1 клик с авто-фаерволом <b>UFW</b>, SSH-ключами и фильтром RU-утечек, раздельное туннелирование с автосохранением и фоновую проверку обновлений.
                   </p>
                 </div>
@@ -15005,17 +15323,16 @@ export default function App() {
             </div>
 
             {/* Key Client Capabilities & Functional Modules */}
-            <div
-              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center gap-2">
-                <Zap className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
+            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                  <Zap className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                </div>
                 <h3 className="text-sm font-bold text-white">Актуальный функционал и возможности клиента</h3>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1">
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
                     <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     Автоподбор и ротация портов
@@ -15025,7 +15342,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-cyan-400 font-bold text-xs">
                     <Server className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                     Автодеплой VPS, UFW и анти-утечка RU
@@ -15035,7 +15352,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-indigo-400 font-bold text-xs">
                     <Bookmark className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                     Раздельное туннелирование и Пресеты
@@ -15045,7 +15362,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-purple-400 font-bold text-xs">
                     <Smartphone className="w-3.5 h-3.5 text-purple-400 shrink-0" />
                     Менеджер устройств, QR-сканер и экспорт
@@ -15055,7 +15372,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-amber-400 font-bold text-xs">
                     <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                     TLS Фрагментация, Speedtest и Телеметрия
@@ -15065,7 +15382,7 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-rose-400 font-bold text-xs">
                     <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                     Kill Switch, DoH, IPv6 Shield и Масштаб
@@ -15078,19 +15395,18 @@ export default function App() {
             </div>
 
             {/* Architecture & Tech Specs Details */}
-            <div
-              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
-              <div className="flex items-center gap-2">
-                <Cpu className={`w-5 h-5 ${currentTheme.styles.accentText}`} />
+            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                  <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                </div>
                 <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (9 режимов)</h3>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1">
-                <div className="p-3.5 rounded-xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-emerald-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
                     Veil Hybrid (QUIC/H3 • Авто-H2)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15098,18 +15414,19 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-purple-950/30 border border-purple-500/40 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-purple-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-purple-400" />
+                    <span className="w-2 h-2 rounded-full bg-purple-400 shrink-0" />
                     Obscure Stealth (TLS 1.3 • H2/Split-HTTP)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
                     Стелс-протокол против 16 КБ отсечки и блокировки UDP: TLS 1.3 HTTP/2 или Split-HTTP (&lt;10 КБ POST + GET), умный паддинг, поддержка CDN/Relay и маскировка под HTTPS.
                   </p>
                 </div>
-                <div className="p-3.5 rounded-xl bg-violet-950/30 border border-violet-500/40 space-y-1.5">
+
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-violet-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-violet-400" />
+                    <span className="w-2 h-2 rounded-full bg-violet-400 shrink-0" />
                     Enigma v2 «Hydra» (Multi-Port • .nvkey)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15117,9 +15434,9 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-amber-950/25 border border-amber-500/35 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-amber-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-amber-400" />
+                    <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
                     Enigma v1 (Rotor Engine • .nvkey)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15127,9 +15444,9 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-fuchsia-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-fuchsia-400" />
+                    <span className="w-2 h-2 rounded-full bg-fuchsia-400 shrink-0" />
                     Гибрид AWG + Reality (Спецпротокол)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15137,9 +15454,9 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
                     Amnezia 3.1 & WireGuard
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15147,9 +15464,9 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-cyan-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-cyan-400" />
+                    <span className="w-2 h-2 rounded-full bg-cyan-400 shrink-0" />
                     VLESS Reality (Vision)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15157,9 +15474,9 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-purple-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-purple-400" />
+                    <span className="w-2 h-2 rounded-full bg-purple-400 shrink-0" />
                     Hysteria 2 (Salamander)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15167,9 +15484,9 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800/80 space-y-1.5">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
                   <div className="flex items-center gap-2 text-teal-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-teal-400" />
+                    <span className="w-2 h-2 rounded-full bg-teal-400 shrink-0" />
                     {isMobilePlatform ? "Android VpnService & libbox" : "Драйвер WinTun L3 & System Proxy"}
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -15188,13 +15505,10 @@ export default function App() {
             </div>
 
             {/* Developer Card (MoDiE Software) */}
-            <div
-              className={`p-6 rounded-2xl border soft-edge-block transition-all duration-300 space-y-4`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
+            <div className="p-4 rounded-2xl nv-vps-card space-y-3.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3.5">
-                  <div className="w-16 h-16 rounded-2xl overflow-hidden bg-[#141414] border border-blue-500/40 shadow-lg shadow-blue-500/20 shrink-0 flex items-center justify-center">
+                  <div className="w-14 h-14 rounded-2xl overflow-hidden bg-[#141414] shadow-md shadow-blue-500/15 shrink-0 flex items-center justify-center">
                     <img
                       src={modieSoftwareLogo}
                       alt="MoDiE Software"
@@ -15203,21 +15517,21 @@ export default function App() {
                   </div>
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-base font-bold text-white">Разработчик: MoDiE Software</h3>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/35 font-semibold">
+                      <h3 className="text-[15px] font-bold text-white">Разработчик: MoDiE Software</h3>
+                      <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-blue-500/16 text-blue-300 font-semibold">
                         Software Studio & System Architecture
                       </span>
                     </div>
-                    <p className="text-xs text-slate-400 mt-0.5">
+                    <p className="text-[11.5px] text-slate-400 mt-0.5">
                       Разработка архитектуры клиента, сетевых протоколов и интерфейса NeuroVeil VPN
                     </p>
                   </div>
                 </div>
               </div>
 
-              <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/80 flex flex-col md:flex-row items-center justify-between gap-4">
+              <div className="p-3.5 rounded-xl nv-stats-strip flex flex-col md:flex-row items-center justify-between gap-3.5">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-[#5865F2]/20 border border-[#5865F2]/40 flex items-center justify-center text-[#5865F2] shrink-0">
+                  <div className="w-10 h-10 rounded-xl bg-[#5865F2]/16 flex items-center justify-center text-[#5865F2] shrink-0">
                     <MessageSquare className="w-5 h-5" />
                   </div>
                   <div>
@@ -15228,7 +15542,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2.5 w-full md:w-auto">
+                <div className="flex items-center gap-2 w-full md:w-auto shrink-0">
                   <button
                     type="button"
                     onClick={() =>
@@ -15237,7 +15551,7 @@ export default function App() {
                         "Ссылка на официальный Discord-сервер будет добавлена в ближайшем релизе!"
                       )
                     }
-                    className="flex-1 md:flex-initial px-4 py-2 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold text-xs transition shadow-lg shadow-[#5865F2]/25 flex items-center justify-center gap-2 cursor-pointer"
+                    className="flex-1 md:flex-initial h-8 px-3.5 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold text-xs transition shadow-sm shadow-[#5865F2]/25 flex items-center justify-center gap-1.5 cursor-pointer keep-white whitespace-nowrap"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     Discord Сообщество
@@ -15253,7 +15567,7 @@ export default function App() {
                       );
                     }}
                     title="Discord ID: 618406757731008515"
-                    className="flex-1 md:flex-initial px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="flex-1 md:flex-initial h-8 px-3.5 rounded-xl nv-tonal-btn text-slate-200 font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
                     <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
                     Написать MoDiE Software
@@ -15263,17 +15577,16 @@ export default function App() {
             </div>
 
             {/* Updates Section */}
-            <div
-              className={`p-5 rounded-2xl border soft-edge-block transition-all duration-300 space-y-3.5`}
-              style={{ backgroundColor: currentTheme.styles.cardBg, borderColor: currentTheme.styles.cardBorder }}
-            >
+            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
-                  <RefreshCw
-                    className={`w-5 h-5 ${currentTheme.styles.accentText} ${
-                      checkingUpdate || installingUpdate ? "animate-spin" : ""
-                    }`}
-                  />
+                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
+                    <RefreshCw
+                      className={`w-4 h-4 ${currentTheme.styles.accentText} ${
+                        checkingUpdate || installingUpdate ? "animate-spin" : ""
+                      }`}
+                    />
+                  </div>
                   <div>
                     <h3 className="text-sm font-bold text-white">Центр обновлений приложения</h3>
                     <p className="text-[11px] text-slate-400">
@@ -15282,20 +15595,20 @@ export default function App() {
                   </div>
                 </div>
                 {updateInfo?.has_update ? (
-                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-semibold flex items-center gap-1.5 animate-pulse">
+                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-amber-500/16 text-amber-300 font-semibold flex items-center gap-1.5 animate-pulse">
                     <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                     Доступно обновление v{updateInfo.latest_version}
                   </span>
                 ) : (
-                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 font-medium flex items-center gap-1.5">
+                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 font-medium flex items-center gap-1.5">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                     Актуальная версия v{APP_VERSION}
                   </span>
                 )}
               </div>
 
-              <div className="p-4 rounded-xl bg-slate-900/50 border border-slate-800/80 flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="space-y-1">
+              <div className="p-3.5 rounded-xl nv-stats-strip flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-white">
                       NeuroVeil VPN v{updateInfo?.current_version || APP_VERSION} (Build {APP_BUILD})
@@ -15312,7 +15625,7 @@ export default function App() {
                     type="button"
                     disabled={checkingUpdate || installingUpdate}
                     onClick={() => handleCheckUpdate(false)}
-                    className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-cyan-600/20"
+                    className="h-8 px-3.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-cyan-600/20 keep-white"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
                     {checkingUpdate ? "Проверка обновлений..." : "Проверить обновления"}
@@ -15323,7 +15636,7 @@ export default function App() {
                       type="button"
                       disabled={installingUpdate}
                       onClick={handleInstallUpdate}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-md shadow-emerald-600/25"
+                      className="h-8 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-600/25 keep-white"
                     >
                       <Download className={`w-3.5 h-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
                       {installingUpdate
@@ -15335,13 +15648,13 @@ export default function App() {
               </div>
 
               {updateInfo && (
-                <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800/80 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+                <div className="p-3.5 rounded-xl nv-stats-strip space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/6 pb-2">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-bold text-white">
                         {updateInfo.release_name || `NeuroVeil VPN v${updateInfo.latest_version}`}
                       </span>
-                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono">
+                      <span className="text-[10px] px-2 py-0.5 rounded-md nv-vps-chip font-mono">
                         v{updateInfo.latest_version}
                       </span>
                       {updateInfo.asset_name ? (
@@ -15361,7 +15674,7 @@ export default function App() {
                           type="button"
                           disabled={installingUpdate}
                           onClick={handleInstallUpdate}
-                          className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition flex items-center gap-1 cursor-pointer"
+                          className="h-7 text-[11px] px-2.5 rounded-lg nv-tonal-btn text-slate-200 flex items-center gap-1 cursor-pointer"
                           title="Скачать заново и переустановить актуальную сборку"
                         >
                           <Download className="w-3 h-3 text-cyan-400" />

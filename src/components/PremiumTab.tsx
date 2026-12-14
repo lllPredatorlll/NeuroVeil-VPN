@@ -403,20 +403,20 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
   return (
     <div className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-5 py-3.5 space-y-4 custom-scrollbar min-h-0">
-      {/* Header Hero Banner (compact vertical layout for 460px & mobile) */}
+      {/* Header Hero Banner — Modern Borderless Style */}
       <div
-        className={`relative overflow-hidden p-3.5 rounded-2xl border space-y-3 ${
+        className={`relative overflow-hidden p-4 rounded-2xl nv-vps-card space-y-3 ${
           isLightTheme
             ? isActive
-              ? "bg-gradient-to-br from-amber-100/90 via-white to-emerald-50/80 border-amber-300/90 shadow-sm"
-              : "bg-gradient-to-br from-amber-100/85 via-white to-amber-50/75 border-amber-300/80 shadow-sm"
+              ? "bg-gradient-to-br from-amber-50/95 via-white to-emerald-50/75"
+              : "bg-gradient-to-br from-amber-50/90 via-white to-amber-50/50"
             : isActive
-            ? "bg-gradient-to-br from-amber-500/15 via-yellow-500/10 to-indigo-600/15 border-amber-400/40"
-            : "bg-gradient-to-br from-amber-500/10 via-[#111827] to-indigo-950/30 border-amber-500/30"
+            ? "bg-gradient-to-br from-amber-500/12 via-transparent to-emerald-500/8"
+            : "bg-gradient-to-br from-amber-500/10 via-transparent to-indigo-500/8"
         }`}
       >
         <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 via-yellow-500 to-orange-500 flex items-center justify-center text-slate-950 shadow-lg shadow-amber-500/25 shrink-0">
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 via-yellow-500 to-orange-500 flex items-center justify-center text-slate-950 shadow-lg shadow-amber-500/20 shrink-0">
             <Crown className="w-5 h-5" />
           </div>
           <div className="min-w-0 flex-1">
@@ -426,40 +426,40 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               </h2>
               {isActive ? (
                 <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold whitespace-nowrap ${
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${
                     isLightTheme
-                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-800"
-                      : "bg-emerald-500/20 border-emerald-400/40 text-emerald-300"
+                      ? "bg-emerald-500/16 text-emerald-800"
+                      : "bg-emerald-500/18 text-emerald-300"
                   }`}
                 >
                   Активен • {premium.plan_name || "Premium"}
                 </span>
               ) : premium.status === "expired" ? (
                 <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold whitespace-nowrap ${
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${
                     isLightTheme
-                      ? "bg-amber-500/20 border-amber-500/45 text-amber-800"
-                      : "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                      ? "bg-amber-500/18 text-amber-800"
+                      : "bg-amber-500/18 text-amber-300"
                   }`}
                 >
                   Срок истёк
                 </span>
               ) : premium.status === "revoked" ? (
                 <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold whitespace-nowrap ${
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold whitespace-nowrap ${
                     isLightTheme
-                      ? "bg-rose-500/15 border-rose-500/40 text-rose-800"
-                      : "bg-rose-500/20 border-rose-400/40 text-rose-300"
+                      ? "bg-rose-500/16 text-rose-800"
+                      : "bg-rose-500/18 text-rose-300"
                   }`}
                 >
                   Заблокирована
                 </span>
               ) : (
                 <span
-                  className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold whitespace-nowrap ${
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-semibold whitespace-nowrap ${
                     isLightTheme
-                      ? "bg-amber-500/20 border-amber-500/45 text-amber-900"
-                      : "bg-amber-500/15 border-amber-400/30 text-amber-200"
+                      ? "bg-amber-500/18 text-amber-900"
+                      : "bg-amber-500/16 text-amber-200"
                   }`}
                 >
                   Серверы в 1 клик
@@ -475,23 +475,23 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
         </div>
 
         {isActive && (
-          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-            <div className="px-2.5 py-1.5 rounded-xl bg-[#0b101d]/80 border border-slate-700/70 text-slate-300 truncate">
+          <div className="nv-stats-strip rounded-xl p-2 grid grid-cols-2 gap-1.5 text-[11px]">
+            <div className="px-2 py-1 rounded-lg text-slate-300 truncate">
               <span className="text-slate-400">Ключ: </span>
               <b className="font-mono text-amber-300">{premium.key_masked || "NV-PREM-••••"}</b>
             </div>
-            <div className="px-2.5 py-1.5 rounded-xl bg-[#0b101d]/80 border border-slate-700/70 text-slate-300 truncate">
+            <div className="px-2 py-1 rounded-lg text-slate-300 truncate">
               <span className="text-slate-400">До: </span>
               <b className="text-emerald-300">{formatExpiryDate(premium.expires_at)}</b>{" "}
               <span className="text-slate-400 text-[10px]">({premium.days_left} д.)</span>
             </div>
-            <div className="px-2.5 py-1.5 rounded-xl bg-[#0b101d]/80 border border-slate-700/70 text-slate-300 truncate">
+            <div className="px-2 py-1 rounded-lg text-slate-300 truncate">
               <span className="text-slate-400">Устройства: </span>
               <b className="text-cyan-300">
                 {premium.used_devices} / {premium.max_devices || 1}
               </b>
             </div>
-            <div className="px-2.5 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 flex items-center gap-1.5 truncate">
+            <div className="px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-300 flex items-center gap-1.5 truncate">
               <Lock className="w-3 h-3 shrink-0" />
               <span className="truncate font-semibold">Конфиги скрыты</span>
             </div>
@@ -504,7 +504,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               type="button"
               disabled={busyAction !== "idle"}
               onClick={() => void handleSync()}
-              className="flex-1 py-1.5 px-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition whitespace-nowrap"
+              className="flex-1 h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${busyAction === "syncing" ? "animate-spin" : ""}`}
@@ -515,7 +515,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               type="button"
               disabled={busyAction !== "idle"}
               onClick={() => void handleLogout()}
-              className="py-1.5 px-3 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-[11px] font-semibold text-rose-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition whitespace-nowrap"
+              className="h-8 px-3 rounded-xl bg-rose-500/14 hover:bg-rose-500/24 text-[11px] font-semibold text-rose-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition whitespace-nowrap"
               title="Отвязать это устройство от подписки"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -526,7 +526,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
         {/* Announcement from admin */}
         {premium.announcement && (
-          <div className="p-2.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-[11px] text-cyan-200 flex items-center gap-2">
+          <div className="p-2.5 rounded-xl bg-cyan-500/12 text-[11px] text-cyan-200 flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />
             <span>{premium.announcement}</span>
           </div>
@@ -535,9 +535,11 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
       {/* Activation Card (when not active) */}
       {!isActive && (
-        <div className="p-4 rounded-2xl bg-[#111827] border border-slate-800 space-y-3">
+        <div className="p-4 rounded-2xl nv-vps-card space-y-3">
           <div className="flex items-center gap-2">
-            <Key className="w-4 h-4 text-amber-400 shrink-0" />
+            <div className="w-7 h-7 rounded-lg bg-amber-500/14 flex items-center justify-center text-amber-400 shrink-0">
+              <Key className="w-3.5 h-3.5" />
+            </div>
             <h3 className="text-xs font-bold text-white uppercase tracking-wider">
               Активация по ключу подписки
             </h3>
@@ -548,7 +550,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               value={apiUrlInput}
               onChange={(e) => setApiUrlInput(e.target.value)}
               placeholder="Адрес сервера активации (http://IP:8448 или https://api.domain.com)"
-              className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs font-mono text-slate-200 placeholder-slate-500 focus:border-amber-400 focus:outline-none select-text"
+              className="w-full px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-amber-400/60 text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none select-text transition"
             />
           )}
           <div className="flex flex-col sm:flex-row gap-2">
@@ -562,13 +564,13 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                 }
               }}
               placeholder="NV-PREM-XXXX-XXXX-XXXX"
-              className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#0b101d] border border-slate-700 text-xs font-mono text-amber-200 tracking-wider placeholder-slate-500 focus:border-amber-400 focus:outline-none select-text"
+              className="flex-1 px-3.5 py-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-amber-400/60 text-xs font-mono text-amber-200 tracking-wider placeholder-slate-500 focus:outline-none select-text transition"
             />
             <button
               type="button"
               disabled={busyAction !== "idle" || !keyInput.trim()}
               onClick={() => void handleActivate()}
-              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-yellow-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-45 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-amber-500/20 whitespace-nowrap"
+              className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 via-yellow-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-45 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20 whitespace-nowrap transition"
             >
               {busyAction === "activating" ? (
                 <RefreshCw className="w-4 h-4 animate-spin" />
@@ -580,7 +582,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               </span>
             </button>
           </div>
-          <p className="text-[10.5px] text-slate-400">
+          <p className="text-[10.5px] text-slate-400 leading-relaxed">
             После активации это устройство привяжется к подписке, а ваш премиум-протокол автоматически появится в общем списке туннелей с золотым уголком.
           </p>
         </div>
@@ -588,10 +590,10 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
       {/* Active Premium Locations List */}
       {isActive && (
-        <div className="space-y-3">
+        <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
                 <Globe className="w-3.5 h-3.5" />
                 <span>Премиум-локации ({filteredServers.length})</span>
               </h3>
@@ -600,10 +602,8 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setSelectedProtoFilter("all")}
-                    className={`px-2 py-0.5 rounded-lg border text-[10px] font-semibold cursor-pointer transition ${
-                      selectedProtoFilter === "all"
-                        ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
-                        : "bg-[#0d1322] border-slate-800 text-slate-400 hover:text-white"
+                    className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold cursor-pointer nv-preset-chip ${
+                      selectedProtoFilter === "all" ? "is-active" : ""
                     }`}
                   >
                     Все
@@ -613,10 +613,8 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       key={proto}
                       type="button"
                       onClick={() => setSelectedProtoFilter(proto)}
-                      className={`px-2 py-0.5 rounded-lg border text-[10px] font-semibold cursor-pointer transition ${
-                        selectedProtoFilter === proto
-                          ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
-                          : "bg-[#0d1322] border-slate-800 text-slate-400 hover:text-white"
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold cursor-pointer nv-preset-chip ${
+                        selectedProtoFilter === proto ? "is-active" : ""
                       }`}
                     >
                       {getCompactProtocolName(proto)}
@@ -630,7 +628,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               type="button"
               disabled={busyAction !== "idle" || (premium.servers || []).length === 0}
               onClick={() => void handlePingServers()}
-              className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 transition"
+              className="h-7 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
             >
               <Activity
                 className={`w-3.5 h-3.5 ${busyAction === "pinging" ? "animate-pulse" : ""}`}
@@ -640,7 +638,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
           </div>
 
           {filteredServers.length === 0 ? (
-            <div className="p-6 rounded-2xl bg-[#111827] border border-slate-800 text-center space-y-2">
+            <div className="p-5 rounded-xl nv-stats-strip text-center space-y-2">
               <Server className="w-7 h-7 text-slate-500 mx-auto" />
               <div className="text-xs font-bold text-white">Локации пока не добавлены</div>
               <p className="text-[11px] text-slate-400">
@@ -648,7 +646,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               {filteredServers.map((srv) => {
                 const srvProfiles = (premium.safe_profiles || []).filter(
                   (p) =>
@@ -682,10 +680,8 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                 return (
                   <div
                     key={srv.id}
-                    className={`p-3.5 rounded-2xl border transition space-y-2.5 ${
-                      isConnectedHere
-                        ? "bg-emerald-950/25 border-emerald-400/55 shadow-lg shadow-emerald-500/10"
-                        : "bg-[#111827] border-slate-800 hover:border-slate-700"
+                    className={`p-3 rounded-xl nv-key-row space-y-2.5 ${
+                      isConnectedHere ? "is-live" : ""
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -731,9 +727,9 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                             `${srv.country_name || srv.name} (${getCompactProtocolName(chosenProf.protocol)})`
                           )
                         }
-                        className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition shrink-0 ${
+                        className={`h-8 px-3 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition shrink-0 ${
                           isConnectedHere
-                            ? "bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-rose-200"
+                            ? "bg-rose-500/18 hover:bg-rose-500/28 text-rose-200"
                             : "bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-sm shadow-amber-500/20"
                         }`}
                       >
@@ -773,10 +769,10 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                                   ? getProtocolBadgeStyle(meta, isLightTheme)
                                   : undefined
                               }
-                              className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold transition cursor-pointer ${
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold transition cursor-pointer ${
                                 isPicked
-                                  ? "ring-1 ring-amber-400/50"
-                                  : "bg-[#0b101d] border-slate-800 text-slate-400 hover:text-slate-200"
+                                  ? "border ring-1 ring-amber-400/40"
+                                  : "nv-vps-chip hover:text-white"
                               }`}
                             >
                               {getCompactProtocolName(prof.protocol)}
@@ -794,46 +790,46 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       )}
 
       {/* Single Purchase Card -> Opens Modal Configurator (Tariff, Protocol, Location) */}
-      <div className="pt-1">
-        <div className="p-4 rounded-2xl bg-gradient-to-br from-amber-500/12 via-[#111827] to-[#0b101d] border border-amber-400/40 shadow-lg shadow-amber-500/10 space-y-3">
-          <div className="flex items-start justify-between gap-2.5">
-            <div className="space-y-1 min-w-0">
-              <div className="flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-white">
-                  {isActive ? "Оформить или продлить подписку" : "Подписка NeuroVeil Premium"}
-                </h3>
+      <div className="p-4 rounded-2xl nv-vps-card space-y-3">
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <div className="w-7 h-7 rounded-lg bg-amber-500/14 flex items-center justify-center text-amber-400 shrink-0">
+                <ShieldCheck className="w-4 h-4" />
               </div>
-              <p className="text-[11px] text-slate-300 leading-snug">
-                Выберите подходящий тариф, нужный протокол обхода и локацию из доступных серверов.
-              </p>
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-white">
+                {isActive ? "Оформить или продлить подписку" : "Подписка NeuroVeil Premium"}
+              </h3>
             </div>
+            <p className="text-[11px] text-slate-300 leading-snug pt-0.5">
+              Выберите подходящий тариф, нужный протокол обхода и локацию из доступных серверов.
+            </p>
           </div>
+        </div>
 
-          <ul className="space-y-1.5 text-[11px] text-slate-300">
-            <li className="flex items-start gap-1.5">
-              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-              <span>Выбор локации и протокола (Veil, Obscure, Hydra v2, VLESS и др.)</span>
-            </li>
-            <li className="flex items-start gap-1.5">
-              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-              <span>Автоматическое добавление в общий список и раздельное туннелирование</span>
-            </li>
-          </ul>
+        <ul className="nv-stats-strip rounded-xl p-3 space-y-1.5 text-[11px] text-slate-300">
+          <li className="flex items-start gap-2">
+            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+            <span>Выбор локации и протокола (Veil, Obscure, Hydra v2, VLESS и др.)</span>
+          </li>
+          <li className="flex items-start gap-2">
+            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+            <span>Автоматическое добавление в общий список и раздельное туннелирование</span>
+          </li>
+        </ul>
 
-          <div className="space-y-1.5">
-            <button
-              type="button"
-              disabled
-              onClick={handleOpenBuyModal}
-              className="w-full py-2.5 px-4 rounded-xl bg-slate-800/80 border border-slate-700/80 text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
-            >
-              <Crown className="w-4 h-4 text-slate-500" />
-              <span>Купить подписку</span>
-            </button>
-            <div className="text-center text-[11px] font-medium text-amber-300/85">
-              Функция в разработке
-            </div>
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            disabled
+            onClick={handleOpenBuyModal}
+            className="w-full py-2.5 px-4 rounded-xl nv-tonal-btn text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
+          >
+            <Crown className="w-4 h-4 text-slate-500" />
+            <span>Купить подписку</span>
+          </button>
+          <div className="text-center text-[11px] font-medium text-amber-300/85">
+            Функция в разработке
           </div>
         </div>
       </div>

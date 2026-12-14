@@ -169,6 +169,16 @@ pub struct VpnProfile {
     pub premium_country_name: Option<String>,
     #[serde(default)]
     pub premium_city: Option<String>,
+    #[serde(default)]
+    pub vps_is_active: bool,
+    #[serde(default)]
+    pub vps_data_flowing: bool,
+    #[serde(default)]
+    pub vps_active_bps: u64,
+    #[serde(default)]
+    pub vps_last_handshake_secs: Option<u64>,
+    #[serde(default)]
+    pub vps_active_conns: u32,
 }
 
 impl Default for VpnProfile {
@@ -264,6 +274,11 @@ impl Default for VpnProfile {
             premium_country_code: None,
             premium_country_name: None,
             premium_city: None,
+            vps_is_active: false,
+            vps_data_flowing: false,
+            vps_active_bps: 0,
+            vps_last_handshake_secs: None,
+            vps_active_conns: 0,
         }
     }
 }
@@ -384,7 +399,7 @@ pub fn default_routing_presets() -> Vec<RoutingPreset> {
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
-            mode: "system_proxy".to_string(),
+            mode: "tun".to_string(),
             split_tunneling: true,
             bypass_ru: true,
             bypass_lan: true,
@@ -1142,6 +1157,27 @@ pub struct VpsConsoleExecResult {
     pub stdout: String,
     pub exit_code: i32,
     pub cwd: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpsLiveProfileTarget {
+    pub key: String,
+    pub protocol: String,
+    pub port: u16,
+    #[serde(default)]
+    pub awg_local_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpsLiveProfileStat {
+    pub key: String,
+    pub total_up_bytes: u64,
+    pub total_down_bytes: u64,
+    pub vps_is_active: bool,
+    pub vps_data_flowing: bool,
+    pub vps_active_bps: u64,
+    pub vps_last_handshake_secs: Option<u64>,
+    pub vps_active_conns: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

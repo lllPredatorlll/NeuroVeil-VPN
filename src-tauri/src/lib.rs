@@ -19,6 +19,7 @@ use models::{
     RunningProcessInfo, SpeedTestHistoryRecord, SpeedTestProgressEvent, SpeedTestServiceCheck,
     TelemetryProtocolSummary, TelemetryReportResponse, TelemetrySessionRecord, TelemetryStore,
     VpnProfile, VpnStatus, VpsAdminState, VpsConsoleExecResult, VpsCredentials,
+    VpsLiveProfileStat, VpsLiveProfileTarget,
 };
 #[allow(unused_imports)]
 use singbox::{
@@ -6973,6 +6974,18 @@ async fn get_vps_admin_state(
 }
 
 #[tauri::command]
+async fn poll_vps_live_traffic_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    targets: Vec<VpsLiveProfileTarget>,
+) -> Result<Vec<VpsLiveProfileStat>, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Недостаточно данных SSH для Live-опроса".to_string());
+    }
+    ssh_deployer::poll_vps_live_traffic(&app, &creds, &targets).await
+}
+
+#[tauri::command]
 async fn manage_vps_container_cmd(
     app: AppHandle,
     creds: VpsCredentials,
@@ -12530,6 +12543,7 @@ pub fn run() {
             probe_profile_ports,
             login_vps_admin,
             get_vps_admin_state,
+            poll_vps_live_traffic_cmd,
             manage_vps_container_cmd,
             exec_vps_console_cmd,
             open_vps_system_terminal_cmd,

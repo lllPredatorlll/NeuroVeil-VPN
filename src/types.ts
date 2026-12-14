@@ -89,6 +89,11 @@ export interface VpnProfile {
   premium_country_code?: string | null;
   premium_country_name?: string | null;
   premium_city?: string | null;
+  vps_is_active?: boolean;
+  vps_data_flowing?: boolean;
+  vps_active_bps?: number;
+  vps_last_handshake_secs?: number | null;
+  vps_active_conns?: number;
 }
 
 export interface RoutingConfig {
@@ -444,6 +449,24 @@ export interface VpsConsoleExecResult {
   stdout: string;
   exit_code: number;
   cwd: string;
+}
+
+export interface VpsLiveProfileTarget {
+  key: string;
+  protocol: string;
+  port: number;
+  awg_local_address?: string | null;
+}
+
+export interface VpsLiveProfileStat {
+  key: string;
+  total_up_bytes: number;
+  total_down_bytes: number;
+  vps_is_active: boolean;
+  vps_data_flowing: boolean;
+  vps_active_bps: number;
+  vps_last_handshake_secs?: number | null;
+  vps_active_conns: number;
 }
 
 export interface ReplaceVpsIpResult {

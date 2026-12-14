@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.20"
-description = "NeuroVeil VPN Client 2.3.20 by MoDiE Software (Modern borderless UI, protocol-framed selection, enlarged zooming nav icons, light theme contrast fixes, Pure AMOLED Black default)"
+version = "2.3.21"
+description = "NeuroVeil VPN Client 2.3.21 by MoDiE Software (Modern borderless UI across all sections, VPS Admin overhaul with real-time per-key activity & fast Live poller, oldest-first container sorting, default TUN mode, auto-closing key import)"
 authors = ["vlad"]
 edition = "2021"
 
