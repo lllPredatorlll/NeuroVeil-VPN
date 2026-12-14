@@ -89,40 +89,10 @@ function createTheme(
 
 export const THEMES: Theme[] = [
   createTheme(
-    "obsidian_cyan",
-    "Obsidian Cyan",
-    "Глубокий нейтральный карбон с ледяными голубыми акцентами и свечением",
-    "По умолчанию",
-    {
-      bg: "#06070b",
-      card: "#0c0e15",
-      accent: "#22d3ee",
-      secondary: "#3b82f6",
-    },
-    {
-      bgApp: "#06070b",
-      bgSidebar: "#090b10",
-      bgCard: "#0c0e15",
-      bgCardAlt: "#080a0f",
-      bgInput: "#090b11",
-      borderCard: "rgba(148, 163, 184, 0.11)",
-      colorAccent: "#22d3ee",
-      colorAccentBorder: "rgba(34, 211, 238, 0.34)",
-      colorAccentBg: "rgba(6, 182, 212, 0.14)",
-      colorAccentGlow: "rgba(34, 211, 238, 0.32)",
-      btnGradFrom: "#0891b2",
-      btnGradTo: "#2563eb",
-      btnGradFromHover: "#06b6d4",
-      btnGradToHover: "#3b82f6",
-      navGradFrom: "rgba(6, 182, 212, 0.18)",
-      navGradTo: "rgba(37, 99, 235, 0.08)",
-    }
-  ),
-  createTheme(
     "amoled_black",
     "Pure AMOLED Black",
     "Идеально черный OLED-фон с платиновыми гранями и мягким белым свечением",
-    "OLED Minimal",
+    "По умолчанию",
     {
       bg: "#000000",
       card: "#0a0a0d",
@@ -146,6 +116,36 @@ export const THEMES: Theme[] = [
       btnGradToHover: "#3f3f46",
       navGradFrom: "rgba(255, 255, 255, 0.16)",
       navGradTo: "rgba(255, 255, 255, 0.05)",
+    }
+  ),
+  createTheme(
+    "obsidian_cyan",
+    "Obsidian Cyan",
+    "Глубокий нейтральный карбон с ледяными голубыми акцентами и свечением",
+    "Карбон",
+    {
+      bg: "#06070b",
+      card: "#0c0e15",
+      accent: "#22d3ee",
+      secondary: "#3b82f6",
+    },
+    {
+      bgApp: "#06070b",
+      bgSidebar: "#090b10",
+      bgCard: "#0c0e15",
+      bgCardAlt: "#080a0f",
+      bgInput: "#090b11",
+      borderCard: "rgba(148, 163, 184, 0.11)",
+      colorAccent: "#22d3ee",
+      colorAccentBorder: "rgba(34, 211, 238, 0.34)",
+      colorAccentBg: "rgba(6, 182, 212, 0.14)",
+      colorAccentGlow: "rgba(34, 211, 238, 0.32)",
+      btnGradFrom: "#0891b2",
+      btnGradTo: "#2563eb",
+      btnGradFromHover: "#06b6d4",
+      btnGradToHover: "#3b82f6",
+      navGradFrom: "rgba(6, 182, 212, 0.18)",
+      navGradTo: "rgba(37, 99, 235, 0.08)",
     }
   ),
   createTheme(

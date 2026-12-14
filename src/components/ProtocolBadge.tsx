@@ -14,35 +14,44 @@ export function ProtocolBadge({ protocol, version, lightTheme }: ProtocolBadgePr
       : meta.id === "obscure"
       ? "OBSCURE"
       : meta.id === "enigma_v2"
-      ? "HYDRA v2"
+      ? "HYDRA V2"
       : meta.id === "enigma"
-      ? "ENIGMA v1"
+      ? "ENIGMA V1"
+      : meta.id === "amneziawg"
+      ? "AWG 3.1"
       : meta.id === "awg2"
       ? "AWG 2.0"
       : meta.id === "awg_quic"
-      ? "AWG + QUIC"
+      ? "AWG+QUIC"
       : meta.id === "awg_vless"
-      ? "AWG + Reality"
+      ? "AWG+REALITY"
+      : meta.id === "vless"
+      ? "VLESS"
       : meta.id === "vless_ws"
-      ? "Cloudflare WS"
-      : meta.id === "webrtc"
-      ? "WebRTC Стелс"
+      ? "VLESS WS"
+      : meta.id === "hysteria2"
+      ? "HYSTERIA2"
+      : meta.id === "tuic"
+      ? "TUIC V5"
+      : meta.id === "shadowtls"
+      ? "SHADOWTLS"
       : meta.id === "shadowsocks"
-      ? "Shadowsocks"
+      ? "SS 2022"
+      : meta.id === "webrtc"
+      ? "WEBRTC"
+      : meta.id === "ssh"
+      ? "SSH"
+      : meta.id === "wireguard"
+      ? "WIREGUARD"
       : meta.label;
 
   return (
     <span
       style={getProtocolBadgeStyle(meta, lightTheme)}
-      className="px-2.5 py-1 rounded-lg border font-mono text-[10px] font-bold tracking-wider uppercase inline-flex items-center gap-1.5 shrink-0 shadow-sm"
+      title={meta.label}
+      className="w-[78px] h-[20px] px-1.5 rounded-md border font-mono text-[9.5px] leading-none font-bold tracking-tight uppercase inline-flex items-center justify-center text-center whitespace-nowrap overflow-hidden shrink-0"
     >
-      <span
-        style={{
-          background: meta.isHybrid ? meta.gradientLine : meta.accent,
-        }}
-        className="w-1.5 h-1.5 rounded-full shrink-0"
-      />
-      {shortLabel}
+      <span className="truncate">{shortLabel}</span>
     </span>
   );
 }

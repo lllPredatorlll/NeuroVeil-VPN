@@ -406,7 +406,11 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       {/* Header Hero Banner (compact vertical layout for 460px & mobile) */}
       <div
         className={`relative overflow-hidden p-3.5 rounded-2xl border space-y-3 ${
-          isActive
+          isLightTheme
+            ? isActive
+              ? "bg-gradient-to-br from-amber-100/90 via-white to-emerald-50/80 border-amber-300/90 shadow-sm"
+              : "bg-gradient-to-br from-amber-100/85 via-white to-amber-50/75 border-amber-300/80 shadow-sm"
+            : isActive
             ? "bg-gradient-to-br from-amber-500/15 via-yellow-500/10 to-indigo-600/15 border-amber-400/40"
             : "bg-gradient-to-br from-amber-500/10 via-[#111827] to-indigo-950/30 border-amber-500/30"
         }`}
@@ -421,19 +425,43 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                 NeuroVeil Premium
               </h2>
               {isActive ? (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 font-bold whitespace-nowrap">
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold whitespace-nowrap ${
+                    isLightTheme
+                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-800"
+                      : "bg-emerald-500/20 border-emerald-400/40 text-emerald-300"
+                  }`}
+                >
                   Активен • {premium.plan_name || "Premium"}
                 </span>
               ) : premium.status === "expired" ? (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold whitespace-nowrap">
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold whitespace-nowrap ${
+                    isLightTheme
+                      ? "bg-amber-500/20 border-amber-500/45 text-amber-800"
+                      : "bg-amber-500/20 border-amber-400/40 text-amber-300"
+                  }`}
+                >
                   Срок истёк
                 </span>
               ) : premium.status === "revoked" ? (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-300 font-bold whitespace-nowrap">
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full border font-bold whitespace-nowrap ${
+                    isLightTheme
+                      ? "bg-rose-500/15 border-rose-500/40 text-rose-800"
+                      : "bg-rose-500/20 border-rose-400/40 text-rose-300"
+                  }`}
+                >
                   Заблокирована
                 </span>
               ) : (
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-amber-200 font-semibold whitespace-nowrap">
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold whitespace-nowrap ${
+                    isLightTheme
+                      ? "bg-amber-500/20 border-amber-500/45 text-amber-900"
+                      : "bg-amber-500/15 border-amber-400/30 text-amber-200"
+                  }`}
+                >
                   Серверы в 1 клик
                 </span>
               )}
