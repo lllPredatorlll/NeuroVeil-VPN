@@ -15545,32 +15545,12 @@ export default function App() {
                 <div className="flex items-center gap-2 w-full md:w-auto shrink-0">
                   <button
                     type="button"
-                    onClick={() =>
-                      showNotice(
-                        "info",
-                        "Ссылка на официальный Discord-сервер будет добавлена в ближайшем релизе!"
-                      )
-                    }
-                    className="flex-1 md:flex-initial h-8 px-3.5 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold text-xs transition shadow-sm shadow-[#5865F2]/25 flex items-center justify-center gap-1.5 cursor-pointer keep-white whitespace-nowrap"
+                    onClick={() => handleOpenExternalUrl("https://discord.gg/A2yFtWwXnu")}
+                    title="https://discord.gg/A2yFtWwXnu"
+                    className="w-full md:w-auto h-8 px-4 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold text-xs transition shadow-sm shadow-[#5865F2]/25 flex items-center justify-center gap-1.5 cursor-pointer keep-white whitespace-nowrap"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     Discord Сообщество
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText("618406757731008515");
-                      handleOpenExternalUrl("https://discord.com/users/618406757731008515");
-                      showNotice(
-                        "success",
-                        "Открыт профиль MoDiE Software в Discord (ID: 618406757731008515 скопирован в буфер обмена)"
-                      );
-                    }}
-                    title="Discord ID: 618406757731008515"
-                    className="flex-1 md:flex-initial h-8 px-3.5 rounded-xl nv-tonal-btn text-slate-200 font-medium text-xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
-                    Написать MoDiE Software
                   </button>
                 </div>
               </div>
