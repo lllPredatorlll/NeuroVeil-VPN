@@ -137,7 +137,17 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
         for p in &mut state.profiles {
             p.uri = build_profile_uri(p);
         }
-        state.profiles.retain(|p| p.pinned_on_pc != Some(false));
+        state
+            .profiles
+            .retain(|p| p.pinned_on_pc != Some(false) && p.protocol != "enigma");
+        state.premium.profiles.retain(|p| p.protocol != "enigma");
+        if let Some(ref sel_id) = state.selected_profile_id {
+            let exists = state.profiles.iter().any(|p| &p.id == sel_id)
+                || state.premium.profiles.iter().any(|p| &p.id == sel_id);
+            if !exists {
+                state.selected_profile_id = state.profiles.first().map(|p| p.id.clone());
+            }
+        }
         let defaults = default_routing_presets();
         let deleted_ids: std::collections::HashSet<String> = state
             .deleted_builtin_preset_ids
@@ -1049,6 +1059,7 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
     if obscure.is_some() {
         push_log(&mut rt.logs, "[Obscure] Локальный Stealth TLS/H2 шлюз остановлен.".to_string());
     }
+    ssh_deployer::set_active_tunnel_socks_port(0);
     let child = rt.child.take();
     let persistent_to_save = if child.is_some() {
         push_log(&mut rt.logs, "Процесс sing-box остановлен.".to_string());
@@ -1157,6 +1168,7 @@ fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
         rt.android_connected = false;
         rt.android_connecting = false;
         rt.android_socks_port = None;
+        ssh_deployer::set_active_tunnel_socks_port(0);
         rt.last_android_error_logged = None;
         save_persistent_state(&rt.persistent);
         if was_connected {
@@ -1321,6 +1333,7 @@ fn apply_mobile_vpn_status_in_memory(
         rt.android_connected = false;
         rt.android_connecting = true;
         rt.android_socks_port = None;
+        ssh_deployer::set_active_tunnel_socks_port(0);
         rt.android_veil_transport_info = mob
             .veil_transport_info
             .clone()
@@ -1384,6 +1397,7 @@ fn apply_mobile_vpn_status_in_memory(
             rt.android_connected = false;
             rt.android_connecting = false;
             rt.android_socks_port = None;
+        ssh_deployer::set_active_tunnel_socks_port(0);
             rt.android_veil_transport_info = None;
             rt.active_profile_id = None;
             rt.active_profile_name = None;
@@ -1980,6 +1994,7 @@ fn spawn_and_monitor_singbox(
             rt.android_connected = is_connected;
             rt.android_connecting = !is_connected && is_connecting;
             rt.android_socks_port = resolved_socks_port;
+            ssh_deployer::set_active_tunnel_socks_port(resolved_socks_port.unwrap_or(0));
             rt.last_android_error_logged = None;
             rt.up_bytes = 0;
             rt.down_bytes = 0;
@@ -2416,6 +2431,13 @@ fn spawn_and_monitor_singbox(
         rt.hydra_tunnel = guard.hydra.take();
         rt.veil_tunnel = guard.veil.take();
         rt.obscure_tunnel = guard.obscure.take();
+        let active_direct_socks = rt
+            .veil_tunnel
+            .as_ref()
+            .map(|h| h.local_socks_port)
+            .or_else(|| rt.obscure_tunnel.as_ref().map(|h| h.local_socks_port))
+            .unwrap_or(0);
+        ssh_deployer::set_active_tunnel_socks_port(active_direct_socks);
         guard.proxy_port = None; // committed to RuntimeState
         rt.active_profile_id = Some(profile.id.clone());
         rt.active_profile_name = Some(display_name);
@@ -3465,6 +3487,12 @@ async fn connect_vpn_internal(
             } else {
                 return Err("Выбранный профиль не найден".to_string());
             };
+            if prof.protocol == "enigma" {
+                return Err(
+                    "Протокол Enigma v1 удалён из клиента. Используйте Veil, Obscure или Enigma v2 Hydra."
+                        .to_string(),
+                );
+            }
             validate_profile_credentials(prof, "VPN")?;
         }
 
@@ -3480,6 +3508,7 @@ async fn connect_vpn_internal(
                 rt.android_connected = false;
                 rt.android_connecting = true;
                 rt.android_socks_port = None;
+        ssh_deployer::set_active_tunnel_socks_port(0);
                 rt.last_android_error_logged = None;
                 rt.is_handshaking = false;
                 rt.handshake_status = None;
@@ -3872,6 +3901,7 @@ async fn connect_bridge_internal(
                 rt.android_connected = false;
                 rt.android_connecting = true;
                 rt.android_socks_port = None;
+        ssh_deployer::set_active_tunnel_socks_port(0);
                 rt.last_android_error_logged = None;
                 rt.is_handshaking = false;
                 rt.handshake_status = None;
@@ -4859,7 +4889,7 @@ async fn delete_profile(app: AppHandle, id: String, state: State<'_, SharedState
 
 #[tauri::command]
 async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, String> {
-    let (server, port) = {
+    let (server, port, protocol) = {
         let rt = state.lock().map_err(|_| "Lock error".to_string())?;
         let prof = rt
             .persistent
@@ -4868,30 +4898,51 @@ async fn ping_profile(id: String, state: State<'_, SharedState>) -> Result<u32, 
             .find(|p| p.id == id)
             .or_else(|| rt.persistent.premium.profiles.iter().find(|p| p.id == id))
             .ok_or_else(|| "Профиль не найден".to_string())?;
-        (prof.server.clone(), prof.port)
+        (prof.server.clone(), prof.port, prof.protocol.clone())
     };
 
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        // Test TCP reachability on target port first (or SSH port 22 as fallback) to measure network RTT
-        let start = Instant::now();
         let clean_server = strip_ip_brackets(&server);
+        let is_udp_only = matches!(
+            protocol.as_str(),
+            "amneziawg" | "awg2" | "awg_quic" | "wireguard" | "enigma" | "hysteria2" | "tuic"
+        );
 
-        let try_direct = |p: u16| -> Option<TcpStream> {
-            (clean_server.as_str(), p)
+        let mut probe_ports: Vec<u16> = Vec::with_capacity(3);
+        if !is_udp_only && port > 0 {
+            probe_ports.push(port);
+        }
+        for fallback_p in [22u16, 443u16] {
+            if !probe_ports.contains(&fallback_p) {
+                probe_ports.push(fallback_p);
+            }
+        }
+
+        // Measure RTT per individual TCP connect attempt so failed/timed-out ports never inflate RTT
+        let try_direct = |p: u16| -> Option<u32> {
+            let addr = (clean_server.as_str(), p)
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut addrs| addrs.next())
-                .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok())
+                .and_then(|mut addrs| addrs.next())?;
+            let t0 = Instant::now();
+            TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+            Some((t0.elapsed().as_millis() as u32).max(1))
         };
-        let direct_res = try_direct(port).or_else(|| if port != 22 { try_direct(22) } else { None });
 
-        let ms = if direct_res.is_some() {
-            (start.elapsed().as_millis() as u32).max(1)
+        let mut direct_ms: Option<u32> = None;
+        for &p in &probe_ports {
+            if let Some(rtt) = try_direct(p) {
+                direct_ms = Some(rtt);
+                break;
+            }
+        }
+
+        let ms = if let Some(rtt) = direct_ms {
+            rtt
         } else {
             // Fallback: try through active VPN tunnel (127.0.0.1:2081..2084 or 2080) via SOCKS5
             let mut tunnel_ms = None;
-            let probe_ports: Vec<u16> = if port != 22 { vec![port, 22] } else { vec![22] };
             'proxy_loop: for proxy_port in [2081u16, 2082, 2083, 2084, 2080] {
                 let proxy_addr = SocketAddr::from(([127, 0, 0, 1], proxy_port));
                 for &dst_port in &probe_ports {
@@ -6157,7 +6208,7 @@ fn build_single_protocol_vps_creds(
         webrtc_port: 3478,
         deploy_awg_quic: proto == "awg_quic",
         deploy_awg_vless: proto == "awg_vless",
-        deploy_enigma: proto == "enigma",
+        deploy_enigma: false,
         enigma_port: 0,
         enigma_hop_ports: "20000:65000".to_string(),
         deploy_hydra: is_hydra_protocol(&proto),

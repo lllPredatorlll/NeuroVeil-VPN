@@ -9,8 +9,7 @@ export function isHydraProtocol(protocol?: string | null): boolean {
 }
 
 export function isEnigmaKeybookProtocol(protocol?: string | null): boolean {
-  const p = (protocol || "").trim().toLowerCase();
-  return p === "enigma" || isHydraProtocol(p);
+  return isHydraProtocol(protocol);
 }
 
 export function formatHostPort(host: string, port: number): string {

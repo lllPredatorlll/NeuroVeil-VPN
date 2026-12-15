@@ -76,22 +76,6 @@ export const PROTOCOL_CATALOG: Record<string, ProtocolMeta> = {
     border: "rgba(34, 211, 238, 0.45)",
     text: "#67e8f9",
   },
-  enigma: {
-    id: "enigma",
-    label: "Enigma v1 (Прототип)",
-    shortBadge: "UDP • Ротор .nvkey",
-    description:
-      "Полиморфный анти-DPI туннель: каждое рукопожатие уникально по 16КБ ключ-книге (.nvkey), ротация 3 роторов, мимикрия QUIC/STUN/DTLS/DNS и 1-RTT WireGuard внутри.",
-    accent: "#f59e0b",
-    accentTo: "#fb7185",
-    bg: "rgba(245, 158, 11, 0.16)",
-    border: "rgba(251, 191, 36, 0.58)",
-    text: "#fde68a",
-    gradient:
-      "linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(249, 115, 22, 0.26), rgba(244, 63, 94, 0.28))",
-    gradientLine: "linear-gradient(180deg, #fbbf24 0%, #f97316 50%, #fb7185 100%)",
-    isHybrid: true,
-  },
   amneziawg: {
     id: "amneziawg",
     label: "Amnezia 3.1",
@@ -281,13 +265,6 @@ export const LIGHT_PROTOCOL_COLORS: Record<
       "linear-gradient(135deg, rgba(6, 182, 212, 0.22), rgba(59, 130, 246, 0.20), rgba(99, 102, 241, 0.22))",
   },
   vless: { text: "#0e7490", border: "rgba(14, 116, 144, 0.38)", bg: "rgba(6, 182, 212, 0.14)" },
-  enigma: {
-    text: "#b45309",
-    border: "rgba(217, 119, 6, 0.45)",
-    bg: "rgba(245, 158, 11, 0.15)",
-    gradient:
-      "linear-gradient(135deg, rgba(245, 158, 11, 0.20), rgba(249, 115, 22, 0.18), rgba(244, 63, 94, 0.20))",
-  },
   amneziawg: { text: "#047857", border: "rgba(4, 120, 87, 0.38)", bg: "rgba(16, 185, 129, 0.14)" },
   awg_quic: {
     text: "#0369a1",
@@ -400,18 +377,6 @@ export const PROTOCOL_POWER_THEMES: Record<string, ProtocolPowerTheme> = {
     connectedIconBg: "#06b6d4",
     pulseOverlay: "rgba(34, 211, 238, 0.14)",
     dotColor: "#67e8f9",
-  },
-  enigma: {
-    idleBg: "linear-gradient(135deg, #24130a 0%, #5c240c 52%, #68132b 100%)",
-    idleBorder: "rgba(251, 191, 36, 0.62)",
-    idleGlow: "0 4px 16px -4px rgba(245, 158, 11, 0.34)",
-    idleIconBg: "linear-gradient(135deg, rgba(245, 158, 11, 0.36), rgba(244, 63, 94, 0.36))",
-    connectedBg: "linear-gradient(135deg, #b45309 0%, #ea580c 52%, #be123c 100%)",
-    connectedBorder: "rgba(253, 230, 138, 0.70)",
-    connectedGlow: "0 6px 20px -4px rgba(245, 158, 11, 0.48)",
-    connectedIconBg: "linear-gradient(135deg, #f59e0b, #f43f5e)",
-    pulseOverlay: "rgba(251, 191, 36, 0.15)",
-    dotColor: "#fde68a",
   },
   amneziawg: {
     idleBg: "linear-gradient(135deg, #0b1918 0%, #0b4432 100%)",
@@ -581,7 +546,6 @@ export function getProtocolUriScheme(protocol?: string | null): string {
   if (p === "veil" || p === "veil_hybrid") return "veil://";
   if (p === "obscure" || p === "obscure_stealth") return "obscure://";
   if (isHydraProtocol(p)) return "hydra://";
-  if (p === "enigma") return "enigma://";
   if (p === "vless" || p === "vless_ws" || p === "webrtc") return "vless://";
   if (p === "shadowtls") return "shadowtls://";
   if (p === "shadowsocks") return "ss://";
@@ -598,7 +562,6 @@ export type VpsDeviceProtocolId =
   | "obscure"
   | "enigma_v2"
   | "vless"
-  | "enigma"
   | "amneziawg"
   | "awg_vless"
   | "wireguard"
@@ -609,7 +572,6 @@ export const VPS_DEVICE_PROTOCOLS: VpsDeviceProtocolId[] = [
   "obscure",
   "enigma_v2",
   "vless",
-  "enigma",
   "amneziawg",
   "awg_vless",
   "wireguard",
@@ -642,8 +604,6 @@ export function isProtocolAvailableInContainer(
       return labels.includes("Hydra v2") || labels.includes("Enigma v2 Hydra");
     case "vless":
       return hasVless;
-    case "enigma":
-      return labels.includes("Enigma v1");
     case "amneziawg":
       return hasAwg31;
     case "awg_vless":

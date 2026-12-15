@@ -134,8 +134,6 @@ function getCompactProtocolName(proto: string): string {
       return "Amnezia";
     case "awg_vless":
       return "AWG+VLESS";
-    case "enigma":
-      return "Enigma v1";
     case "hysteria2":
       return "Hysteria 2";
     case "wireguard":

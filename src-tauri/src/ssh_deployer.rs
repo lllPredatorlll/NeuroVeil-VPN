@@ -13,6 +13,7 @@ use russh::{ChannelMsg, Preferred};
 use serde_json::json;
 use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -608,6 +609,12 @@ impl client::Handler for SshClientHandler {
     }
 }
 
+static ACTIVE_TUNNEL_DIRECT_SOCKS_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub fn set_active_tunnel_socks_port(port: u16) {
+    ACTIVE_TUNNEL_DIRECT_SOCKS_PORT.store(port, Ordering::Relaxed);
+}
+
 fn emit_log(app: &AppHandle, msg: &str) {
     let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
     let line = format!("[{}] {}", timestamp, msg);
@@ -619,7 +626,7 @@ async fn connect_via_socks5(
     target_host: &str,
     target_port: u16,
 ) -> Result<TcpStream, String> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(7), TcpStream::connect(proxy_addr))
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(proxy_addr))
         .await
         .map_err(|_| format!("Таймаут подключения к прокси {}", proxy_addr))?
         .map_err(|e| format!("Не удалось подключиться к прокси {}: {}", proxy_addr, e))?;
@@ -627,7 +634,7 @@ async fn connect_via_socks5(
 
     // SOCKS5 greeting + CONNECT with explicit handshake timeout
     let clean_target = strip_ip_brackets(target_host);
-    tokio::time::timeout(Duration::from_secs(7), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         // SOCKS5 greeting: VER=5, NMETHODS=1, METHOD=0 (No auth)
         stream
             .write_all(&[0x05, 0x01, 0x00])
@@ -717,7 +724,7 @@ async fn connect_via_http_connect(
     if target_host.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Некорректный хост для HTTP CONNECT".to_string());
     }
-    let mut stream = tokio::time::timeout(Duration::from_secs(7), TcpStream::connect(proxy_addr))
+    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(proxy_addr))
         .await
         .map_err(|_| format!("Таймаут подключения к HTTP-прокси {}", proxy_addr))?
         .map_err(|e| format!("Не удалось подключиться к HTTP-прокси {}: {}", proxy_addr, e))?;
@@ -728,7 +735,7 @@ async fn connect_via_http_connect(
         "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\nProxy-Connection: Keep-Alive\r\n\r\n",
         authority
     );
-    tokio::time::timeout(Duration::from_secs(7), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         stream
             .write_all(req.as_bytes())
             .await
@@ -765,8 +772,20 @@ async fn connect_via_http_connect(
     Ok(stream)
 }
 
-async fn detect_active_tunnel_proxy() -> Option<String> {
-    for port in [2081u16, 2082, 2083, 2084, 2080] {
+async fn detect_active_tunnel_proxies() -> Vec<String> {
+    let mut candidate_ports: Vec<u16> = Vec::new();
+    let direct_socks = ACTIVE_TUNNEL_DIRECT_SOCKS_PORT.load(Ordering::Relaxed);
+    if direct_socks > 0 {
+        candidate_ports.push(direct_socks);
+    }
+    for p in [2081u16, 2082, 2083, 2084, 2080, 10808, 10809, 7890, 1080] {
+        if !candidate_ports.contains(&p) {
+            candidate_ports.push(p);
+        }
+    }
+
+    let mut found = Vec::new();
+    for port in candidate_ports {
         let addr = format!("127.0.0.1:{}", port);
         if tokio::time::timeout(
             Duration::from_millis(220),
@@ -776,10 +795,10 @@ async fn detect_active_tunnel_proxy() -> Option<String> {
         .map(|r| r.is_ok())
         .unwrap_or(false)
         {
-            return Some(format!("socks5://{}", addr));
+            found.push(format!("socks5://{}", addr));
         }
     }
-    None
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -881,7 +900,7 @@ async fn connect_ssh_endpoint_single_with_auth(
             .first()
             .ok_or_else(|| format!("Не найден IP-адрес для {}", addr_display))?;
 
-        let s = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(addr))
+        let s = tokio::time::timeout(Duration::from_secs(7), TcpStream::connect(addr))
             .await
             .map_err(|_| {
                 format!(
@@ -987,75 +1006,113 @@ async fn connect_ssh_endpoint_with_auth(
     auth: SshAuthMethod<'_>,
     proxy_raw: &str,
 ) -> Result<Handle<SshClientHandler>, String> {
-    match connect_ssh_endpoint_single_with_auth(app, host, port, username, auth, proxy_raw).await {
+    let trimmed_proxy = proxy_raw.trim();
+
+    // Explicit "auto_vpn" mode: route SSH immediately through active local VPN proxy without waiting for direct timeout
+    if trimmed_proxy.eq_ignore_ascii_case("auto_vpn") || trimmed_proxy.eq_ignore_ascii_case("auto")
+    {
+        let proxies = detect_active_tunnel_proxies().await;
+        if proxies.is_empty() {
+            return Err(
+                "Активный локальный VPN-прокси не найден (подключите рабочий VPN в NeuroVeil или укажите SOCKS5/HTTP прокси вручную)."
+                    .to_string(),
+            );
+        }
+        let mut last_err = String::new();
+        for p in &proxies {
+            match connect_ssh_endpoint_single_with_auth(app, host, port, username, auth, p).await {
+                Ok(sess) => {
+                    emit_log(
+                        app,
+                        &format!(
+                            "SSH-соединение с {}:{} установлено через активный VPN ({})!",
+                            host.trim(),
+                            port,
+                            p
+                        ),
+                    );
+                    return Ok(sess);
+                }
+                Err(e) => {
+                    if is_ssh_auth_failure(&e) {
+                        return Err(e);
+                    }
+                    emit_log(app, &format!("Через туннель {} не удалось: {}", p, e));
+                    last_err = format!("{} -> {}", p, e);
+                }
+            }
+        }
+        return Err(format!(
+            "Не удалось подключиться к {}:{} через активный VPN ({}). Если на сервере-прокси включён «Блок RU», он может блокировать доступ к этому IP.",
+            host.trim(),
+            port,
+            last_err
+        ));
+    }
+
+    match connect_ssh_endpoint_single_with_auth(app, host, port, username, auth, trimmed_proxy)
+        .await
+    {
         Ok(sess) => Ok(sess),
         Err(first_err) => {
             if is_ssh_auth_failure(&first_err) {
                 return Err(first_err);
             }
-            if let Some(tunnel_proxy) = detect_active_tunnel_proxy().await {
-                if proxy_raw.trim() != tunnel_proxy {
-                    emit_log(
-                        app,
-                        &format!(
-                            "Прямое SSH-подключение не удалось ({}). Повторная попытка через активный VPN-туннель...",
-                            first_err
-                        ),
-                    );
-                    match connect_ssh_endpoint_single_with_auth(
-                        app,
-                        host,
-                        port,
-                        username,
-                        auth,
-                        &tunnel_proxy,
-                    )
-                    .await
-                    {
-                        Ok(sess) => {
-                            emit_log(
-                                app,
-                                &format!(
-                                    "SSH-соединение с {}:{} успешно установлено через активный VPN-туннель!",
-                                    host.trim(),
-                                    port
-                                ),
-                            );
-                            return Ok(sess);
+            let proxies = detect_active_tunnel_proxies().await;
+            let mut last_tunnel_err: Option<(String, String)> = None;
+            for tunnel_proxy in proxies {
+                if trimmed_proxy == tunnel_proxy {
+                    continue;
+                }
+                emit_log(
+                    app,
+                    &format!(
+                        "Прямое SSH-подключение не удалось ({}). Повторная попытка через активный VPN ({})...",
+                        first_err, tunnel_proxy
+                    ),
+                );
+                match connect_ssh_endpoint_single_with_auth(
+                    app,
+                    host,
+                    port,
+                    username,
+                    auth,
+                    &tunnel_proxy,
+                )
+                .await
+                {
+                    Ok(sess) => {
+                        emit_log(
+                            app,
+                            &format!(
+                                "SSH-соединение с {}:{} успешно установлено через активный VPN ({})!",
+                                host.trim(),
+                                port,
+                                tunnel_proxy
+                            ),
+                        );
+                        return Ok(sess);
+                    }
+                    Err(tunnel_err) => {
+                        if is_ssh_auth_failure(&tunnel_err) {
+                            return Err(tunnel_err);
                         }
-                        Err(tunnel_err) => {
-                            if tunnel_proxy == "socks5://127.0.0.1:2081" {
-                                if let Ok(sess2) = connect_ssh_endpoint_single_with_auth(
-                                    app,
-                                    host,
-                                    port,
-                                    username,
-                                    auth,
-                                    "socks5://127.0.0.1:2080",
-                                )
-                                .await
-                                {
-                                    emit_log(
-                                        app,
-                                        &format!(
-                                            "SSH-соединение с {}:{} успешно установлено через активный VPN-туннель (2080)!",
-                                            host.trim(),
-                                            port
-                                        ),
-                                    );
-                                    return Ok(sess2);
-                                }
-                            }
-                            emit_log(
-                                app,
-                                &format!(
-                                    "Попытка через активный туннель также не удалась: {}",
-                                    tunnel_err
-                                ),
-                            );
-                        }
+                        emit_log(
+                            app,
+                            &format!(
+                                "Попытка через активный туннель {} не удалась: {}",
+                                tunnel_proxy, tunnel_err
+                            ),
+                        );
+                        last_tunnel_err = Some((tunnel_proxy, tunnel_err));
                     }
                 }
+            }
+            if let Some((tp, te)) = last_tunnel_err {
+                return Err(format!(
+                    "{}\nТакже пробовали через активный VPN ({}): {}",
+                    first_err, tp, te
+                ));
             }
             Err(first_err)
         }
@@ -1366,6 +1423,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
     creds.deploy_ssh = false;
     creds.deploy_vless_ws = false;
     creds.deploy_webrtc = false;
+    creds.deploy_enigma = false;
 
     let any_proto = creds.deploy_vless
         || creds.deploy_hy2
@@ -1382,7 +1440,7 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         || creds.deploy_shadowtls;
 
     if !any_proto {
-        return Err("Выберите хотя бы один протокол для развертывания (Veil, Obscure, Enigma v2 Hydra, VLESS Reality, Enigma v1, Amnezia 3.1, Гибрид AWG + Reality, WireGuard или Hysteria 2)".to_string());
+        return Err("Выберите хотя бы один протокол для развертывания (Veil, Obscure, Enigma v2 Hydra, VLESS Reality, Amnezia 3.1, Гибрид AWG + Reality, WireGuard или Hysteria 2)".to_string());
     }
 
     let need_vless_server = creds.deploy_vless || creds.deploy_awg_vless;
@@ -6186,6 +6244,9 @@ pub async fn create_vps_device_keys(
     let mut unique_protos: Vec<String> = Vec::new();
     for p in protocols {
         let norm = p.trim().to_lowercase();
+        if norm == "enigma" {
+            return Err("Протокол Enigma v1 удалён из клиента. Используйте Veil, Obscure или Enigma v2 Hydra.".to_string());
+        }
         if !norm.is_empty() && !unique_protos.contains(&norm) {
             unique_protos.push(norm);
         }

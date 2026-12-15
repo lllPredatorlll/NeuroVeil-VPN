@@ -1,7 +1,7 @@
 export interface VpnProfile {
   id: string;
   name: string;
-  protocol: "hysteria2" | "tuic" | "vless" | "shadowsocks" | "amneziawg" | "awg2" | "awg_quic" | "awg_vless" | "enigma" | "enigma_v2" | "veil" | "obscure" | "wireguard" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
+  protocol: "hysteria2" | "tuic" | "vless" | "shadowsocks" | "amneziawg" | "awg2" | "awg_quic" | "awg_vless" | "enigma_v2" | "veil" | "obscure" | "wireguard" | "ssh" | "shadowtls" | "vless_ws" | "webrtc";
   server: string;
   port: number;
   vless_port?: number | null;
@@ -71,7 +71,6 @@ export interface VpnProfile {
   multi_group_name?: string | null;
   enigma_keybook?: string | null;
   enigma_key_path?: string | null;
-  enigma_mimic?: string | null;
   hydra_relay_url?: string | null;
   hydra_max_chunk_kb?: number | null;
   hydra_pool_size?: number | null;
@@ -210,8 +209,6 @@ export interface VpsCredentials {
   deploy_awg_quic?: boolean;
   deploy_awg_vless?: boolean;
   deploy_enigma?: boolean;
-  enigma_port?: number;
-  enigma_hop_ports?: string;
   deploy_hydra?: boolean;
   hydra_port?: number;
   hydra_sni?: string;

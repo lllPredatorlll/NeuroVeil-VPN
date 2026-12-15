@@ -15,8 +15,6 @@ export function ProtocolBadge({ protocol, version, lightTheme }: ProtocolBadgePr
       ? "OBSCURE"
       : meta.id === "enigma_v2"
       ? "HYDRA V2"
-      : meta.id === "enigma"
-      ? "ENIGMA V1"
       : meta.id === "amneziawg"
       ? "AWG 3.1"
       : meta.id === "awg2"

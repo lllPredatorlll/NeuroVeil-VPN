@@ -4085,12 +4085,18 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
         return parse_amnezia_conf(trimmed);
     }
 
+    if trimmed.to_lowercase().starts_with("enigma://") {
+        return Err(
+            "Протокол Enigma v1 удалён из клиента. Используйте Veil, Obscure или Enigma v2 Hydra."
+                .to_string(),
+        );
+    }
+
     if trimmed.to_lowercase().starts_with("awg://")
         || trimmed.to_lowercase().starts_with("amneziawg://")
         || trimmed.to_lowercase().starts_with("awg2://")
         || trimmed.to_lowercase().starts_with("awgquic://")
         || trimmed.to_lowercase().starts_with("awgvless://")
-        || trimmed.to_lowercase().starts_with("enigma://")
         || trimmed.to_lowercase().starts_with("hydra://")
         || trimmed.to_lowercase().starts_with("enigmav2://")
         || trimmed.to_lowercase().starts_with("wg://")
@@ -4665,7 +4671,7 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
 
     let (priv_key_raw, host_port) = match user_host.split_once('@') {
         Some((u, hp)) => (u, hp),
-        None => return Err("Некорректная awg:// / enigma:// / hydra:// ссылка: отсутствует разделитель @".to_string()),
+        None => return Err("Некорректная awg:// / hydra:// ссылка: отсутствует разделитель @".to_string()),
     };
 
     let priv_key = urlencoding::decode(priv_key_raw).unwrap_or_else(|_| priv_key_raw.to_string());
@@ -6800,53 +6806,12 @@ PersistentKeepalive = 25
     }
 
     #[test]
-    fn test_enigma_uri_roundtrip_and_config() {
+    fn test_enigma_v1_uri_is_rejected() {
         let _guard = RULESET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let kb = crate::enigma::EnigmaKeybook::generate().unwrap();
-        let kb_b64 = kb.to_base64();
-        let mut prof = VpnProfile {
-            id: "enigma-test".to_string(),
-            name: "Enigma Test".to_string(),
-            protocol: "enigma".to_string(),
-            server: "198.51.100.42".to_string(),
-            port: 34567,
-            password: "clientPrivKeyBase64==".to_string(),
-            awg_private_key: Some("clientPrivKeyBase64==".to_string()),
-            awg_public_key: Some("serverPubKeyBase64==".to_string()),
-            awg_preshared_key: Some("pskBase64==".to_string()),
-            awg_local_address: Some("10.8.7.2/24".to_string()),
-            hop_ports: Some("20000:65000".to_string()),
-            enigma_mimic: Some("quic".to_string()),
-            enigma_keybook: Some(kb_b64.clone()),
-            ..Default::default()
-        };
-        let uri = build_profile_uri(&prof);
-        assert!(uri.starts_with("enigma://"));
-        let parsed = parse_profile_uri(&uri).unwrap();
-        assert_eq!(parsed.protocol, "enigma");
-        assert_eq!(parsed.server, "198.51.100.42");
-        assert_eq!(parsed.port, 34567);
-        assert_eq!(parsed.enigma_mimic.as_deref(), Some("quic"));
-        assert_eq!(parsed.enigma_keybook.as_deref(), Some(kb_b64.as_str()));
-        assert_eq!(parsed.hop_ports.as_deref(), Some("20000:65000"));
-
-        prof.uri = uri;
-        let routing = RoutingConfig {
-            mode: "tun".to_string(),
-            ..Default::default()
-        };
-        let cfg = generate_singbox_config_with_port(&prof, &routing, Some(49152));
-        let ep = cfg["endpoints"][0].clone();
-        assert_eq!(ep["type"], json!("wireguard"));
-        assert_eq!(ep["mtu"], json!(1280));
-        assert_eq!(ep["inet4_bind_address"], json!("127.0.0.1"));
-        assert_eq!(ep["peers"][0]["address"], json!("127.0.0.1"));
-        assert_eq!(ep["peers"][0]["port"], json!(49152));
-        let tun_in = cfg["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tun-in").unwrap();
-        assert_eq!(tun_in["mtu"], json!(1500));
-        let excl = tun_in["route_exclude_address"].as_array().unwrap();
-        assert!(excl.iter().any(|v| v.as_str() == Some("198.51.100.42/32")));
-        assert!(excl.iter().any(|v| v.as_str() == Some("192.168.0.0/16")));
+        let res = parse_profile_uri(
+            "enigma://clientPrivKeyBase64==@198.51.100.42:34567?pk=serverPubKeyBase64==#Enigma",
+        );
+        assert!(res.is_err());
     }
 
     #[test]
