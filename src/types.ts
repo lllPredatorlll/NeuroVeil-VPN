@@ -360,6 +360,7 @@ export interface AppPersistentState {
   start_minimized?: boolean;
   close_to_tray?: boolean;
   auto_connect?: boolean;
+  kill_external_vpn_on_connect?: boolean;
   language?: "ru" | "en";
   window_width?: number | null;
   window_height?: number | null;
@@ -490,6 +491,12 @@ export interface ExternalVpnReport {
   adapters: string[];
   proxy_ports: number[];
   message: string;
+}
+
+export interface KillExternalVpnResult {
+  killed: string[];
+  failed: string[];
+  remaining: ExternalVpnReport;
 }
 
 export interface VpsAdminState {
@@ -742,6 +749,23 @@ export interface PremiumProfileSafeView {
   city: string;
 }
 
+export interface PremiumSubscriptionEntry {
+  id: string;
+  api_url: string;
+  key_masked: string;
+  status: "none" | "active" | "expired" | "revoked" | string;
+  plan_name: string;
+  expires_at: string;
+  expires_ts: number;
+  days_left: number;
+  max_devices: number;
+  used_devices: number;
+  devices: PremiumDeviceInfo[];
+  last_sync_at: string;
+  servers: PremiumServerPublic[];
+  safe_profiles: PremiumProfileSafeView[];
+}
+
 export interface PremiumSubscriptionState {
   api_url: string;
   key_masked: string;
@@ -762,5 +786,6 @@ export interface PremiumSubscriptionState {
   plans: PremiumPlan[];
   servers: PremiumServerPublic[];
   safe_profiles: PremiumProfileSafeView[];
+  subscriptions?: PremiumSubscriptionEntry[];
 }
 

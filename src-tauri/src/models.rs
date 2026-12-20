@@ -625,6 +625,8 @@ pub struct AppPersistentState {
     pub close_to_tray: bool,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default = "default_true")]
+    pub kill_external_vpn_on_connect: bool,
     #[serde(default = "default_lang")]
     pub language: String,
     #[serde(default)]
@@ -661,6 +663,7 @@ impl Default for AppPersistentState {
             start_minimized: false,
             close_to_tray: true,
             auto_connect: false,
+            kill_external_vpn_on_connect: true,
             language: "ru".to_string(),
             window_width: None,
             window_height: None,
@@ -1186,6 +1189,15 @@ pub struct ExternalVpnReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KillExternalVpnResult {
+    #[serde(default)]
+    pub killed: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    pub remaining: ExternalVpnReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VpsAdminState {
     pub containers: Vec<VpsContainerInfo>,
     pub profiles: Vec<VpnProfile>,
@@ -1470,7 +1482,7 @@ pub struct PremiumPlan {
 }
 
 fn default_premium_max_devices() -> u32 {
-    3
+    1
 }
 
 pub fn default_premium_plans() -> Vec<PremiumPlan> {
@@ -1478,46 +1490,43 @@ pub fn default_premium_plans() -> Vec<PremiumPlan> {
         PremiumPlan {
             id: "plan_1m".to_string(),
             name: "1 месяц".to_string(),
-            price: "299 ₽".to_string(),
-            period: "30 дней".to_string(),
+            price: "100 ₽".to_string(),
+            period: "30 дней • 1 устройство".to_string(),
             duration_days: 30,
-            max_devices: 3,
+            max_devices: 1,
             badge: String::new(),
             features: vec![
-                "Все премиум-локации без ограничений".to_string(),
-                "Veil Hybrid, Obscure Stealth, Hydra v2, VLESS".to_string(),
-                "До 3 устройств одновременно".to_string(),
+                "Тариф на 1, 3, 5 или 7 устройств".to_string(),
+                "Протокол Veil Hybrid (QUIC / H3)".to_string(),
                 "Высокая скорость без лимита трафика".to_string(),
             ],
         },
         PremiumPlan {
             id: "plan_3m".to_string(),
             name: "3 месяца".to_string(),
-            price: "749 ₽".to_string(),
-            period: "90 дней".to_string(),
+            price: "270 ₽".to_string(),
+            period: "90 дней • 1 устройство".to_string(),
             duration_days: 90,
-            max_devices: 5,
-            badge: "Популярный".to_string(),
+            max_devices: 1,
+            badge: "Популярный • -10%".to_string(),
             features: vec![
-                "Экономия 17% от базового тарифа".to_string(),
-                "Приоритетные каналы и автообход DPI".to_string(),
-                "До 5 устройств (ПК + Android)".to_string(),
-                "Мгновенное переключение стран в 1 клик".to_string(),
+                "Экономия 10% от базового тарифа".to_string(),
+                "Тариф на 1, 3, 5 или 7 устройств".to_string(),
+                "Протокол Veil Hybrid с автообходом DPI".to_string(),
             ],
         },
         PremiumPlan {
-            id: "plan_12m".to_string(),
-            name: "1 год".to_string(),
-            price: "2 490 ₽".to_string(),
-            period: "365 дней".to_string(),
-            duration_days: 365,
-            max_devices: 7,
-            badge: "Выгодно -30%".to_string(),
+            id: "plan_6m".to_string(),
+            name: "6 месяцев".to_string(),
+            price: "480 ₽".to_string(),
+            period: "180 дней • 1 устройство".to_string(),
+            duration_days: 180,
+            max_devices: 1,
+            badge: "Выгодно -20%".to_string(),
             features: vec![
-                "Максимальная скидка на весь год".to_string(),
-                "До 7 устройств одновременно".to_string(),
-                "Доступ ко всем новым серверам и протоколам".to_string(),
-                "Приоритетная поддержка в Telegram".to_string(),
+                "Максимальная скидка 20%".to_string(),
+                "Тариф на 1, 3, 5 или 7 устройств".to_string(),
+                "Приоритетные каналы и автообход DPI".to_string(),
             ],
         },
     ]
@@ -1584,6 +1593,42 @@ pub struct PremiumProfileSafeView {
 pub const PREMIUM_CLIENT_APP_TOKEN: &str =
     "nv_cli_9d38109c164137dc90f8b9dde799daa7a56646b726411e47a85e7527459d2d8b";
 
+/// Single activated Premium subscription entry (supports multiple concurrent subscriptions).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PremiumSubscriptionEntry {
+    pub id: String,
+    #[serde(default)]
+    pub api_url: String,
+    #[serde(default)]
+    pub subscription_key: String,
+    #[serde(default)]
+    pub key_masked: String,
+    #[serde(default = "default_premium_status")]
+    pub status: String, // "active" | "expired" | "revoked" | "none"
+    #[serde(default)]
+    pub plan_name: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub expires_ts: i64,
+    #[serde(default)]
+    pub days_left: u32,
+    #[serde(default)]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub used_devices: u32,
+    #[serde(default)]
+    pub devices: Vec<PremiumDeviceInfo>,
+    #[serde(default)]
+    pub last_sync_at: String,
+    #[serde(default)]
+    pub servers: Vec<PremiumServerPublic>,
+    #[serde(default)]
+    pub profiles: Vec<VpnProfile>,
+    #[serde(default)]
+    pub safe_profiles: Vec<PremiumProfileSafeView>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PremiumSubscriptionState {
     #[serde(default)]
@@ -1631,6 +1676,9 @@ pub struct PremiumSubscriptionState {
     /// Safe metadata-only list exposed to the UI.
     #[serde(default)]
     pub safe_profiles: Vec<PremiumProfileSafeView>,
+    /// All activated subscriptions on this device (multi-subscription support).
+    #[serde(default)]
+    pub subscriptions: Vec<PremiumSubscriptionEntry>,
 }
 
 fn default_premium_status() -> String {
@@ -1669,27 +1717,42 @@ impl Default for PremiumSubscriptionState {
             servers: vec![],
             profiles: vec![],
             safe_profiles: vec![],
+            subscriptions: vec![],
         }
     }
+}
+
+fn mask_sub_key_str(raw: &str) -> String {
+    let k = raw.trim();
+    if k.is_empty() {
+        String::new()
+    } else if k.len() > 8 {
+        format!("{}-••••-{}", &k[..7], &k[k.len() - 4..])
+    } else {
+        "****".to_string()
+    }
+}
+
+fn to_safe_views(profiles: &[VpnProfile]) -> Vec<PremiumProfileSafeView> {
+    profiles
+        .iter()
+        .map(|p| PremiumProfileSafeView {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            protocol: p.protocol.clone(),
+            server_id: p.premium_server_id.clone().unwrap_or_default(),
+            country_code: p.premium_country_code.clone().unwrap_or_default(),
+            country_name: p.premium_country_name.clone().unwrap_or_default(),
+            city: p.premium_city.clone().unwrap_or_default(),
+        })
+        .collect()
 }
 
 impl PremiumSubscriptionState {
     /// Returns a UI-safe clone with all raw VPN secrets, hostnames, ports, URIs, and keybooks stripped.
     pub fn redacted_for_ui(&self) -> Self {
         let mut out = self.clone();
-        out.safe_profiles = self
-            .profiles
-            .iter()
-            .map(|p| PremiumProfileSafeView {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                protocol: p.protocol.clone(),
-                server_id: p.premium_server_id.clone().unwrap_or_default(),
-                country_code: p.premium_country_code.clone().unwrap_or_default(),
-                country_name: p.premium_country_name.clone().unwrap_or_default(),
-                city: p.premium_city.clone().unwrap_or_default(),
-            })
-            .collect();
+        out.safe_profiles = to_safe_views(&self.profiles);
         out.profiles.clear();
         // Strip ping_host/ping_port from UI server cards so raw IPs aren't exposed
         for s in &mut out.servers {
@@ -1698,12 +1761,47 @@ impl PremiumSubscriptionState {
         }
         // Mask subscription key in UI state (keep raw key only in Rust persistent state)
         if !out.subscription_key.is_empty() && out.key_masked.is_empty() {
-            let k = out.subscription_key.trim();
-            out.key_masked = if k.len() > 8 {
-                format!("{}-••••-{}", &k[..7], &k[k.len() - 4..])
-            } else {
-                "****".to_string()
-            };
+            out.key_masked = mask_sub_key_str(&out.subscription_key);
+        }
+        // Backwards-compatible fallback: synthesize single entry if legacy state has no `subscriptions` vec yet
+        if out.subscriptions.is_empty()
+            && (!self.subscription_key.trim().is_empty() || out.status == "active")
+        {
+            out.subscriptions.push(PremiumSubscriptionEntry {
+                id: if !out.key_masked.is_empty() {
+                    out.key_masked.clone()
+                } else {
+                    "sub_legacy".to_string()
+                },
+                api_url: out.api_url.clone(),
+                subscription_key: String::new(),
+                key_masked: out.key_masked.clone(),
+                status: out.status.clone(),
+                plan_name: out.plan_name.clone(),
+                expires_at: out.expires_at.clone(),
+                expires_ts: out.expires_ts,
+                days_left: out.days_left,
+                max_devices: out.max_devices,
+                used_devices: out.used_devices,
+                devices: out.devices.clone(),
+                last_sync_at: out.last_sync_at.clone(),
+                servers: out.servers.clone(),
+                profiles: vec![],
+                safe_profiles: out.safe_profiles.clone(),
+            });
+        } else {
+            for entry in &mut out.subscriptions {
+                entry.safe_profiles = to_safe_views(&entry.profiles);
+                entry.profiles.clear();
+                for s in &mut entry.servers {
+                    s.ping_host = None;
+                    s.ping_port = None;
+                }
+                if !entry.subscription_key.is_empty() && entry.key_masked.is_empty() {
+                    entry.key_masked = mask_sub_key_str(&entry.subscription_key);
+                }
+                entry.subscription_key.clear();
+            }
         }
         out.subscription_key.clear();
         out

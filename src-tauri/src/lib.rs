@@ -19,7 +19,7 @@ use models::{
     AppUpdateInfo, BridgeClientConfig, BridgeConfig, BridgePairDeployRequest,
     BridgePairDeployResult, BridgePairPreset, CreateBridgeClientRequest, DeleteBridgeClientRequest,
     DeployResult, PortProbeResult, PremiumDeviceInfo, PremiumPlan, PremiumServerPublic,
-    PremiumSubscriptionState, ReplaceVpsIpResult, RoutingConfig, RoutingPreset,
+    PremiumSubscriptionEntry, PremiumSubscriptionState, ReplaceVpsIpResult, RoutingConfig, RoutingPreset,
     RunningProcessInfo, SpeedTestHistoryRecord, SpeedTestProgressEvent, SpeedTestServiceCheck,
     TelemetryProtocolSummary, TelemetryReportResponse, TelemetrySessionRecord, TelemetryStore,
     VpnProfile, VpnStatus, VpsAdminState, VpsConsoleExecResult, VpsCredentials,
@@ -126,6 +126,352 @@ fn get_platform_info() -> serde_json::Value {
     })
 }
 
+#[cfg(target_os = "windows")]
+const KNOWN_EXTERNAL_VPN_PROCESSES: &[(&str, &str)] = &[
+    ("amneziavpn.exe", "AmneziaVPN"),
+    ("amnezia-service.exe", "AmneziaVPN"),
+    ("amneziawg.exe", "AmneziaWG"),
+    ("amneziawg-service.exe", "AmneziaWG"),
+    ("wireguard.exe", "WireGuard"),
+    ("hiddify.exe", "Hiddify"),
+    ("hiddifynext.exe", "Hiddify"),
+    ("hiddifycli.exe", "Hiddify"),
+    ("v2rayn.exe", "v2rayN"),
+    ("v2ray.exe", "v2ray"),
+    ("v2tun.exe", "v2RayTun"),
+    ("v2raytun.exe", "v2RayTun"),
+    ("nekobox.exe", "NekoBox"),
+    ("nekobox_core.exe", "NekoBox"),
+    ("nekoray.exe", "NekoRay"),
+    ("clash-verge.exe", "Clash Verge"),
+    ("verge-mihomo.exe", "Clash Verge"),
+    ("clash-nyanpasu.exe", "Clash Nyanpasu"),
+    ("clash for windows.exe", "Clash for Windows"),
+    ("mihomo.exe", "Clash/Mihomo"),
+    ("flclash.exe", "FlClash"),
+    ("flclashcore.exe", "FlClash"),
+    ("xray.exe", "Xray"),
+    ("openvpn.exe", "OpenVPN"),
+    ("openvpn-gui.exe", "OpenVPN"),
+    ("nordvpn.exe", "NordVPN"),
+    ("protonvpn.exe", "ProtonVPN"),
+    ("protonvpn.client.exe", "ProtonVPN"),
+    ("expressvpn.exe", "ExpressVPN"),
+    ("surfshark.exe", "Surfshark"),
+    ("mullvad-vpn.exe", "Mullvad VPN"),
+    ("windscribe.exe", "Windscribe"),
+    ("cyberghost.exe", "CyberGhost"),
+    ("outline.exe", "Outline"),
+    ("adguardvpn.exe", "AdGuard VPN"),
+    ("kasperskyvpn.exe", "Kaspersky VPN"),
+    ("tunnelbear.exe", "TunnelBear"),
+    ("planetvpn.exe", "Planet VPN"),
+    ("hidemyname.exe", "hidemy.name VPN"),
+    ("hitvpn.exe", "HitVPN"),
+    ("blancvpn.exe", "BlancVPN"),
+    ("cloudflare warp.exe", "Cloudflare WARP"),
+    ("warp-svc.exe", "Cloudflare WARP"),
+    ("goodbyedpi.exe", "GoodbyeDPI"),
+    ("byedpi.exe", "ByeDPI"),
+    ("ciadpi.exe", "ByeDPI"),
+    ("winws.exe", "zapret"),
+];
+
+#[cfg(target_os = "windows")]
+const KNOWN_EXTERNAL_VPN_SERVICE_PREFIXES: &[(&str, &str)] = &[
+    ("wireguardtunnel$", "WireGuard"),
+    ("amneziawgtunnel$", "AmneziaWG"),
+    ("amneziavpn", "AmneziaVPN"),
+    ("amneziawg", "AmneziaWG"),
+    ("cloudflarewarp", "Cloudflare WARP"),
+    ("goodbyedpi", "GoodbyeDPI"),
+    ("zapret", "zapret"),
+    ("openvpnservice", "OpenVPN"),
+    ("nordvpn-service", "NordVPN"),
+    ("protonvpn service", "ProtonVPN"),
+    ("mullvad-daemon", "Mullvad VPN"),
+    ("windscribeservice", "Windscribe"),
+    ("adguardvpnservice", "AdGuard VPN"),
+];
+
+#[cfg(target_os = "windows")]
+fn parse_tasklist_csv_row(line: &str) -> Option<(String, u32)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('"') {
+        return None;
+    }
+    let mut parts = trimmed.split("\",\"");
+    let exe_raw = parts.next()?.trim_start_matches('"').trim();
+    let pid_raw = parts.next()?.trim_matches('"').trim();
+    let pid = pid_raw.parse::<u32>().ok()?;
+    if exe_raw.is_empty() {
+        return None;
+    }
+    Some((exe_raw.to_lowercase(), pid))
+}
+
+#[cfg(target_os = "windows")]
+fn kill_external_vpn_processes_blocking(own_singbox_pid: Option<u32>) -> (Vec<String>, Vec<String>) {
+    use std::os::windows::process::CommandExt;
+
+    let mut killed: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let self_pid = std::process::id();
+
+    let push_unique = |list: &mut Vec<String>, label: &str| {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(label)) {
+            list.push(label.to_string());
+        }
+    };
+
+    // 1. Stop active known third-party VPN/DPI Windows services first so SCM does not respawn them
+    if let Ok(output) = std::process::Command::new("sc")
+        .args(["query", "type=", "service", "state=", "active"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(svc_raw) = trimmed.strip_prefix("SERVICE_NAME:") {
+                let svc_name = svc_raw.trim();
+                let svc_lower = svc_name.to_lowercase();
+                if svc_lower.is_empty() || svc_lower.contains("neuroveil") {
+                    continue;
+                }
+                for &(prefix, label) in KNOWN_EXTERNAL_VPN_SERVICE_PREFIXES {
+                    let matched = if prefix.ends_with('$') {
+                        svc_lower.starts_with(prefix)
+                    } else {
+                        svc_lower == prefix || svc_lower.starts_with(&format!("{}-", prefix))
+                    };
+                    if matched {
+                        let res = std::process::Command::new("sc")
+                            .args(["stop", svc_name])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                        match res {
+                            Ok(o) if o.status.success() => push_unique(&mut killed, label),
+                            _ => push_unique(&mut failed, label),
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Kill matching third-party VPN/DPI processes (and foreign sing-box.exe) by exact PID
+    if let Ok(output) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut targets: Vec<(u32, &'static str)> = Vec::new();
+        for line in stdout.lines() {
+            let Some((proc_name, pid)) = parse_tasklist_csv_row(line) else {
+                continue;
+            };
+            if pid == self_pid || proc_name.contains("neuroveil") {
+                continue;
+            }
+            if proc_name == "sing-box.exe" {
+                if own_singbox_pid != Some(pid) {
+                    targets.push((pid, "sing-box"));
+                }
+                continue;
+            }
+            for &(exe, label) in KNOWN_EXTERNAL_VPN_PROCESSES {
+                if proc_name == exe {
+                    targets.push((pid, label));
+                    break;
+                }
+            }
+        }
+
+        for (pid, label) in targets {
+            let pid_str = pid.to_string();
+            let res = std::process::Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid_str])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            match res {
+                Ok(o) if o.status.success() => {
+                    failed.retain(|x| !x.eq_ignore_ascii_case(label));
+                    push_unique(&mut killed, label);
+                }
+                _ => {
+                    if !killed.iter().any(|x| x.eq_ignore_ascii_case(label)) {
+                        push_unique(&mut failed, label);
+                    }
+                }
+            }
+        }
+    }
+
+    (killed, failed)
+}
+
+fn detect_external_vpn_blocking(
+    own_vpn_running: bool,
+    own_mixed_port: u16,
+) -> models::ExternalVpnReport {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (own_vpn_running, own_mixed_port);
+        models::ExternalVpnReport {
+            detected: false,
+            clients: Vec::new(),
+            adapters: Vec::new(),
+            proxy_ports: Vec::new(),
+            message: String::new(),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let mut clients: Vec<String> = Vec::new();
+        let mut adapters: Vec<String> = Vec::new();
+        let mut proxy_ports: Vec<u16> = Vec::new();
+
+        let push_unique = |list: &mut Vec<String>, label: &str| {
+            if !list.iter().any(|x| x.eq_ignore_ascii_case(label)) {
+                list.push(label.to_string());
+            }
+        };
+
+        // 1. Check running third-party VPN / proxy client processes (no console window)
+        if let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('"') {
+                    continue;
+                }
+                let proc_name = trimmed[1..]
+                    .split('"')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if proc_name.is_empty() || proc_name.contains("neuroveil") {
+                    continue;
+                }
+                if proc_name == "sing-box.exe" {
+                    if !own_vpn_running {
+                        push_unique(&mut clients, "sing-box");
+                    }
+                    continue;
+                }
+                for &(exe, label) in KNOWN_EXTERNAL_VPN_PROCESSES {
+                    if proc_name == exe {
+                        push_unique(&mut clients, label);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Check active foreign VPN virtual adapters via netsh
+        if let Ok(output) = std::process::Command::new("netsh")
+            .args(["interface", "show", "interface"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let lower = line.to_lowercase();
+                // Active line in both EN ("Connected") and RU ("Подключен") Windows locales
+                let is_connected = lower.contains("connected")
+                    || lower.contains("подключен")
+                    || lower.contains("подключён");
+                if !is_connected || lower.contains("disconnected") || lower.contains("отключен") {
+                    continue;
+                }
+                if lower.contains("neuroveil") {
+                    continue;
+                }
+                const ADAPTER_MARKERS: &[&str] = &[
+                    "amnezia",
+                    "wireguard",
+                    "wintun",
+                    "wg-",
+                    "awg",
+                    "tun",
+                    "tap-windows",
+                    "nordlynx",
+                    "proton",
+                    "mullvad",
+                    "expressvpn",
+                    "surfshark",
+                    "outline",
+                    "adguard",
+                    "hiddify",
+                    "nekobox",
+                    "clash",
+                    "warp",
+                    "tailscale",
+                    "zerotier",
+                ];
+                if ADAPTER_MARKERS.iter().any(|m| lower.contains(m)) {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 4 {
+                        let iface_name = parts[3..].join(" ");
+                        push_unique(&mut adapters, &iface_name);
+                    }
+                }
+            }
+        }
+
+        // 3. Check common third-party local SOCKS/HTTP proxy ports
+        for p in [10808u16, 10809, 7890, 7891, 20170, 20171, 1080, 12334] {
+            if p == own_mixed_port || (2080..=2084).contains(&p) {
+                continue;
+            }
+            let addr = SocketAddr::from(([127, 0, 0, 1], p));
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(70)).is_ok() {
+                proxy_ports.push(p);
+            }
+        }
+
+        let detected = !clients.is_empty() || !adapters.is_empty() || !proxy_ports.is_empty();
+        let mut summary_parts: Vec<String> = Vec::new();
+        if !clients.is_empty() {
+            summary_parts.push(clients.join(", "));
+        }
+        if !adapters.is_empty() {
+            summary_parts.push(format!("адаптер: {}", adapters.join(", ")));
+        }
+        if !proxy_ports.is_empty() {
+            let ps: Vec<String> = proxy_ports.iter().map(|p| format!(":{}", p)).collect();
+            summary_parts.push(format!("прокси {}", ps.join(", ")));
+        }
+        let message = if detected {
+            format!(
+                "Обнаружен сторонний VPN ({}). Возможен конфликт маршрутов и TUN-адаптера.",
+                summary_parts.join(" • ")
+            )
+        } else {
+            String::new()
+        };
+
+        models::ExternalVpnReport {
+            detected,
+            clients,
+            adapters,
+            proxy_ports,
+            message,
+        }
+    }
+}
+
 #[tauri::command]
 async fn detect_external_vpn(
     state: State<'_, SharedState>,
@@ -136,197 +482,54 @@ async fn detect_external_vpn(
     };
 
     tauri::async_runtime::spawn_blocking(move || {
+        detect_external_vpn_blocking(own_vpn_running, own_mixed_port)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn kill_external_vpn_clients(
+    state: State<'_, SharedState>,
+) -> Result<models::KillExternalVpnResult, String> {
+    let (own_vpn_running, own_mixed_port, own_singbox_pid) = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        let pid = rt.child.as_ref().map(|c| c.id());
+        (is_vpn_running(&rt), rt.persistent.routing.local_mixed_port, pid)
+    };
+
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (own_vpn_running, own_mixed_port);
-            return models::ExternalVpnReport {
-                detected: false,
-                clients: Vec::new(),
-                adapters: Vec::new(),
-                proxy_ports: Vec::new(),
-                message: String::new(),
+            let _ = (own_singbox_pid, state_clone);
+            return models::KillExternalVpnResult {
+                killed: Vec::new(),
+                failed: Vec::new(),
+                remaining: detect_external_vpn_blocking(own_vpn_running, own_mixed_port),
             };
         }
 
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
-
-            let mut clients: Vec<String> = Vec::new();
-            let mut adapters: Vec<String> = Vec::new();
-            let mut proxy_ports: Vec<u16> = Vec::new();
-
-            let push_unique = |list: &mut Vec<String>, label: &str| {
-                if !list.iter().any(|x| x.eq_ignore_ascii_case(label)) {
-                    list.push(label.to_string());
+            let (killed, failed) = kill_external_vpn_processes_blocking(own_singbox_pid);
+            if !killed.is_empty() {
+                if let Ok(mut rt) = state_clone.lock() {
+                    push_log(
+                        &mut rt.logs,
+                        format!(
+                            "[Конфликт VPN] Завершены сторонние клиенты: {}",
+                            killed.join(", ")
+                        ),
+                    );
                 }
-            };
-
-            // 1. Check running third-party VPN / proxy client processes (no console window)
-            if let Ok(output) = std::process::Command::new("tasklist")
-                .args(["/FO", "CSV", "/NH"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                const KNOWN_PROCESSES: &[(&str, &str)] = &[
-                    ("amneziavpn.exe", "AmneziaVPN"),
-                    ("amneziawg.exe", "AmneziaWG"),
-                    ("wireguard.exe", "WireGuard"),
-                    ("hiddify.exe", "Hiddify"),
-                    ("hiddifynext.exe", "Hiddify"),
-                    ("v2rayn.exe", "v2rayN"),
-                    ("nekobox.exe", "NekoBox"),
-                    ("nekoray.exe", "NekoRay"),
-                    ("clash-verge.exe", "Clash Verge"),
-                    ("clash-nyanpasu.exe", "Clash Nyanpasu"),
-                    ("clash for windows.exe", "Clash for Windows"),
-                    ("mihomo.exe", "Clash/Mihomo"),
-                    ("flclash.exe", "FlClash"),
-                    ("xray.exe", "Xray"),
-                    ("openvpn.exe", "OpenVPN"),
-                    ("openvpn-gui.exe", "OpenVPN"),
-                    ("nordvpn.exe", "NordVPN"),
-                    ("protonvpn.exe", "ProtonVPN"),
-                    ("protonvpn.client.exe", "ProtonVPN"),
-                    ("expressvpn.exe", "ExpressVPN"),
-                    ("surfshark.exe", "Surfshark"),
-                    ("mullvad-vpn.exe", "Mullvad VPN"),
-                    ("windscribe.exe", "Windscribe"),
-                    ("cyberghost.exe", "CyberGhost"),
-                    ("outline.exe", "Outline"),
-                    ("adguardvpn.exe", "AdGuard VPN"),
-                    ("kasperskyvpn.exe", "Kaspersky VPN"),
-                    ("tunnelbear.exe", "TunnelBear"),
-                    ("planetvpn.exe", "Planet VPN"),
-                    ("hidemyname.exe", "hidemy.name VPN"),
-                    ("hitvpn.exe", "HitVPN"),
-                    ("blancvpn.exe", "BlancVPN"),
-                    ("goodbyedpi.exe", "GoodbyeDPI"),
-                    ("byedpi.exe", "ByeDPI"),
-                    ("ciadpi.exe", "ByeDPI"),
-                    ("winws.exe", "zapret"),
-                ];
-
-                for line in stdout.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.starts_with('"') {
-                        continue;
-                    }
-                    let proc_name = trimmed[1..]
-                        .split('"')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_lowercase();
-                    if proc_name.is_empty() || proc_name.contains("neuroveil") {
-                        continue;
-                    }
-                    if proc_name == "sing-box.exe" {
-                        if !own_vpn_running {
-                            push_unique(&mut clients, "sing-box");
-                        }
-                        continue;
-                    }
-                    for &(exe, label) in KNOWN_PROCESSES {
-                        if proc_name == exe {
-                            push_unique(&mut clients, label);
-                            break;
-                        }
-                    }
-                }
+                thread::sleep(Duration::from_millis(250));
             }
-
-            // 2. Check active foreign VPN virtual adapters via netsh
-            if let Ok(output) = std::process::Command::new("netsh")
-                .args(["interface", "show", "interface"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-            {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    let lower = line.to_lowercase();
-                    // Active line in both EN ("Connected") and RU ("Подключен") Windows locales
-                    let is_connected = lower.contains("connected")
-                        || lower.contains("подключен")
-                        || lower.contains("подключён");
-                    if !is_connected || lower.contains("disconnected") || lower.contains("отключен") {
-                        continue;
-                    }
-                    if lower.contains("neuroveil") {
-                        continue;
-                    }
-                    const ADAPTER_MARKERS: &[&str] = &[
-                        "amnezia",
-                        "wireguard",
-                        "wintun",
-                        "wg-",
-                        "awg",
-                        "tun",
-                        "tap-windows",
-                        "nordlynx",
-                        "proton",
-                        "mullvad",
-                        "expressvpn",
-                        "surfshark",
-                        "outline",
-                        "adguard",
-                        "hiddify",
-                        "nekobox",
-                        "clash",
-                        "warp",
-                        "tailscale",
-                        "zerotier",
-                    ];
-                    if ADAPTER_MARKERS.iter().any(|m| lower.contains(m)) {
-                        // Extract interface name (last column after multiple spaces)
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 4 {
-                            let iface_name = parts[3..].join(" ");
-                            push_unique(&mut adapters, &iface_name);
-                        }
-                    }
-                }
-            }
-
-            // 3. Check common third-party local SOCKS/HTTP proxy ports
-            for p in [10808u16, 10809, 7890, 7891, 20170, 20171, 1080, 12334] {
-                if p == own_mixed_port || (2080..=2084).contains(&p) {
-                    continue;
-                }
-                let addr = SocketAddr::from(([127, 0, 0, 1], p));
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(70)).is_ok() {
-                    proxy_ports.push(p);
-                }
-            }
-
-            let detected = !clients.is_empty() || !adapters.is_empty() || !proxy_ports.is_empty();
-            let mut summary_parts: Vec<String> = Vec::new();
-            if !clients.is_empty() {
-                summary_parts.push(clients.join(", "));
-            }
-            if !adapters.is_empty() {
-                summary_parts.push(format!("адаптер: {}", adapters.join(", ")));
-            }
-            if !proxy_ports.is_empty() {
-                let ps: Vec<String> = proxy_ports.iter().map(|p| format!(":{}", p)).collect();
-                summary_parts.push(format!("прокси {}", ps.join(", ")));
-            }
-            let message = if detected {
-                format!(
-                    "Обнаружен сторонний VPN ({}). Возможен конфликт маршрутов и TUN-адаптера.",
-                    summary_parts.join(" • ")
-                )
-            } else {
-                String::new()
-            };
-
-            models::ExternalVpnReport {
-                detected,
-                clients,
-                adapters,
-                proxy_ports,
-                message,
+            let remaining = detect_external_vpn_blocking(own_vpn_running, own_mixed_port);
+            models::KillExternalVpnResult {
+                killed,
+                failed,
+                remaining,
             }
         }
     })
@@ -3958,10 +4161,20 @@ async fn connect_vpn_internal(
                 .find(|p| p.id == profile_id)
             {
                 let now_ts = chrono::Utc::now().timestamp();
-                if rt.persistent.premium.status != "active"
-                    || (rt.persistent.premium.expires_ts > 0
-                        && rt.persistent.premium.expires_ts <= now_ts)
-                {
+                let owning_sub = rt
+                    .persistent
+                    .premium
+                    .subscriptions
+                    .iter()
+                    .find(|s| s.profiles.iter().any(|p| p.id == profile_id));
+                let sub_expired = if let Some(s) = owning_sub {
+                    s.status != "active" || (s.expires_ts > 0 && s.expires_ts <= now_ts)
+                } else {
+                    rt.persistent.premium.status != "active"
+                        || (rt.persistent.premium.expires_ts > 0
+                            && rt.persistent.premium.expires_ts <= now_ts)
+                };
+                if sub_expired {
                     return Err(
                         "Премиум-подписка неактивна или её срок действия истёк. Обновите или продлите подписку в разделе «Премиум»."
                             .to_string(),
@@ -4054,6 +4267,36 @@ async fn connect_vpn_internal(
                 thread::sleep(Duration::from_millis(120));
             } else {
                 thread::sleep(Duration::from_millis(250));
+            }
+
+            // Terminate conflicting third-party VPN / DPI clients before bringing up our tunnel
+            if persistent_snapshot.kill_external_vpn_on_connect {
+                let (killed_clients, failed_clients) = kill_external_vpn_processes_blocking(None);
+                if !killed_clients.is_empty() || !failed_clients.is_empty() {
+                    if let Ok(mut rt) = state_clone.lock() {
+                        if !killed_clients.is_empty() {
+                            push_log(
+                                &mut rt.logs,
+                                format!(
+                                    "[Конфликт VPN] Завершены сторонние клиенты перед подключением: {}",
+                                    killed_clients.join(", ")
+                                ),
+                            );
+                        }
+                        if !failed_clients.is_empty() {
+                            push_log(
+                                &mut rt.logs,
+                                format!(
+                                    "[Конфликт VPN] Не удалось завершить (возможно, нужны права администратора): {}",
+                                    failed_clients.join(", ")
+                                ),
+                            );
+                        }
+                    }
+                    if !killed_clients.is_empty() {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
             }
         }
 
@@ -9413,7 +9656,7 @@ async fn open_popup_window(
             "file" => ("NeuroVeil VPN — Добавить из файла", 480.0, 390.0, 400.0, 320.0),
             "key" => ("NeuroVeil VPN — Вставить ключ", 500.0, 430.0, 400.0, 340.0),
             "vps" => ("NeuroVeil VPN — Добавить VPS (Автодеплой по SSH)", 740.0, 660.0, 520.0, 460.0),
-            "vps_admin" => ("NeuroVeil VPN — Управление VPS", 820.0, 680.0, 560.0, 480.0),
+            "vps_admin" => ("NeuroVeil VPN — Авторизация на VPS", 470.0, 560.0, 420.0, 440.0),
             "logs" => ("NeuroVeil VPN — Журнал ядра sing-box", 720.0, 520.0, 460.0, 340.0),
             "qr" => ("NeuroVeil VPN — QR-код и подключение смартфона", 540.0, 640.0, 420.0, 480.0),
             "edit" => ("NeuroVeil VPN — Редактирование конфигурации", 660.0, 650.0, 460.0, 440.0),
@@ -9422,6 +9665,7 @@ async fn open_popup_window(
             "save_preset" => ("NeuroVeil VPN — Новая предустановка маршрутов", 480.0, 430.0, 380.0, 340.0),
             "confirm_clean" => ("NeuroVeil VPN — Подтвердите очистку сервера", 440.0, 235.0, 360.0, 200.0),
             "speedtest" => ("NeuroVeil VPN — Тест соединения, скорость и аналитика", 760.0, 670.0, 560.0, 500.0),
+            "premium_buy" => ("NeuroVeil VPN — Оформление подписки Premium", 520.0, 620.0, 440.0, 480.0),
             _ => ("NeuroVeil VPN", 500.0, 420.0, 380.0, 300.0),
         };
 
@@ -9472,6 +9716,74 @@ async fn open_popup_window(
         let _ = win.show();
         apply_frameless_dark_border(&win);
         let _ = win.set_focus();
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn set_vps_admin_window_mode(
+    app: tauri::AppHandle,
+    authenticated: bool,
+    visible: Option<bool>,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, authenticated, visible, state);
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Some(win) = app.get_webview_window("popup_vps_admin") else {
+            return Ok(());
+        };
+
+        if visible == Some(true) {
+            let _ = win.show();
+            apply_frameless_dark_border(&win);
+            let _ = win.set_focus();
+            return Ok(());
+        }
+
+        let user_scale = state
+            .lock()
+            .map(|rt| rt.persistent.window_scale)
+            .unwrap_or(1.0)
+            .clamp(0.65, 1.25);
+
+        let (title, width, height, min_w, min_h) = if authenticated {
+            ("NeuroVeil VPN — Управление VPS", 820.0, 680.0, 560.0, 480.0)
+        } else {
+            ("NeuroVeil VPN — Авторизация на VPS", 470.0, 560.0, 420.0, 440.0)
+        };
+
+        let _ = win.hide();
+        if let Ok(true) = win.is_maximized() {
+            let _ = win.unmaximize();
+        }
+        let _ = win.set_title(title);
+
+        let (k, sw, sh) = compute_screen_scale_factor(&win);
+        let max_k_w = (sw * 0.92) / width;
+        let max_k_h = (sh * 0.86) / height;
+        let popup_k = (k * user_scale).min(max_k_w).min(max_k_h).clamp(0.58, 1.35);
+
+        let _ = win.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
+            width: (min_w * popup_k).round(),
+            height: (min_h * popup_k).round(),
+        })));
+        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
+            width: (width * popup_k).round(),
+            height: (height * popup_k).round(),
+        }));
+        let _ = win.set_zoom(popup_k);
+        let _ = win.center();
+
+        if visible.is_none() {
+            let _ = win.show();
+            apply_frameless_dark_border(&win);
+            let _ = win.set_focus();
+        }
         Ok(())
     }
 }
@@ -10748,6 +11060,7 @@ fn save_system_settings(
     start_minimized: bool,
     close_to_tray: bool,
     auto_connect: bool,
+    kill_external_vpn_on_connect: Option<bool>,
     language: String,
     state: State<'_, SharedState>,
 ) -> Result<AppPersistentState, String> {
@@ -10757,6 +11070,9 @@ fn save_system_settings(
         rt.persistent.start_minimized = start_minimized;
         rt.persistent.close_to_tray = close_to_tray;
         rt.persistent.auto_connect = auto_connect;
+        if let Some(kill_ext) = kill_external_vpn_on_connect {
+            rt.persistent.kill_external_vpn_on_connect = kill_ext;
+        }
         rt.persistent.language = language;
         save_persistent_state(&rt.persistent);
         rt.persistent.clone()
@@ -12504,15 +12820,141 @@ fn premium_http_call(
     }
 }
 
-fn apply_premium_payload_to_state(
+fn premium_sub_entry_id(raw_key: &str) -> String {
+    let clean = raw_key.trim().to_uppercase();
+    let digest = ring::digest::digest(&ring::digest::SHA256, clean.as_bytes());
+    let hex_part: String = digest
+        .as_ref()
+        .iter()
+        .take(6)
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    format!("psub_{}", hex_part)
+}
+
+fn ensure_legacy_subscription_migrated(prem: &mut PremiumSubscriptionState) {
+    if prem.subscriptions.is_empty()
+        && (!prem.subscription_key.trim().is_empty() || prem.status == "active")
+    {
+        let key_clean = prem.subscription_key.trim().to_uppercase();
+        let entry_id = if !key_clean.is_empty() {
+            premium_sub_entry_id(&key_clean)
+        } else if !prem.key_masked.trim().is_empty() {
+            prem.key_masked.trim().to_string()
+        } else {
+            "psub_legacy".to_string()
+        };
+        prem.subscriptions.push(PremiumSubscriptionEntry {
+            id: entry_id,
+            api_url: prem.api_url.clone(),
+            subscription_key: key_clean,
+            key_masked: prem.key_masked.clone(),
+            status: prem.status.clone(),
+            plan_name: prem.plan_name.clone(),
+            expires_at: prem.expires_at.clone(),
+            expires_ts: prem.expires_ts,
+            days_left: prem.days_left,
+            max_devices: prem.max_devices,
+            used_devices: prem.used_devices,
+            devices: prem.devices.clone(),
+            last_sync_at: prem.last_sync_at.clone(),
+            servers: prem.servers.clone(),
+            profiles: prem.profiles.clone(),
+            safe_profiles: vec![],
+        });
+    }
+}
+
+fn rebuild_aggregated_premium_state(prem: &mut PremiumSubscriptionState) {
+    let mut agg_profiles: Vec<VpnProfile> = Vec::new();
+    let mut seen_prof_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut agg_servers: Vec<PremiumServerPublic> = Vec::new();
+    let mut primary_idx: Option<usize> = None;
+
+    for (idx, entry) in prem.subscriptions.iter().enumerate() {
+        if entry.status == "active" {
+            let is_better = match primary_idx {
+                None => true,
+                Some(best) => entry.expires_ts > prem.subscriptions[best].expires_ts,
+            };
+            if is_better {
+                primary_idx = Some(idx);
+            }
+            for p in &entry.profiles {
+                if seen_prof_ids.insert(p.id.clone()) {
+                    agg_profiles.push(p.clone());
+                }
+            }
+            for srv in &entry.servers {
+                if let Some(existing) = agg_servers.iter_mut().find(|s| s.id == srv.id) {
+                    for pr in &srv.protocols {
+                        if !existing.protocols.iter().any(|x| x.eq_ignore_ascii_case(pr)) {
+                            existing.protocols.push(pr.clone());
+                        }
+                    }
+                    if existing.ping_ms.is_none() && srv.ping_ms.is_some() {
+                        existing.ping_ms = srv.ping_ms;
+                    }
+                    existing.online = existing.online || srv.online;
+                } else {
+                    agg_servers.push(srv.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(best) = primary_idx {
+        let e = &prem.subscriptions[best];
+        prem.status = e.status.clone();
+        prem.plan_name = e.plan_name.clone();
+        prem.subscription_key = e.subscription_key.clone();
+        prem.key_masked = e.key_masked.clone();
+        prem.expires_at = e.expires_at.clone();
+        prem.expires_ts = e.expires_ts;
+        prem.days_left = e.days_left;
+        prem.max_devices = e.max_devices;
+        prem.used_devices = e.used_devices;
+        prem.devices = e.devices.clone();
+        prem.last_sync_at = e.last_sync_at.clone();
+        if !e.api_url.trim().is_empty() {
+            prem.api_url = e.api_url.clone();
+        }
+    } else if let Some(first) = prem.subscriptions.first() {
+        prem.status = first.status.clone();
+        prem.plan_name = first.plan_name.clone();
+        prem.subscription_key = first.subscription_key.clone();
+        prem.key_masked = first.key_masked.clone();
+        prem.expires_at = first.expires_at.clone();
+        prem.expires_ts = first.expires_ts;
+        prem.days_left = first.days_left;
+        prem.max_devices = first.max_devices;
+        prem.used_devices = first.used_devices;
+        prem.devices = first.devices.clone();
+        prem.last_sync_at = first.last_sync_at.clone();
+    } else {
+        prem.status = "none".to_string();
+        prem.plan_name.clear();
+        prem.subscription_key.clear();
+        prem.key_masked.clear();
+        prem.expires_at.clear();
+        prem.expires_ts = 0;
+        prem.days_left = 0;
+        prem.max_devices = 0;
+        prem.used_devices = 0;
+        prem.devices.clear();
+    }
+
+    prem.profiles = agg_profiles;
+    prem.servers = agg_servers;
+}
+
+fn apply_premium_meta_from_payload(
     prem: &mut PremiumSubscriptionState,
     val: &serde_json::Value,
     api_url: &str,
-    raw_key: Option<&str>,
 ) {
-    prem.api_url = api_url.to_string();
-    if let Some(k) = raw_key {
-        prem.subscription_key = k.trim().to_uppercase();
+    if !api_url.trim().is_empty() {
+        prem.api_url = api_url.to_string();
     }
     if let Some(plans_val) = val.get("plans") {
         if let Ok(plans) = serde_json::from_value::<Vec<PremiumPlan>>(plans_val.clone()) {
@@ -12537,52 +12979,71 @@ fn apply_premium_payload_to_state(
     if let Some(cv) = val.get("catalog_version").and_then(|v| v.as_u64()) {
         prem.catalog_version = cv as u32;
     }
+}
+
+fn parse_subscription_entry_from_payload(
+    val: &serde_json::Value,
+    api_url: &str,
+    raw_key: &str,
+    prev_servers: &[PremiumServerPublic],
+) -> PremiumSubscriptionEntry {
+    let clean_key = raw_key.trim().to_uppercase();
+    let entry_id = premium_sub_entry_id(&clean_key);
+    let mut entry = PremiumSubscriptionEntry {
+        id: entry_id.clone(),
+        api_url: api_url.to_string(),
+        subscription_key: clean_key.clone(),
+        last_sync_at: chrono::Local::now().format("%d.%m.%Y %H:%M").to_string(),
+        ..Default::default()
+    };
 
     if let Some(sub) = val.get("subscription") {
-        prem.status = sub
+        entry.status = sub
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or("none")
             .to_string();
-        prem.plan_name = sub
+        entry.plan_name = sub
             .get("plan_name")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        prem.key_masked = sub
+        entry.key_masked = sub
             .get("key_masked")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        prem.expires_at = sub
+        entry.expires_at = sub
             .get("expires_at")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        prem.expires_ts = sub
-            .get("expires_ts")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        prem.days_left = sub
-            .get("days_left")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        prem.max_devices = sub
+        entry.expires_ts = sub.get("expires_ts").and_then(|v| v.as_i64()).unwrap_or(0);
+        entry.days_left = sub.get("days_left").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        entry.max_devices = sub
             .get("max_devices")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        prem.used_devices = sub
+            .unwrap_or(1) as u32;
+        entry.used_devices = sub
             .get("used_devices")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
         if let Some(devs_val) = sub.get("devices") {
             if let Ok(devs) = serde_json::from_value::<Vec<PremiumDeviceInfo>>(devs_val.clone()) {
-                prem.devices = devs;
+                entry.devices = devs;
             }
         }
     }
 
-    if prem.status == "active" {
+    if entry.key_masked.is_empty() && !clean_key.is_empty() {
+        entry.key_masked = if clean_key.len() > 8 {
+            format!("{}-••••-{}", &clean_key[..7], &clean_key[clean_key.len() - 4..])
+        } else {
+            "****".to_string()
+        };
+    }
+
+    if entry.status == "active" {
         let norm_proto = |raw: &str| -> String {
             match raw.trim().to_lowercase().as_str() {
                 "veil" | "veil_quic" | "veil_hybrid" => "veil".to_string(),
@@ -12627,7 +13088,10 @@ fn apply_premium_payload_to_state(
                 for mut p in raw_profs {
                     let sid = p.premium_server_id.clone().unwrap_or_default();
                     let np = norm_proto(&p.protocol);
-                    if !allowed_server_ids.is_empty() && !sid.is_empty() && !allowed_server_ids.contains(&sid) {
+                    if !allowed_server_ids.is_empty()
+                        && !sid.is_empty()
+                        && !allowed_server_ids.contains(&sid)
+                    {
                         continue;
                     }
                     if !allowed_protocols.is_empty() && !allowed_protocols.contains(&np) {
@@ -12636,44 +13100,81 @@ fn apply_premium_payload_to_state(
                     if !seen_keys.insert((sid, np)) {
                         continue;
                     }
+                    // Scope profile ID by subscription entry ID so multiple subscriptions never collide
+                    if !p.id.starts_with(&format!("{}_", entry_id)) {
+                        p.id = format!("{}_{}", entry_id, p.id);
+                    }
                     p.is_premium = Some(true);
                     p.pinned_on_pc = Some(false);
                     filtered_profs.push(p);
                 }
-                prem.profiles = filtered_profs;
+                entry.profiles = filtered_profs;
             }
         }
         if let Some(srvs_val) = val.get("servers") {
-            if let Ok(mut srvs) = serde_json::from_value::<Vec<PremiumServerPublic>>(srvs_val.clone()) {
-                // Filter servers & their protocols strictly to match allowed subscription scope
+            if let Ok(mut srvs) = serde_json::from_value::<Vec<PremiumServerPublic>>(srvs_val.clone())
+            {
                 srvs.retain(|s| {
                     if !allowed_server_ids.is_empty() && !allowed_server_ids.contains(&s.id) {
                         return false;
                     }
-                    prem.profiles
+                    entry
+                        .profiles
                         .iter()
                         .any(|p| p.premium_server_id.as_deref() == Some(s.id.as_str()))
                 });
-                // Preserve previous ping measurements by server id and sync protocol tags
                 for s in &mut srvs {
                     if !allowed_protocols.is_empty() {
-                        s.protocols.retain(|pr| allowed_protocols.contains(&norm_proto(pr)));
+                        s.protocols
+                            .retain(|pr| allowed_protocols.contains(&norm_proto(pr)));
                     }
-                    if let Some(prev) = prem.servers.iter().find(|old| old.id == s.id) {
+                    if let Some(prev) = prev_servers.iter().find(|old| old.id == s.id) {
                         if s.ping_ms.is_none() {
                             s.ping_ms = prev.ping_ms;
                         }
                     }
                 }
-                prem.servers = srvs;
+                entry.servers = srvs;
             }
         }
-    } else {
-        prem.servers.clear();
-        prem.profiles.clear();
     }
 
-    prem.last_sync_at = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+    entry
+}
+
+fn upsert_premium_subscription_from_payload(
+    prem: &mut PremiumSubscriptionState,
+    val: &serde_json::Value,
+    api_url: &str,
+    raw_key: Option<&str>,
+) {
+    ensure_legacy_subscription_migrated(prem);
+    apply_premium_meta_from_payload(prem, val, api_url);
+
+    let resolved_key = raw_key
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| prem.subscription_key.trim().to_uppercase());
+
+    if resolved_key.is_empty() {
+        prem.last_sync_at = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+        return;
+    }
+
+    let prev_servers = prem.servers.clone();
+    let entry = parse_subscription_entry_from_payload(val, api_url, &resolved_key, &prev_servers);
+
+    if let Some(existing) = prem.subscriptions.iter_mut().find(|e| {
+        e.id == entry.id
+            || (!e.subscription_key.is_empty()
+                && e.subscription_key.eq_ignore_ascii_case(&resolved_key))
+    }) {
+        *existing = entry;
+    } else {
+        prem.subscriptions.push(entry);
+    }
+
+    rebuild_aggregated_premium_state(prem);
 }
 
 #[tauri::command]
@@ -12716,7 +13217,8 @@ async fn premium_fetch_plans(
 
     let redacted = {
         let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
-        apply_premium_payload_to_state(&mut rt.persistent.premium, &val, &resolved_url, None);
+        apply_premium_meta_from_payload(&mut rt.persistent.premium, &val, &resolved_url);
+        rt.persistent.premium.last_sync_at = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
         save_persistent_state(&rt.persistent);
         rt.persistent.premium.redacted_for_ui()
     };
@@ -12782,7 +13284,7 @@ async fn premium_activate(
 
     let redacted = {
         let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
-        apply_premium_payload_to_state(
+        upsert_premium_subscription_from_payload(
             &mut rt.persistent.premium,
             &val,
             &normalized_url,
@@ -12798,137 +13300,250 @@ async fn premium_activate(
 #[tauri::command]
 async fn premium_sync(
     app: AppHandle,
+    subscription_id: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<PremiumSubscriptionState, String> {
     use tauri::Emitter;
-    let (api_url, sub_key, device_id) = {
+    let (entries_to_sync, fallback_api_url, device_id) = {
         let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        ensure_legacy_subscription_migrated(&mut rt.persistent.premium);
         if rt.persistent.premium.device_id.trim().is_empty() {
-            rt.persistent.premium.device_id = format!("nvdev_{}", Uuid::new_v4().simple());
+            rt.persistent.premium.device_id = compute_hardware_identity().0;
         }
+        let target_id = subscription_id
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let list: Vec<(String, String, String)> = rt
+            .persistent
+            .premium
+            .subscriptions
+            .iter()
+            .filter(|e| target_id.map(|tid| e.id == tid).unwrap_or(true))
+            .filter(|e| !e.subscription_key.trim().is_empty())
+            .map(|e| {
+                let u = if !e.api_url.trim().is_empty() {
+                    e.api_url.clone()
+                } else {
+                    rt.persistent.premium.api_url.clone()
+                };
+                (e.id.clone(), u, e.subscription_key.clone())
+            })
+            .collect();
         (
+            list,
             rt.persistent.premium.api_url.clone(),
-            rt.persistent.premium.subscription_key.clone(),
             rt.persistent.premium.device_id.clone(),
         )
     };
 
-    let normalized_url = normalize_premium_api_url(&api_url)?;
-    if sub_key.trim().is_empty() {
+    if entries_to_sync.is_empty() {
+        let normalized_url = normalize_premium_api_url(&fallback_api_url)?;
         return premium_fetch_plans(app, Some(normalized_url), state).await;
     }
 
-    let endpoint = format!("{}/api/v1/subscription/sync", normalized_url);
-    let body = serde_json::json!({
-        "key": sub_key,
-        "device_id": device_id,
-        "device_name": premium_default_device_name(),
-        "platform": premium_client_platform_tag(),
-    });
+    let dev_name = premium_default_device_name();
+    let mut sync_results: Vec<(String, String, String, u16, serde_json::Value)> = Vec::new();
+    let mut last_err: Option<String> = None;
 
-    let (status, val) = tauri::async_runtime::spawn_blocking(move || {
-        premium_http_call("POST", &endpoint, Some(body))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    for (eid, raw_url, sub_key) in entries_to_sync {
+        let Ok(normalized_url) = normalize_premium_api_url(&raw_url) else {
+            continue;
+        };
+        let endpoint = format!("{}/api/v1/subscription/sync", normalized_url);
+        let body = serde_json::json!({
+            "key": sub_key,
+            "device_id": device_id,
+            "device_name": dev_name,
+            "platform": premium_client_platform_tag(),
+        });
+        match tauri::async_runtime::spawn_blocking(move || {
+            premium_http_call("POST", &endpoint, Some(body))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            Ok((status, val)) => {
+                sync_results.push((eid, normalized_url, sub_key, status, val));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    if sync_results.is_empty() {
+        return Err(last_err.unwrap_or_else(|| "Ошибка синхронизации подписки".to_string()));
+    }
 
     let mut stop_app = None;
-    let mut err_after_stop: Option<String> = None;
+    let mut single_err_msg: Option<String> = None;
+    let single_target = subscription_id.is_some() || sync_results.len() == 1;
+
     let redacted = {
         let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
-        if status == 403 || status == 404 {
-            apply_premium_payload_to_state(&mut rt.persistent.premium, &val, &normalized_url, None);
-            if status == 404 {
-                rt.persistent.premium.status = "revoked".to_string();
-                rt.persistent.premium.servers.clear();
-                rt.persistent.premium.profiles.clear();
+        for (eid, norm_url, sub_key, status, val) in sync_results {
+            if status == 403 || status == 404 {
+                upsert_premium_subscription_from_payload(
+                    &mut rt.persistent.premium,
+                    &val,
+                    &norm_url,
+                    Some(&sub_key),
+                );
+                if status == 404 {
+                    if let Some(entry) = rt
+                        .persistent
+                        .premium
+                        .subscriptions
+                        .iter_mut()
+                        .find(|e| e.id == eid || e.subscription_key.eq_ignore_ascii_case(&sub_key))
+                    {
+                        entry.status = "revoked".to_string();
+                        entry.servers.clear();
+                        entry.profiles.clear();
+                    }
+                    rebuild_aggregated_premium_state(&mut rt.persistent.premium);
+                }
+                if single_target {
+                    let msg = val
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Подписка неактивна")
+                        .to_string();
+                    single_err_msg = Some(msg);
+                }
+            } else if status < 400 {
+                upsert_premium_subscription_from_payload(
+                    &mut rt.persistent.premium,
+                    &val,
+                    &norm_url,
+                    Some(&sub_key),
+                );
+            } else if single_target {
+                let msg = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Ошибка синхронизации подписки")
+                    .to_string();
+                single_err_msg = Some(msg);
             }
-            let active_is_premium = rt.active_profile_id.as_ref().is_some_and(|aid| {
-                !rt.persistent.profiles.iter().any(|p| p.id == *aid)
-            });
-            if active_is_premium {
-                stop_app = stop_singbox_in_memory(&mut rt);
-            }
-            save_persistent_state(&rt.persistent);
-            let msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Подписка неактивна")
-                .to_string();
-            err_after_stop = Some(msg);
-            None
-        } else if status >= 400 {
-            let msg = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Ошибка синхронизации подписки");
-            return Err(msg.to_string());
-        } else {
-            apply_premium_payload_to_state(&mut rt.persistent.premium, &val, &normalized_url, None);
-            save_persistent_state(&rt.persistent);
-            Some(rt.persistent.premium.redacted_for_ui())
         }
+
+        // Stop VPN only if currently connected to a premium profile that is no longer active
+        let active_removed = rt.active_profile_id.as_ref().is_some_and(|aid| {
+            let is_regular = rt.persistent.profiles.iter().any(|p| p.id == *aid);
+            let is_still_active_prem = rt.persistent.premium.profiles.iter().any(|p| p.id == *aid);
+            !is_regular && !is_still_active_prem
+        });
+        if active_removed {
+            stop_app = stop_singbox_in_memory(&mut rt);
+        }
+        save_persistent_state(&rt.persistent);
+        rt.persistent.premium.redacted_for_ui()
     };
-    if let Some(msg) = err_after_stop {
-        stop_android_vpn_if_needed(stop_app).await;
-        let _ = app.emit("state-updated", ());
-        return Err(msg);
-    }
+
+    stop_android_vpn_if_needed(stop_app).await;
     let _ = app.emit("state-updated", ());
-    Ok(redacted.unwrap_or_default())
+    if let Some(msg) = single_err_msg {
+        if redacted.status != "active" || subscription_id.is_some() {
+            return Err(msg);
+        }
+    }
+    Ok(redacted)
 }
 
 #[tauri::command]
 async fn premium_logout(
     app: AppHandle,
+    subscription_id: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<PremiumSubscriptionState, String> {
     use tauri::Emitter;
-    let (api_url, sub_key, device_id) = {
-        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
-        (
-            rt.persistent.premium.api_url.clone(),
-            rt.persistent.premium.subscription_key.clone(),
-            rt.persistent.premium.device_id.clone(),
-        )
+    let (entries_to_logout, device_id) = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        ensure_legacy_subscription_migrated(&mut rt.persistent.premium);
+        let target_id = subscription_id
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let list: Vec<(String, String, String)> = rt
+            .persistent
+            .premium
+            .subscriptions
+            .iter()
+            .filter(|e| target_id.map(|tid| e.id == tid).unwrap_or(true))
+            .map(|e| {
+                let u = if !e.api_url.trim().is_empty() {
+                    e.api_url.clone()
+                } else {
+                    rt.persistent.premium.api_url.clone()
+                };
+                (e.id.clone(), u, e.subscription_key.clone())
+            })
+            .collect();
+        (list, rt.persistent.premium.device_id.clone())
     };
 
-    if !api_url.trim().is_empty() && !sub_key.trim().is_empty() && !device_id.trim().is_empty() {
-        if let Ok(norm) = normalize_premium_api_url(&api_url) {
-            let endpoint = format!("{}/api/v1/subscription/logout", norm);
-            let body = serde_json::json!({
-                "key": sub_key,
-                "device_id": device_id,
-            });
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                premium_http_call("POST", &endpoint, Some(body))
-            })
-            .await;
+    for (_, api_url, sub_key) in &entries_to_logout {
+        if !api_url.trim().is_empty() && !sub_key.trim().is_empty() && !device_id.trim().is_empty() {
+            if let Ok(norm) = normalize_premium_api_url(api_url) {
+                let endpoint = format!("{}/api/v1/subscription/logout", norm);
+                let body = serde_json::json!({
+                    "key": sub_key,
+                    "device_id": device_id,
+                });
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    premium_http_call("POST", &endpoint, Some(body))
+                })
+                .await;
+            }
         }
     }
+
+    let removed_ids: std::collections::HashSet<String> =
+        entries_to_logout.into_iter().map(|(id, _, _)| id).collect();
 
     let mut stop_app = None;
     let redacted = {
         let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
-        let active_is_premium = rt.active_profile_id.as_ref().is_some_and(|aid| {
-            rt.persistent.premium.profiles.iter().any(|p| p.id == *aid)
-        });
-        if active_is_premium {
+        let removed_profile_ids: std::collections::HashSet<String> = rt
+            .persistent
+            .premium
+            .subscriptions
+            .iter()
+            .filter(|e| removed_ids.contains(&e.id))
+            .flat_map(|e| e.profiles.iter().map(|p| p.id.clone()))
+            .collect();
+
+        let active_was_removed = rt
+            .active_profile_id
+            .as_ref()
+            .is_some_and(|aid| removed_profile_ids.contains(aid));
+        if active_was_removed {
             stop_app = stop_singbox_in_memory(&mut rt);
         }
-        let keep_url = rt.persistent.premium.api_url.clone();
-        let keep_dev = rt.persistent.premium.device_id.clone();
-        let keep_plans = rt.persistent.premium.plans.clone();
-        let keep_purchase = rt.persistent.premium.purchase_url.clone();
-        let keep_support = rt.persistent.premium.support_url.clone();
-        rt.persistent.premium = PremiumSubscriptionState {
-            api_url: keep_url,
-            device_id: keep_dev,
-            plans: keep_plans,
-            purchase_url: keep_purchase,
-            support_url: keep_support,
-            ..Default::default()
-        };
+
+        if subscription_id.is_some() {
+            rt.persistent
+                .premium
+                .subscriptions
+                .retain(|e| !removed_ids.contains(&e.id));
+            rebuild_aggregated_premium_state(&mut rt.persistent.premium);
+        } else {
+            let keep_url = rt.persistent.premium.api_url.clone();
+            let keep_dev = rt.persistent.premium.device_id.clone();
+            let keep_plans = rt.persistent.premium.plans.clone();
+            let keep_purchase = rt.persistent.premium.purchase_url.clone();
+            let keep_support = rt.persistent.premium.support_url.clone();
+            rt.persistent.premium = PremiumSubscriptionState {
+                api_url: keep_url,
+                device_id: keep_dev,
+                plans: keep_plans,
+                purchase_url: keep_purchase,
+                support_url: keep_support,
+                ..Default::default()
+            };
+        }
         save_persistent_state(&rt.persistent);
         rt.persistent.premium.redacted_for_ui()
     };
@@ -13012,6 +13627,11 @@ async fn premium_ping_servers(
             if let Some(srv) = rt.persistent.premium.servers.iter_mut().find(|s| s.id == sid) {
                 srv.ping_ms = ms;
             }
+            for entry in &mut rt.persistent.premium.subscriptions {
+                if let Some(srv) = entry.servers.iter_mut().find(|s| s.id == sid) {
+                    srv.ping_ms = ms;
+                }
+            }
         }
         rt.persistent.premium.redacted_for_ui()
     };
@@ -13070,6 +13690,7 @@ async fn premium_order_and_activate(
     api_url: Option<String>,
     plan_name: String,
     duration_days: u32,
+    max_devices: Option<u32>,
     server_id: String,
     protocol: String,
     state: State<'_, SharedState>,
@@ -13099,6 +13720,7 @@ async fn premium_order_and_activate(
     let body = serde_json::json!({
         "plan_name": if plan_name.trim().is_empty() { "Premium" } else { plan_name.trim() },
         "duration_days": duration_days.clamp(1, 3650),
+        "max_devices": max_devices.unwrap_or(1).clamp(1, 50),
         "server_id": clean_server_id,
         "protocol": clean_protocol,
         "device_id": hw_id,
@@ -13130,7 +13752,7 @@ async fn premium_order_and_activate(
     let redacted = {
         let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
         rt.persistent.premium.device_id = hw_id;
-        apply_premium_payload_to_state(
+        upsert_premium_subscription_from_payload(
             &mut rt.persistent.premium,
             &val,
             &resolved_url,
@@ -13553,6 +14175,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             detect_external_vpn,
+            kill_external_vpn_clients,
             check_winpkfilter_status_cmd,
             download_winpkfilter_driver_cmd,
             open_winpkfilter_folder_cmd,
@@ -13626,6 +14249,7 @@ pub fn run() {
             app_toggle_maximize,
             app_close,
             open_popup_window,
+            set_vps_admin_window_mode,
             emit_window_event,
             app_show_window,
             set_window_scale,

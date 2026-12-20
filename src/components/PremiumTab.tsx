@@ -3,22 +3,24 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
   Check,
+  CreditCard,
   Crown,
   Globe,
   Key,
   Lock,
   LogOut,
+  Plus,
   Power,
   RefreshCw,
   Server,
   ShieldCheck,
   Sparkles,
-  X,
   Zap,
 } from "lucide-react";
 import {
   PremiumPlan,
   PremiumServerPublic,
+  PremiumSubscriptionEntry,
   PremiumSubscriptionState,
   RoutingConfig,
   VpnStatus,
@@ -38,50 +40,91 @@ export interface BuyLocationOption {
   protocols: string[];
 }
 
-export const PREMIUM_PLANS: PremiumPlan[] = [
-  {
-    id: "plan_1m",
-    name: "1 месяц",
-    price: "299 ₽",
-    period: "30 дней",
-    duration_days: 30,
-    max_devices: 3,
-    badge: "",
-    features: [
-      "Выделенный премиум-сервер без настройки VPS",
-      "Высокая скорость без лимита трафика",
-      "Поддержка раздельного туннелирования",
-    ],
-  },
+export type PremiumDeviceTier = 1 | 3 | 5 | 7;
+
+export const PREMIUM_DEVICE_TIERS: Array<{
+  devices: PremiumDeviceTier;
+  monthlyRub: number;
+}> = [
+  { devices: 1, monthlyRub: 100 },
+  { devices: 3, monthlyRub: 150 },
+  { devices: 5, monthlyRub: 200 },
+  { devices: 7, monthlyRub: 250 },
+];
+
+const PREMIUM_PERIOD_PRESETS: Array<{
+  id: string;
+  name: string;
+  months: number;
+  duration_days: number;
+  discountPct: number;
+  badge: string;
+}> = [
+  { id: "plan_1m", name: "1 месяц", months: 1, duration_days: 30, discountPct: 0, badge: "" },
   {
     id: "plan_3m",
     name: "3 месяца",
-    price: "749 ₽",
-    period: "90 дней",
+    months: 3,
     duration_days: 90,
-    max_devices: 5,
-    badge: "Популярный",
-    features: [
-      "Экономия 17% от базового тарифа",
-      "Приоритетные каналы и автообход DPI",
-      "Поддержка раздельного туннелирования",
-    ],
+    discountPct: 10,
+    badge: "Популярный • -10%",
   },
   {
-    id: "plan_12m",
-    name: "1 год",
-    price: "2 490 ₽",
-    period: "365 дней",
-    duration_days: 365,
-    max_devices: 7,
-    badge: "Выгодно -30%",
-    features: [
-      "Максимальная скидка на весь год",
-      "Защищённые конфигурации с автообновлением",
-      "Приоритетная поддержка",
-    ],
+    id: "plan_6m",
+    name: "6 месяцев",
+    months: 6,
+    duration_days: 180,
+    discountPct: 20,
+    badge: "Выгодно -20%",
   },
 ];
+
+export function formatDevicesLabel(count: number): string {
+  if (count === 1) return "1 устройство";
+  if (count >= 2 && count <= 4) return `${count} устройства`;
+  return `${count} устройств`;
+}
+
+function formatRubPrice(amount: number): string {
+  return `${Math.round(amount).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₽`;
+}
+
+export interface ComputedPremiumPlan extends PremiumPlan {
+  priceRub: number;
+  fullPriceRub: number;
+  fullPrice: string;
+  discountPct: number;
+}
+
+export function buildPremiumPlansForDevices(devices: PremiumDeviceTier): ComputedPremiumPlan[] {
+  const tier =
+    PREMIUM_DEVICE_TIERS.find((t) => t.devices === devices) || PREMIUM_DEVICE_TIERS[0];
+  const devLabel = formatDevicesLabel(tier.devices);
+  return PREMIUM_PERIOD_PRESETS.map((p) => {
+    const fullPriceRub = tier.monthlyRub * p.months;
+    const priceRub = Math.round(fullPriceRub * (1 - p.discountPct / 100));
+    return {
+      id: p.id,
+      name: p.name,
+      price: formatRubPrice(priceRub),
+      priceRub,
+      fullPriceRub,
+      fullPrice: formatRubPrice(fullPriceRub),
+      discountPct: p.discountPct,
+      period: `${p.duration_days} дней • ${devLabel}`,
+      duration_days: p.duration_days,
+      max_devices: tier.devices,
+      badge: p.badge,
+      features: [
+        `Тариф на ${devLabel}`,
+        "Протокол Veil Hybrid (QUIC / H3)",
+        "Высокая скорость без лимита трафика",
+      ],
+    };
+  });
+}
+
+export const PREMIUM_PLANS: PremiumPlan[] = buildPremiumPlansForDevices(1);
 
 interface PremiumTabProps {
   premium: PremiumSubscriptionState;
@@ -91,6 +134,15 @@ interface PremiumTabProps {
   onPremiumUpdated: (next: PremiumSubscriptionState) => void;
   onStatusUpdated: (next: VpnStatus) => void;
   onDisconnect: () => Promise<void>;
+  onOpenBuyModal: () => void;
+  showNotice: (type: "success" | "error" | "info", text: string) => void;
+}
+
+interface PremiumBuyPopupProps {
+  premium: PremiumSubscriptionState;
+  isLightTheme: boolean;
+  onPremiumUpdated: (next: PremiumSubscriptionState) => void;
+  onClose: () => void;
   showNotice: (type: "success" | "error" | "info", text: string) => void;
 }
 
@@ -143,37 +195,35 @@ function getCompactProtocolName(proto: string): string {
   }
 }
 
-export const PremiumTab: React.FC<PremiumTabProps> = ({
+function isVeilProtocolName(proto: string): boolean {
+  const p = (proto || "").trim().toLowerCase();
+  return p === "veil" || p === "veil_quic" || p === "veil_hybrid";
+}
+
+export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   premium,
-  status,
-  routing,
   isLightTheme,
   onPremiumUpdated,
-  onStatusUpdated,
-  onDisconnect,
+  onClose,
   showNotice,
 }) => {
-  const [apiUrlInput, setApiUrlInput] = useState(premium.api_url || DEFAULT_PREMIUM_API_URL);
-  const [keyInput, setKeyInput] = useState("");
-  const [busyAction, setBusyAction] = useState<
-    "idle" | "activating" | "syncing" | "pinging" | "logout" | "connecting"
-  >("idle");
-  const [connectingProfileId, setConnectingProfileId] = useState<string | null>(null);
-  const [selectedProtoFilter, setSelectedProtoFilter] = useState<string>("all");
-  const [selectedServerProtoMap, setSelectedServerProtoMap] = useState<Record<string, string>>({});
-
-  // Buy Subscription configurator modal state (live locations synced via X-Client-Token)
-  const [showBuyModal, setShowBuyModal] = useState(false);
+  const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
+  const [apiUrlInput, setApiUrlInput] = useState(resolvedDefaultApiUrl);
+  const [buyDevices, setBuyDevices] = useState<PremiumDeviceTier>(1);
   const [buyPlanId, setBuyPlanId] = useState<string>(PREMIUM_PLANS[0]?.id || "plan_1m");
   const [buyLocationId, setBuyLocationId] = useState<string>("");
-  const [buyProtocol, setBuyProtocol] = useState<string>("");
   const [buyBusy, setBuyBusy] = useState(false);
   const [catalogServers, setCatalogServers] = useState<PremiumServerPublic[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  const isActive = premium.status === "active";
-  const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
+  const computedPlans = useMemo(() => buildPremiumPlansForDevices(buyDevices), [buyDevices]);
+
+  useEffect(() => {
+    if (resolvedDefaultApiUrl && !apiUrlInput) {
+      setApiUrlInput(resolvedDefaultApiUrl);
+    }
+  }, [resolvedDefaultApiUrl, apiUrlInput]);
 
   const fetchLiveCatalog = async (overrideUrl?: string) => {
     const urlToUse = (overrideUrl ?? apiUrlInput ?? resolvedDefaultApiUrl ?? "").trim();
@@ -188,23 +238,20 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       const liveServers = await invoke<PremiumServerPublic[]>("premium_fetch_catalog", {
         apiUrl: urlToUse,
       });
-      setCatalogServers(liveServers || []);
-      if (liveServers && liveServers.length > 0) {
+      const list = (liveServers || []).filter(
+        (s) =>
+          !s.protocols ||
+          s.protocols.length === 0 ||
+          s.protocols.some((p) => isVeilProtocolName(p))
+      );
+      setCatalogServers(list);
+      if (list.length > 0) {
         setBuyLocationId((prev) => {
-          const valid = liveServers.find((s) => s.id === prev);
-          const chosen = valid || liveServers[0];
-          setBuyProtocol((prevProto) => {
-            const protos = chosen.protocols || [];
-            if (protos.some((p) => p.toLowerCase() === prevProto.toLowerCase())) {
-              return prevProto;
-            }
-            return (protos[0] || "").toLowerCase();
-          });
-          return chosen.id;
+          const valid = list.find((s) => s.id === prev);
+          return (valid || list[0]).id;
         });
       } else {
         setBuyLocationId("");
-        setBuyProtocol("");
       }
     } catch (err: any) {
       setCatalogError(String(err));
@@ -214,14 +261,18 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   };
 
   useEffect(() => {
-    if (resolvedDefaultApiUrl) {
-      void fetchLiveCatalog(resolvedDefaultApiUrl);
-    }
+    void fetchLiveCatalog(resolvedDefaultApiUrl || undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedDefaultApiUrl]);
 
   const buyLocations: BuyLocationOption[] = useMemo(() => {
-    const source = catalogServers.length > 0 ? catalogServers : premium.servers || [];
+    const fallback = (premium.servers || []).filter(
+      (s) =>
+        !s.protocols ||
+        s.protocols.length === 0 ||
+        s.protocols.some((p) => isVeilProtocolName(p))
+    );
+    const source = catalogServers.length > 0 ? catalogServers : fallback;
     return source.map((s) => ({
       id: s.id,
       name: s.country_name || s.name,
@@ -229,7 +280,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       city: s.city,
       online: s.online,
       load_percent: s.load_percent,
-      protocols: s.protocols || [],
+      protocols: s.protocols || ["veil"],
     }));
   }, [catalogServers, premium.servers]);
 
@@ -238,26 +289,14 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     [buyLocations, buyLocationId]
   );
 
-  const availableBuyProtocols = useMemo(
-    () => activeBuyLocation?.protocols || [],
-    [activeBuyLocation]
-  );
-
   const activeBuyPlan = useMemo(
-    () => PREMIUM_PLANS.find((p) => p.id === buyPlanId) || PREMIUM_PLANS[0],
-    [buyPlanId]
+    () => computedPlans.find((p) => p.id === buyPlanId) || computedPlans[0],
+    [computedPlans, buyPlanId]
   );
 
-  const handleOpenBuyModal = () => {
-    setBuyPlanId(PREMIUM_PLANS[0]?.id || "plan_1m");
-    setShowBuyModal(true);
-    void fetchLiveCatalog();
-  };
-
-  const handleConfirmBuyOrder = async () => {
-    const chosenProto = (buyProtocol || availableBuyProtocols[0] || "").trim().toLowerCase();
-    if (!activeBuyLocation || !chosenProto || !activeBuyPlan) {
-      showNotice("error", "Выберите тариф, локацию и протокол");
+  const handleProceedToPayment = async () => {
+    if (!activeBuyLocation || !activeBuyPlan) {
+      showNotice("error", "Выберите тариф и локацию");
       return;
     }
     const urlToUse = (apiUrlInput || resolvedDefaultApiUrl || "").trim();
@@ -269,23 +308,379 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     try {
       const next = await invoke<PremiumSubscriptionState>("premium_order_and_activate", {
         apiUrl: urlToUse,
-        planName: activeBuyPlan.name,
+        planName: `${activeBuyPlan.name} (${formatDevicesLabel(buyDevices)})`,
         durationDays: activeBuyPlan.duration_days || 30,
+        maxDevices: buyDevices,
         serverId: activeBuyLocation.id,
-        protocol: chosenProto,
+        protocol: "veil",
       });
       onPremiumUpdated(next);
-      setShowBuyModal(false);
       showNotice(
         "success",
-        `Подписка «${activeBuyPlan.name}» активирована! Протокол ${getProtocolMeta(chosenProto).label} (${activeBuyLocation.name}) добавлен в общий список.`
+        `Подписка «${activeBuyPlan.name}» (${formatDevicesLabel(buyDevices)} • Veil • ${activeBuyLocation.name}) активирована!`
       );
+      onClose();
     } catch (err: any) {
       showNotice("error", String(err));
     } finally {
       setBuyBusy(false);
     }
   };
+
+  return (
+    <div className="flex-1 flex flex-col overflow-hidden min-h-0 w-full">
+      <div className="flex-1 overflow-y-auto px-4 pb-4 pt-1 space-y-4 custom-scrollbar min-h-0">
+        {/* Intro Strip */}
+        <div className="flex items-center gap-3 p-3 rounded-2xl nv-vps-card">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-400 via-yellow-500 to-orange-500 flex items-center justify-center text-slate-950 shadow-md shadow-amber-500/20 shrink-0">
+            <Crown className="w-4.5 h-4.5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[13px] font-extrabold text-white leading-tight">
+              Подписка NeuroVeil Premium
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+              Выберите количество устройств и срок • Протокол{" "}
+              <b className="text-emerald-300">Veil Hybrid</b>
+            </div>
+          </div>
+        </div>
+
+        {/* 1. Tariff selection + Device Tier Switcher */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+              1. Тариф и количество устройств
+            </label>
+            <span
+              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                isLightTheme
+                  ? "bg-amber-500/18 text-amber-900"
+                  : "bg-amber-500/15 text-amber-200"
+              }`}
+            >
+              {formatDevicesLabel(buyDevices)}
+            </span>
+          </div>
+
+          {/* Segmented Device Tier Switcher (1 / 3 / 5 / 7 devices) */}
+          <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl nv-stats-strip">
+            {PREMIUM_DEVICE_TIERS.map((tier) => {
+              const active = buyDevices === tier.devices;
+              return (
+                <button
+                  key={tier.devices}
+                  type="button"
+                  onClick={() => setBuyDevices(tier.devices)}
+                  className={`py-1.5 px-2 rounded-lg text-center transition cursor-pointer border ${
+                    active
+                      ? isLightTheme
+                        ? "bg-amber-500/20 border-amber-500/70 text-amber-950 shadow-sm"
+                        : "bg-amber-500/20 border-amber-400/65 text-white shadow-sm"
+                      : "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.04]"
+                  }`}
+                >
+                  <div className="text-xs font-extrabold leading-tight">
+                    {tier.devices}{" "}
+                    <span className="text-[10px] font-semibold opacity-80">устр.</span>
+                  </div>
+                  <div
+                    className={`text-[9.5px] font-mono mt-0.5 ${
+                      active ? "text-amber-300 font-bold" : "text-slate-500"
+                    }`}
+                  >
+                    {tier.monthlyRub} ₽/м
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1.5">
+            {computedPlans.map((plan) => {
+              const selected = activeBuyPlan?.id === plan.id;
+              return (
+                <button
+                  key={plan.id}
+                  type="button"
+                  onClick={() => setBuyPlanId(plan.id)}
+                  className={`w-full p-2.5 px-3 rounded-xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                    selected
+                      ? isLightTheme
+                        ? "bg-amber-500/16 border-amber-500/70 shadow-sm"
+                        : "bg-amber-500/15 border-amber-400/65 shadow-sm"
+                      : "nv-key-row border-transparent"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-bold text-white">{plan.name}</span>
+                      {plan.badge && (
+                        <span
+                          className={`text-[9.5px] px-1.5 py-0.5 rounded-full font-bold ${
+                            isLightTheme
+                              ? "bg-amber-500/22 text-amber-900 border border-amber-500/45"
+                              : "bg-amber-500/22 text-amber-200 border border-amber-400/45"
+                          }`}
+                        >
+                          {plan.badge}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10.5px] text-slate-400 mt-0.5">{plan.period}</div>
+                  </div>
+                  <div className="text-right shrink-0 tabular-nums">
+                    {plan.discountPct > 0 && (
+                      <div className="text-[10px] text-slate-500 line-through leading-none mb-0.5">
+                        {plan.fullPrice}
+                      </div>
+                    )}
+                    <div className="text-sm font-extrabold text-amber-300 leading-tight">
+                      {plan.price}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 2. Location selection (live from Premium API, Veil-enabled) */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-300">
+              2. Локация ({buyLocations.length})
+            </label>
+            <button
+              type="button"
+              disabled={catalogLoading}
+              onClick={() => void fetchLiveCatalog()}
+              className="text-[10.5px] px-2.5 py-1 rounded-lg nv-tonal-btn text-cyan-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${catalogLoading ? "animate-spin" : ""}`} />
+              <span>Обновить</span>
+            </button>
+          </div>
+
+          {catalogLoading && buyLocations.length === 0 ? (
+            <div className="p-4 rounded-xl nv-stats-strip text-center text-[11px] text-slate-400 flex items-center justify-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              <span>Синхронизация доступных серверов...</span>
+            </div>
+          ) : catalogError && buyLocations.length === 0 ? (
+            <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[11px] text-rose-200 space-y-2">
+              <div>{catalogError}</div>
+              {!resolvedDefaultApiUrl && (
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={apiUrlInput}
+                    onChange={(e) => setApiUrlInput(e.target.value)}
+                    placeholder="http://IP:8448 или https://api.domain.com"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg nv-stats-strip border border-transparent focus:border-cyan-500/60 text-[11px] font-mono text-white select-text focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void fetchLiveCatalog(apiUrlInput)}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-[11px] font-bold text-white cursor-pointer shrink-0 keep-white"
+                  >
+                    Загрузить
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : buyLocations.length === 0 ? (
+            <div className="p-4 rounded-xl nv-stats-strip text-center text-[11px] text-slate-400">
+              Доступные серверы с протоколом Veil пока не добавлены.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-1.5">
+              {buyLocations.map((loc) => {
+                const selected = activeBuyLocation?.id === loc.id;
+                return (
+                  <button
+                    key={loc.id}
+                    type="button"
+                    onClick={() => setBuyLocationId(loc.id)}
+                    className={`w-full p-2.5 px-3 rounded-xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
+                      selected
+                        ? isLightTheme
+                          ? "bg-cyan-500/14 border-cyan-500/70"
+                          : "bg-cyan-500/14 border-cyan-400/60"
+                        : "nv-key-row border-transparent"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="text-lg leading-none shrink-0">
+                        {countryCodeToFlag(loc.country_code)}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
+                          <span className="truncate">{loc.name}</span>
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              loc.online ? "bg-emerald-400" : "bg-rose-400"
+                            }`}
+                          />
+                        </div>
+                        <div className="text-[10.5px] text-slate-400 truncate">
+                          {loc.city ? `${loc.city} • ` : ""}
+                          {loc.online ? `Онлайн (${loc.load_percent}%)` : "Обслуживание"}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
+                        selected
+                          ? "border-cyan-400 bg-cyan-500"
+                          : "border-slate-500 bg-transparent"
+                      }`}
+                    >
+                      {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Order Summary */}
+        <div className="p-3 rounded-xl nv-stats-strip space-y-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400">Тариф:</span>
+            <span className="font-bold text-white">
+              {activeBuyPlan?.name} — {activeBuyPlan?.price}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400">Лимит:</span>
+            <span className="font-semibold text-amber-300">{formatDevicesLabel(buyDevices)}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400">Протокол:</span>
+            <span className="font-mono font-bold text-emerald-300">Veil Hybrid</span>
+          </div>
+          {activeBuyLocation && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Локация:</span>
+              <span className="font-semibold text-cyan-200 truncate">
+                {countryCodeToFlag(activeBuyLocation.country_code)} {activeBuyLocation.name}
+                {activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Action Bar */}
+      <div className="px-4 py-3 border-t border-white/10 space-y-1.5 shrink-0">
+        {(() => {
+          const PAYMENT_CHECKOUT_ENABLED = false;
+          return (
+            <>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={buyBusy}
+                  onClick={onClose}
+                  className="px-3.5 py-2.5 rounded-xl nv-tonal-btn disabled:opacity-45 text-xs font-semibold text-slate-300 cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={!PAYMENT_CHECKOUT_ENABLED || buyBusy || !activeBuyLocation}
+                  onClick={() => {
+                    if (PAYMENT_CHECKOUT_ENABLED) void handleProceedToPayment();
+                  }}
+                  className={
+                    PAYMENT_CHECKOUT_ENABLED
+                      ? "flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-yellow-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-45 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20 transition"
+                      : "flex-1 py-2.5 px-4 rounded-xl nv-tonal-btn text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
+                  }
+                >
+                  {PAYMENT_CHECKOUT_ENABLED ? (
+                    buyBusy ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CreditCard className="w-4 h-4" />
+                    )
+                  ) : (
+                    <Lock className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span>{buyBusy ? "Переход к оплате..." : "Перейти к оплате"}</span>
+                </button>
+              </div>
+              {!PAYMENT_CHECKOUT_ENABLED && (
+                <div className="text-center text-[10.5px] font-medium text-amber-300/80">
+                  Оплата в разработке — скоро будет доступна
+                </div>
+              )}
+            </>
+          );
+        })()}
+      </div>
+    </div>
+  );
+};
+
+export const PremiumTab: React.FC<PremiumTabProps> = ({
+  premium,
+  status,
+  routing,
+  isLightTheme,
+  onPremiumUpdated,
+  onStatusUpdated,
+  onDisconnect,
+  onOpenBuyModal,
+  showNotice,
+}) => {
+  const [apiUrlInput, setApiUrlInput] = useState(premium.api_url || DEFAULT_PREMIUM_API_URL);
+  const [keyInput, setKeyInput] = useState("");
+  const [showAddKeyForm, setShowAddKeyForm] = useState(false);
+  const [busyAction, setBusyAction] = useState<
+    "idle" | "activating" | "syncing" | "pinging" | "logout" | "connecting"
+  >("idle");
+  const [busySubId, setBusySubId] = useState<string | null>(null);
+  const [connectingProfileId, setConnectingProfileId] = useState<string | null>(null);
+  const [selectedProtoFilter, setSelectedProtoFilter] = useState<string>("all");
+  const [selectedServerProtoMap, setSelectedServerProtoMap] = useState<Record<string, string>>({});
+
+  const isActive = premium.status === "active";
+  const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
+
+  const allSubscriptions: PremiumSubscriptionEntry[] = useMemo(() => {
+    if (premium.subscriptions && premium.subscriptions.length > 0) {
+      return premium.subscriptions;
+    }
+    if (isActive || premium.key_masked) {
+      return [
+        {
+          id: premium.key_masked || "sub_primary",
+          api_url: premium.api_url,
+          key_masked: premium.key_masked,
+          status: premium.status,
+          plan_name: premium.plan_name,
+          expires_at: premium.expires_at,
+          expires_ts: premium.expires_ts,
+          days_left: premium.days_left,
+          max_devices: premium.max_devices,
+          used_devices: premium.used_devices,
+          devices: premium.devices || [],
+          last_sync_at: premium.last_sync_at,
+          servers: premium.servers || [],
+          safe_profiles: premium.safe_profiles || [],
+        },
+      ];
+    }
+    return [];
+  }, [premium, isActive]);
+
+  const activeSubsCount = useMemo(
+    () => allSubscriptions.filter((s) => s.status === "active").length,
+    [allSubscriptions]
+  );
 
   const availableProtocols = useMemo(() => {
     const set = new Set<string>();
@@ -321,6 +716,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       });
       onPremiumUpdated(next);
       setKeyInput("");
+      setShowAddKeyForm(false);
       showNotice(
         "success",
         `Премиум-подписка «${next.plan_name || "Premium"}» активирована! Протокол добавлен в общий список туннелей.`
@@ -332,34 +728,42 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     }
   };
 
-  const handleSync = async () => {
+  const handleSync = async (subscriptionId?: string) => {
     setBusyAction("syncing");
+    setBusySubId(subscriptionId || null);
     try {
-      const next = await invoke<PremiumSubscriptionState>("premium_sync");
+      const next = await invoke<PremiumSubscriptionState>("premium_sync", {
+        subscriptionId: subscriptionId || null,
+      });
       onPremiumUpdated(next);
       showNotice(
         "success",
         next.status === "active"
-          ? `Подписка синхронизирована • Протоколов: ${next.safe_profiles.length}`
+          ? `Подписки синхронизированы • Протоколов: ${next.safe_profiles.length}`
           : "Статус подписки обновлён"
       );
     } catch (err: any) {
       showNotice("error", String(err));
     } finally {
       setBusyAction("idle");
+      setBusySubId(null);
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = async (subscriptionId?: string) => {
     setBusyAction("logout");
+    setBusySubId(subscriptionId || null);
     try {
-      const next = await invoke<PremiumSubscriptionState>("premium_logout");
+      const next = await invoke<PremiumSubscriptionState>("premium_logout", {
+        subscriptionId: subscriptionId || null,
+      });
       onPremiumUpdated(next);
       showNotice("info", "Устройство отвязано от премиум-подписки");
     } catch (err: any) {
       showNotice("error", String(err));
     } finally {
       setBusyAction("idle");
+      setBusySubId(null);
     }
   };
 
@@ -430,7 +834,9 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       : "bg-emerald-500/18 text-emerald-300"
                   }`}
                 >
-                  Активен • {premium.plan_name || "Premium"}
+                  {activeSubsCount > 1
+                    ? `Активно подписок: ${activeSubsCount}`
+                    : `Активен • ${premium.plan_name || "Premium"}`}
                 </span>
               ) : premium.status === "expired" ? (
                 <span
@@ -467,57 +873,134 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
             <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
               {isActive
                 ? "Выделенные премиум-локации со скрытыми конфигами и автообновлением."
-                : "Активируйте ключ подписки для доступа к быстрым серверам Veil, Obscure, Hydra v2 и VLESS."}
+                : "Активируйте ключ подписки для доступа к быстрым серверам Veil Hybrid."}
             </p>
           </div>
         </div>
 
-        {isActive && (
-          <div className="nv-stats-strip rounded-xl p-2 grid grid-cols-2 gap-1.5 text-[11px]">
-            <div className="px-2 py-1 rounded-lg text-slate-300 truncate">
-              <span className="text-slate-400">Ключ: </span>
-              <b className="font-mono text-amber-300">{premium.key_masked || "NV-PREM-••••"}</b>
-            </div>
-            <div className="px-2 py-1 rounded-lg text-slate-300 truncate">
-              <span className="text-slate-400">До: </span>
-              <b className="text-emerald-300">{formatExpiryDate(premium.expires_at)}</b>{" "}
-              <span className="text-slate-400 text-[10px]">({premium.days_left} д.)</span>
-            </div>
-            <div className="px-2 py-1 rounded-lg text-slate-300 truncate">
-              <span className="text-slate-400">Устройства: </span>
-              <b className="text-cyan-300">
-                {premium.used_devices} / {premium.max_devices || 1}
-              </b>
-            </div>
-            <div className="px-2 py-1 rounded-lg bg-emerald-500/10 text-emerald-300 flex items-center gap-1.5 truncate">
-              <Lock className="w-3 h-3 shrink-0" />
-              <span className="truncate font-semibold">Конфиги скрыты</span>
-            </div>
-          </div>
-        )}
+        {/* All Subscriptions List (supports 1 or multiple subscriptions simultaneously) */}
+        {allSubscriptions.length > 0 && (
+          <div className="space-y-2">
+            {allSubscriptions.length > 1 && (
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-300">
+                  Ваши подписки ({allSubscriptions.length})
+                </span>
+                <button
+                  type="button"
+                  disabled={busyAction !== "idle"}
+                  onClick={() => void handleSync()}
+                  className="h-6 px-2 rounded-lg nv-tonal-btn text-[10px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${
+                      busyAction === "syncing" && busySubId === null ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>Обновить все</span>
+                </button>
+              </div>
+            )}
 
-        {isActive && (
-          <div className="flex items-center gap-1.5 flex-wrap">
+            {allSubscriptions.map((sub) => {
+              const subActive = sub.status === "active";
+              const isSyncingThis = busyAction === "syncing" && busySubId === sub.id;
+              const isLoggingOutThis = busyAction === "logout" && busySubId === sub.id;
+              const subLocations = (sub.servers || [])
+                .map((s) => `${countryCodeToFlag(s.country_code)} ${s.country_name || s.name}`)
+                .filter(Boolean);
+
+              return (
+                <div key={sub.id} className="nv-stats-strip rounded-xl p-2.5 space-y-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                      <span className="font-bold text-white truncate">
+                        {sub.plan_name || "Premium"}
+                      </span>
+                      <span
+                        className={`text-[9.5px] px-1.5 py-0.5 rounded-full font-bold whitespace-nowrap ${
+                          subActive
+                            ? isLightTheme
+                              ? "bg-emerald-500/16 text-emerald-800"
+                              : "bg-emerald-500/18 text-emerald-300"
+                            : sub.status === "expired"
+                            ? isLightTheme
+                              ? "bg-amber-500/18 text-amber-800"
+                              : "bg-amber-500/18 text-amber-300"
+                            : isLightTheme
+                            ? "bg-rose-500/16 text-rose-800"
+                            : "bg-rose-500/18 text-rose-300"
+                        }`}
+                      >
+                        {subActive
+                          ? "Активна"
+                          : sub.status === "expired"
+                          ? "Срок истёк"
+                          : "Заблокирована"}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busyAction !== "idle"}
+                        onClick={() => void handleSync(sub.id)}
+                        className="h-6 px-2 rounded-lg nv-tonal-btn text-[10px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        title="Обновить эту подписку"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isSyncingThis ? "animate-spin" : ""}`} />
+                        <span>Обновить</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== "idle"}
+                        onClick={() => void handleLogout(sub.id)}
+                        className="h-6 px-2 rounded-lg bg-rose-500/14 hover:bg-rose-500/24 text-[10px] font-semibold text-rose-300 flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
+                        title="Отвязать устройство от этой подписки"
+                      >
+                        <LogOut className={`w-3 h-3 ${isLoggingOutThis ? "animate-pulse" : ""}`} />
+                        <span>Выйти</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div className="px-1.5 py-0.5 rounded-lg text-slate-300 truncate">
+                      <span className="text-slate-400">Ключ: </span>
+                      <b className="font-mono text-amber-300">{sub.key_masked || "NV-PREM-••••"}</b>
+                    </div>
+                    <div className="px-1.5 py-0.5 rounded-lg text-slate-300 truncate">
+                      <span className="text-slate-400">До: </span>
+                      <b className="text-emerald-300">{formatExpiryDate(sub.expires_at)}</b>{" "}
+                      <span className="text-slate-400 text-[10px]">({sub.days_left} д.)</span>
+                    </div>
+                    <div className="px-1.5 py-0.5 rounded-lg text-slate-300 truncate">
+                      <span className="text-slate-400">Устройства: </span>
+                      <b className="text-cyan-300">
+                        {sub.used_devices} / {sub.max_devices || 1}
+                      </b>
+                    </div>
+                    <div className="px-1.5 py-0.5 rounded-lg bg-emerald-500/10 text-emerald-300 flex items-center gap-1.5 truncate">
+                      <Lock className="w-3 h-3 shrink-0" />
+                      <span className="truncate font-semibold">Конфиги скрыты</span>
+                    </div>
+                  </div>
+
+                  {subLocations.length > 0 && (
+                    <div className="text-[10px] text-slate-400 px-1.5 truncate">
+                      Локации: <span className="text-slate-200">{subLocations.join(", ")}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
             <button
               type="button"
-              disabled={busyAction !== "idle"}
-              onClick={() => void handleSync()}
-              className="flex-1 h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              onClick={() => setShowAddKeyForm((v) => !v)}
+              className="w-full h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-amber-300 flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${busyAction === "syncing" ? "animate-spin" : ""}`}
-              />
-              <span>Обновить</span>
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== "idle"}
-              onClick={() => void handleLogout()}
-              className="h-8 px-3 rounded-xl bg-rose-500/14 hover:bg-rose-500/24 text-[11px] font-semibold text-rose-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 transition whitespace-nowrap"
-              title="Отвязать это устройство от подписки"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Выйти</span>
+              <Plus className="w-3.5 h-3.5" />
+              <span>{showAddKeyForm ? "Скрыть ввод ключа" : "Активировать ещё ключ подписки"}</span>
             </button>
           </div>
         )}
@@ -531,15 +1014,17 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
         )}
       </div>
 
-      {/* Activation Card (when not active) */}
-      {!isActive && (
+      {/* Activation Card (shown when no subscriptions yet OR when user clicks "Активировать ещё ключ") */}
+      {(allSubscriptions.length === 0 || showAddKeyForm) && (
         <div className="p-4 rounded-2xl nv-vps-card space-y-3">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-amber-500/14 flex items-center justify-center text-amber-400 shrink-0">
               <Key className="w-3.5 h-3.5" />
             </div>
             <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-              Активация по ключу подписки
+              {allSubscriptions.length > 0
+                ? "Добавить ещё ключ подписки"
+                : "Активация по ключу подписки"}
             </h3>
           </div>
           {!resolvedDefaultApiUrl && (
@@ -787,7 +1272,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
         </div>
       )}
 
-      {/* Single Purchase Card -> Opens Modal Configurator (Tariff, Protocol, Location) */}
+      {/* Single Purchase Card -> Opens Standalone Modal Popup Window (like Auto-deploy) */}
       <div className="p-4 rounded-2xl nv-vps-card space-y-3">
         <div className="flex items-start justify-between gap-2.5">
           <div className="space-y-1 min-w-0">
@@ -796,11 +1281,11 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                 <ShieldCheck className="w-4 h-4" />
               </div>
               <h3 className="text-xs font-extrabold uppercase tracking-wider text-white">
-                {isActive ? "Оформить или продлить подписку" : "Подписка NeuroVeil Premium"}
+                {isActive ? "Оформить ещё или продлить подписку" : "Подписка NeuroVeil Premium"}
               </h3>
             </div>
             <p className="text-[11px] text-slate-300 leading-snug pt-0.5">
-              Выберите подходящий тариф, нужный протокол обхода и локацию из доступных серверов.
+              Тарифы на 1, 3, 5 или 7 устройств (Veil Hybrid) — от 100 ₽/мес.
             </p>
           </div>
         </div>
@@ -808,7 +1293,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
         <ul className="nv-stats-strip rounded-xl p-3 space-y-1.5 text-[11px] text-slate-300">
           <li className="flex items-start gap-2">
             <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-            <span>Выбор локации и протокола (Veil, Obscure, Hydra v2, VLESS и др.)</span>
+            <span>Протокол Veil Hybrid (QUIC / HTTP3) со скидками до 20%</span>
           </li>
           <li className="flex items-start gap-2">
             <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
@@ -816,336 +1301,15 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
           </li>
         </ul>
 
-        <div className="space-y-1.5">
-          <button
-            type="button"
-            disabled
-            onClick={handleOpenBuyModal}
-            className="w-full py-2.5 px-4 rounded-xl nv-tonal-btn text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
-          >
-            <Crown className="w-4 h-4 text-slate-500" />
-            <span>Купить подписку</span>
-          </button>
-          <div className="text-center text-[11px] font-medium text-amber-300/85">
-            Функция в разработке
-          </div>
-        </div>
-      </div>
-
-      {/* Buy Subscription Selection Modal (Tariff + Protocol + Location) */}
-      {showBuyModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3"
-          onClick={() => setShowBuyModal(false)}
+        <button
+          type="button"
+          onClick={onOpenBuyModal}
+          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-yellow-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20 transition"
         >
-          <div
-            className="w-full max-w-md max-h-[88vh] rounded-2xl bg-[#0d1322] border border-amber-400/40 shadow-2xl flex flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-4 py-3 border-b border-slate-800 bg-[#111827] flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center text-slate-950 shrink-0">
-                  <Crown className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-extrabold text-white truncate">
-                    Настройка подписки Premium
-                  </div>
-                  <div className="text-[10px] text-slate-400 truncate">
-                    Выберите тариф, локацию и протокол
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowBuyModal(false)}
-                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar min-h-0">
-              {/* 1. Tariff selection */}
-              <div className="space-y-1.5">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-amber-300">
-                  1. Тариф
-                </label>
-                <div className="space-y-1.5">
-                  {PREMIUM_PLANS.map((plan) => {
-                    const selected = activeBuyPlan?.id === plan.id;
-                    return (
-                      <button
-                        key={plan.id}
-                        type="button"
-                        onClick={() => {
-                          setBuyPlanId(plan.id);
-                        }}
-                        className={`w-full p-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
-                          selected
-                            ? "bg-amber-500/15 border-amber-400/60 shadow-sm"
-                            : "bg-[#0b101d] border-slate-800 hover:border-slate-700"
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-xs font-bold text-white">{plan.name}</span>
-                            {plan.badge && (
-                              <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/50 text-amber-200 font-bold">
-                                {plan.badge}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-slate-400 mt-0.5">{plan.period}</div>
-                        </div>
-                        <div className="text-sm font-extrabold text-amber-300 shrink-0">
-                          {plan.price}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* 2. Location selection (live from Premium API via X-Client-Token) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-cyan-300">
-                    2. Локация из доступных ({buyLocations.length})
-                  </label>
-                  <button
-                    type="button"
-                    disabled={catalogLoading}
-                    onClick={() => void fetchLiveCatalog()}
-                    className="text-[10px] px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3 h-3 ${catalogLoading ? "animate-spin" : ""}`} />
-                    <span>Обновить</span>
-                  </button>
-                </div>
-
-                {catalogLoading && buyLocations.length === 0 ? (
-                  <div className="p-4 rounded-xl bg-[#0b101d] border border-slate-800 text-center text-[11px] text-slate-400 flex items-center justify-center gap-2">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
-                    <span>Синхронизация доступных серверов...</span>
-                  </div>
-                ) : catalogError && buyLocations.length === 0 ? (
-                  <div className="p-3 rounded-xl bg-rose-950/35 border border-rose-500/35 text-[11px] text-rose-200 space-y-2">
-                    <div>{catalogError}</div>
-                    {!resolvedDefaultApiUrl && (
-                      <div className="flex gap-1.5">
-                        <input
-                          type="text"
-                          value={apiUrlInput}
-                          onChange={(e) => setApiUrlInput(e.target.value)}
-                          placeholder="http://IP:8448 или https://api.domain.com"
-                          className="flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700 text-[11px] font-mono text-white select-text"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void fetchLiveCatalog(apiUrlInput)}
-                          className="px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-[11px] font-bold text-white cursor-pointer shrink-0"
-                        >
-                          Загрузить
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ) : buyLocations.length === 0 ? (
-                  <div className="p-4 rounded-xl bg-[#0b101d] border border-slate-800 text-center text-[11px] text-slate-400">
-                    Доступные премиум-серверы пока не добавлены администратором.
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-1.5">
-                    {buyLocations.map((loc) => {
-                      const selected = activeBuyLocation?.id === loc.id;
-                      return (
-                        <button
-                          key={loc.id}
-                          type="button"
-                          onClick={() => {
-                            setBuyLocationId(loc.id);
-                            if (
-                              !loc.protocols.some(
-                                (p) => p.toLowerCase() === buyProtocol.toLowerCase()
-                              )
-                            ) {
-                              setBuyProtocol((loc.protocols[0] || "").toLowerCase());
-                            }
-                          }}
-                          className={`w-full p-2.5 rounded-xl border text-left transition flex items-center justify-between gap-2 cursor-pointer ${
-                            selected
-                              ? "bg-cyan-500/15 border-cyan-400/60"
-                              : "bg-[#0b101d] border-slate-800 hover:border-slate-700"
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="text-lg leading-none shrink-0">
-                              {countryCodeToFlag(loc.country_code)}
-                            </span>
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
-                                <span className="truncate">{loc.name}</span>
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                    loc.online ? "bg-emerald-400" : "bg-rose-400"
-                                  }`}
-                                />
-                              </div>
-                              <div className="text-[10px] text-slate-400 truncate">
-                                {loc.city ? `${loc.city} • ` : ""}
-                                {loc.online ? `Онлайн (${loc.load_percent}%)` : "Обслуживание"}
-                              </div>
-                            </div>
-                          </div>
-                          <span
-                            className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center shrink-0 ${
-                              selected
-                                ? "border-cyan-400 bg-cyan-500"
-                                : "border-slate-600 bg-transparent"
-                            }`}
-                          >
-                            {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* 3. Protocol selection (colored deploy-style cards with full description) */}
-              <div className="space-y-1.5">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-emerald-300">
-                  3. Протокол
-                </label>
-                {availableBuyProtocols.length === 0 ? (
-                  <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 text-[11px] text-slate-400">
-                    Выберите доступную локацию, чтобы увидеть установленные на ней протоколы.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {availableBuyProtocols.map((proto) => {
-                      const norm = proto.toLowerCase();
-                      const selected =
-                        (buyProtocol || availableBuyProtocols[0] || "").toLowerCase() === norm;
-                      const meta = getProtocolMeta(norm);
-                      return (
-                        <button
-                          key={norm}
-                          type="button"
-                          onClick={() => setBuyProtocol(norm)}
-                          style={{
-                            background: selected
-                              ? meta.bg
-                              : "var(--bg-card-alt, #0b101d)",
-                            borderColor: selected
-                              ? meta.accent
-                              : "var(--border-card, rgba(51, 65, 85, 0.55))",
-                            boxShadow: selected ? `0 0 12px ${meta.accent}33` : undefined,
-                          }}
-                          className="relative overflow-hidden w-full text-left flex items-start gap-2.5 p-2.5 pl-3.5 rounded-xl border cursor-pointer transition hover:brightness-110"
-                        >
-                          <span
-                            style={{
-                              background: meta.isHybrid ? meta.gradientLine : meta.accent,
-                            }}
-                            className="absolute left-0 top-0 bottom-0 w-1"
-                          />
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                              <span className="text-xs font-bold text-white flex items-center gap-1.5 min-w-0">
-                                <span
-                                  style={{
-                                    background: meta.isHybrid ? meta.gradientLine : meta.accent,
-                                  }}
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                />
-                                <span className="truncate">{meta.label}</span>
-                              </span>
-                              <span
-                                style={getProtocolBadgeStyle(meta, isLightTheme)}
-                                className="text-[9px] px-1.5 py-0.5 rounded border font-mono font-bold shrink-0"
-                              >
-                                {meta.shortBadge}
-                              </span>
-                            </div>
-                            <p className="protocol-card-desc text-[10.5px] leading-snug text-slate-300">
-                              {meta.description}
-                            </p>
-                          </div>
-                          <span
-                            style={
-                              selected
-                                ? { borderColor: meta.accent, backgroundColor: meta.accent }
-                                : undefined
-                            }
-                            className={`w-3.5 h-3.5 mt-0.5 rounded-full border flex items-center justify-center shrink-0 ${
-                              selected ? "" : "border-slate-600 bg-transparent"
-                            }`}
-                          >
-                            {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Order Summary */}
-              {activeBuyLocation && (
-                <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-1 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Тариф:</span>
-                    <span className="font-bold text-white">
-                      {activeBuyPlan?.name} ({activeBuyPlan?.price})
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Локация:</span>
-                    <span className="font-semibold text-cyan-200">
-                      {countryCodeToFlag(activeBuyLocation.country_code)}{" "}
-                      {activeBuyLocation.name}
-                      {activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">Протокол:</span>
-                    <span className="font-mono font-bold text-emerald-300">
-                      {getProtocolMeta(buyProtocol || availableBuyProtocols[0] || "").label}
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="p-3 border-t border-slate-800 bg-[#111827] flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={buyBusy}
-                onClick={() => setShowBuyModal(false)}
-                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-xs font-semibold text-slate-300 cursor-pointer"
-              >
-                Закрыть
-              </button>
-              <button
-                type="button"
-                disabled={buyBusy || !activeBuyLocation || availableBuyProtocols.length === 0}
-                onClick={() => void handleConfirmBuyOrder()}
-                className="flex-1 py-2 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-45 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                {buyBusy ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Check className="w-4 h-4" />
-                )}
-                <span>{buyBusy ? "Создание и активация..." : "Подтвердить выбор"}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          <Crown className="w-4 h-4 text-slate-950" />
+          <span>{isActive ? "Оформить или продлить подписку" : "Купить подписку"}</span>
+        </button>
+      </div>
     </div>
   );
 };

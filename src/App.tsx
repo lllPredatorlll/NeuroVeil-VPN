@@ -82,6 +82,7 @@ import {
   AppUpdateProgressEvent,
   DeployResult,
   ExternalVpnReport,
+  KillExternalVpnResult,
   GeneratedSshKeyPair,
   PremiumSubscriptionState,
   ProfileKeyVerificationResult,
@@ -133,7 +134,7 @@ import {
   POPULAR_RU_ANDROID_PACKAGES,
 } from "./utils/protocols";
 import { ProtocolBadge } from "./components/ProtocolBadge";
-import { PremiumTab } from "./components/PremiumTab";
+import { PremiumBuyPopup, PremiumTab } from "./components/PremiumTab";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
@@ -389,6 +390,7 @@ export default function App() {
   const [startMinimized, setStartMinimized] = useState(false);
   const [closeToTray, setCloseToTray] = useState(true);
   const [autoConnect, setAutoConnect] = useState(false);
+  const [killExternalVpnOnConnect, setKillExternalVpnOnConnect] = useState(true);
   const [windowScale, setWindowScale] = useState<number>(1.0);
 
   const handleSetWindowScale = async (nextScale: number) => {
@@ -408,6 +410,7 @@ export default function App() {
       startMinimized: boolean;
       closeToTray: boolean;
       autoConnect: boolean;
+      killExternalVpnOnConnect: boolean;
       language: Language;
     }>
   ) => {
@@ -418,12 +421,19 @@ export default function App() {
       updates.closeToTray !== undefined ? updates.closeToTray : closeToTray;
     const newAutoConn =
       updates.autoConnect !== undefined ? updates.autoConnect : autoConnect;
+    const newKillExtVpn =
+      updates.killExternalVpnOnConnect !== undefined
+        ? updates.killExternalVpnOnConnect
+        : killExternalVpnOnConnect;
     const newLang = updates.language !== undefined ? updates.language : language;
 
     if (updates.autostart !== undefined) setAutostart(newAutostart);
     if (updates.startMinimized !== undefined) setStartMinimized(newStartMin);
     if (updates.closeToTray !== undefined) setCloseToTray(newCloseTray);
     if (updates.autoConnect !== undefined) setAutoConnect(newAutoConn);
+    if (updates.killExternalVpnOnConnect !== undefined) {
+      setKillExternalVpnOnConnect(newKillExtVpn);
+    }
     if (updates.language !== undefined) {
       setLanguage(newLang);
       localStorage.setItem("neuroveil_lang", newLang);
@@ -436,6 +446,7 @@ export default function App() {
         startMinimized: newStartMin,
         closeToTray: newCloseTray,
         autoConnect: newAutoConn,
+        killExternalVpnOnConnect: newKillExtVpn,
         language: newLang,
       });
       showNotice(
@@ -1077,6 +1088,9 @@ export default function App() {
       if (restored.start_minimized !== undefined) setStartMinimized(restored.start_minimized);
       if (restored.close_to_tray !== undefined) setCloseToTray(restored.close_to_tray);
       if (restored.auto_connect !== undefined) setAutoConnect(restored.auto_connect);
+      if (restored.kill_external_vpn_on_connect !== undefined) {
+        setKillExternalVpnOnConnect(restored.kill_external_vpn_on_connect);
+      }
       if (typeof restored.window_scale === "number" && Number.isFinite(restored.window_scale)) {
         const clampedScale = Math.max(0.65, Math.min(1.25, restored.window_scale));
         setWindowScale(clampedScale);
@@ -1158,6 +1172,7 @@ export default function App() {
       setStartMinimized(false);
       setCloseToTray(true);
       setAutoConnect(false);
+      setKillExternalVpnOnConnect(true);
       setWindowScale(1.0);
       invoke("set_window_scale", { scale: 1.0 }).catch(() => {});
       vpsCredsHydratedRef.current = false;
@@ -1718,6 +1733,9 @@ export default function App() {
         if (appState.start_minimized !== undefined) setStartMinimized(appState.start_minimized);
         if (appState.close_to_tray !== undefined) setCloseToTray(appState.close_to_tray);
         if (appState.auto_connect !== undefined) setAutoConnect(appState.auto_connect);
+        if (appState.kill_external_vpn_on_connect !== undefined) {
+          setKillExternalVpnOnConnect(appState.kill_external_vpn_on_connect);
+        }
         if (typeof appState.window_scale === "number" && Number.isFinite(appState.window_scale)) {
           setWindowScale(Math.max(0.65, Math.min(1.25, appState.window_scale)));
         }
@@ -2695,7 +2713,7 @@ export default function App() {
       if (!validateProfileBeforeConnect(selectedProfile)) {
         return;
       }
-      if (!isMobilePlatformRef.current) {
+      if (!isMobilePlatformRef.current && !killExternalVpnOnConnect) {
         try {
           const ext = await invoke<ExternalVpnReport>("detect_external_vpn");
           setExternalVpn(ext);
@@ -2713,6 +2731,11 @@ export default function App() {
       });
       if (connectAttemptGenRef.current !== myGen) return;
       applyStatusUpdate(st);
+      if (!isMobilePlatformRef.current && killExternalVpnOnConnect) {
+        invoke<ExternalVpnReport>("detect_external_vpn")
+          .then((rep) => setExternalVpn(rep))
+          .catch(() => {});
+      }
       const lpSuffix = st.active_listen_port
         ? ` (ListenPort: ${st.active_listen_port})`
         : st.active_port
@@ -3844,7 +3867,23 @@ export default function App() {
       if (appState.profiles.length > 0 && !selectedProfileId) {
         setSelectedProfileId(appState.profiles[0].id);
       }
+      const transitioningToAdmin = !isVpsAdmin;
+      if (transitioningToAdmin && !isMobilePlatform && popupMode === "vps_admin") {
+        await invoke("set_vps_admin_window_mode", {
+          authenticated: true,
+          visible: false,
+        }).catch(() => {});
+      }
       setIsVpsAdmin(true);
+      if (transitioningToAdmin && !isMobilePlatform && popupMode === "vps_admin") {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+        await invoke("set_vps_admin_window_mode", {
+          authenticated: true,
+          visible: true,
+        }).catch(() => {});
+      }
       if (!silent) {
         showNotice(
           "success",
@@ -3998,7 +4037,14 @@ export default function App() {
     };
   }, [isVpsAdmin, vpsLiveMonitor, vpsAdminView]);
 
-  const handleLogoutVpsAdmin = () => {
+  const handleLogoutVpsAdmin = async () => {
+    const shouldTransitionWindow = !isMobilePlatform && popupMode === "vps_admin" && isVpsAdmin;
+    if (shouldTransitionWindow) {
+      await invoke("set_vps_admin_window_mode", {
+        authenticated: false,
+        visible: false,
+      }).catch(() => {});
+    }
     setIsVpsAdmin(false);
     setVpsLiveMonitor(false);
     void invoke("stop_vps_live_traffic_cmd").catch(() => {});
@@ -4032,6 +4078,15 @@ export default function App() {
     setConfirmDeleteContainerId(null);
     setLastCreatedKeys(null);
     setVpsCreds((prev) => ({ ...prev, password: "", ssh_key_passphrase: "" }));
+    if (shouldTransitionWindow) {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+      await invoke("set_vps_admin_window_mode", {
+        authenticated: false,
+        visible: true,
+      }).catch(() => {});
+    }
     showNotice("info", "Вы вышли из режима управления VPS");
   };
 
@@ -5080,12 +5135,13 @@ export default function App() {
     "save_preset",
     "confirm_clean",
     "speedtest",
+    "premium_buy",
   ];
 
   const renderPopupScreen = (overlayMode: boolean) => {
     const isPopupMaximizable =
       popupMode === "vps" ||
-      popupMode === "vps_admin" ||
+      (popupMode === "vps_admin" && isVpsAdmin) ||
       popupMode === "logs" ||
       popupMode === "edit" ||
       popupMode === "routing_rules" ||
@@ -5108,7 +5164,9 @@ export default function App() {
         : popupMode === "vps"
         ? "Добавить VPS — Автодеплой по SSH"
         : popupMode === "vps_admin"
-        ? "Управление VPS — Контейнеры и ключи"
+        ? isVpsAdmin
+          ? "Управление VPS — Контейнеры и ключи"
+          : "Авторизация на VPS-сервере"
         : popupMode === "logs"
         ? isMobilePlatform
           ? "Журнал ядра libbox"
@@ -5129,6 +5187,8 @@ export default function App() {
         ? "Новая предустановка маршрутов"
         : popupMode === "speedtest"
         ? "Тест соединения — Скорость, Пинг и Диагностика"
+        : popupMode === "premium_buy"
+        ? "Оформление подписки Premium"
         : "Подтвердите очистку сервера";
 
     return (
@@ -9718,25 +9778,23 @@ export default function App() {
           </div>
         )}
 
-        {/* POPUP 11: УПРАВЛЕНИЕ VPS (КОНТЕЙНЕРЫ, КОНФИГУРАЦИИ И НОВЫЕ КЛЮЧИ) */}
-        {popupMode === "vps_admin" && (
-          <div className="flex-1 flex flex-col overflow-hidden p-4 space-y-3 custom-scrollbar min-w-0 w-full">
-            {!isVpsAdmin ? (
-              <div className="flex-1 flex items-center justify-center overflow-y-auto">
-                <div className="w-full max-w-md p-5 rounded-2xl nv-vps-card space-y-4">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-cyan-500/14 flex items-center justify-center text-cyan-400 shrink-0">
-                      <ShieldCheck className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h3 className="text-sm font-bold text-white">
-                        Авторизация на VPS-сервере
-                      </h3>
-                      <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                        Войдите по SSH для управления контейнерами, существующими ключами и создания новых конфигов.
-                      </p>
-                    </div>
-                  </div>
+        {/* POPUP 11: УПРАВЛЕНИЕ VPS (СНАЧАЛА КОМПАКТНОЕ ОКНО ВХОДА, ЗАТЕМ ОКНО УПРАВЛЕНИЯ) */}
+        {popupMode === "vps_admin" &&
+          (!isVpsAdmin ? (
+            <div className="flex-1 overflow-y-auto px-4 pb-4 pt-1 space-y-3.5 custom-scrollbar min-w-0 w-full">
+              <div className="flex items-center gap-3 pb-0.5">
+                <div className="w-9 h-9 rounded-xl bg-cyan-500/14 flex items-center justify-center text-cyan-400 shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-[13px] font-bold text-white leading-tight">
+                    Подключение к VPS по SSH
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                    Войдите по SSH для управления контейнерами, существующими ключами и создания новых конфигов.
+                  </p>
+                </div>
+              </div>
 
                   <div className="grid grid-cols-3 gap-2.5">
                     <div className="col-span-2">
@@ -10070,10 +10128,9 @@ export default function App() {
                       );
                     })()}
                   </div>
-                </div>
-              </div>
-            ) : (
-              <>
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col overflow-hidden p-4 space-y-3 custom-scrollbar min-w-0 w-full">
                 {/* Connected VPS Banner — Modern Borderless Dashboard Style */}
                 {(() => {
                   const totalActiveKeys = syncedServerProfiles.filter(
@@ -10181,7 +10238,7 @@ export default function App() {
                           </button>
                           <button
                             type="button"
-                            onClick={handleLogoutVpsAdmin}
+                            onClick={() => void handleLogoutVpsAdmin()}
                             className="px-2.5 py-1.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/22 text-[11px] font-semibold text-rose-300 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                             title="Завершить сессию администрирования"
                           >
@@ -12336,9 +12393,20 @@ export default function App() {
                     );
                   })()}
                 </div>
-              </>
-            )}
-          </div>
+            </div>
+          ))}
+
+        {/* POPUP 12: ОФОРМЛЕНИЕ ПОДПИСКИ PREMIUM */}
+        {popupMode === "premium_buy" && (
+          <PremiumBuyPopup
+            premium={premiumState}
+            isLightTheme={isLightTheme}
+            onPremiumUpdated={(next) => {
+              setPremiumState(next);
+            }}
+            onClose={() => void closePopupWindow()}
+            showNotice={showNotice}
+          />
         )}
 
       </div>
@@ -13613,6 +13681,47 @@ export default function App() {
                         onClick={async () => {
                           setExternalVpnBusy(true);
                           try {
+                            const res = await invoke<KillExternalVpnResult>("kill_external_vpn_clients");
+                            setExternalVpn(res.remaining);
+                            if (res.killed.length > 0) {
+                              showNotice(
+                                "success",
+                                `Завершены сторонние клиенты: ${res.killed.join(", ")}`
+                              );
+                            } else if (res.failed.length > 0) {
+                              showNotice(
+                                "error",
+                                `Не удалось завершить (${res.failed.join(", ")}) — запустите от имени администратора`
+                              );
+                            } else if (!res.remaining.detected) {
+                              showNotice("success", "Сторонние VPN-клиенты не обнаружены");
+                            } else {
+                              showNotice(
+                                "info",
+                                "Процессы не найдены — отключите сторонний VPN-адаптер или прокси вручную"
+                              );
+                            }
+                          } catch (err: any) {
+                            showNotice("error", String(err));
+                          } finally {
+                            setExternalVpnBusy(false);
+                          }
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer disabled:opacity-50 ${
+                          isLightTheme
+                            ? "bg-rose-500/18 hover:bg-rose-500/28 text-rose-800"
+                            : "bg-rose-500/20 hover:bg-rose-500/32 text-rose-200"
+                        }`}
+                        title="Принудительно завершить сторонние VPN-клиенты и их службы"
+                      >
+                        Закрыть
+                      </button>
+                      <button
+                        type="button"
+                        disabled={externalVpnBusy}
+                        onClick={async () => {
+                          setExternalVpnBusy(true);
+                          try {
                             const rep = await invoke<ExternalVpnReport>("detect_external_vpn");
                             setExternalVpn(rep);
                             if (!rep.detected) {
@@ -14070,6 +14179,7 @@ export default function App() {
             onDisconnect={async () => {
               await handleToggleConnect();
             }}
+            onOpenBuyModal={() => void openPopupWindow("premium_buy")}
             showNotice={showNotice}
           />
         )}
@@ -15760,6 +15870,42 @@ export default function App() {
                     />
                   </div>
                 </div>
+
+                {/* Kill External VPN Clients on Connect Toggle (PC ONLY) */}
+                {!isMobilePlatform && (
+                  <div
+                    onClick={() =>
+                      handleUpdateSystemSettings({
+                        killExternalVpnOnConnect: !killExternalVpnOnConnect,
+                      })
+                    }
+                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
+                  >
+                    <div className="min-w-0 pr-1">
+                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
+                        {language === "en"
+                          ? "Close other VPN clients on connect"
+                          : "Закрывать сторонние VPN при подключении"}
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        {language === "en"
+                          ? "Automatically stops conflicting VPN/DPI clients and services before starting the tunnel"
+                          : "Автоматически завершает конфликтующие VPN/DPI-клиенты и их службы перед запуском туннеля"}
+                      </div>
+                    </div>
+                    <div
+                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
+                        killExternalVpnOnConnect ? "theme-toggle-on" : "nv-toggle-track"
+                      }`}
+                    >
+                      <div
+                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                          killExternalVpnOnConnect ? "translate-x-4" : "translate-x-0"
+                        }`}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
