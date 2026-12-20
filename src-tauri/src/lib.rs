@@ -3775,6 +3775,8 @@ fn hot_reload_or_restart_singbox(
         let _ = set_windows_system_proxy(true, routing_snapshot.local_mixed_port);
     } else if routing_snapshot.mode == "winpkfilter"
         && (old_routing.proxy_processes != routing_snapshot.proxy_processes
+            || old_routing.proxy_domains != routing_snapshot.proxy_domains
+            || old_routing.proxy_ips != routing_snapshot.proxy_ips
             || old_routing.bypass_lan != routing_snapshot.bypass_lan)
     {
         let tcp_only = profile.protocol == "ssh" || profile.protocol == "shadowtls";
@@ -3792,11 +3794,16 @@ fn hot_reload_or_restart_singbox(
         ) {
             Ok(new_wf) => {
                 let app_count = new_wf.app_count;
+                let domain_count = new_wf.domain_count;
+                let ip_count = new_wf.ip_count;
                 let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
                 rt.winpkfilter_tunnel = Some(new_wf);
                 push_log(
                     &mut rt.logs,
-                    format!("[WinpkFilter] Правила встроенного движка обновлены ({} прил.).", app_count),
+                    format!(
+                        "[WinpkFilter] Правила встроенного движка обновлены ({} прил., {} доменов, {} IP).",
+                        app_count, domain_count, ip_count
+                    ),
                 );
             }
             Err(e) => {
@@ -9129,13 +9136,14 @@ fn set_window_bg_color(
     {
         let use_acrylic = acrylic.unwrap_or(false);
         MAIN_ACRYLIC_ENABLED.store(use_acrylic, std::sync::atomic::Ordering::SeqCst);
-        if let Some(window) = app.get_webview_window("main") {
+        let bg = if use_acrylic {
+            tauri::window::Color(0, 0, 0, 0)
+        } else {
+            tauri::window::Color(r, g, b, 255)
+        };
+        for (_, window) in app.webview_windows() {
             apply_acrylic_backdrop(&window, use_acrylic);
-            if use_acrylic {
-                let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-            } else {
-                let _ = window.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
-            }
+            let _ = window.set_background_color(Some(bg));
         }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -9436,11 +9444,20 @@ async fn open_popup_window(
             .min_inner_size(min_w, min_h)
             .resizable(true)
             .decorations(false)
+            .transparent(true)
             .always_on_top(true)
             .center()
             .focused(true)
             .build()
             .map_err(|e| format!("Не удалось открыть окно: {}", e))?;
+
+        let use_acrylic = MAIN_ACRYLIC_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
+        apply_acrylic_backdrop(&win, use_acrylic);
+        if use_acrylic {
+            let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+        } else {
+            let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 255)));
+        }
 
         let (k, sw, sh) = compute_screen_scale_factor(&win);
         let max_k_w = (sw * 0.92) / width;

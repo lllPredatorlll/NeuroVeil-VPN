@@ -53,6 +53,8 @@ pub struct WinpkFilterStatus {
 pub struct WinpkFilterHandle {
     engine: Option<NativeEngineHandle>,
     pub app_count: usize,
+    pub domain_count: usize,
+    pub ip_count: usize,
     pub adapter_count: usize,
     pub relay_port: u16,
     pub driver_version: u32,
@@ -184,12 +186,16 @@ pub fn start_winpkfilter(
 
     let engine = start_native_engine(
         &routing.proxy_processes,
+        &routing.proxy_domains,
+        &routing.proxy_ips,
         socks_port,
         routing.bypass_lan,
         tcp_only,
     )?;
 
     let app_count = engine.app_rule_count;
+    let domain_count = engine.domain_rule_count;
+    let ip_count = engine.ip_rule_count;
     let adapter_count = engine.adapter_count;
     let relay_port = engine.relay_port;
     let driver_version = engine.driver_version;
@@ -197,6 +203,8 @@ pub fn start_winpkfilter(
     Ok(WinpkFilterHandle {
         engine: Some(engine),
         app_count,
+        domain_count,
+        ip_count,
         adapter_count,
         relay_port,
         driver_version,

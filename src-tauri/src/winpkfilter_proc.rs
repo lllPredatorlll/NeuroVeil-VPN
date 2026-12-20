@@ -196,6 +196,7 @@ pub struct ProcessSocketMapper {
     udp_by_ip_port: HashMap<(u32, u16), u32>,
     udp_by_port: HashMap<u16, u32>,
     pid_match_cache: HashMap<u32, bool>,
+    pid_core_cache: HashMap<u32, bool>,
     pid_parent: HashMap<u32, u32>,
     last_tcp_refresh: Instant,
     last_udp_refresh: Instant,
@@ -214,6 +215,7 @@ impl ProcessSocketMapper {
             udp_by_ip_port: HashMap::new(),
             udp_by_port: HashMap::new(),
             pid_match_cache: HashMap::new(),
+            pid_core_cache: HashMap::new(),
             pid_parent: HashMap::new(),
             last_tcp_refresh: past,
             last_udp_refresh: past,
@@ -279,6 +281,92 @@ impl ProcessSocketMapper {
             Some(p) => self.pid_matches(p),
             None => false,
         }
+    }
+
+    pub fn is_vpn_core_tcp(&mut self, local_ip: Ipv4Addr, local_port: u16) -> bool {
+        let ip_be = u32::from_ne_bytes(local_ip.octets());
+        if self.last_tcp_refresh.elapsed() >= Duration::from_millis(250) {
+            self.refresh_tcp_table();
+        }
+        let pid = self
+            .tcp_by_ip_port
+            .get(&(ip_be, local_port))
+            .copied()
+            .or_else(|| self.tcp_by_port.get(&local_port).copied());
+        match pid {
+            Some(p) => self.pid_is_vpn_core(p),
+            None => false,
+        }
+    }
+
+    pub fn is_vpn_core_udp(&mut self, local_ip: Ipv4Addr, local_port: u16) -> bool {
+        let ip_be = u32::from_ne_bytes(local_ip.octets());
+        if self.last_udp_refresh.elapsed() >= Duration::from_millis(250) {
+            self.refresh_udp_table();
+        }
+        let pid = self
+            .udp_by_ip_port
+            .get(&(ip_be, local_port))
+            .copied()
+            .or_else(|| self.udp_by_ip_port.get(&(0, local_port)).copied())
+            .or_else(|| self.udp_by_port.get(&local_port).copied());
+        match pid {
+            Some(p) => self.pid_is_vpn_core(p),
+            None => false,
+        }
+    }
+
+    fn pid_is_vpn_core(&mut self, pid: u32) -> bool {
+        if pid == 0 || pid == 4 {
+            return false;
+        }
+        if pid == self.self_pid {
+            return true;
+        }
+        if self.last_pid_refresh.elapsed() >= Duration::from_secs(5) {
+            self.pid_core_cache.clear();
+        }
+        if let Some(&cached) = self.pid_core_cache.get(&pid) {
+            return cached;
+        }
+        let is_core = Self::pid_query_exe_name(pid)
+            .map(|name| is_never_match_exe(&name))
+            .unwrap_or(false);
+        if self.pid_core_cache.len() > 2048 {
+            self.pid_core_cache.clear();
+        }
+        self.pid_core_cache.insert(pid, is_core);
+        is_core
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn pid_query_exe_name(_pid: u32) -> Option<String> {
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    fn pid_query_exe_name(pid: u32) -> Option<String> {
+        use std::ffi::c_void;
+        let h = unsafe { win32::OpenProcess(win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            win32::QueryFullProcessImageNameW(h as *mut c_void, 0, buf.as_mut_ptr(), &mut len)
+        };
+        unsafe {
+            win32::CloseHandle(h);
+        }
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
     }
 
     fn pid_matches(&mut self, pid: u32) -> bool {

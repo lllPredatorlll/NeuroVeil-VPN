@@ -5138,15 +5138,16 @@ export default function App() {
         style={{
           ...cssVarsStyle,
           opacity: overlayMode ? 1 : windowOpacity / 100,
+          borderColor: overlayMode ? undefined : "var(--color-accent-border)",
         }}
         className={
           overlayMode
             ? `fixed inset-0 z-50 flex flex-col h-screen w-screen overflow-hidden mobile-safe-bottom ${
                 isLightTheme ? "text-slate-900" : "text-slate-100"
               } select-none bg-[#090d16]`
-            : `flex flex-col h-screen w-screen overflow-hidden ${
+            : `nv-popup-window flex flex-col h-screen w-screen overflow-hidden ${
                 isLightTheme ? "text-slate-900" : "text-slate-100"
-              } select-none bg-[#090d16] border border-cyan-500/40 rounded-xl shadow-2xl relative`
+              } select-none bg-[#090d16] border rounded-xl shadow-2xl relative`
         }
       >
         {/* Top Titlebar: Mobile Fullscreen Overlay Header or Desktop Floating Popup Header */}

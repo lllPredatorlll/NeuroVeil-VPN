@@ -1229,13 +1229,66 @@ body:has([data-theme="crystal_acrylic"]) {
 [data-theme="crystal_acrylic"] .nv-vps-card,
 [data-theme="crystal_acrylic"] .soft-edge-block,
 [data-theme="crystal_acrylic"] .bg-\[\#111827\],
+[data-theme="crystal_acrylic"] .bg-\[\#11192e\],
+[data-theme="crystal_acrylic"] .bg-\[\#0d1322\],
+[data-theme="crystal_acrylic"] .bg-\[\#0d1424\],
+[data-theme="crystal_acrylic"] .bg-\[\#0e1526\],
+[data-theme="crystal_acrylic"] .bg-\[\#0f172a\],
+[data-theme="crystal_acrylic"] .bg-\[\#0b1220\]\/90,
+[data-theme="crystal_acrylic"] .bg-\[\#131c31\]\/90,
 [data-theme="crystal_acrylic"] .bg-\[\#131c31\]\/80,
-[data-theme="crystal_acrylic"] .bg-\[\#131c31\] {
+[data-theme="crystal_acrylic"] .bg-\[\#131c31\],
+[data-theme="crystal_acrylic"] .bg-\[\#131d33\],
+[data-theme="crystal_acrylic"] .bg-slate-900,
+[data-theme="crystal_acrylic"] .bg-slate-900\/95,
+[data-theme="crystal_acrylic"] .bg-slate-900\/90,
+[data-theme="crystal_acrylic"] .bg-slate-900\/80,
+[data-theme="crystal_acrylic"] .bg-slate-900\/70 {
   background: rgba(0, 0, 0, 0.24) !important;
-  border: 1px solid rgba(255, 255, 255, 0.11) !important;
+  border-color: rgba(255, 255, 255, 0.11) !important;
   box-shadow:
     0 6px 22px -12px rgba(0, 0, 0, 0.45),
     inset 0 1px 0 0 rgba(255, 255, 255, 0.10) !important;
+}
+
+[data-theme="crystal_acrylic"] .bg-\[\#060911\],
+[data-theme="crystal_acrylic"] .bg-\[\#070a12\],
+[data-theme="crystal_acrylic"] .bg-\[\#070a12\]\/80,
+[data-theme="crystal_acrylic"] .bg-\[\#070a12\]\/70,
+[data-theme="crystal_acrylic"] .bg-\[\#070b14\],
+[data-theme="crystal_acrylic"] .bg-\[\#080c15\],
+[data-theme="crystal_acrylic"] .bg-\[\#080d19\],
+[data-theme="crystal_acrylic"] .bg-\[\#090d18\],
+[data-theme="crystal_acrylic"] .bg-\[\#090e1c\],
+[data-theme="crystal_acrylic"] .bg-\[\#0a0f1d\],
+[data-theme="crystal_acrylic"] .bg-\[\#0c1220\],
+[data-theme="crystal_acrylic"] .bg-\[\#0c1222\],
+[data-theme="crystal_acrylic"] .bg-\[\#0e1628\],
+[data-theme="crystal_acrylic"] .bg-\[\#060c18\],
+[data-theme="crystal_acrylic"] .bg-\[\#050811\],
+[data-theme="crystal_acrylic"] .bg-\[\#030712\],
+[data-theme="crystal_acrylic"] .bg-\[\#0b101d\],
+[data-theme="crystal_acrylic"] .bg-slate-900\/60,
+[data-theme="crystal_acrylic"] .bg-slate-900\/50,
+[data-theme="crystal_acrylic"] .bg-slate-900\/40,
+[data-theme="crystal_acrylic"] .bg-slate-950,
+[data-theme="crystal_acrylic"] .bg-slate-950\/80,
+[data-theme="crystal_acrylic"] .bg-slate-950\/60,
+[data-theme="crystal_acrylic"] .bg-slate-950\/50,
+[data-theme="crystal_acrylic"] .bg-slate-950\/40 {
+  background: rgba(0, 0, 0, 0.20) !important;
+  border-color: rgba(255, 255, 255, 0.10) !important;
+}
+
+[data-theme="crystal_acrylic"].nv-popup-window {
+  background: rgba(0, 0, 0, 0.36) !important;
+  background-color: rgba(0, 0, 0, 0.36) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+
+[data-theme="crystal_acrylic"] .toast-notice.bg-slate-900\/95 {
+  background: rgba(14, 14, 18, 0.90) !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
 }
 
 [data-theme="crystal_acrylic"] .bg-slate-800,

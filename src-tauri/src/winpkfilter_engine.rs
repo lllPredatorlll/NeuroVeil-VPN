@@ -10,10 +10,10 @@
 //! - Matching IPv4 UDP flows are forwarded over SOCKS5 `UDP ASSOCIATE` to `sing-box`, with
 //!   reply datagrams synthesized into valid Ethernet+IPv4+UDP frames and injected via `send_to_mstcp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -303,11 +303,281 @@ pub fn build_udp_reply_frame(
     Some(frame_len)
 }
 
+pub fn normalize_domain_suffix(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once(':') {
+        s = host.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("*.") {
+        s = rest.to_string();
+    }
+    let trimmed = s.trim_matches('.').trim();
+    if trimmed.is_empty()
+        || trimmed.contains(' ')
+        || trimmed.parse::<Ipv4Addr>().is_ok()
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn parse_ipv4_cidr(raw: &str) -> Option<(u32, u32)> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some((ip_str, prefix_str)) = t.split_once('/') {
+        let ip = ip_str.trim().parse::<Ipv4Addr>().ok()?;
+        let prefix = prefix_str.trim().parse::<u32>().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        let mask = if prefix == 0 {
+            0u32
+        } else {
+            !0u32 << (32 - prefix)
+        };
+        Some((u32::from(ip) & mask, mask))
+    } else {
+        let ip = t.parse::<Ipv4Addr>().ok()?;
+        Some((u32::from(ip), !0u32))
+    }
+}
+
+pub fn domain_matches_list(domain_lower: &str, suffixes: &[String]) -> bool {
+    let d = domain_lower.trim_end_matches('.');
+    if d.is_empty() {
+        return false;
+    }
+    for s in suffixes {
+        if d == s {
+            return true;
+        }
+        if d.len() > s.len()
+            && d.ends_with(s.as_str())
+            && d.as_bytes()[d.len() - s.len() - 1] == b'.'
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut next_pos = None;
+    let mut jumps = 0u8;
+
+    while pos < pkt.len() {
+        let len = pkt[pos];
+        if len == 0 {
+            pos += 1;
+            break;
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= pkt.len() || jumps >= 8 {
+                return None;
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
+            if ptr >= pkt.len() {
+                return None;
+            }
+            if next_pos.is_none() {
+                next_pos = Some(pos + 2);
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let l = len as usize;
+        pos += 1;
+        if pos + l > pkt.len() {
+            return None;
+        }
+        if let Ok(lbl) = std::str::from_utf8(&pkt[pos..pos + l]) {
+            labels.push(lbl.to_ascii_lowercase());
+        } else {
+            return None;
+        }
+        pos += l;
+    }
+
+    let name = labels.join(".");
+    Some((name, next_pos.unwrap_or(pos)))
+}
+
+/// Extract lowercase queried domain from a UDP DNS packet (QR == 0 query).
+pub fn parse_dns_qname(dns_payload: &[u8]) -> Option<String> {
+    if dns_payload.len() < 17 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([dns_payload[2], dns_payload[3]]);
+    if (flags & 0x8000) != 0 {
+        return None; // Not a query
+    }
+    let qdcount = u16::from_be_bytes([dns_payload[4], dns_payload[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let (name, _) = read_dns_name(dns_payload, 12)?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Extract (question_name, IPv4 A records) from a UDP DNS response (QR == 1).
+pub fn parse_dns_a_records(dns_payload: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
+    if dns_payload.len() < 17 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([dns_payload[2], dns_payload[3]]);
+    if (flags & 0x8000) == 0 {
+        return None; // Not a response
+    }
+    let qdcount = u16::from_be_bytes([dns_payload[4], dns_payload[5]]) as usize;
+    let ancount = u16::from_be_bytes([dns_payload[6], dns_payload[7]]) as usize;
+    if qdcount == 0 || ancount == 0 {
+        return None;
+    }
+
+    let mut pos = 12usize;
+    let mut first_qname = String::new();
+    for qi in 0..qdcount {
+        let (qname, after) = read_dns_name(dns_payload, pos)?;
+        if qi == 0 {
+            first_qname = qname;
+        }
+        pos = after + 4; // QTYPE + QCLASS
+        if pos > dns_payload.len() {
+            return None;
+        }
+    }
+
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        let (_, after) = read_dns_name(dns_payload, pos)?;
+        if after + 10 > dns_payload.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([dns_payload[after], dns_payload[after + 1]]);
+        let rclass = u16::from_be_bytes([dns_payload[after + 2], dns_payload[after + 3]]);
+        let rdlen = u16::from_be_bytes([dns_payload[after + 8], dns_payload[after + 9]]) as usize;
+        let rdata_start = after + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > dns_payload.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                dns_payload[rdata_start],
+                dns_payload[rdata_start + 1],
+                dns_payload[rdata_start + 2],
+                dns_payload[rdata_start + 3],
+            );
+            ips.push(ip);
+        }
+        pos = rdata_end;
+    }
+
+    Some((first_qname, ips))
+}
+
+struct ProxyTargetSet {
+    domain_suffixes: Vec<String>,
+    cidrs: Vec<(u32, u32)>,
+    dynamic_ips: RwLock<HashSet<Ipv4Addr>>,
+}
+
+impl ProxyTargetSet {
+    fn new(raw_domains: &[String], raw_ips: &[String]) -> Self {
+        let mut domain_suffixes = Vec::new();
+        let mut seen = HashSet::new();
+        for d in raw_domains {
+            if let Some(norm) = normalize_domain_suffix(d) {
+                if seen.insert(norm.clone()) {
+                    domain_suffixes.push(norm);
+                }
+            }
+        }
+        let mut cidrs = Vec::new();
+        for ip_raw in raw_ips {
+            if let Some(c) = parse_ipv4_cidr(ip_raw) {
+                cidrs.push(c);
+            }
+        }
+        Self {
+            domain_suffixes,
+            cidrs,
+            dynamic_ips: RwLock::new(HashSet::new()),
+        }
+    }
+
+    fn has_domains(&self) -> bool {
+        !self.domain_suffixes.is_empty()
+    }
+
+    fn has_ip_or_domain_rules(&self) -> bool {
+        !self.domain_suffixes.is_empty() || !self.cidrs.is_empty()
+    }
+
+    fn matches_ip(&self, ip: Ipv4Addr) -> bool {
+        if !self.cidrs.is_empty() {
+            let ip_u = u32::from(ip);
+            for &(net, mask) in &self.cidrs {
+                if (ip_u & mask) == net {
+                    return true;
+                }
+            }
+        }
+        if !self.domain_suffixes.is_empty() {
+            if let Ok(guard) = self.dynamic_ips.read() {
+                if guard.contains(&ip) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_dns_ips(&self, ips: &[Ipv4Addr], bypass_lan: bool) {
+        if ips.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.dynamic_ips.write() {
+            if guard.len() > 8192 {
+                guard.clear();
+            }
+            for &ip in ips {
+                if !is_lan_or_special_v4(ip, bypass_lan) {
+                    guard.insert(ip);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct NativeEngineHandle {
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     pub app_rule_count: usize,
+    pub domain_rule_count: usize,
+    pub ip_rule_count: usize,
     pub adapter_count: usize,
     pub relay_port: u16,
     pub driver_version: u32,
@@ -342,6 +612,8 @@ impl Drop for NativeEngineHandle {
 #[cfg(not(target_os = "windows"))]
 pub fn start_native_engine(
     _proxy_processes: &[String],
+    _proxy_domains: &[String],
+    _proxy_ips: &[String],
     _socks_port: u16,
     _bypass_lan: bool,
     _tcp_only: bool,
@@ -352,6 +624,8 @@ pub fn start_native_engine(
 #[cfg(target_os = "windows")]
 pub fn start_native_engine(
     proxy_processes: &[String],
+    proxy_domains: &[String],
+    proxy_ips: &[String],
     socks_port: u16,
     bypass_lan: bool,
     tcp_only: bool,
@@ -396,6 +670,9 @@ pub fn start_native_engine(
         .iter()
         .filter(|s| !s.trim().is_empty())
         .count();
+    let proxy_targets = Arc::new(ProxyTargetSet::new(proxy_domains, proxy_ips));
+    let domain_rule_count = proxy_targets.domain_suffixes.len();
+    let ip_rule_count = proxy_targets.cidrs.len();
 
     // 2. Build dedicated Tokio runtime for TCP + UDP SOCKS5 relaying
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -456,6 +733,10 @@ pub fn start_native_engine(
     let nat_for_tcp = nat_table.clone();
     let stop_for_tcp = stop_flag.clone();
     let stop_for_udp = stop_flag.clone();
+    let stop_for_dns = stop_flag.clone();
+    let targets_for_thread = proxy_targets.clone();
+    let targets_for_udp = proxy_targets.clone();
+    let targets_for_dns = proxy_targets.clone();
     let event_ptrs_usize: Vec<(usize, usize)> = event_handles
         .into_iter()
         .map(|(h, ev)| (h, ev as usize))
@@ -464,6 +745,46 @@ pub fn start_native_engine(
     let worker = std::thread::Builder::new()
         .name("nv-winpkfilter".to_string())
         .spawn(move || {
+            // Seed & refresh IPv4 cache for `proxy_domains` asynchronously (handles DoH browsers too)
+            let dns_task = if targets_for_dns.has_domains() {
+                let tset = targets_for_dns.clone();
+                let sflag = stop_for_dns.clone();
+                Some(rt.spawn(async move {
+                    loop {
+                        let domains = tset.domain_suffixes.clone();
+                        for d in domains {
+                            if sflag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            for candidate in [d.clone(), format!("www.{}", d)] {
+                                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    tokio::net::lookup_host((candidate.as_str(), 443)),
+                                )
+                                .await
+                                {
+                                    let v4s: Vec<Ipv4Addr> = addrs
+                                        .filter_map(|sa| match sa.ip() {
+                                            std::net::IpAddr::V4(ip) => Some(ip),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    tset.record_dns_ips(&v4s, bypass_lan);
+                                }
+                            }
+                        }
+                        for _ in 0..120 {
+                            if sflag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
             // Spawn TCP accept loop inside Tokio runtime
             let tcp_task = rt.spawn(async move {
                 loop {
@@ -596,6 +917,7 @@ pub fn start_native_engine(
                             let app_port = msg.app_port;
                             let stop_inner = stop_for_udp.clone();
                             let tx_h = tx_handle.clone();
+                            let targets_inner = targets_for_udp.clone();
 
                             tokio::spawn(async move {
                                 let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
@@ -670,6 +992,14 @@ pub fn start_native_engine(
                                             let src_ip = Ipv4Addr::new(recv_buf[4], recv_buf[5], recv_buf[6], recv_buf[7]);
                                             let src_port = u16::from_be_bytes([recv_buf[8], recv_buf[9]]);
                                             let payload = &recv_buf[10..n];
+                                            // Capture IPv4 A records for matching proxy_domains BEFORE handing reply to the app
+                                            if src_port == 53 && targets_inner.has_domains() {
+                                                if let Some((qname, ips)) = parse_dns_a_records(payload) {
+                                                    if domain_matches_list(&qname, &targets_inner.domain_suffixes) {
+                                                        targets_inner.record_dns_ips(&ips, bypass_lan);
+                                                    }
+                                                }
+                                            }
                                             if let Some(frame_len) = build_udp_reply_frame(
                                                 gw_mac,
                                                 app_mac,
@@ -822,8 +1152,15 @@ pub fn start_native_engine(
                                 continue;
                             }
 
-                            // Direction 3: New SYN from a matched app process
-                            if is_syn && !proc_mapper.is_empty() && proc_mapper.matches_tcp(src_ip, src_port) {
+                            // Direction 3: New SYN from a matched app process OR matching proxy_domains / proxy_ips
+                            let match_by_proc =
+                                !proc_mapper.is_empty() && proc_mapper.matches_tcp(src_ip, src_port);
+                            let match_by_target = is_syn
+                                && !match_by_proc
+                                && targets_for_thread.has_ip_or_domain_rules()
+                                && targets_for_thread.matches_ip(dst_ip)
+                                && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
+                            if is_syn && (match_by_proc || match_by_target) {
                                 let new_nat = nat_table
                                     .lock()
                                     .ok()
@@ -856,27 +1193,40 @@ pub fn start_native_engine(
                                 driver.send_to_adapter(ad_handle, &mut buf);
                                 continue;
                             }
-                            if udp_len >= 8
-                                && l4 + udp_len <= pkt_len
-                                && !proc_mapper.is_empty()
-                                && proc_mapper.matches_udp(src_ip, src_port)
-                            {
-                                let mut gw_mac = [0u8; 6];
-                                let mut app_mac = [0u8; 6];
-                                gw_mac.copy_from_slice(&buf.ibuffer[0..6]);
-                                app_mac.copy_from_slice(&buf.ibuffer[6..12]);
-                                let payload = buf.ibuffer[l4 + 8..l4 + udp_len].to_vec();
-                                let _ = udp_tx.try_send(UdpOutMsg {
-                                    adapter_handle: ad_handle,
-                                    app_mac,
-                                    gw_mac,
-                                    app_ip: src_ip,
-                                    app_port: src_port,
-                                    dst_ip,
-                                    dst_port,
-                                    payload,
-                                });
-                                continue;
+                            if udp_len >= 8 && l4 + udp_len <= pkt_len {
+                                let payload_slice = &buf.ibuffer[l4 + 8..l4 + udp_len];
+                                let match_by_proc = !proc_mapper.is_empty()
+                                    && proc_mapper.matches_udp(src_ip, src_port);
+                                let match_by_dns = !match_by_proc
+                                    && dst_port == 53
+                                    && targets_for_thread.has_domains()
+                                    && parse_dns_qname(payload_slice)
+                                        .map(|q| domain_matches_list(&q, &targets_for_thread.domain_suffixes))
+                                        .unwrap_or(false)
+                                    && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
+                                let match_by_target = !match_by_proc
+                                    && !match_by_dns
+                                    && targets_for_thread.has_ip_or_domain_rules()
+                                    && targets_for_thread.matches_ip(dst_ip)
+                                    && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
+                                if match_by_proc || match_by_dns || match_by_target {
+                                    let mut gw_mac = [0u8; 6];
+                                    let mut app_mac = [0u8; 6];
+                                    gw_mac.copy_from_slice(&buf.ibuffer[0..6]);
+                                    app_mac.copy_from_slice(&buf.ibuffer[6..12]);
+                                    let payload = payload_slice.to_vec();
+                                    let _ = udp_tx.try_send(UdpOutMsg {
+                                        adapter_handle: ad_handle,
+                                        app_mac,
+                                        gw_mac,
+                                        app_ip: src_ip,
+                                        app_port: src_port,
+                                        dst_ip,
+                                        dst_port,
+                                        payload,
+                                    });
+                                    continue;
+                                }
                             }
                         }
 
@@ -889,6 +1239,9 @@ pub fn start_native_engine(
             // CRITICAL shutdown ordering: restore pass-through modes BEFORE tearing down driver handle,
             // and abort async relay tasks before dropping Tokio runtime so no dangling tx_handle remains.
             driver.reset_all_modes();
+            if let Some(dt) = dns_task {
+                dt.abort();
+            }
             tcp_task.abort();
             udp_task.abort();
             rt.shutdown_timeout(Duration::from_millis(500));
@@ -900,6 +1253,8 @@ pub fn start_native_engine(
         stop_flag,
         worker: Some(worker),
         app_rule_count,
+        domain_rule_count,
+        ip_rule_count,
         adapter_count,
         relay_port,
         driver_version,
@@ -919,6 +1274,37 @@ mod tests {
         assert!(is_lan_or_special_v4(Ipv4Addr::new(10, 0, 0, 5), true));
         assert!(is_lan_or_special_v4(Ipv4Addr::new(172, 16, 0, 1), true));
         assert!(!is_lan_or_special_v4(Ipv4Addr::new(1, 1, 1, 1), true));
+    }
+
+    #[test]
+    fn test_domain_and_dns_parsing() {
+        assert_eq!(normalize_domain_suffix("*.Bungie.net/"), Some("bungie.net".to_string()));
+        assert_eq!(normalize_domain_suffix("https://deadorbit.net/path"), Some("deadorbit.net".to_string()));
+        assert_eq!(normalize_domain_suffix("1.2.3.4"), None);
+        let list = vec!["bungie.net".to_string()];
+        assert!(domain_matches_list("bungie.net", &list));
+        assert!(domain_matches_list("api.bungie.net", &list));
+        assert!(!domain_matches_list("notbungie.net", &list));
+
+        let query: Vec<u8> = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            3, b'a', b'p', b'i', 6, b'b', b'u', b'n', b'g', b'i', b'e', 3, b'n', b'e', b't', 0,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        assert_eq!(parse_dns_qname(&query), Some("api.bungie.net".to_string()));
+        assert_eq!(parse_dns_a_records(&query), None);
+
+        let mut resp = query.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 0x01; // ANCOUNT = 1
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+            104, 18, 22, 33,
+        ]);
+        let (qname, ips) = parse_dns_a_records(&resp).unwrap();
+        assert_eq!(qname, "api.bungie.net");
+        assert_eq!(ips, vec![Ipv4Addr::new(104, 18, 22, 33)]);
     }
 
     #[test]
