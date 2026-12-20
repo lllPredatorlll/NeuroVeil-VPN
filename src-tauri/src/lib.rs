@@ -8870,16 +8870,20 @@ fn app_minimize(window: tauri::WebviewWindow) {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn compute_screen_scale_factor(window: &tauri::WebviewWindow) -> (f64, f64, f64) {
+    // Prefer the primary monitor so dragging the window onto a secondary or portrait monitor
+    // keeps a consistent scale factor and never mismatches window size vs WebView2 zoom.
     let mon = window
-        .current_monitor()
+        .primary_monitor()
         .ok()
         .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
+        .or_else(|| window.current_monitor().ok().flatten());
     if let Some(m) = mon {
         let sf = m.scale_factor().max(0.5);
         let sw = m.size().width as f64 / sf;
         let sh = m.size().height as f64 / sf;
-        let ratio = (sw / 1920.0).min(sh / 1080.0);
+        let long_side = sw.max(sh);
+        let short_side = sw.min(sh);
+        let ratio = (long_side / 1920.0).min(short_side / 1080.0);
         let k = (0.5 + 0.5 * ratio).clamp(0.84, 1.32);
         return (k, sw, sh);
     }
@@ -9161,6 +9165,7 @@ async fn set_sidebar_expanded(
         };
 
         let (k, sw, _sh) = compute_main_window_scale(&window, user_scale);
+        let _ = window.set_zoom(k);
         let target_base_w = if expanded {
             MAIN_BASE_WIDTH_EXPANDED
         } else {
@@ -9242,6 +9247,7 @@ async fn set_sidebar_expanded(
         let _ = window.set_size(final_size);
         let _ = window.set_min_size(Some(final_size));
         let _ = window.set_max_size(Some(final_size));
+        let _ = window.set_zoom(k);
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
