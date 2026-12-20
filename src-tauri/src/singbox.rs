@@ -1320,6 +1320,20 @@ pub fn generate_singbox_config_with_port(
     generate_singbox_config_internal(profile, routing, override_port, false)
 }
 
+pub fn desktop_routing_needs_sniff(routing: &RoutingConfig) -> bool {
+    if !routing.split_tunneling {
+        return false;
+    }
+    if routing.mode == "winpkfilter" {
+        return routing.direct_domains.iter().any(|d| !d.trim().is_empty());
+    }
+    if routing.default_outbound == "direct" {
+        routing.proxy_domains.iter().any(|d| !d.trim().is_empty())
+    } else {
+        routing.direct_domains.iter().any(|d| !d.trim().is_empty())
+    }
+}
+
 pub fn generate_singbox_config_internal(
     profile: &VpnProfile,
     routing: &RoutingConfig,
@@ -1670,9 +1684,9 @@ pub fn generate_singbox_config_with_bridge(
             1400
         };
         let tun_stack = match routing.tun_stack.trim().to_ascii_lowercase().as_str() {
-            "mixed" => "mixed",
+            "gvisor" => "gvisor",
             "system" => "system",
-            _ => "gvisor",
+            _ => "mixed",
         };
         let udp_secs = if routing.udp_timeout_secs == 0 {
             1200
@@ -1840,7 +1854,13 @@ pub fn generate_singbox_config_with_bridge(
         }),
     ];
 
-    let final_target = if routing.split_tunneling && routing.default_outbound == "direct" {
+    // In WinpkFilter mode, only explicitly listed apps enter sing-box via ProxiFyre;
+    // all other Windows apps bypass both ProxiFyre and sing-box natively.
+    // Therefore sing-box's default outbound must always be "proxy" (while direct_domains /
+    // direct_ips / bypass_lan still route direct inside proxied apps).
+    let final_target = if routing.mode == "winpkfilter" {
+        "proxy"
+    } else if routing.split_tunneling && routing.default_outbound == "direct" {
         "direct"
     } else {
         "proxy"
@@ -1979,28 +1999,46 @@ pub fn generate_singbox_config_with_bridge(
             "rule_set": "proxy-proc-ip-rules",
             "outbound": "proxy"
         }));
-        route_rules.push(json!({
-            "port": 53,
-            "action": "hijack-dns"
-        }));
-        // Scope sniff strictly to TCP (HTTP/TLS SNI) and QUIC/DNS UDP ports [443, 8443, 53, 853]
-        // so encrypted game/voice UDP ports (BigWorld 20014 / 32800-32900, CS2, Dota, STUN, etc.)
-        // pass through with 0ms delay and zero risk of false-positive DNS hijack.
-        route_rules.push(json!({
-            "network": "tcp",
-            "action": "sniff",
-            "timeout": "100ms"
-        }));
-        route_rules.push(json!({
-            "network": "udp",
-            "port": [443, 8443, 53, 853],
-            "action": "sniff",
-            "timeout": "100ms"
-        }));
-        route_rules.push(json!({
-            "protocol": "dns",
-            "action": "hijack-dns"
-        }));
+        // In whitelist mode (default_outbound == "direct"), do NOT hijack arbitrary external
+        // port-53 DNS servers used by non-tunneled apps (ISP, corporate, game resolvers).
+        // System/browser DNS sent to TUN gateway 172.19.0.2:53 is still hijacked above.
+        let whitelist_mode =
+            routing.mode != "winpkfilter" && routing.split_tunneling && final_target == "direct";
+        if !whitelist_mode {
+            route_rules.push(json!({
+                "port": 53,
+                "action": "hijack-dns"
+            }));
+        }
+        // Scope sniff strictly to HTTP/TLS TCP and QUIC/DNS UDP ports with a short 50ms timeout,
+        // and only when active domain rules can actually affect routing. This avoids stalling
+        // server-speaks-first protocols (SSH, SMTP, DB, games) and non-tunneled direct apps.
+        if desktop_routing_needs_sniff(routing) {
+            route_rules.push(json!({
+                "network": "tcp",
+                "action": "sniff",
+                "sniffer": ["http", "tls"],
+                "timeout": "50ms"
+            }));
+            let udp_sniffers = if whitelist_mode {
+                json!(["quic"])
+            } else {
+                json!(["quic", "dns"])
+            };
+            route_rules.push(json!({
+                "network": "udp",
+                "port": if whitelist_mode { json!([443, 8443]) } else { json!([443, 8443, 53, 853]) },
+                "action": "sniff",
+                "sniffer": udp_sniffers,
+                "timeout": "50ms"
+            }));
+        }
+        if !whitelist_mode {
+            route_rules.push(json!({
+                "protocol": "dns",
+                "action": "hijack-dns"
+            }));
+        }
         route_rules.push(json!({
             "domain_suffix": [
                 "steamcontent.com",
@@ -3003,7 +3041,13 @@ pub fn generate_multi_singbox_config(
         "server": "dns-direct"
     })];
 
-    let final_target = if routing.split_tunneling && routing.default_outbound == "direct" {
+    // In WinpkFilter mode, only explicitly listed apps enter sing-box via ProxiFyre;
+    // all other Windows apps bypass both ProxiFyre and sing-box natively.
+    // Therefore sing-box's default outbound must always be "proxy" (while direct_domains /
+    // direct_ips / bypass_lan still route direct inside proxied apps).
+    let final_target = if routing.mode == "winpkfilter" {
+        "proxy"
+    } else if routing.split_tunneling && routing.default_outbound == "direct" {
         "direct"
     } else {
         "proxy"
@@ -6646,7 +6690,7 @@ PersistentKeepalive = 25
             .find(|i| i["tag"] == "tun-in")
             .expect("tun-in must exist");
         assert_eq!(tun_in["mtu"], json!(1500));
-        assert_eq!(tun_in["stack"], json!("gvisor"));
+        assert_eq!(tun_in["stack"], json!("mixed"));
         assert_eq!(tun_in["udp_timeout"], json!("20m"));
         assert_eq!(tun_in["udp_nat_max"], json!(0));
 

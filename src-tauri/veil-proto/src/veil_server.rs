@@ -2,11 +2,11 @@ use crate::obscure::h2_send_all;
 use crate::veil_core::{
     build_server_tls_config, decode_quic_udp_datagram, decode_udp_frame_payload,
     decode_veil_secret, encode_quic_udp_datagram, encode_udp_frame_payload,
-    generate_self_signed_tls_material, read_frame_async, write_framed_async, FrameDecoder,
-    ReplayCache, SmartPadder, TargetAddr, AUTH_HEADER_NAME, CMD_TCP_CONNECT, CMD_UDP_RELAY,
-    DECOY_HTML_PAGE, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE, FRAME_UDP, MODE_OBSCURE_H2,
-    MODE_OBSCURE_SPLIT, MODE_VEIL_QUIC, MODE_VEIL_STEALTH_H2, STATUS_BLOCKED, STATUS_ERR,
-    STATUS_OK, VEIL_PROTO_VERSION,
+    generate_self_signed_tls_material, is_blocked_private_ip, read_frame_async, write_framed_async,
+    FrameDecoder, ReplayCache, SmartPadder, TargetAddr, AUTH_HEADER_NAME, AUTH_HEADER_NAME_ALT,
+    CMD_TCP_CONNECT, CMD_UDP_RELAY, DECOY_HTML_PAGE, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE,
+    FRAME_UDP, MODE_OBSCURE_H2, MODE_OBSCURE_SPLIT, MODE_VEIL_QUIC, MODE_VEIL_STEALTH_H2,
+    STATUS_BLOCKED, STATUS_ERR, STATUS_OK, VEIL_PROTO_VERSION,
 };
 use bytes::{Bytes, BytesMut};
 use h2::server;
@@ -55,6 +55,7 @@ pub struct VeilServerConfig {
     pub enable_udp_quic: bool,
     pub block_ru: bool,
     pub padding: bool,
+    pub allow_private_targets: bool,
 }
 
 pub struct RunningVeilServer {
@@ -81,12 +82,113 @@ struct ServerShared {
     mode: VeilServerMode,
     block_ru: bool,
     padding: bool,
+    allow_private_targets: bool,
     replay: ReplayCache,
+    dns_cache: DnsCache,
     split_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>>,
+    closed_split_sids: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
+const MAX_SPLIT_SESSIONS: usize = 256;
 const MAX_SPLIT_PENDING_CHUNKS: usize = 64;
 const MAX_SPLIT_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
+const DNS_CACHE_MAX_ENTRIES: usize = 1024;
+
+struct DnsCache {
+    entries: Mutex<HashMap<(String, u16), (SocketAddr, Instant)>>,
+}
+
+impl DnsCache {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn resolve(&self, target: &TargetAddr, allow_private: bool) -> Result<SocketAddr, String> {
+        let sa = match target {
+            TargetAddr::Ipv4(ip, port) => SocketAddr::new(IpAddr::V4(*ip), *port),
+            TargetAddr::Ipv6(ip, port) => SocketAddr::new(IpAddr::V6(*ip), *port),
+            TargetAddr::Domain(host, port) => {
+                let key = (host.trim().to_ascii_lowercase(), *port);
+                let now = Instant::now();
+                if let Ok(guard) = self.entries.lock() {
+                    if let Some((cached, ts)) = guard.get(&key) {
+                        if now.duration_since(*ts) < DNS_CACHE_TTL {
+                            let sa = *cached;
+                            if !allow_private && is_blocked_private_ip(sa.ip()) {
+                                return Err("blocked private target IP".to_string());
+                            }
+                            return Ok(sa);
+                        }
+                    }
+                }
+                let resolved = target.resolve_socket_addr().await?;
+                if let Ok(mut guard) = self.entries.lock() {
+                    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                        guard.retain(|_, (_, ts)| now.duration_since(*ts) < DNS_CACHE_TTL);
+                        if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                            guard.clear();
+                        }
+                    }
+                    guard.insert(key, (resolved, now));
+                }
+                resolved
+            }
+        };
+        if !allow_private && is_blocked_private_ip(sa.ip()) {
+            return Err("blocked private target IP".to_string());
+        }
+        Ok(sa)
+    }
+}
+
+fn is_valid_split_sid(sid: &str) -> bool {
+    (8..=64).contains(&sid.len())
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+async fn connect_target_tcp(
+    shared: &ServerShared,
+    target: &TargetAddr,
+) -> Result<TcpStream, u8> {
+    if shared.block_ru && target.is_ru_domain() {
+        return Err(STATUS_BLOCKED);
+    }
+    let sa = match shared.dns_cache.resolve(target, shared.allow_private_targets).await {
+        Ok(a) => a,
+        Err(e) if e.contains("blocked private") => return Err(STATUS_BLOCKED),
+        Err(_) => return Err(STATUS_ERR),
+    };
+    let remote = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(sa)).await {
+        Ok(Ok(s)) => s,
+        _ => return Err(STATUS_ERR),
+    };
+    let _ = remote.set_nodelay(true);
+    Ok(remote)
+}
+
+async fn bind_udp_pair() -> Option<(Option<Arc<UdpSocket>>, Option<Arc<UdpSocket>>)> {
+    let v4 = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+        .await
+        .ok()
+        .map(Arc::new);
+    let v6 = UdpSocket::bind(SocketAddr::new(
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        0,
+    ))
+    .await
+    .ok()
+    .map(Arc::new);
+    if v4.is_none() && v6.is_none() {
+        None
+    } else {
+        Some((v4, v6))
+    }
+}
 
 impl ServerShared {
     fn allowed_h2_modes(&self) -> Vec<u8> {
@@ -99,32 +201,51 @@ impl ServerShared {
         }
     }
 
-    fn get_or_create_split_session(&self, sid: &str) -> Option<Arc<Mutex<SplitSession>>> {
-        let mut map = self.split_sessions.lock().ok()?;
-        if map.len() > 256 {
+    fn get_or_create_split_session(self: &Arc<Self>, sid: &str) -> Option<Arc<Mutex<SplitSession>>> {
+        if !is_valid_split_sid(sid) {
+            return None;
+        }
+        if let Ok(mut closed) = self.closed_split_sids.lock() {
             let now = Instant::now();
+            if closed.len() > 256 {
+                closed.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(30));
+            }
+            if let Some(ts) = closed.get(sid) {
+                if now.duration_since(*ts) < Duration::from_secs(30) {
+                    return None; // prevent late POST from spawning zombie session
+                }
+            }
+        }
+        let mut map = self.split_sessions.lock().ok()?;
+        let now = Instant::now();
+        if map.len() >= MAX_SPLIT_SESSIONS {
             map.retain(|_, s| {
                 s.lock()
-                    .map(|g| now.duration_since(g.created_at) < Duration::from_secs(600))
+                    .map(|g| now.duration_since(g.created_at) < Duration::from_secs(300))
                     .unwrap_or(false)
             });
         }
         if let Some(existing) = map.get(sid) {
             return Some(existing.clone());
         }
+        if map.len() >= MAX_SPLIT_SESSIONS {
+            return None;
+        }
 
         let (up_tx, mut up_rx) = mpsc::channel::<(u64, Bytes)>(128);
         let (down_tx, down_rx) = mpsc::channel::<Bytes>(128);
-        let block_ru = self.block_ru;
+        let shared_worker = self.clone();
         let padding_enabled = self.padding;
         let sid_owned = sid.to_string();
         let sessions_map = self.split_sessions.clone();
+        let closed_map = self.closed_split_sids.clone();
 
         // Spawn session worker that reorders (seq, chunk) in-order, decodes Seq=0 target header,
         // dials TCP, and bridges up_rx <-> down_tx, removing itself on exit.
         tokio::spawn(async move {
             struct CleanupGuard {
                 sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>>,
+                closed: Arc<Mutex<HashMap<String, Instant>>>,
                 sid: String,
             }
             impl Drop for CleanupGuard {
@@ -132,10 +253,14 @@ impl ServerShared {
                     if let Ok(mut map) = self.sessions.lock() {
                         map.remove(&self.sid);
                     }
+                    if let Ok(mut c) = self.closed.lock() {
+                        c.insert(self.sid.clone(), Instant::now());
+                    }
                 }
             }
             let _cleanup = CleanupGuard {
                 sessions: sessions_map,
+                closed: closed_map,
                 sid: sid_owned,
             };
 
@@ -220,28 +345,15 @@ impl ServerShared {
             };
 
             let mut down_padder = SmartPadder::new(padding_enabled);
-            if block_ru && target.is_ru_domain() {
-                let mut out = BytesMut::new();
-                down_padder.encode_data(FRAME_DATA, &[STATUS_BLOCKED], &mut out);
-                let _ = down_tx.send(out.freeze()).await;
-                return;
-            }
-
-            let remote = match tokio::time::timeout(
-                Duration::from_secs(10),
-                TcpStream::connect(target.to_host_port()),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => {
+            let remote = match connect_target_tcp(&shared_worker, &target).await {
+                Ok(s) => s,
+                Err(code) => {
                     let mut out = BytesMut::new();
-                    down_padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                    down_padder.encode_data(FRAME_DATA, &[code], &mut out);
                     let _ = down_tx.send(out.freeze()).await;
                     return;
                 }
             };
-            let _ = remote.set_nodelay(true);
 
             // Send STATUS_OK
             {
@@ -313,8 +425,8 @@ impl ServerShared {
             });
 
             // Remote TCP -> down_tx (to Split-HTTP GET response body)
-            let mut buf = vec![0u8; 16384];
-            let mut out = BytesMut::with_capacity(32768);
+            let mut buf = vec![0u8; 32768];
+            let mut out = BytesMut::with_capacity(32768 + 512);
             loop {
                 match rem_r.read(&mut buf).await {
                     Ok(0) => {
@@ -348,6 +460,9 @@ impl ServerShared {
     fn remove_split_session(&self, sid: &str) {
         if let Ok(mut map) = self.split_sessions.lock() {
             map.remove(sid);
+        }
+        if let Ok(mut c) = self.closed_split_sids.lock() {
+            c.insert(sid.to_string(), Instant::now());
         }
     }
 }
@@ -390,8 +505,11 @@ pub async fn start_veil_server(cfg: VeilServerConfig) -> Result<RunningVeilServe
         mode: cfg.mode,
         block_ru: cfg.block_ru,
         padding: cfg.padding,
+        allow_private_targets: cfg.allow_private_targets,
         replay: ReplayCache::new(),
+        dns_cache: DnsCache::new(),
         split_sessions: Arc::new(Mutex::new(HashMap::new())),
+        closed_split_sids: Arc::new(Mutex::new(HashMap::new())),
     });
 
     // 1. Bind TCP listener (TLS 1.3 + HTTP/2 + HTTP/1.1 Web Facade)
@@ -576,6 +694,7 @@ async fn handle_h2_request(
     let token_val = req
         .headers()
         .get(AUTH_HEADER_NAME)
+        .or_else(|| req.headers().get(AUTH_HEADER_NAME_ALT))
         .and_then(|v| v.to_str().ok());
 
     let matched_mode = match token_val {
@@ -663,27 +782,15 @@ async fn handle_h2_request(
                 let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
                 return;
             };
-            if shared.block_ru && target.is_ru_domain() {
-                let mut out = BytesMut::new();
-                padder.encode_data(FRAME_DATA, &[STATUS_BLOCKED], &mut out);
-                let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
-                return;
-            }
-            let remote = match tokio::time::timeout(
-                Duration::from_secs(10),
-                TcpStream::connect(target.to_host_port()),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                _ => {
+            let remote = match connect_target_tcp(&shared, &target).await {
+                Ok(s) => s,
+                Err(code) => {
                     let mut out = BytesMut::new();
-                    padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                    padder.encode_data(FRAME_DATA, &[code], &mut out);
                     let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
                     return;
                 }
             };
-            let _ = remote.set_nodelay(true);
 
             // Send STATUS_OK
             {
@@ -745,8 +852,8 @@ async fn handle_h2_request(
                 let _ = rem_w.shutdown().await;
             });
 
-            let mut buf = vec![0u8; 16384];
-            let mut out = BytesMut::with_capacity(32768);
+            let mut buf = vec![0u8; 32768];
+            let mut out = BytesMut::with_capacity(32768 + 512);
             loop {
                 match rem_r.read(&mut buf).await {
                     Ok(0) => {
@@ -771,14 +878,11 @@ async fn handle_h2_request(
             up_task.abort();
         }
         CMD_UDP_RELAY => {
-            let udp_sock = match UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await {
-                Ok(s) => Arc::new(s),
-                Err(_) => {
-                    let mut out = BytesMut::new();
-                    padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
-                    let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
-                    return;
-                }
+            let Some((sock_v4, sock_v6)) = bind_udp_pair().await else {
+                let mut out = BytesMut::new();
+                padder.encode_data(FRAME_DATA, &[STATUS_ERR], &mut out);
+                let _ = h2_send_all(&mut send_stream, out.freeze(), true).await;
+                return;
             };
 
             {
@@ -792,8 +896,26 @@ async fn handle_h2_request(
                 }
             }
 
-            let sock_up = udp_sock.clone();
-            let block_ru = shared.block_ru;
+            let (tx_ret, mut rx_ret) = mpsc::channel::<(SocketAddr, Bytes)>(256);
+            let mut ret_tasks = Vec::new();
+            for s_opt in [sock_v4.clone(), sock_v6.clone()] {
+                if let Some(s) = s_opt {
+                    let tx_c = tx_ret.clone();
+                    ret_tasks.push(tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65535];
+                        while let Ok(Ok((n, src_sa))) =
+                            tokio::time::timeout(Duration::from_secs(90), s.recv_from(&mut buf)).await
+                        {
+                            if tx_c.send((src_sa, Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+            }
+            drop(tx_ret);
+
+            let shared_up = shared.clone();
             let up_task = tokio::spawn(async move {
                 while let Some(chunk_res) = recv_body.data().await {
                     let data = match chunk_res {
@@ -806,11 +928,22 @@ async fn handle_h2_request(
                         match dec.next_frame() {
                             Ok(Some((FRAME_UDP, payload))) => {
                                 if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                                    if block_ru && target.is_ru_domain() {
+                                    if shared_up.block_ru && target.is_ru_domain() {
                                         continue;
                                     }
-                                    if let Ok(dst_sa) = target.resolve_socket_addr().await {
-                                        let _ = sock_up.send_to(&udp_data, dst_sa).await;
+                                    if let Ok(dst_sa) = shared_up
+                                        .dns_cache
+                                        .resolve(&target, shared_up.allow_private_targets)
+                                        .await
+                                    {
+                                        let sock_ref = if dst_sa.is_ipv4() {
+                                            sock_v4.as_ref()
+                                        } else {
+                                            sock_v6.as_ref()
+                                        };
+                                        if let Some(sock) = sock_ref {
+                                            let _ = sock.send_to(&udp_data, dst_sa).await;
+                                        }
                                     }
                                 }
                             }
@@ -823,16 +956,18 @@ async fn handle_h2_request(
                 }
             });
 
-            let mut buf = vec![0u8; 65535];
             let mut out = BytesMut::with_capacity(4096);
-            while let Ok(Ok((n, src_sa))) =
-                tokio::time::timeout(Duration::from_secs(90), udp_sock.recv_from(&mut buf)).await
+            while let Ok(Some((src_sa, payload))) =
+                tokio::time::timeout(Duration::from_secs(90), rx_ret.recv()).await
             {
                 let src_target = match src_sa {
                     SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
                     SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
                 };
-                let encoded = encode_udp_frame_payload(&src_target, &buf[..n]);
+                let encoded = encode_udp_frame_payload(&src_target, &payload);
+                if encoded.len() > crate::veil_core::MAX_FRAME_PAYLOAD {
+                    continue;
+                }
                 out.clear();
                 padder.encode_data(FRAME_UDP, &encoded, &mut out);
                 if h2_send_all(&mut send_stream, out.split().freeze(), false)
@@ -843,6 +978,9 @@ async fn handle_h2_request(
                 }
             }
             up_task.abort();
+            for t in ret_tasks {
+                t.abort();
+            }
         }
         _ => {
             let mut out = BytesMut::new();
@@ -992,7 +1130,7 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
     let dgram_conn = conn.clone();
     let dgram_shared = shared.clone();
     let dgram_task = tokio::spawn(async move {
-        let sockets: Arc<Mutex<HashMap<u32, Arc<UdpSocket>>>> =
+        let sockets: Arc<Mutex<HashMap<u32, (Option<Arc<UdpSocket>>, Option<Arc<UdpSocket>>)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         loop {
             let pkt = match dgram_conn.read_datagram().await {
@@ -1005,55 +1143,67 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
             if dgram_shared.block_ru && target.is_ru_domain() {
                 continue;
             }
+            let Ok(dst_sa) = dgram_shared
+                .dns_cache
+                .resolve(&target, dgram_shared.allow_private_targets)
+                .await
+            else {
+                continue;
+            };
             let existing = sockets.lock().ok().and_then(|g| g.get(&flow_id).cloned());
-            let sock = if let Some(s) = existing {
-                s
+            let pair = if let Some(p) = existing {
+                p
             } else {
                 if sockets.lock().map(|g| g.len() >= 256).unwrap_or(true) {
                     continue;
                 }
-                let Ok(bound) =
-                    UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).await
-                else {
+                let Some(bound_pair) = bind_udp_pair().await else {
                     continue;
                 };
-                let arc_sock = Arc::new(bound);
                 if let Ok(mut g) = sockets.lock() {
-                    g.insert(flow_id, arc_sock.clone());
+                    g.insert(flow_id, bound_pair.clone());
                 }
 
-                // Spawn return path reader for this UDP flow; cleans up its flow_id entry on exit
-                let ret_sock = arc_sock.clone();
-                let ret_conn = dgram_conn.clone();
-                let ret_sockets = sockets.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    while let Ok(Ok((n, src_sa))) = tokio::time::timeout(
-                        Duration::from_secs(60),
-                        ret_sock.recv_from(&mut buf),
-                    )
-                    .await
-                    {
-                        let src_target = match src_sa {
-                            SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
-                            SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
-                        };
-                        let dgram = encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
-                        match ret_conn.send_datagram(dgram) {
-                            Ok(()) => {}
-                            Err(quinn::SendDatagramError::TooLarge) => continue,
-                            Err(_) => break,
-                        }
+                // Spawn return path readers (IPv4 + IPv6) for this UDP flow
+                for s_opt in [bound_pair.0.clone(), bound_pair.1.clone()] {
+                    if let Some(ret_sock) = s_opt {
+                        let ret_conn = dgram_conn.clone();
+                        let ret_sockets = sockets.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 65535];
+                            while let Ok(Ok((n, src_sa))) = tokio::time::timeout(
+                                Duration::from_secs(60),
+                                ret_sock.recv_from(&mut buf),
+                            )
+                            .await
+                            {
+                                let src_target = match src_sa {
+                                    SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+                                    SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+                                };
+                                let dgram = encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
+                                match ret_conn.send_datagram(dgram) {
+                                    Ok(()) => {}
+                                    Err(quinn::SendDatagramError::TooLarge) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            if let Ok(mut g) = ret_sockets.lock() {
+                                g.remove(&flow_id);
+                            }
+                        });
                     }
-                    if let Ok(mut g) = ret_sockets.lock() {
-                        g.remove(&flow_id);
-                    }
-                });
+                }
 
-                arc_sock
+                bound_pair
             };
 
-            if let Ok(dst_sa) = target.resolve_socket_addr().await {
+            let sock_ref = if dst_sa.is_ipv4() {
+                pair.0.as_ref()
+            } else {
+                pair.1.as_ref()
+            };
+            if let Some(sock) = sock_ref {
                 let _ = sock.send_to(&payload, dst_sa).await;
             }
         }
@@ -1094,26 +1244,14 @@ async fn handle_quic_tcp_stream(
         return;
     };
 
-    if shared.block_ru && target.is_ru_domain() {
-        let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_BLOCKED]).await;
-        let _ = q_send.finish();
-        return;
-    }
-
-    let remote = match tokio::time::timeout(
-        Duration::from_secs(10),
-        TcpStream::connect(target.to_host_port()),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        _ => {
-            let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
+    let remote = match connect_target_tcp(&shared, &target).await {
+        Ok(s) => s,
+        Err(code) => {
+            let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[code]).await;
             let _ = q_send.finish();
             return;
         }
     };
-    let _ = remote.set_nodelay(true);
 
     if write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_OK])
         .await
@@ -1290,6 +1428,7 @@ mod tests {
             enable_udp_quic: true,
             block_ru: true,
             padding: true,
+            allow_private_targets: true,
         })
         .await
         .unwrap();
@@ -1346,6 +1485,7 @@ mod tests {
             enable_udp_quic: false,
             block_ru: false,
             padding: true,
+            allow_private_targets: true,
         })
         .await
         .unwrap();
@@ -1399,6 +1539,7 @@ mod tests {
             enable_udp_quic: false,
             block_ru: false,
             padding: true,
+            allow_private_targets: true,
         })
         .await
         .unwrap();
@@ -1473,6 +1614,7 @@ mod tests {
             enable_udp_quic: false,
             block_ru: false,
             padding: true,
+            allow_private_targets: true,
         })
         .await
         .unwrap();

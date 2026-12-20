@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.3.23"
-description = "NeuroVeil VPN Client 2.3.23 by MoDiE Software (Removed Enigma v1, SSH via active VPN tunnel in VPS Admin, accurate UDP ping measurement)"
+version = "2.4.0"
+description = "NeuroVeil VPN Client 2.4.0 by MoDiE Software (Native WinpkFilter Rust engine, TUN optimization, Veil overhaul, security hardening)"
 authors = ["vlad"]
 edition = "2021"
 

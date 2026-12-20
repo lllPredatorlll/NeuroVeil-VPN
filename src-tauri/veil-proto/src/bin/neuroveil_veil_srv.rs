@@ -43,6 +43,7 @@ async fn main() {
                --key <PATH>            TLS private key PEM file (optional)\n\
                --no-quic               Disable UDP QUIC listener (TCP Stealth/Obscure only)\n\
                --block-ru              Block .ru / .su / .рф destinations server-side\n\
+               --allow-private         Allow connecting to private/loopback target IPs (disabled by default)\n\
                --no-padding            Disable Anti-TLS-in-TLS Smart Padding\n\
                --gen-secret            Generate a new 32-byte base64url master secret and exit\n"
         );
@@ -83,6 +84,7 @@ async fn main() {
         || std::env::var("VEIL_BLOCK_RU")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+    let allow_private_targets = has_flag(&args, "--allow-private");
     let padding = !has_flag(&args, "--no-padding");
 
     let cfg = VeilServerConfig {
@@ -95,6 +97,7 @@ async fn main() {
         enable_udp_quic,
         block_ru,
         padding,
+        allow_private_targets,
     };
 
     match start_veil_server(cfg).await {

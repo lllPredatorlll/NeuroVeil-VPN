@@ -3,7 +3,7 @@ use crate::models::{
     is_veil_protocol, strip_ip_brackets, BridgeClientConfig, CreateBridgeClientRequest,
     DeployResult, GeneratedSshKeyPair, VpnProfile, VpsAdminState, VpsConsoleExecResult,
     VpsContainerInfo, VpsCredentials, VpsLiveProfileStat, VpsLiveProfileTarget,
-    VpsMultiProtocolGroup, VpsSshKeyInfo,
+    VpsMultiProtocolGroup, VpsSshKeyInfo, VpsSshLoginEntry,
 };
 use crate::singbox::{build_awg_conf, build_bridge_exit_nodes, build_profile_uri, urlencoding};
 use base64::Engine as _;
@@ -596,15 +596,92 @@ fn random_u32_in_range(min: u32, max: u32) -> u32 {
     min + (n % (max - min + 1))
 }
 
-struct SshClientHandler;
+static SSH_KNOWN_HOSTS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn known_hosts_path() -> std::path::PathBuf {
+    crate::get_app_data_dir().join("ssh_known_hosts.json")
+}
+
+fn normalize_host_key_id(host: &str, port: u16) -> String {
+    let clean = strip_ip_brackets(host).to_lowercase();
+    let p = if port == 0 { 22 } else { port };
+    format!("{}:{}", clean, p)
+}
+
+fn load_known_hosts() -> std::collections::BTreeMap<String, String> {
+    let path = known_hosts_path();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_known_hosts(map: &std::collections::BTreeMap<String, String>) {
+    let path = known_hosts_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn reset_vps_host_key(host: &str, port: u16) -> Result<bool, String> {
+    let lock = SSH_KNOWN_HOSTS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let key_id = normalize_host_key_id(host, port);
+    let mut map = load_known_hosts();
+    let removed = map.remove(&key_id).is_some();
+    if removed {
+        save_known_hosts(&map);
+    }
+    Ok(removed)
+}
+
+struct SshClientHandler {
+    host_key_id: String,
+    app: AppHandle,
+    mismatch_err: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl client::Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let fp = match server_public_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => {
+                key.fingerprint(HashAlg::Sha256).to_string()
+            }
+            russh::keys::PublicKeyOrCertificate::Certificate(c) => {
+                c.public_key().fingerprint(HashAlg::Sha256).to_string()
+            }
+        };
+        let lock = SSH_KNOWN_HOSTS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = load_known_hosts();
+        if let Some(saved_fp) = map.get(&self.host_key_id) {
+            if saved_fp == &fp {
+                return Ok(true);
+            }
+            let msg = format!(
+                "SSH_HOST_KEY_CHANGED: Отпечаток сервера {} ИЗМЕНИЛСЯ! Сохранённый: {}, полученный: {}. Возможна переустановка ОС на VPS или MITM-подмена. Если вы переустанавливали сервер — нажмите «Сбросить отпечаток».",
+                self.host_key_id, saved_fp, fp
+            );
+            emit_log(&self.app, &msg);
+            if let Ok(mut slot) = self.mismatch_err.lock() {
+                *slot = Some(msg);
+            }
+            return Ok(false);
+        }
+        map.insert(self.host_key_id.clone(), fp.clone());
+        save_known_hosts(&map);
+        emit_log(
+            &self.app,
+            &format!("[SSH TOFU] Отпечаток сервера {} запомнен: {}", self.host_key_id, fp),
+        );
         Ok(true)
     }
 }
@@ -927,9 +1004,17 @@ async fn connect_ssh_endpoint_single_with_auth(
         ..Default::default()
     });
 
+    let host_key_id = normalize_host_key_id(&clean_host, port);
+    let mismatch_err = Arc::new(std::sync::Mutex::new(None));
+    let handler = SshClientHandler {
+        host_key_id,
+        app: app.clone(),
+        mismatch_err: mismatch_err.clone(),
+    };
+
     let mut session = tokio::time::timeout(
         Duration::from_secs(25),
-        client::connect_stream(config, tcp_stream, SshClientHandler),
+        client::connect_stream(config, tcp_stream, handler),
     )
     .await
     .map_err(|_| {
@@ -938,7 +1023,14 @@ async fn connect_ssh_endpoint_single_with_auth(
             clean_host, port
         )
     })?
-    .map_err(|e| format!("Ошибка SSH-рукопожатия с {}: {}", clean_host, e))?;
+    .map_err(|e| {
+        if let Ok(slot) = mismatch_err.lock() {
+            if let Some(ref m) = *slot {
+                return m.clone();
+            }
+        }
+        format!("Ошибка SSH-рукопожатия с {}: {}", clean_host, e)
+    })?;
 
     match auth {
         SshAuthMethod::PublicKey { .. } => {
@@ -3784,6 +3876,11 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         }
     }
 
+    if creds.disable_qemu_agent {
+        emit_log(app, "Отключение qemu-guest-agent (защита от подстановки SSH-ключей через панель хостера)...");
+        let _ = apply_vps_qemu_agent_on_session(app, &sess, true).await;
+    }
+
     let _ = sess
         .disconnect(russh::Disconnect::ByApplication, "deploy completed", "en")
         .await;
@@ -4571,6 +4668,13 @@ rm -rf /usr/local/src/neuroveil-veil-proto
 rm -f /var/log/neuroveil-veil-*.log /var/log/neuroveil-obscure-*.log
 rm -f /usr/local/bin/neuroveil-antisleep.sh
 rm -f /var/run/neuroveil-antisleep.pid
+if [ -x /usr/local/bin/neuroveil-block-ru.sh ]; then
+    /usr/local/bin/neuroveil-block-ru.sh remove >/dev/null 2>&1 || true
+fi
+rm -f /usr/local/bin/neuroveil-block-ru.sh
+rm -f /etc/systemd/system/neuroveil-block-ru.service
+rm -f /etc/cron.d/neuroveil-block-ru
+rm -f /opt/neuroveil/block_ru.enabled /opt/neuroveil/geoip-ru.srs /opt/neuroveil/ru-ipv4.zone /opt/neuroveil/ru-ipv6.zone
 rm -f /etc/sysctl.d/99-neuroveil-vpn.conf
 rm -f /etc/sysctl.d/99-neuroveil-antisleep.conf
 rm -f /etc/sysctl.d/99-aegis-vpn.conf
@@ -9034,6 +9138,9 @@ fn patch_singbox_config_block_ru(
         if action == "sniff" && r.get("timeout").and_then(|v| v.as_str()) == Some("100ms") {
             return false;
         }
+        if action == "resolve" && r.as_object().map(|o| o.len() == 1).unwrap_or(false) {
+            return false;
+        }
         true
     });
 
@@ -9052,11 +9159,20 @@ fn patch_singbox_config_block_ru(
                 "timeout": "100ms"
             }),
             json!({
-                "domain_suffix": [".ru", ".xn--p1ai", ".su"],
+                "domain_suffix": [
+                    ".ru", ".xn--p1ai", ".su",
+                    "vk.com", "vk.me", "vk.cc", "vkuservideo.net", "vkusercdn.net", "vk-cdn.net", "userapi.com", "mycdn.me",
+                    "yandex.net", "yandex.com", "yandex.by", "yandex.kz", "yastatic.net", "yandexcloud.net",
+                    "wbstatic.net", "wildberries.by", "ozon.com", "ozonusercontent.com", "avito.st",
+                    "2gis.com", "sberbank.com", "tinkoff.com", "gosuslugi.com", "rt.com"
+                ],
                 "action": "reject"
             }),
         ];
         if let Some(p) = srs_path {
+            prefix_rules.push(json!({
+                "action": "resolve"
+            }));
             prefix_rules.push(json!({
                 "rule_set": ["geoip-ru"],
                 "action": "reject"
@@ -9328,6 +9444,9 @@ ufw default allow outgoing >/dev/null 2>&1
 ufw default allow routed >/dev/null 2>&1 || true
 {rules_script}
 ufw --force enable >/dev/null 2>&1
+if [ -f /opt/neuroveil/block_ru.enabled ] && [ -x /usr/local/bin/neuroveil-block-ru.sh ]; then
+    /usr/local/bin/neuroveil-block-ru.sh apply >/dev/null 2>&1 || true
+fi
 if ufw status 2>/dev/null | head -n 1 | grep -qi "active"; then
     echo "UFW_ACTIVE"
 else
@@ -9379,6 +9498,182 @@ pub async fn set_vps_ufw(
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
     res
+}
+
+fn build_kernel_block_ru_script() -> &'static str {
+    r#"#!/bin/sh
+set -e
+
+ACTION="${1:-apply}"
+ZONE_DIR="/opt/neuroveil"
+ZONE_V4="$ZONE_DIR/ru-ipv4.zone"
+ZONE_V6="$ZONE_DIR/ru-ipv6.zone"
+SET_V4="neuroveil_ru"
+SET_V4_TMP="neuroveil_ru_tmp"
+SET_V6="neuroveil_ru6"
+SET_V6_TMP="neuroveil_ru6_tmp"
+
+remove_rules() {
+    if command -v iptables >/dev/null 2>&1; then
+        for CHAIN in OUTPUT FORWARD; do
+            while iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do
+                iptables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || break
+            done
+        done
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        for CHAIN in OUTPUT FORWARD; do
+            while ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do
+                ip6tables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || break
+            done
+        done
+    fi
+    if command -v ipset >/dev/null 2>&1; then
+        ipset destroy "$SET_V4_TMP" 2>/dev/null || true
+        ipset destroy "$SET_V4" 2>/dev/null || true
+        ipset destroy "$SET_V6_TMP" 2>/dev/null || true
+        ipset destroy "$SET_V6" 2>/dev/null || true
+    fi
+    echo "KERNEL_RU_REMOVED"
+}
+
+if [ "$ACTION" = "remove" ]; then
+    remove_rules
+    exit 0
+fi
+
+mkdir -p "$ZONE_DIR"
+
+if ! command -v ipset >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ipset >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q ipset >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q ipset >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache ipset >/dev/null 2>&1 || true
+    fi
+fi
+
+if ! command -v ipset >/dev/null 2>&1 || ! command -v iptables >/dev/null 2>&1; then
+    echo "KERNEL_RU_NO_IPSET"
+    exit 0
+fi
+
+download_v4() {
+    TMP_FILE="$ZONE_V4.tmp"
+    rm -f "$TMP_FILE"
+    for URL in \
+        "https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone" \
+        "https://raw.githubusercontent.com/herrbischoff/country-ip-blocks/master/ipv4/ru.cidr" \
+        "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt"; do
+        curl -fsSL --connect-timeout 8 --max-time 25 "$URL" -o "$TMP_FILE" 2>/dev/null || continue
+        grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' "$TMP_FILE" \
+            | grep -Ev '^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' \
+            | sort -u > "$TMP_FILE.clean" || true
+        CNT="$(wc -l < "$TMP_FILE.clean" 2>/dev/null | tr -d ' ')"
+        if [ "${CNT:-0}" -ge 500 ]; then
+            mv -f "$TMP_FILE.clean" "$ZONE_V4"
+            rm -f "$TMP_FILE"
+            return 0
+        fi
+        rm -f "$TMP_FILE" "$TMP_FILE.clean"
+    done
+    return 1
+}
+
+download_v6() {
+    TMP_FILE="$ZONE_V6.tmp"
+    rm -f "$TMP_FILE"
+    for URL in \
+        "https://www.ipdeny.com/ipv6/ipaddresses/aggregated/ru-aggregated.zone" \
+        "https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv6-aggregated.txt"; do
+        curl -fsSL --connect-timeout 8 --max-time 25 "$URL" -o "$TMP_FILE" 2>/dev/null || continue
+        grep -E '^[0-9a-fA-F:]+/[0-9]{1,3}$' "$TMP_FILE" \
+            | grep -Ev '^(::1|fe80:|fc00:|fd00:)' \
+            | sort -u > "$TMP_FILE.clean" || true
+        CNT="$(wc -l < "$TMP_FILE.clean" 2>/dev/null | tr -d ' ')"
+        if [ "${CNT:-0}" -ge 50 ]; then
+            mv -f "$TMP_FILE.clean" "$ZONE_V6"
+            rm -f "$TMP_FILE"
+            return 0
+        fi
+        rm -f "$TMP_FILE" "$TMP_FILE.clean"
+    done
+    return 1
+}
+
+NEED_DL_V4=1
+if [ "$ACTION" != "update" ] && [ -f "$ZONE_V4" ]; then
+    CNT_CUR="$(wc -l < "$ZONE_V4" 2>/dev/null | tr -d ' ')"
+    if [ "${CNT_CUR:-0}" -ge 500 ]; then NEED_DL_V4=0; fi
+fi
+if [ "$NEED_DL_V4" = "1" ]; then
+    download_v4 || true
+fi
+
+NEED_DL_V6=1
+if [ "$ACTION" != "update" ] && [ -f "$ZONE_V6" ]; then
+    CNT_CUR6="$(wc -l < "$ZONE_V6" 2>/dev/null | tr -d ' ')"
+    if [ "${CNT_CUR6:-0}" -ge 50 ]; then NEED_DL_V6=0; fi
+fi
+if [ "$NEED_DL_V6" = "1" ]; then
+    download_v6 || true
+fi
+
+V4_CNT=0
+if [ -f "$ZONE_V4" ]; then
+    V4_CNT="$(wc -l < "$ZONE_V4" 2>/dev/null | tr -d ' ')"
+fi
+if [ "${V4_CNT:-0}" -lt 500 ]; then
+    echo "KERNEL_RU_NO_ZONE"
+    exit 0
+fi
+
+ipset create "$SET_V4" hash:net family inet hashsize 4096 maxelem 65536 -exist 2>/dev/null || { echo "KERNEL_RU_NO_MOD"; exit 0; }
+ipset destroy "$SET_V4_TMP" 2>/dev/null || true
+{
+    echo "create $SET_V4_TMP hash:net family inet hashsize 4096 maxelem 65536"
+    sed "s/^/add $SET_V4_TMP /" "$ZONE_V4"
+} | ipset restore -!
+ipset swap "$SET_V4_TMP" "$SET_V4"
+ipset destroy "$SET_V4_TMP" 2>/dev/null || true
+
+for CHAIN in OUTPUT FORWARD; do
+    if ! iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; then
+        iptables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || { echo "KERNEL_RU_NO_IPT"; exit 0; }
+    fi
+done
+
+V6_CNT=0
+if [ -f "$ZONE_V6" ] && command -v ip6tables >/dev/null 2>&1; then
+    V6_CNT="$(wc -l < "$ZONE_V6" 2>/dev/null | tr -d ' ')"
+    if [ "${V6_CNT:-0}" -ge 50 ]; then
+        if ipset create "$SET_V6" hash:net family inet6 hashsize 2048 maxelem 65536 -exist 2>/dev/null; then
+            ipset destroy "$SET_V6_TMP" 2>/dev/null || true
+            {
+                echo "create $SET_V6_TMP hash:net family inet6 hashsize 2048 maxelem 65536"
+                sed "s/^/add $SET_V6_TMP /" "$ZONE_V6"
+            } | ipset restore -! 2>/dev/null || true
+            ipset swap "$SET_V6_TMP" "$SET_V6" 2>/dev/null || true
+            ipset destroy "$SET_V6_TMP" 2>/dev/null || true
+            for CHAIN in OUTPUT FORWARD; do
+                if ! ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; then
+                    ip6tables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+                fi
+            done
+        else
+            V6_CNT=0
+        fi
+    else
+        V6_CNT=0
+    fi
+fi
+
+echo "KERNEL_RU_OK v4=$V4_CNT v6=$V6_CNT"
+"#
 }
 
 async fn apply_vps_block_ru_on_session(
@@ -9559,6 +9854,126 @@ echo "CONTAINER_RU_OK"
         updated_count += 1;
     }
 
+    // Sync --block-ru flag across all Veil and Obscure systemd services (fixes hole where
+    // toggling "Блок RU" later in VPS Admin never updated neuroveil-veil-* / neuroveil-obscure-*).
+    let veil_sync_cmd = if enable {
+        r#"
+UPDATED_VEIL=0
+for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
+    [ -f "$svc" ] || continue
+    if ! grep -q -- '--block-ru' "$svc"; then
+        sed -i '/^ExecStart=/ s/$/ --block-ru/' "$svc"
+        UPDATED_VEIL=$((UPDATED_VEIL + 1))
+    fi
+done
+if [ "$UPDATED_VEIL" -gt 0 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
+        [ -f "$svc" ] || continue
+        bn="$(basename "$svc" .service)"
+        if systemctl is-enabled --quiet "$bn" 2>/dev/null || systemctl is-active --quiet "$bn" 2>/dev/null; then
+            systemctl restart "$bn" >/dev/null 2>&1 || true
+        fi
+    done
+fi
+echo "VEIL_RU_UPDATED=$UPDATED_VEIL"
+"#
+    } else {
+        r#"
+UPDATED_VEIL=0
+for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
+    [ -f "$svc" ] || continue
+    if grep -q -- '--block-ru' "$svc"; then
+        sed -i 's/ --block-ru//g' "$svc"
+        UPDATED_VEIL=$((UPDATED_VEIL + 1))
+    fi
+done
+if [ "$UPDATED_VEIL" -gt 0 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
+        [ -f "$svc" ] || continue
+        bn="$(basename "$svc" .service)"
+        if systemctl is-enabled --quiet "$bn" 2>/dev/null || systemctl is-active --quiet "$bn" 2>/dev/null; then
+            systemctl restart "$bn" >/dev/null 2>&1 || true
+        fi
+    done
+fi
+echo "VEIL_RU_UPDATED=$UPDATED_VEIL"
+"#
+    };
+    let (_, veil_sync_out) = run_remote_cmd(sess, veil_sync_cmd)
+        .await
+        .unwrap_or((0, String::new()));
+    let updated_veil_count: usize = veil_sync_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("VEIL_RU_UPDATED="))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    // Kernel-level ipset + iptables OUTPUT/FORWARD blocker for NEW outgoing connections to RU CIDRs.
+    // Closes all leaks across Veil, Obscure, sing-box, WireGuard, AWG, raw IPv4/IPv6 and non-.ru domains
+    // while preserving ESTABLISHED replies to Russian VPN/SSH clients.
+    let kernel_script = build_kernel_block_ru_script();
+    let kernel_cmd = if enable {
+        format!(
+            r#"set -e
+cat << 'EOF_NV_BLOCK_RU' > /usr/local/bin/neuroveil-block-ru.sh
+{script}
+EOF_NV_BLOCK_RU
+chmod +x /usr/local/bin/neuroveil-block-ru.sh
+/usr/local/bin/neuroveil-block-ru.sh apply
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    cat << 'EOF_NV_BLOCK_RU_SVC' > /etc/systemd/system/neuroveil-block-ru.service
+[Unit]
+Description=NeuroVeil Kernel Outbound RU Block (ipset + iptables)
+After=network-online.target ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/neuroveil-block-ru.sh apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF_NV_BLOCK_RU_SVC
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable neuroveil-block-ru.service >/dev/null 2>&1 || true
+fi
+if [ -d /etc/cron.d ]; then
+    cat << 'EOF_NV_BLOCK_RU_CRON' > /etc/cron.d/neuroveil-block-ru
+15 4 * * 1 root /usr/local/bin/neuroveil-block-ru.sh update >/dev/null 2>&1
+EOF_NV_BLOCK_RU_CRON
+    chmod 644 /etc/cron.d/neuroveil-block-ru 2>/dev/null || true
+fi
+"#,
+            script = kernel_script
+        )
+    } else {
+        r#"
+if [ -x /usr/local/bin/neuroveil-block-ru.sh ]; then
+    /usr/local/bin/neuroveil-block-ru.sh remove >/dev/null 2>&1 || true
+fi
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable neuroveil-block-ru.service >/dev/null 2>&1 || true
+    systemctl stop neuroveil-block-ru.service >/dev/null 2>&1 || true
+fi
+rm -f /etc/systemd/system/neuroveil-block-ru.service /etc/cron.d/neuroveil-block-ru /usr/local/bin/neuroveil-block-ru.sh
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+echo "KERNEL_RU_DISABLED"
+"#
+        .to_string()
+    };
+    let (_, kernel_out) = run_remote_cmd(sess, &kernel_cmd)
+        .await
+        .unwrap_or((1, String::new()));
+    let kernel_summary = kernel_out
+        .lines()
+        .find(|l| l.trim().starts_with("KERNEL_RU_OK"))
+        .map(|l| l.trim().to_string());
+
     let marker_cmd = if enable {
         "mkdir -p /opt/neuroveil && touch /opt/neuroveil/block_ru.enabled"
     } else {
@@ -9567,12 +9982,24 @@ echo "CONTAINER_RU_OK"
     let _ = run_remote_cmd(sess, marker_cmd).await;
 
     if enable {
+        let kernel_note = if let Some(ks) = kernel_summary {
+            format!(" + ipset/iptables ядра ({})", ks.trim_start_matches("KERNEL_RU_OK").trim())
+        } else {
+            String::new()
+        };
+        let veil_note = if updated_veil_count > 0 {
+            format!(", Veil/Obscure сервисов: {}", updated_veil_count)
+        } else {
+            String::new()
+        };
         emit_log(
             app,
             &format!(
-                "Блокировка RU-трафика на VPS включена ({}, обновлено контейнеров: {}).",
-                if has_srs { "geoip:ru + .ru/.рф/.su" } else { ".ru/.рф/.su" },
-                updated_count
+                "Блокировка RU-трафика на VPS включена ({}{}, контейнеров sing-box: {}{}).",
+                if has_srs { "geoip:ru + resolve + RU-домены" } else { "RU-домены" },
+                kernel_note,
+                updated_count,
+                veil_note
             ),
         );
         Ok(true)
@@ -9580,8 +10007,8 @@ echo "CONTAINER_RU_OK"
         emit_log(
             app,
             &format!(
-                "Блокировка RU-трафика на VPS отключена (обновлено контейнеров: {}).",
-                updated_count
+                "Блокировка RU-трафика на VPS отключена (контейнеров sing-box: {}, Veil/Obscure: {}, ipset/iptables очищен).",
+                updated_count, updated_veil_count
             ),
         );
         Ok(false)
@@ -9603,6 +10030,89 @@ pub async fn set_vps_block_ru(
     );
     let sess = connect_ssh(app, creds).await?;
     let res = apply_vps_block_ru_on_session(app, &sess, enable).await;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    res
+}
+
+async fn apply_vps_qemu_agent_on_session(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    disable: bool,
+) -> Result<bool, String> {
+    let cmd = if disable {
+        r#"
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl list-unit-files qemu-guest-agent.service >/dev/null 2>&1 || [ -f /lib/systemd/system/qemu-guest-agent.service ] || [ -f /usr/lib/systemd/system/qemu-guest-agent.service ]; then
+        systemctl stop qemu-guest-agent.service >/dev/null 2>&1 || true
+        systemctl disable qemu-guest-agent.service >/dev/null 2>&1 || true
+        systemctl mask qemu-guest-agent.service >/dev/null 2>&1 || true
+        echo "QEMU_MASKED"
+    else
+        echo "QEMU_ABSENT"
+    fi
+else
+    echo "QEMU_ABSENT"
+fi
+"#
+    } else {
+        r#"
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl unmask qemu-guest-agent.service >/dev/null 2>&1 || true
+    systemctl enable --now qemu-guest-agent.service >/dev/null 2>&1 || true
+    if systemctl is-active --quiet qemu-guest-agent.service; then
+        echo "QEMU_ACTIVE"
+    else
+        echo "QEMU_ABSENT"
+    fi
+else
+    echo "QEMU_ABSENT"
+fi
+"#
+    };
+    let (_, out) = run_remote_cmd(sess, cmd)
+        .await
+        .map_err(|e| format!("Ошибка управления qemu-guest-agent: {}", e))?;
+    if disable {
+        emit_log(
+            app,
+            if out.contains("QEMU_MASKED") {
+                "qemu-guest-agent остановлен и замаскирован (guest-exec заблокирован)."
+            } else {
+                "qemu-guest-agent не установлен на этом VPS."
+            },
+        );
+        Ok(false)
+    } else {
+        let active = out.contains("QEMU_ACTIVE");
+        emit_log(
+            app,
+            if active {
+                "qemu-guest-agent включён."
+            } else {
+                "qemu-guest-agent не найден на этом VPS."
+            },
+        );
+        Ok(active)
+    }
+}
+
+pub async fn set_vps_qemu_agent(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    disable: bool,
+) -> Result<bool, String> {
+    emit_log(
+        app,
+        if disable {
+            "Отключение и маскировка qemu-guest-agent на VPS..."
+        } else {
+            "Включение qemu-guest-agent на VPS..."
+        },
+    );
+    let sess = connect_ssh(app, creds).await?;
+    let res = apply_vps_qemu_agent_on_session(app, &sess, disable).await;
     let _ = sess
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
@@ -11034,6 +11544,110 @@ pub async fn fetch_vps_admin_state(
 
     let (ssh_password_auth_enabled, ssh_authorized_keys) = probe_vps_ssh_state(&sess).await;
 
+    let (_, qemu_out) = run_remote_cmd(
+        &sess,
+        r#"
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet qemu-guest-agent.service 2>/dev/null; then
+        echo "ACTIVE"
+    elif systemctl list-unit-files qemu-guest-agent.service 2>/dev/null | grep -q qemu-guest-agent; then
+        echo "INACTIVE"
+    else
+        echo "ABSENT"
+    fi
+else
+    echo "ABSENT"
+fi
+"#,
+    )
+    .await
+    .unwrap_or((1, "ABSENT".to_string()));
+    let qemu_agent_active: Option<bool> = if qemu_out.lines().any(|l| l.trim() == "ACTIVE") {
+        Some(true)
+    } else if qemu_out.lines().any(|l| l.trim() == "INACTIVE") {
+        Some(false)
+    } else {
+        None
+    };
+
+    let (_, logins_out) = run_remote_cmd(
+        &sess,
+        r#"
+(grep -hE "Accepted (publickey|password)" /var/log/auth.log /var/log/auth.log.1 2>/dev/null || journalctl -u ssh -u sshd --no-pager -n 120 2>/dev/null | grep -E "Accepted (publickey|password)" || true) | tail -n 12
+"#,
+    )
+    .await
+    .unwrap_or((1, String::new()));
+
+    let mut ssh_recent_logins: Vec<VpsSshLoginEntry> = Vec::new();
+    for line in logins_out.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let method = if t.contains("Accepted publickey") {
+            "publickey"
+        } else if t.contains("Accepted password") {
+            "password"
+        } else {
+            continue;
+        };
+        let timestamp = t.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+        let ts_clean = if timestamp.contains('T') {
+            t.split_whitespace().next().unwrap_or("").to_string()
+        } else {
+            timestamp
+        };
+        let user = t
+            .split(" for ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("root")
+            .to_string();
+        let ip = t
+            .split(" from ")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("")
+            .to_string();
+        let key_fingerprint = t
+            .split("SHA256:")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .map(|h| format!("SHA256:{}", h))
+            .unwrap_or_default();
+        ssh_recent_logins.push(VpsSshLoginEntry {
+            timestamp: ts_clean,
+            method: method.to_string(),
+            user,
+            ip,
+            key_fingerprint,
+            suspicious: false,
+        });
+    }
+    ssh_recent_logins.reverse();
+
+    let mut ssh_security_warnings: Vec<String> = Vec::new();
+    if qemu_agent_active == Some(true) {
+        ssh_security_warnings.push(
+            "qemu-guest-agent активен — панель хостера может выполнять команды и добавлять SSH-ключи внутрь VPS.".to_string(),
+        );
+    }
+    if ssh_password_auth_enabled {
+        ssh_security_warnings.push(
+            "Вход по паролю SSH включён — рекомендуется установить ключ Ed25519 и отключить пароли.".to_string(),
+        );
+    }
+    for k in &ssh_authorized_keys {
+        let lc = k.comment.to_lowercase();
+        if lc.contains("temp-collector") || lc.contains("avps-temp") {
+            ssh_security_warnings.push(format!(
+                "Обнаружен подозрительный временный SSH-ключ: «{}»! Рекомендуется удалить его и проверить входы.",
+                k.comment
+            ));
+        }
+    }
+
     let parse_container_created_ts = |raw: &str| -> Option<i64> {
         let s = raw.trim();
         if s.is_empty() {
@@ -11112,6 +11726,9 @@ pub async fn fetch_vps_admin_state(
         block_ru_enabled,
         ssh_password_auth_enabled,
         ssh_authorized_keys,
+        qemu_agent_active,
+        ssh_recent_logins,
+        ssh_security_warnings,
         detected_ipv4,
         detected_ipv6,
     })

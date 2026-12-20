@@ -4,6 +4,10 @@ pub use veil_proto::{obscure, veil, veil_core, veil_server};
 pub mod models;
 pub mod singbox;
 pub mod ssh_deployer;
+pub mod winpkfilter;
+pub mod winpkfilter_drv;
+pub mod winpkfilter_engine;
+pub mod winpkfilter_proc;
 #[cfg(target_os = "android")]
 mod android_veil_jni;
 #[cfg(target_os = "android")]
@@ -24,7 +28,8 @@ use models::{
 #[allow(unused_imports)]
 use singbox::{
     build_awg_conf, build_multi_zip_bytes, build_profile_uri, check_singbox_version,
-    collect_exe_in_dir, download_singbox_core, generate_mobile_singbox_config,
+    collect_exe_in_dir, desktop_routing_needs_sniff, download_singbox_core,
+    generate_mobile_singbox_config,
     generate_multi_singbox_config, generate_router_2hop_singbox_json,
     generate_singbox_config_with_bridge, get_app_data_dir, get_profile_candidate_ports,
     get_singbox_bin_path, parse_hop_port_ranges, parse_multi_profiles_input, parse_multi_zip_bytes,
@@ -90,6 +95,7 @@ struct RuntimeState {
     hydra_tunnel: Option<hydra::HydraTunnelHandle>,
     veil_tunnel: Option<veil::VeilTunnelHandle>,
     obscure_tunnel: Option<obscure::ObscureTunnelHandle>,
+    winpkfilter_tunnel: Option<winpkfilter::WinpkFilterHandle>,
     active_telemetry: Option<ActiveTelemetryCollector>,
     bridge_active: bool,
     bridge_entry_profile_id: Option<String>,
@@ -120,10 +126,373 @@ fn get_platform_info() -> serde_json::Value {
     })
 }
 
+#[tauri::command]
+async fn detect_external_vpn(
+    state: State<'_, SharedState>,
+) -> Result<models::ExternalVpnReport, String> {
+    let (own_vpn_running, own_mixed_port) = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        (is_vpn_running(&rt), rt.persistent.routing.local_mixed_port)
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (own_vpn_running, own_mixed_port);
+            return models::ExternalVpnReport {
+                detected: false,
+                clients: Vec::new(),
+                adapters: Vec::new(),
+                proxy_ports: Vec::new(),
+                message: String::new(),
+            };
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+
+            let mut clients: Vec<String> = Vec::new();
+            let mut adapters: Vec<String> = Vec::new();
+            let mut proxy_ports: Vec<u16> = Vec::new();
+
+            let push_unique = |list: &mut Vec<String>, label: &str| {
+                if !list.iter().any(|x| x.eq_ignore_ascii_case(label)) {
+                    list.push(label.to_string());
+                }
+            };
+
+            // 1. Check running third-party VPN / proxy client processes (no console window)
+            if let Ok(output) = std::process::Command::new("tasklist")
+                .args(["/FO", "CSV", "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                const KNOWN_PROCESSES: &[(&str, &str)] = &[
+                    ("amneziavpn.exe", "AmneziaVPN"),
+                    ("amneziawg.exe", "AmneziaWG"),
+                    ("wireguard.exe", "WireGuard"),
+                    ("hiddify.exe", "Hiddify"),
+                    ("hiddifynext.exe", "Hiddify"),
+                    ("v2rayn.exe", "v2rayN"),
+                    ("nekobox.exe", "NekoBox"),
+                    ("nekoray.exe", "NekoRay"),
+                    ("clash-verge.exe", "Clash Verge"),
+                    ("clash-nyanpasu.exe", "Clash Nyanpasu"),
+                    ("clash for windows.exe", "Clash for Windows"),
+                    ("mihomo.exe", "Clash/Mihomo"),
+                    ("flclash.exe", "FlClash"),
+                    ("xray.exe", "Xray"),
+                    ("openvpn.exe", "OpenVPN"),
+                    ("openvpn-gui.exe", "OpenVPN"),
+                    ("nordvpn.exe", "NordVPN"),
+                    ("protonvpn.exe", "ProtonVPN"),
+                    ("protonvpn.client.exe", "ProtonVPN"),
+                    ("expressvpn.exe", "ExpressVPN"),
+                    ("surfshark.exe", "Surfshark"),
+                    ("mullvad-vpn.exe", "Mullvad VPN"),
+                    ("windscribe.exe", "Windscribe"),
+                    ("cyberghost.exe", "CyberGhost"),
+                    ("outline.exe", "Outline"),
+                    ("adguardvpn.exe", "AdGuard VPN"),
+                    ("kasperskyvpn.exe", "Kaspersky VPN"),
+                    ("tunnelbear.exe", "TunnelBear"),
+                    ("planetvpn.exe", "Planet VPN"),
+                    ("hidemyname.exe", "hidemy.name VPN"),
+                    ("hitvpn.exe", "HitVPN"),
+                    ("blancvpn.exe", "BlancVPN"),
+                    ("goodbyedpi.exe", "GoodbyeDPI"),
+                    ("byedpi.exe", "ByeDPI"),
+                    ("ciadpi.exe", "ByeDPI"),
+                    ("winws.exe", "zapret"),
+                ];
+
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('"') {
+                        continue;
+                    }
+                    let proc_name = trimmed[1..]
+                        .split('"')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase();
+                    if proc_name.is_empty() || proc_name.contains("neuroveil") {
+                        continue;
+                    }
+                    if proc_name == "sing-box.exe" {
+                        if !own_vpn_running {
+                            push_unique(&mut clients, "sing-box");
+                        }
+                        continue;
+                    }
+                    for &(exe, label) in KNOWN_PROCESSES {
+                        if proc_name == exe {
+                            push_unique(&mut clients, label);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 2. Check active foreign VPN virtual adapters via netsh
+            if let Ok(output) = std::process::Command::new("netsh")
+                .args(["interface", "show", "interface"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let lower = line.to_lowercase();
+                    // Active line in both EN ("Connected") and RU ("Подключен") Windows locales
+                    let is_connected = lower.contains("connected")
+                        || lower.contains("подключен")
+                        || lower.contains("подключён");
+                    if !is_connected || lower.contains("disconnected") || lower.contains("отключен") {
+                        continue;
+                    }
+                    if lower.contains("neuroveil") {
+                        continue;
+                    }
+                    const ADAPTER_MARKERS: &[&str] = &[
+                        "amnezia",
+                        "wireguard",
+                        "wintun",
+                        "wg-",
+                        "awg",
+                        "tun",
+                        "tap-windows",
+                        "nordlynx",
+                        "proton",
+                        "mullvad",
+                        "expressvpn",
+                        "surfshark",
+                        "outline",
+                        "adguard",
+                        "hiddify",
+                        "nekobox",
+                        "clash",
+                        "warp",
+                        "tailscale",
+                        "zerotier",
+                    ];
+                    if ADAPTER_MARKERS.iter().any(|m| lower.contains(m)) {
+                        // Extract interface name (last column after multiple spaces)
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 4 {
+                            let iface_name = parts[3..].join(" ");
+                            push_unique(&mut adapters, &iface_name);
+                        }
+                    }
+                }
+            }
+
+            // 3. Check common third-party local SOCKS/HTTP proxy ports
+            for p in [10808u16, 10809, 7890, 7891, 20170, 20171, 1080, 12334] {
+                if p == own_mixed_port || (2080..=2084).contains(&p) {
+                    continue;
+                }
+                let addr = SocketAddr::from(([127, 0, 0, 1], p));
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(70)).is_ok() {
+                    proxy_ports.push(p);
+                }
+            }
+
+            let detected = !clients.is_empty() || !adapters.is_empty() || !proxy_ports.is_empty();
+            let mut summary_parts: Vec<String> = Vec::new();
+            if !clients.is_empty() {
+                summary_parts.push(clients.join(", "));
+            }
+            if !adapters.is_empty() {
+                summary_parts.push(format!("адаптер: {}", adapters.join(", ")));
+            }
+            if !proxy_ports.is_empty() {
+                let ps: Vec<String> = proxy_ports.iter().map(|p| format!(":{}", p)).collect();
+                summary_parts.push(format!("прокси {}", ps.join(", ")));
+            }
+            let message = if detected {
+                format!(
+                    "Обнаружен сторонний VPN ({}). Возможен конфликт маршрутов и TUN-адаптера.",
+                    summary_parts.join(" • ")
+                )
+            } else {
+                String::new()
+            };
+
+            models::ExternalVpnReport {
+                detected,
+                clients,
+                adapters,
+                proxy_ports,
+                message,
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 type SharedState = Arc<Mutex<RuntimeState>>;
 
 fn get_state_file_path() -> std::path::PathBuf {
     get_app_data_dir().join("state.json")
+}
+
+const DPAPI_PREFIX: &str = "dpapi:";
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+        if data.is_empty() {
+            return Some(Vec::new());
+        }
+        let in_blob = DataBlob {
+            cb_data: data.len() as u32,
+            pb_data: data.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let out = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Some(out)
+    }
+
+    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+        if data.is_empty() {
+            return Some(Vec::new());
+        }
+        let in_blob = DataBlob {
+            cb_data: data.len() as u32,
+            pb_data: data.as_ptr() as *mut u8,
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return None;
+        }
+        let out = unsafe {
+            std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+        };
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data as *mut c_void);
+        }
+        Some(out)
+    }
+}
+
+fn protect_secret_for_disk(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(DPAPI_PREFIX) {
+        return raw.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use base64::Engine;
+        if let Some(enc) = dpapi::protect(trimmed.as_bytes()) {
+            return format!(
+                "{}{}",
+                DPAPI_PREFIX,
+                base64::engine::general_purpose::STANDARD.encode(enc)
+            );
+        }
+    }
+    raw.to_string()
+}
+
+fn unprotect_secret_from_disk(stored: &str) -> String {
+    let Some(b64) = stored.trim().strip_prefix(DPAPI_PREFIX) else {
+        return stored.to_string();
+    };
+    #[cfg(windows)]
+    {
+        use base64::Engine;
+        if let Ok(enc) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            if let Some(dec) = dpapi::unprotect(&enc) {
+                if let Ok(s) = String::from_utf8(dec) {
+                    return s;
+                }
+            }
+        }
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = b64;
+        String::new()
+    }
 }
 
 fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
@@ -134,6 +503,11 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
         return None;
     }
     if let Ok(mut state) = serde_json::from_str::<AppPersistentState>(trimmed) {
+        if let Some(ref mut saved_vps) = state.saved_vps {
+            if !saved_vps.ssh_private_key.is_empty() {
+                saved_vps.ssh_private_key = unprotect_secret_from_disk(&saved_vps.ssh_private_key);
+            }
+        }
         for p in &mut state.profiles {
             p.uri = build_profile_uri(p);
         }
@@ -226,7 +600,20 @@ fn save_persistent_state(state: &AppPersistentState) {
     let tmp_path = dir.join(format!("state.json.{}.tmp", uuid::Uuid::new_v4()));
     let bak_path = dir.join("state.json.bak");
 
-    let json = match serde_json::to_string_pretty(state) {
+    let disk_state_owned: Option<AppPersistentState> = state
+        .saved_vps
+        .as_ref()
+        .filter(|v| !v.ssh_private_key.trim().is_empty() && !v.ssh_private_key.starts_with(DPAPI_PREFIX))
+        .map(|_| {
+            let mut cloned = state.clone();
+            if let Some(ref mut sv) = cloned.saved_vps {
+                sv.ssh_private_key = protect_secret_for_disk(&sv.ssh_private_key);
+            }
+            cloned
+        });
+    let state_ref = disk_state_owned.as_ref().unwrap_or(state);
+
+    let json = match serde_json::to_string_pretty(state_ref) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -1033,6 +1420,7 @@ struct DetachedDesktopTunnel {
     hydra: Option<hydra::HydraTunnelHandle>,
     veil: Option<veil::VeilTunnelHandle>,
     obscure: Option<obscure::ObscureTunnelHandle>,
+    winpkfilter: Option<winpkfilter::WinpkFilterHandle>,
     local_mixed_port: u16,
     telemetry_rec: Option<TelemetrySessionRecord>,
     persistent_to_save: Option<AppPersistentState>,
@@ -1058,6 +1446,10 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
     let obscure = rt.obscure_tunnel.take();
     if obscure.is_some() {
         push_log(&mut rt.logs, "[Obscure] Локальный Stealth TLS/H2 шлюз остановлен.".to_string());
+    }
+    let winpkfilter = rt.winpkfilter_tunnel.take();
+    if winpkfilter.is_some() {
+        push_log(&mut rt.logs, "[WinpkFilter] Встроенный Rust-перехватчик остановлен.".to_string());
     }
     ssh_deployer::set_active_tunnel_socks_port(0);
     let child = rt.child.take();
@@ -1092,6 +1484,7 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
         hydra,
         veil,
         obscure,
+        winpkfilter,
         local_mixed_port,
         telemetry_rec,
         persistent_to_save,
@@ -1111,6 +1504,9 @@ fn cleanup_detached_desktop_tunnel(detached: DetachedDesktopTunnel, async_post_c
     }
     if let Some(ot) = detached.obscure {
         ot.stop();
+    }
+    if let Some(wf) = detached.winpkfilter {
+        wf.stop();
     }
     if let Some(mut child) = detached.child {
         let _ = set_windows_system_proxy(false, detached.local_mixed_port);
@@ -1485,6 +1881,9 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                 }
                 if let Some(ot) = rt.obscure_tunnel.take() {
                     ot.stop();
+                }
+                if let Some(wf) = rt.winpkfilter_tunnel.take() {
+                    wf.stop();
                 }
                 rt.child = None;
                 rt.active_profile_id = None;
@@ -2145,6 +2544,7 @@ fn spawn_and_monitor_singbox(
         hydra: Option<hydra::HydraTunnelHandle>,
         veil: Option<veil::VeilTunnelHandle>,
         obscure: Option<obscure::ObscureTunnelHandle>,
+        winpkfilter: Option<winpkfilter::WinpkFilterHandle>,
         child: Option<Child>,
         proxy_port: Option<u16>,
     }
@@ -2166,6 +2566,9 @@ fn spawn_and_monitor_singbox(
             if let Some(h) = self.obscure.take() {
                 h.stop();
             }
+            if let Some(h) = self.winpkfilter.take() {
+                h.stop();
+            }
             if let Some(port) = self.proxy_port.take() {
                 let _ = set_windows_system_proxy(false, port);
             }
@@ -2176,6 +2579,7 @@ fn spawn_and_monitor_singbox(
         hydra: None,
         veil: None,
         obscure: None,
+        winpkfilter: None,
         child: None,
         proxy_port: None,
     };
@@ -2352,6 +2756,18 @@ fn spawn_and_monitor_singbox(
         let port = routing_snapshot.local_mixed_port;
         let _ = set_windows_system_proxy(true, port);
         guard.proxy_port = Some(port);
+    } else if routing_snapshot.mode == "winpkfilter" {
+        let tcp_only = profile.protocol == "ssh"
+            || profile.protocol == "shadowtls"
+            || bridge_entry
+                .map(|e| e.protocol == "ssh" || e.protocol == "shadowtls")
+                .unwrap_or(false);
+        let wf = winpkfilter::start_winpkfilter(
+            routing_snapshot,
+            routing_snapshot.local_mixed_port,
+            tcp_only,
+        )?;
+        guard.winpkfilter = Some(wf);
     }
 
     // Update runtime state and return status
@@ -2373,6 +2789,9 @@ fn spawn_and_monitor_singbox(
         }
         if let Some(old_h) = rt.obscure_tunnel.take() {
             old_h.stop();
+        }
+        if let Some(old_wf) = rt.winpkfilter_tunnel.take() {
+            old_wf.stop();
         }
         if let Ok(mut elogs) = enigma_logs_buf.lock() {
             for line in elogs.drain(..) {
@@ -2423,6 +2842,29 @@ fn spawn_and_monitor_singbox(
                     routing_snapshot.local_mixed_port
                 ),
             );
+        } else if routing_snapshot.mode == "winpkfilter" {
+            let (app_count, adapter_count, relay_port) = guard
+                .winpkfilter
+                .as_ref()
+                .map(|w| (w.app_count, w.adapter_count, w.relay_port))
+                .unwrap_or((0, 0, 0));
+            if app_count == 0 {
+                push_log(
+                    &mut rt.logs,
+                    format!(
+                        "[WinpkFilter] Встроенный Rust-движок запущен (адаптеров: {}, relay: {}), но список приложений пуст — добавьте .exe в «Предустановки / Маршрутизация».",
+                        adapter_count, relay_port
+                    ),
+                );
+            } else {
+                push_log(
+                    &mut rt.logs,
+                    format!(
+                        "[WinpkFilter] Встроенный Rust-движок активен: {} прил. на {} адапт. (relay :{} → 127.0.0.1:{}, остальной трафик идёт напрямую мимо VPN).",
+                        app_count, adapter_count, relay_port, routing_snapshot.local_mixed_port
+                    ),
+                );
+            }
         }
         rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
         let gen = rt.tunnel_gen;
@@ -2431,6 +2873,7 @@ fn spawn_and_monitor_singbox(
         rt.hydra_tunnel = guard.hydra.take();
         rt.veil_tunnel = guard.veil.take();
         rt.obscure_tunnel = guard.obscure.take();
+        rt.winpkfilter_tunnel = guard.winpkfilter.take();
         let active_direct_socks = rt
             .veil_tunnel
             .as_ref()
@@ -3162,7 +3605,10 @@ fn hot_reload_or_restart_singbox(
         || old_routing.local_mixed_port != routing_snapshot.local_mixed_port
         || old_routing.clash_api_port != routing_snapshot.clash_api_port
         || old_routing.bypass_lan != routing_snapshot.bypass_lan
-        || old_routing.direct_ips != routing_snapshot.direct_ips;
+        || old_routing.direct_ips != routing_snapshot.direct_ips
+        || old_routing.split_tunneling != routing_snapshot.split_tunneling
+        || old_routing.default_outbound != routing_snapshot.default_outbound
+        || desktop_routing_needs_sniff(old_routing) != desktop_routing_needs_sniff(routing_snapshot);
 
     if structural_change {
         let (bridge_entry_opt, active_port) = {
@@ -3327,6 +3773,37 @@ fn hot_reload_or_restart_singbox(
 
     if routing_snapshot.mode == "system_proxy" {
         let _ = set_windows_system_proxy(true, routing_snapshot.local_mixed_port);
+    } else if routing_snapshot.mode == "winpkfilter"
+        && (old_routing.proxy_processes != routing_snapshot.proxy_processes
+            || old_routing.bypass_lan != routing_snapshot.bypass_lan)
+    {
+        let tcp_only = profile.protocol == "ssh" || profile.protocol == "shadowtls";
+        let old_wf = {
+            let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+            rt.winpkfilter_tunnel.take()
+        };
+        if let Some(wf) = old_wf {
+            wf.stop();
+        }
+        match winpkfilter::start_winpkfilter(
+            routing_snapshot,
+            routing_snapshot.local_mixed_port,
+            tcp_only,
+        ) {
+            Ok(new_wf) => {
+                let app_count = new_wf.app_count;
+                let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+                rt.winpkfilter_tunnel = Some(new_wf);
+                push_log(
+                    &mut rt.logs,
+                    format!("[WinpkFilter] Правила встроенного движка обновлены ({} прил.).", app_count),
+                );
+            }
+            Err(e) => {
+                let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+                push_log(&mut rt.logs, format!("[WinpkFilter] Ошибка перезапуска встроенного движка: {}", e));
+            }
+        }
     }
 
     let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
@@ -4851,6 +5328,229 @@ fn parse_profile_text(text: String) -> Result<VpnProfile, String> {
 }
 
 #[tauri::command]
+async fn verify_profile_key(uri: String) -> Result<models::ProfileKeyVerificationResult, String> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Ok(models::ProfileKeyVerificationResult {
+            format_ok: false,
+            format_error: Some("Поле ключа пустое — вставьте ссылку или текст конфигурации.".to_string()),
+            all_credentials_ok: false,
+            any_reachable: false,
+            all_reachable: false,
+            items: Vec::new(),
+        });
+    }
+
+    let parsed = match parse_multi_profiles_input(trimmed) {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            return Ok(models::ProfileKeyVerificationResult {
+                format_ok: false,
+                format_error: Some("Не удалось распознать ни одного профиля в тексте.".to_string()),
+                all_credentials_ok: false,
+                any_reachable: false,
+                all_reachable: false,
+                items: Vec::new(),
+            });
+        }
+        Err(err) => {
+            return Ok(models::ProfileKeyVerificationResult {
+                format_ok: false,
+                format_error: Some(err),
+                all_credentials_ok: false,
+                any_reachable: false,
+                all_reachable: false,
+                items: Vec::new(),
+            });
+        }
+    };
+
+    let mut items = Vec::with_capacity(parsed.len());
+    let mut all_credentials_ok = true;
+    let mut any_reachable = false;
+    let mut all_reachable = true;
+
+    for prof in &parsed {
+        let mut creds_err = None;
+        if prof.protocol == "enigma" {
+            creds_err = Some("Протокол Enigma v1 удалён из клиента.".to_string());
+        } else if prof.server.trim().is_empty() {
+            creds_err = Some("Не указан IP-адрес или домен сервера.".to_string());
+        } else if prof.port == 0 {
+            creds_err = Some("Некорректный порт сервера (0).".to_string());
+        } else if let Err(e) = validate_profile_credentials(prof, &prof.protocol.to_uppercase()) {
+            // Strip newlines for compact inline display inside the modal
+            creds_err = Some(e.replace("\n\n", " ").replace('\n', " "));
+        }
+        let creds_ok = creds_err.is_none();
+        if !creds_ok {
+            all_credentials_ok = false;
+        }
+
+        let (reachable, latency_ms, route_used, msg) = if !creds_ok {
+            (
+                None,
+                None,
+                None,
+                creds_err.clone().unwrap_or_else(|| "Ошибка параметров".to_string()),
+            )
+        } else {
+            let is_udp_only = matches!(
+                prof.protocol.as_str(),
+                "amneziawg" | "awg2" | "awg_quic" | "wireguard" | "hysteria2" | "tuic"
+            );
+            let direct_probe = probe_single_port(
+                &prof.server,
+                prof.port,
+                &prof.protocol,
+                prof.awg_h1.as_deref(),
+                prof.awg_s1,
+                None,
+                prof.port,
+            )
+            .await;
+
+            if direct_probe.reachable {
+                (
+                    Some(true),
+                    direct_probe.latency_ms,
+                    Some("direct".to_string()),
+                    direct_probe.message,
+                )
+            } else if is_udp_only {
+                // UDP ports often drop unsolicited probes under UFW; test host TCP reachability via [22, 443]
+                let clean_host = strip_ip_brackets(&prof.server);
+                let tcp_fb = tokio::task::spawn_blocking(move || -> Option<(u16, u32)> {
+                    for p in [22u16, 443u16] {
+                        if let Ok(mut addrs) = (clean_host.as_str(), p).to_socket_addrs() {
+                            if let Some(addr) = addrs.next() {
+                                let t0 = Instant::now();
+                                if TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).is_ok() {
+                                    return Some((p, (t0.elapsed().as_millis() as u32).max(1)));
+                                }
+                            }
+                        }
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some((fb_port, ms)) = tcp_fb {
+                    (
+                        Some(true),
+                        Some(ms),
+                        Some("tcp_fallback".to_string()),
+                        format!(
+                            "Сервер отвечает (порт {} доступен, ~{} мс); UDP {} может молчать до рукопожатия",
+                            fb_port, ms, prof.port
+                        ),
+                    )
+                } else {
+                    (
+                        Some(false),
+                        None,
+                        None,
+                        "Сервер не ответил на UDP/TCP проверку (возможна блокировка IP или сервер офлайн)".to_string(),
+                    )
+                }
+            } else {
+                // Try TCP connect through active local VPN proxy if present
+                let clean_host = strip_ip_brackets(&prof.server);
+                let dst_port = prof.port;
+                let proxy_ms = tokio::task::spawn_blocking(move || -> Option<u32> {
+                    for proxy_port in [2081u16, 2082, 2083, 2084, 2080] {
+                        let proxy_addr = SocketAddr::from(([127, 0, 0, 1], proxy_port));
+                        if let Ok(mut sock) = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(250)) {
+                            let _ = sock.set_read_timeout(Some(Duration::from_millis(2000)));
+                            let _ = sock.set_write_timeout(Some(Duration::from_millis(2000)));
+                            use std::io::{Read, Write};
+                            let t0 = Instant::now();
+                            if sock.write_all(&[0x05, 0x01, 0x00]).is_ok() {
+                                let mut rep = [0u8; 2];
+                                if sock.read_exact(&mut rep).is_ok() && rep == [0x05, 0x00] {
+                                    let mut req = Vec::with_capacity(24 + clean_host.len());
+                                    if let Ok(v4) = clean_host.parse::<std::net::Ipv4Addr>() {
+                                        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+                                        req.extend_from_slice(&v4.octets());
+                                    } else if let Ok(v6) = clean_host.parse::<std::net::Ipv6Addr>() {
+                                        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+                                        req.extend_from_slice(&v6.octets());
+                                    } else {
+                                        let hb = clean_host.as_bytes();
+                                        if hb.len() > 255 {
+                                            continue;
+                                        }
+                                        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hb.len() as u8]);
+                                        req.extend_from_slice(hb);
+                                    }
+                                    req.extend_from_slice(&dst_port.to_be_bytes());
+                                    if sock.write_all(&req).is_ok() {
+                                        let mut hdr = [0u8; 4];
+                                        if sock.read_exact(&mut hdr).is_ok() && hdr[1] == 0x00 {
+                                            return Some((t0.elapsed().as_millis() as u32).max(1));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(ms) = proxy_ms {
+                    (
+                        Some(true),
+                        Some(ms),
+                        Some("proxy".to_string()),
+                        format!("Порт {} доступен через активный VPN (~{} мс), но не напрямую", dst_port, ms),
+                    )
+                } else {
+                    (
+                        Some(false),
+                        None,
+                        None,
+                        direct_probe.message,
+                    )
+                }
+            }
+        };
+
+        if reachable == Some(true) {
+            any_reachable = true;
+        } else {
+            all_reachable = false;
+        }
+
+        items.push(models::ProfileKeyCheckItem {
+            name: prof.name.clone(),
+            protocol: prof.protocol.clone(),
+            server: prof.server.clone(),
+            port: prof.port,
+            credentials_ok: creds_ok,
+            credentials_error: creds_err,
+            reachable,
+            latency_ms,
+            route_used,
+            message: msg,
+        });
+    }
+
+    Ok(models::ProfileKeyVerificationResult {
+        format_ok: true,
+        format_error: None,
+        all_credentials_ok,
+        any_reachable,
+        all_reachable: all_reachable && !items.is_empty(),
+        items,
+    })
+}
+
+#[tauri::command]
 async fn delete_profile(app: AppHandle, id: String, state: State<'_, SharedState>) -> Result<Vec<VpnProfile>, String> {
     use tauri::Emitter;
     let (stop_app, res) = {
@@ -5638,16 +6338,63 @@ fn save_routing_config(
 }
 
 #[tauri::command]
+async fn check_winpkfilter_status_cmd() -> Result<winpkfilter::WinpkFilterStatus, String> {
+    tauri::async_runtime::spawn_blocking(winpkfilter::check_winpkfilter_status)
+        .await
+        .map_err(|e| format!("Ошибка проверки WinpkFilter: {}", e))
+}
+
+#[tauri::command]
+async fn download_winpkfilter_driver_cmd(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<winpkfilter::WinpkFilterInstallResult, String> {
+    use tauri::Emitter;
+    let fallback_socks = {
+        let rt = state.lock().ok();
+        rt.and_then(|r| {
+            if is_vpn_running(&r) {
+                Some(r.persistent.routing.local_mixed_port)
+            } else {
+                None
+            }
+        })
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_for_cb = app.clone();
+        winpkfilter::download_and_launch_winpkfilter_installer(fallback_socks, move |prog| {
+            let _ = app_for_cb.emit("winpkfilter-download-progress", prog);
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока загрузки WinpkFilter: {}", e))?
+}
+
+#[tauri::command]
+fn open_winpkfilter_folder_cmd() -> Result<String, String> {
+    let dir = winpkfilter::get_proxifyre_staging_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать папку {}: {}", dir.display(), e))?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn();
+    }
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn set_network_mode(
     app: AppHandle,
     mode: String,
     state: State<'_, SharedState>,
 ) -> Result<RoutingConfig, String> {
     use tauri::Emitter;
-    let normalized = if mode == "tun" {
-        "tun".to_string()
-    } else {
-        "system_proxy".to_string()
+    let normalized = match mode.as_str() {
+        "tun" => "tun".to_string(),
+        "winpkfilter" => "winpkfilter".to_string(),
+        _ => "system_proxy".to_string(),
     };
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
     rt.persistent.routing.mode = normalized.clone();
@@ -6233,6 +6980,7 @@ fn build_single_protocol_vps_creds(
         ssh_key_passphrase: String::new(),
         setup_ssh_key_on_deploy: false,
         disable_ssh_password_auth: false,
+        disable_qemu_agent: false,
         enable_salamander: true,
         enable_port_hopping: true,
         ssh_proxy: ssh_proxy.trim().to_string(),
@@ -7206,6 +7954,23 @@ async fn toggle_vps_block_ru_cmd(
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
     ssh_deployer::set_vps_block_ru(&app, &creds, enable).await
+}
+
+#[tauri::command]
+async fn toggle_vps_qemu_agent_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    disable: bool,
+) -> Result<bool, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::set_vps_qemu_agent(&app, &creds, disable).await
+}
+
+#[tauri::command]
+fn reset_vps_host_key_cmd(host: String, port: u16) -> Result<bool, String> {
+    ssh_deployer::reset_vps_host_key(&host, port)
 }
 
 #[tauri::command]
@@ -12249,6 +13014,7 @@ pub fn run() {
             hydra_tunnel: None,
             veil_tunnel: None,
             obscure_tunnel: None,
+            winpkfilter_tunnel: None,
             active_telemetry: None,
             bridge_active: false,
             bridge_entry_profile_id: None,
@@ -12548,6 +13314,10 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
+            detect_external_vpn,
+            check_winpkfilter_status_cmd,
+            download_winpkfilter_driver_cmd,
+            open_winpkfilter_folder_cmd,
             get_app_state,
             select_profile,
             get_vpn_status,
@@ -12566,6 +13336,7 @@ pub fn run() {
             add_or_update_profile,
             import_profile_uri,
             parse_profile_text,
+            verify_profile_key,
             delete_profile,
             ping_profile,
             save_routing_config,
@@ -12601,6 +13372,8 @@ pub fn run() {
             toggle_vps_antisleep_cmd,
             toggle_vps_ufw_cmd,
             toggle_vps_block_ru_cmd,
+            toggle_vps_qemu_agent_cmd,
+            reset_vps_host_key_cmd,
             generate_ssh_keypair_cmd,
             inspect_ssh_private_key_cmd,
             install_vps_ssh_key_cmd,

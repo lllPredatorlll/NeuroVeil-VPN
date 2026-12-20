@@ -95,8 +95,31 @@ export interface VpnProfile {
   vps_active_conns?: number;
 }
 
+export interface WinpkFilterDownloadProgress {
+  phase: "checking" | "downloading" | "verifying" | "launching" | "done" | "error";
+  version: string;
+  file_name: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
+export interface WinpkFilterStatus {
+  driver_installed: boolean;
+  driver_running: boolean;
+  driver_path: string;
+  driver_version?: string;
+  engine_mode?: string;
+  proxifyre_found: boolean;
+  proxifyre_path: string;
+  staging_dir: string;
+  ready: boolean;
+  message: string;
+}
+
 export interface RoutingConfig {
-  mode: "tun" | "system_proxy";
+  mode: "tun" | "system_proxy" | "winpkfilter";
   split_tunneling: boolean;
   bypass_ru: boolean;
   bypass_lan: boolean;
@@ -233,6 +256,7 @@ export interface VpsCredentials {
   ssh_key_passphrase?: string;
   setup_ssh_key_on_deploy?: boolean;
   disable_ssh_password_auth?: boolean;
+  disable_qemu_agent?: boolean;
   ssh_proxy: string;
 }
 
@@ -351,7 +375,7 @@ export interface VpnStatus {
   active_profile_id?: string | null;
   active_profile_name?: string | null;
   active_protocol?: string | null;
-  mode: "tun" | "system_proxy";
+  mode: "tun" | "system_proxy" | "winpkfilter";
   split_tunneling: boolean;
   up_bytes: number;
   down_bytes: number;
@@ -429,6 +453,45 @@ export interface GeneratedSshKeyPair {
   encrypted: boolean;
 }
 
+export interface VpsSshLoginEntry {
+  timestamp: string;
+  method: string;
+  user: string;
+  ip: string;
+  key_fingerprint?: string;
+  suspicious?: boolean;
+}
+
+export interface ProfileKeyCheckItem {
+  name: string;
+  protocol: string;
+  server: string;
+  port: number;
+  credentials_ok: boolean;
+  credentials_error?: string | null;
+  reachable?: boolean | null;
+  latency_ms?: number | null;
+  route_used?: string | null;
+  message: string;
+}
+
+export interface ProfileKeyVerificationResult {
+  format_ok: boolean;
+  format_error?: string | null;
+  all_credentials_ok: boolean;
+  any_reachable: boolean;
+  all_reachable: boolean;
+  items: ProfileKeyCheckItem[];
+}
+
+export interface ExternalVpnReport {
+  detected: boolean;
+  clients: string[];
+  adapters: string[];
+  proxy_ports: number[];
+  message: string;
+}
+
 export interface VpsAdminState {
   containers: VpsContainerInfo[];
   profiles: VpnProfile[];
@@ -438,6 +501,9 @@ export interface VpsAdminState {
   block_ru_enabled?: boolean;
   ssh_password_auth_enabled?: boolean;
   ssh_authorized_keys?: VpsSshKeyInfo[];
+  qemu_agent_active?: boolean | null;
+  ssh_recent_logins?: VpsSshLoginEntry[];
+  ssh_security_warnings?: string[];
   detected_ipv4?: string | null;
   detected_ipv6?: string | null;
 }

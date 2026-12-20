@@ -288,7 +288,7 @@ fn default_outbound_val() -> String {
 }
 
 fn default_tun_stack() -> String {
-    "gvisor".to_string()
+    "mixed".to_string()
 }
 
 fn default_tun_mtu() -> u16 {
@@ -301,7 +301,7 @@ fn default_udp_timeout_secs() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
-    pub mode: String, // "tun" | "system_proxy"
+    pub mode: String, // "tun" | "system_proxy" | "winpkfilter"
     pub split_tunneling: bool,
     pub bypass_ru: bool,
     pub bypass_lan: bool,
@@ -978,6 +978,8 @@ pub struct VpsCredentials {
     #[serde(default)]
     pub disable_ssh_password_auth: bool,
     #[serde(default)]
+    pub disable_qemu_agent: bool,
+    #[serde(default)]
     pub ssh_proxy: String, // Optional local SOCKS5/HTTP proxy e.g. "127.0.0.1:10808"
 }
 
@@ -1131,6 +1133,59 @@ pub struct GeneratedSshKeyPair {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpsSshLoginEntry {
+    pub timestamp: String,
+    pub method: String,
+    pub user: String,
+    pub ip: String,
+    #[serde(default)]
+    pub key_fingerprint: String,
+    #[serde(default)]
+    pub suspicious: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileKeyCheckItem {
+    pub name: String,
+    pub protocol: String,
+    pub server: String,
+    pub port: u16,
+    pub credentials_ok: bool,
+    #[serde(default)]
+    pub credentials_error: Option<String>,
+    #[serde(default)]
+    pub reachable: Option<bool>,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+    #[serde(default)]
+    pub route_used: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileKeyVerificationResult {
+    pub format_ok: bool,
+    #[serde(default)]
+    pub format_error: Option<String>,
+    pub all_credentials_ok: bool,
+    pub any_reachable: bool,
+    pub all_reachable: bool,
+    pub items: Vec<ProfileKeyCheckItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalVpnReport {
+    pub detected: bool,
+    #[serde(default)]
+    pub clients: Vec<String>,
+    #[serde(default)]
+    pub adapters: Vec<String>,
+    #[serde(default)]
+    pub proxy_ports: Vec<u16>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VpsAdminState {
     pub containers: Vec<VpsContainerInfo>,
     pub profiles: Vec<VpnProfile>,
@@ -1146,6 +1201,12 @@ pub struct VpsAdminState {
     pub ssh_password_auth_enabled: bool,
     #[serde(default)]
     pub ssh_authorized_keys: Vec<VpsSshKeyInfo>,
+    #[serde(default)]
+    pub qemu_agent_active: Option<bool>,
+    #[serde(default)]
+    pub ssh_recent_logins: Vec<VpsSshLoginEntry>,
+    #[serde(default)]
+    pub ssh_security_warnings: Vec<String>,
     #[serde(default)]
     pub detected_ipv4: Option<String>,
     #[serde(default)]

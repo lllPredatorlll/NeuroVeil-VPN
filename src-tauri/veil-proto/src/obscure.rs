@@ -326,7 +326,7 @@ impl H2StealthClient {
             .initial_connection_window_size(4 * 1024 * 1024)
             .max_frame_size(16384);
 
-        let (send_req, conn) = tokio::time::timeout(Duration::from_secs(5), builder.handshake(tls))
+        let (send_req, mut conn) = tokio::time::timeout(Duration::from_secs(5), builder.handshake(tls))
             .await
             .map_err(|_| "HTTP/2 handshake timeout".to_string())?
             .map_err(|e| format!("HTTP/2 handshake failed: {}", e))?;
@@ -334,13 +334,33 @@ impl H2StealthClient {
         let rtt = t0.elapsed().as_millis().max(1) as u64;
         self.metrics.rtt_ms.store(rtt, Ordering::Relaxed);
 
+        let ping_pong = conn.ping_pong();
         let logs_c = self.logs.clone();
         tokio::spawn(async move {
+            let ping_task = ping_pong.map(|mut pp| {
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            pp.ping(h2::Ping::opaque()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            _ => break,
+                        }
+                    }
+                })
+            });
             if let Err(e) = conn.await {
                 let s = e.to_string();
                 if !s.contains("not a result of an error") {
                     push_log(&logs_c, format!("[H2] connection closed: {}", s));
                 }
+            }
+            if let Some(pt) = ping_task {
+                pt.abort();
             }
         });
 
@@ -549,6 +569,7 @@ impl H2StealthClient {
             };
 
             if !resp.status().is_success() {
+                self.invalidate_slot(slot_idx).await;
                 return Err(format!("H2 server returned HTTP {}", resp.status()));
             }
 
@@ -605,15 +626,15 @@ impl H2StealthClient {
         let (mut send_stream, mut recv_body, mut dec) = self
             .open_h2_duplex_stream(CMD_TCP_CONNECT, Some(&target), self.auth_mode)
             .await?;
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let (client_side, server_side) = tokio::io::duplex(512 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
         let padding_enabled = self.padding;
 
         // Upload pump: local -> H2 framed stream
         let up_task = tokio::spawn(async move {
             let mut padder = SmartPadder::new(padding_enabled);
-            let mut buf = vec![0u8; 16384];
-            let mut out = BytesMut::with_capacity(32768);
+            let mut buf = vec![0u8; 32768];
+            let mut out = BytesMut::with_capacity(32768 + 512);
             loop {
                 match local_r.read(&mut buf).await {
                     Ok(0) => {
@@ -740,6 +761,7 @@ impl H2StealthClient {
             .map_err(|_| "Split-HTTP GET response timeout".to_string())?
             .map_err(|e| format!("Split-HTTP GET response error: {}", e))?;
         if !resp.status().is_success() {
+            self.invalidate_slot(get_slot).await;
             return Err(format!("Split-HTTP GET returned HTTP {}", resp.status()));
         }
 
@@ -770,10 +792,11 @@ impl H2StealthClient {
             }
         }
 
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let (client_side, server_side) = tokio::io::duplex(512 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
 
-        // Upload pump: splits writes into short independent POST requests <= split_chunk_bytes
+        // Upload pump: pipelines up to 4 concurrent POST requests preserving `seq` order
+        // (server reorders via BTreeMap), lifting high-RTT upload throughput 3-4x.
         let this = self.clone();
         let sid_up = sid.clone();
         let padding_enabled = self.padding;
@@ -785,9 +808,29 @@ impl H2StealthClient {
             let read_cap = max_post.saturating_sub(1024).max(2048);
             let mut buf = vec![0u8; read_cap];
             let mut out = BytesMut::with_capacity(max_post + 256);
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let failed = Arc::new(AtomicBool::new(false));
+            let mut in_flight = tokio::task::JoinSet::new();
             loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                while let Some(res) = in_flight.try_join_next() {
+                    if !matches!(res, Ok(Ok(()))) {
+                        failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
                 match local_r.read(&mut buf).await {
                     Ok(0) => {
+                        while let Some(res) = in_flight.join_next().await {
+                            if !matches!(res, Ok(Ok(()))) {
+                                return;
+                            }
+                        }
                         out.clear();
                         padder.encode_data(FRAME_CLOSE, &[], &mut out);
                         let _ = this.send_split_post(&sid_up, seq, out.split().freeze()).await;
@@ -796,19 +839,28 @@ impl H2StealthClient {
                     Ok(n) => {
                         out.clear();
                         padder.encode_data(FRAME_DATA, &buf[..n], &mut out);
+                        let payload = out.split().freeze();
                         let s = seq;
                         seq = seq.saturating_add(1);
-                        if this
-                            .send_split_post(&sid_up, s, out.split().freeze())
-                            .await
-                            .is_err()
-                        {
+                        let Ok(permit) = sem.clone().acquire_owned().await else {
                             break;
-                        }
+                        };
+                        let t = this.clone();
+                        let sid_c = sid_up.clone();
+                        let fail_c = failed.clone();
+                        in_flight.spawn(async move {
+                            let _p = permit;
+                            let r = t.send_split_post(&sid_c, s, payload).await;
+                            if r.is_err() {
+                                fail_c.store(true, Ordering::Relaxed);
+                            }
+                            r
+                        });
                     }
                     Err(_) => break,
                 }
             }
+            in_flight.abort_all();
         });
 
         // Download pump: GET body -> local
@@ -912,6 +964,7 @@ impl H2StealthClient {
                 }
             };
             if !resp.status().is_success() {
+                self.invalidate_slot(slot_idx).await;
                 return Err(format!("Split-HTTP POST HTTP {}", resp.status()));
             }
             // Drain tiny response body (e.g. `{"ok":true}`) so h2 doesn't emit RST_STREAM(CANCEL)
@@ -946,6 +999,9 @@ impl H2StealthClient {
             let mut out = BytesMut::with_capacity(4096);
             while let Some((target, payload)) = rx_in.recv().await {
                 let encoded = encode_udp_frame_payload(&target, &payload);
+                if encoded.len() > crate::veil_core::MAX_FRAME_PAYLOAD {
+                    continue; // avoid splitting a single UDP datagram across two FRAME_UDP chunks
+                }
                 out.clear();
                 padder.encode_data(FRAME_UDP, &encoded, &mut out);
                 if h2_send_all(&mut send_stream, out.split().freeze(), false)

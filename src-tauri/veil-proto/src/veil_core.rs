@@ -47,6 +47,7 @@ pub const AUTH_MAX_DRIFT_SLOTS: u64 = 3; // +/- 90 seconds
 pub const AUTH_TOKEN_LEN: usize = 48; // 8B slot + 16B nonce + 24B truncated HMAC
 
 pub const AUTH_HEADER_NAME: &str = "x-nv-session";
+pub const AUTH_HEADER_NAME_ALT: &str = "x-request-token";
 
 pub const DECOY_H2_PATHS: &[&str] = &[
     "/api/v2/sync/stream",
@@ -281,9 +282,8 @@ impl ReplayCache {
                 .iter()
                 .zip(recv_mac.iter())
                 .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-            if diff == 0 {
+            if diff == 0 && matched_mode.is_none() {
                 matched_mode = Some(m);
-                break;
             }
         }
         let mode = matched_mode.ok_or("bad hmac")?;
@@ -354,19 +354,52 @@ impl TargetAddr {
 
     pub fn is_ru_domain(&self) -> bool {
         match self {
-            TargetAddr::Domain(host, _) => {
-                let h = host.trim().trim_end_matches('.').to_lowercase();
-                h == "ru"
-                    || h.ends_with(".ru")
-                    || h == "su"
-                    || h.ends_with(".su")
-                    || h == "xn--p1ai"
-                    || h.ends_with(".xn--p1ai")
-                    || h == "рф"
-                    || h.ends_with(".рф")
-            }
+            TargetAddr::Domain(host, _) => Self::is_ru_host_str(host),
             _ => false,
         }
+    }
+
+    pub fn is_ru_host_str(host: &str) -> bool {
+        let h = host.trim().trim_end_matches('.').to_lowercase();
+        if h.is_empty() {
+            return false;
+        }
+        const RU_TLDS: &[&str] = &["ru", "su", "xn--p1ai", "рф"];
+        if RU_TLDS
+            .iter()
+            .any(|tld| h == *tld || h.ends_with(&format!(".{}", tld)))
+        {
+            return true;
+        }
+        const EXTRA_RU_DOMAINS: &[&str] = &[
+            "vk.com",
+            "vk.me",
+            "vk.cc",
+            "vkuservideo.net",
+            "vkusercdn.net",
+            "vk-cdn.net",
+            "userapi.com",
+            "mycdn.me",
+            "yandex.net",
+            "yandex.com",
+            "yandex.by",
+            "yandex.kz",
+            "yastatic.net",
+            "yandexcloud.net",
+            "wbstatic.net",
+            "wildberries.by",
+            "ozon.com",
+            "ozonusercontent.com",
+            "avito.st",
+            "2gis.com",
+            "sberbank.com",
+            "tinkoff.com",
+            "gosuslugi.com",
+            "rt.com",
+        ];
+        EXTRA_RU_DOMAINS
+            .iter()
+            .any(|dom| h == *dom || h.ends_with(&format!(".{}", dom)))
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -494,6 +527,34 @@ impl TargetAddr {
                     .next()
                     .ok_or_else(|| format!("DNS returned no addresses for {}:{}", host, port))
             }
+        }
+    }
+}
+
+/// Returns true for loopback, private RFC1918, link-local (incl. cloud metadata 169.254.169.254),
+/// unspecified, multicast, unique-local IPv6, and IPv4-mapped versions of those ranges.
+pub fn is_blocked_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_private_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
     }
 }
@@ -866,7 +927,7 @@ pub fn build_client_tls_config_with_sni(
 
     cfg.enable_sni = enable_sni;
     cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
-    cfg.enable_early_data = true;
+    cfg.enable_early_data = false;
     Ok(cfg)
 }
 
@@ -878,7 +939,7 @@ pub fn generate_self_signed_tls_material(
     } else {
         sni.trim()
     };
-    let mut params = rcgen::CertificateParams::new(vec![host.to_string(), "localhost".to_string()])
+    let mut params = rcgen::CertificateParams::new(vec![host.to_string()])
         .map_err(|e| format!("rcgen params error: {}", e))?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params

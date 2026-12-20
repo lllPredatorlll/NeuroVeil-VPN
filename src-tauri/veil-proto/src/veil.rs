@@ -172,9 +172,8 @@ impl VeilHybridTransport {
         Ok(client_cfg)
     }
 
-    async fn dial_quic_single(&self, enable_sni: bool) -> Result<Arc<ActiveQuicSession>, String> {
+    async fn dial_quic_single(&self, remote: SocketAddr, enable_sni: bool) -> Result<Arc<ActiveQuicSession>, String> {
         let t0 = Instant::now();
-        let remote = self.resolve_server_socket().await?;
         let bind_addr = match remote {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -282,10 +281,11 @@ impl VeilHybridTransport {
     }
 
     async fn dial_quic(&self) -> Result<Arc<ActiveQuicSession>, String> {
+        let remote = self.resolve_server_socket().await?;
         let cur = self.quic_sni_mode.load(Ordering::Relaxed);
         if cur == QUIC_SNI_AUTO {
-            let fut_no_sni = self.dial_quic_single(false);
-            let fut_with_sni = self.dial_quic_single(true);
+            let fut_no_sni = self.dial_quic_single(remote, false);
+            let fut_with_sni = self.dial_quic_single(remote, true);
             tokio::pin!(fut_no_sni);
             tokio::pin!(fut_with_sni);
 
@@ -325,7 +325,7 @@ impl VeilHybridTransport {
         }
 
         let enable_sni = cur == QUIC_SNI_ENABLED;
-        match self.dial_quic_single(enable_sni).await {
+        match self.dial_quic_single(remote, enable_sni).await {
             Ok(s) => Ok(s),
             Err(e) => {
                 self.quic_sni_mode.store(QUIC_SNI_AUTO, Ordering::SeqCst);
@@ -416,11 +416,13 @@ impl VeilHybridTransport {
         session: &Arc<ActiveQuicSession>,
         target: &TargetAddr,
     ) -> Result<tokio::io::DuplexStream, String> {
-        let (mut q_send, mut q_recv) = session
-            .conn
-            .open_bi()
-            .await
-            .map_err(|e| format!("QUIC open_bi failed: {}", e))?;
+        let (mut q_send, mut q_recv) = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.conn.open_bi(),
+        )
+        .await
+        .map_err(|_| "QUIC open_bi timeout".to_string())?
+        .map_err(|e| format!("QUIC open_bi failed: {}", e))?;
 
         // Send framed open header
         let mut init_payload = Vec::with_capacity(64);
@@ -449,7 +451,7 @@ impl VeilHybridTransport {
             _ => return Err("Veil QUIC stream closed before status ACK".to_string()),
         }
 
-        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let (client_side, server_side) = tokio::io::duplex(512 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
 
         let up_task = tokio::spawn(async move {
@@ -511,11 +513,27 @@ impl VeilHybridTransport {
 
         let conn = session.conn.clone();
         let flows = session.udp_flows.clone();
+        let logs = self.logs.clone();
         tokio::spawn(async move {
+            let mut warned_too_large = false;
             while let Some((target, payload)) = rx_in.recv().await {
                 let dgram = encode_quic_udp_datagram(flow_id, &target, &payload);
                 if let Some(max_sz) = conn.max_datagram_size() {
-                    if dgram.len() <= max_sz && conn.send_datagram(dgram).is_err() {
+                    if dgram.len() > max_sz {
+                        if !warned_too_large {
+                            warned_too_large = true;
+                            push_log(
+                                &logs,
+                                format!(
+                                    "[Veil] UDP datagram dropped: {}B > QUIC max_datagram_size {}B",
+                                    dgram.len(),
+                                    max_sz
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                    if conn.send_datagram(dgram).is_err() {
                         break;
                     }
                 } else {

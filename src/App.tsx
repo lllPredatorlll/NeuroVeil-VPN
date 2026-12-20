@@ -78,8 +78,10 @@ import {
   AppUpdateInfo,
   AppUpdateProgressEvent,
   DeployResult,
+  ExternalVpnReport,
   GeneratedSshKeyPair,
   PremiumSubscriptionState,
+  ProfileKeyVerificationResult,
   ReplaceVpsIpResult,
   RoutingConfig,
   RoutingPreset,
@@ -88,6 +90,8 @@ import {
   TelemetryReportResponse,
   VpnProfile,
   VpnStatus,
+  WinpkFilterDownloadProgress,
+  WinpkFilterStatus,
   VpsAdminState,
   VpsConsoleExecResult,
   VpsContainerInfo,
@@ -96,6 +100,7 @@ import {
   VpsLiveProfileTarget,
   VpsMultiProtocolGroup,
   VpsSshKeyInfo,
+  VpsSshLoginEntry,
 } from "./types";
 import {
   APP_VERSION,
@@ -421,7 +426,7 @@ export default function App() {
     direct_dns: "77.88.8.8",
     local_mixed_port: 2080,
     clash_api_port: 9090,
-    tun_stack: "gvisor",
+    tun_stack: "mixed",
     tun_mtu: 1500,
     udp_timeout_secs: 1200,
   });
@@ -579,6 +584,15 @@ export default function App() {
   const [showSshKeysPanel, setShowSshKeysPanel] = useState(false);
   const [vpsSshPasswordAuthEnabled, setVpsSshPasswordAuthEnabled] = useState(true);
   const [vpsSshAuthorizedKeys, setVpsSshAuthorizedKeys] = useState<VpsSshKeyInfo[]>([]);
+  const [vpsQemuAgentActive, setVpsQemuAgentActive] = useState<boolean | null>(null);
+  const [vpsQemuAgentBusy, setVpsQemuAgentBusy] = useState(false);
+  const [vpsSshRecentLogins, setVpsSshRecentLogins] = useState<VpsSshLoginEntry[]>([]);
+  const [vpsSshSecurityWarnings, setVpsSshSecurityWarnings] = useState<string[]>([]);
+  const [keyVerifyBusy, setKeyVerifyBusy] = useState(false);
+  const [keyVerifyResult, setKeyVerifyResult] = useState<ProfileKeyVerificationResult | null>(null);
+  const [externalVpn, setExternalVpn] = useState<ExternalVpnReport | null>(null);
+  const [externalVpnBusy, setExternalVpnBusy] = useState(false);
+  const [dismissedExternalVpnSig, setDismissedExternalVpnSig] = useState<string>("");
   const [vpsSshKeysBusy, setVpsSshKeysBusy] = useState(false);
   const [sshKeyComment, setSshKeyComment] = useState("neuroveil-vpn");
   const [sshKeyGenPassphrase, setSshKeyGenPassphrase] = useState("");
@@ -1807,6 +1821,30 @@ export default function App() {
     };
   }, [status.is_connecting, status.is_handshaking]);
 
+  // Periodically check for running third-party VPN clients on desktop main window
+  useEffect(() => {
+    if (isMobilePlatform || popupParams.mode) return;
+    let cancelled = false;
+    let busy = false;
+    const checkExternal = async () => {
+      if (cancelled || busy || document.hidden) return;
+      busy = true;
+      try {
+        const rep = await invoke<ExternalVpnReport>("detect_external_vpn");
+        if (!cancelled) setExternalVpn(rep);
+      } catch {
+      } finally {
+        busy = false;
+      }
+    };
+    void checkExternal();
+    const timer = setInterval(() => void checkExternal(), 20000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isMobilePlatform, popupParams.mode]);
+
   useEffect(() => {
     vpsLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [vpsLogs]);
@@ -2296,7 +2334,86 @@ export default function App() {
     }
   };
 
-  const handleQuickSwitchMode = async (newMode: "tun" | "system_proxy") => {
+  const [winpkStatus, setWinpkStatus] = useState<WinpkFilterStatus | null>(null);
+  const [winpkChecking, setWinpkChecking] = useState(false);
+  const [winpkDownloading, setWinpkDownloading] = useState(false);
+  const [winpkProgress, setWinpkProgress] = useState<WinpkFilterDownloadProgress | null>(null);
+
+  useEffect(() => {
+    if (isMobilePlatform) return;
+    let unlisten: (() => void) | undefined;
+    listen<WinpkFilterDownloadProgress>("winpkfilter-download-progress", (ev) => {
+      setWinpkProgress(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [isMobilePlatform]);
+
+  const handleDownloadWinpkFilter = async () => {
+    if (isMobilePlatform || winpkDownloading) return;
+    setWinpkDownloading(true);
+    setWinpkProgress({
+      phase: "checking",
+      version: "",
+      file_name: "",
+      downloaded: 0,
+      total: 0,
+      percent: 0,
+      message: "Поиск последнего релиза WinpkFilter на GitHub…",
+    });
+    try {
+      const res = await invoke<{
+        version: string;
+        file_name: string;
+        sha256_verified: boolean;
+      }>("download_winpkfilter_driver_cmd");
+      showNotice(
+        "success",
+        `Установщик ${res.file_name} (${res.version}) скачан и запущен${
+          res.sha256_verified ? " (SHA-256 проверен)" : ""
+        }. После установки нажмите «Проверить».`
+      );
+    } catch (err: any) {
+      setWinpkProgress({
+        phase: "error",
+        version: "",
+        file_name: "",
+        downloaded: 0,
+        total: 0,
+        percent: 0,
+        message: String(err),
+      });
+      showNotice("error", `Не удалось скачать WinpkFilter: ${String(err)}`);
+    } finally {
+      setWinpkDownloading(false);
+    }
+  };
+
+  const checkWinpkFilterStatus = async (silent = false) => {
+    if (isMobilePlatform) return;
+    setWinpkChecking(true);
+    try {
+      const res = await invoke<WinpkFilterStatus>("check_winpkfilter_status_cmd");
+      setWinpkStatus(res);
+    } catch (err: any) {
+      if (!silent) {
+        showNotice("error", `Не удалось проверить WinpkFilter: ${String(err)}`);
+      }
+    } finally {
+      setWinpkChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isMobilePlatform && routing.mode === "winpkfilter") {
+      void checkWinpkFilterStatus(true);
+    }
+  }, [isMobilePlatform, routing.mode]);
+
+  const handleQuickSwitchMode = async (newMode: "tun" | "system_proxy" | "winpkfilter") => {
     if (toggleBusyRef.current) return;
     toggleBusyRef.current = true;
     const prevMode = routing.mode;
@@ -2451,6 +2568,16 @@ export default function App() {
       }
       if (!validateProfileBeforeConnect(selectedProfile)) {
         return;
+      }
+      if (!isMobilePlatformRef.current) {
+        try {
+          const ext = await invoke<ExternalVpnReport>("detect_external_vpn");
+          setExternalVpn(ext);
+          if (ext.detected && ext.message) {
+            setDismissedExternalVpnSig("");
+            showNotice("info", ext.message);
+          }
+        } catch {}
       }
       const st = await invoke<VpnStatus>("connect_vpn", {
         profileId: selectedProfile.id,
@@ -2868,18 +2995,76 @@ export default function App() {
   const handleCleanVpsRef = useRef(handleCleanVps);
   handleCleanVpsRef.current = handleCleanVps;
 
-  const handleImportUri = async () => {
-    if (!uriInput.trim()) return;
+  const handleVerifyKeyInput = async (raw?: string): Promise<ProfileKeyVerificationResult | null> => {
+    const candidate = (raw ?? uriInput).trim();
+    if (!candidate) {
+      setKeyVerifyResult({
+        format_ok: false,
+        format_error: "Вставьте ссылку-ключ или текст конфигурации.",
+        all_credentials_ok: false,
+        any_reachable: false,
+        all_reachable: false,
+        items: [],
+      });
+      return null;
+    }
+    setKeyVerifyBusy(true);
     try {
-      const created = await invoke<VpnProfile[]>("import_profile_uri", { uri: uriInput.trim() });
+      const res = await invoke<ProfileKeyVerificationResult>("verify_profile_key", {
+        uri: candidate,
+      });
+      setKeyVerifyResult(res);
+      return res;
+    } catch (err: any) {
+      const fallback: ProfileKeyVerificationResult = {
+        format_ok: false,
+        format_error: String(err),
+        all_credentials_ok: false,
+        any_reachable: false,
+        all_reachable: false,
+        items: [],
+      };
+      setKeyVerifyResult(fallback);
+      return fallback;
+    } finally {
+      setKeyVerifyBusy(false);
+    }
+  };
+
+  const handleImportUri = async () => {
+    const raw = uriInput.trim();
+    if (!raw) {
+      showNotice("error", "Вставьте ссылку-ключ или текст конфигурации");
+      return;
+    }
+    try {
+      // Always verify syntax & required parameters before importing
+      const check = await handleVerifyKeyInput(raw);
+      if (check && (!check.format_ok || !check.all_credentials_ok)) {
+        showNotice(
+          "error",
+          check.format_error ||
+            check.items.find((i) => !i.credentials_ok)?.credentials_error ||
+            "Ключ не прошёл проверку. Исправьте ошибки и попробуйте снова."
+        );
+        return;
+      }
+
+      const created = await invoke<VpnProfile[]>("import_profile_uri", { uri: raw });
       const appState = await invoke<AppPersistentState>("get_app_state");
       setProfiles(appState.profiles);
       if (created.length > 0) {
         setSelectedProfileId(created[0].id);
       }
       setUriInput("");
+      setKeyVerifyResult(null);
       if (created.length === 1) {
-        showNotice("success", `Профиль «${created[0].name}» успешно импортирован`);
+        showNotice(
+          "success",
+          check && !check.any_reachable
+            ? `Профиль «${created[0].name}» импортирован (сервер сейчас не ответил)`
+            : `Профиль «${created[0].name}» проверен и импортирован`
+        );
       } else if (created.length > 1) {
         const gName = created[0].multi_group_name || "Мульти-протокол";
         showNotice(
@@ -3606,6 +3791,9 @@ export default function App() {
       setVpsBlockRuEnabled(Boolean(adminState.block_ru_enabled));
       setVpsSshPasswordAuthEnabled(adminState.ssh_password_auth_enabled ?? true);
       setVpsSshAuthorizedKeys(adminState.ssh_authorized_keys || []);
+      setVpsQemuAgentActive(adminState.qemu_agent_active ?? null);
+      setVpsSshRecentLogins(adminState.ssh_recent_logins || []);
+      setVpsSshSecurityWarnings(adminState.ssh_security_warnings || []);
       setVpsDetectedIpv4(adminState.detected_ipv4 || null);
       setVpsDetectedIpv6(adminState.detected_ipv6 || null);
       if (adminState.detected_ipv6 && !newKeyIpv6Host.trim()) {
@@ -3779,6 +3967,9 @@ export default function App() {
     setVpsBlockRuEnabled(false);
     setVpsSshPasswordAuthEnabled(true);
     setVpsSshAuthorizedKeys([]);
+    setVpsQemuAgentActive(null);
+    setVpsSshRecentLogins([]);
+    setVpsSshSecurityWarnings([]);
     setExpandedMultiGroupIds([]);
     setSelectedAdminContainerId("");
     setVpsAdminView("containers");
@@ -3880,6 +4071,56 @@ export default function App() {
       showNotice("error", String(err));
     } finally {
       setVpsUfwBusy(false);
+    }
+  };
+
+  const handleToggleVpsQemuAgent = async () => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    const shouldDisable = vpsQemuAgentActive !== false;
+    setVpsQemuAgentBusy(true);
+    try {
+      const active = await invoke<boolean>("toggle_vps_qemu_agent_cmd", {
+        creds: vpsCreds,
+        disable: shouldDisable,
+      });
+      setVpsQemuAgentActive(active);
+      setVpsSshSecurityWarnings((prev) =>
+        active
+          ? prev.some((w) => w.includes("qemu-guest-agent"))
+            ? prev
+            : [
+                "qemu-guest-agent активен — панель хостера может выполнять команды и добавлять SSH-ключи внутрь VPS.",
+                ...prev,
+              ]
+          : prev.filter((w) => !w.includes("qemu-guest-agent"))
+      );
+      showNotice(
+        shouldDisable ? "success" : "info",
+        shouldDisable
+          ? "qemu-guest-agent остановлен и замаскирован (guest-exec заблокирован)"
+          : "qemu-guest-agent включён"
+      );
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsQemuAgentBusy(false);
+    }
+  };
+
+  const handleResetVpsHostKey = async () => {
+    if (!vpsCreds.host.trim()) return;
+    try {
+      await invoke<boolean>("reset_vps_host_key_cmd", {
+        host: vpsCreds.host.trim(),
+        port: vpsCreds.ssh_port || 22,
+      });
+      setToast(null);
+      showNotice("info", "Отпечаток SSH-сервера сброшен — повторите вход для сохранения нового ключа.");
+    } catch (err: any) {
+      showNotice("error", String(err));
     }
   };
 
@@ -4978,6 +5219,15 @@ export default function App() {
               {toast.type === "error" && <XCircle className="w-4 h-4 text-rose-200 shrink-0" />}
               {toast.type === "info" && <Sparkles className="w-4 h-4 text-cyan-300 shrink-0" />}
               <span className="text-white font-medium break-words">{toast.text}</span>
+              {toast.type === "error" && toast.text.includes("SSH_HOST_KEY_CHANGED") && (
+                <button
+                  type="button"
+                  onClick={() => void handleResetVpsHostKey()}
+                  className="ml-1 px-2 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-[10.5px] font-bold text-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Сбросить отпечаток
+                </button>
+              )}
             </div>
             <button
               onClick={() => setToast(null)}
@@ -5127,7 +5377,10 @@ export default function App() {
                   rows={5}
                   placeholder="Вставьте сюда ссылку-ключ (veil://..., obscure://..., hydra://..., vless://..., awg://..., hy2://...) или полный текст .conf / .json"
                   value={uriInput}
-                  onChange={(e) => setUriInput(e.target.value)}
+                  onChange={(e) => {
+                    setUriInput(e.target.value);
+                    if (keyVerifyResult) setKeyVerifyResult(null);
+                  }}
                   className="w-full p-3 rounded-xl bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-cyan-200 focus:border-cyan-500 focus:outline-none select-text resize-none"
                 />
 
@@ -5147,7 +5400,11 @@ export default function App() {
                     onClick={async () => {
                       try {
                         const clip = await navigator.clipboard.readText();
-                        if (clip) setUriInput(clip.trim());
+                        if (clip) {
+                          const cleaned = clip.trim();
+                          setUriInput(cleaned);
+                          void handleVerifyKeyInput(cleaned);
+                        }
                       } catch {}
                     }}
                     className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
@@ -5156,12 +5413,139 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={handleImportUri}
-                    className="flex-1 py-2 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-bold text-white shadow-lg shadow-cyan-500/20 transition cursor-pointer keep-white"
+                    onClick={() => void handleVerifyKeyInput()}
+                    disabled={keyVerifyBusy || !uriInput.trim()}
+                    className="px-3 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 disabled:opacity-50 text-xs font-semibold text-cyan-200 flex items-center gap-1.5 transition cursor-pointer"
                   >
-                    Импортировать ключ
+                    {keyVerifyBusy ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    )}
+                    <span>{keyVerifyBusy ? "Проверка..." : "Проверить"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleImportUri()}
+                    disabled={keyVerifyBusy}
+                    className="flex-1 py-2 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-60 text-xs font-bold text-white shadow-lg shadow-cyan-500/20 transition cursor-pointer keep-white"
+                  >
+                    {keyVerifyBusy ? "Проверка ключа..." : "Импортировать ключ"}
                   </button>
                 </div>
+
+                {(keyVerifyBusy || keyVerifyResult) && (
+                  <div
+                    className={`p-3 rounded-xl border text-[11px] space-y-2 ${
+                      keyVerifyBusy
+                        ? "bg-slate-900/70 border-cyan-500/35 text-slate-200"
+                        : !keyVerifyResult?.format_ok || !keyVerifyResult?.all_credentials_ok
+                        ? "bg-rose-950/35 border-rose-500/40 text-rose-100"
+                        : keyVerifyResult.all_reachable
+                        ? "bg-emerald-950/30 border-emerald-500/40 text-emerald-100"
+                        : "bg-amber-950/30 border-amber-500/40 text-amber-100"
+                    }`}
+                  >
+                    {keyVerifyBusy ? (
+                      <div className="flex items-center gap-2 text-cyan-300 font-semibold">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>Проверяем формат, параметры и доступность сервера...</span>
+                      </div>
+                    ) : keyVerifyResult && (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2 font-semibold">
+                          <span className={`inline-flex items-center gap-1 ${keyVerifyResult.format_ok ? "text-emerald-300" : "text-rose-300"}`}>
+                            {keyVerifyResult.format_ok ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
+                            Формат
+                          </span>
+                          <span className="text-slate-600">→</span>
+                          <span
+                            className={`inline-flex items-center gap-1 ${
+                              !keyVerifyResult.format_ok
+                                ? "text-slate-500"
+                                : keyVerifyResult.all_credentials_ok
+                                ? "text-emerald-300"
+                                : "text-rose-300"
+                            }`}
+                          >
+                            {keyVerifyResult.format_ok && keyVerifyResult.all_credentials_ok ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5" />
+                            )}
+                            Параметры
+                          </span>
+                          <span className="text-slate-600">→</span>
+                          <span
+                            className={`inline-flex items-center gap-1 ${
+                              !keyVerifyResult.all_credentials_ok
+                                ? "text-slate-500"
+                                : keyVerifyResult.all_reachable
+                                ? "text-emerald-300"
+                                : keyVerifyResult.any_reachable
+                                ? "text-amber-300"
+                                : "text-amber-300"
+                            }`}
+                          >
+                            {keyVerifyResult.all_credentials_ok && keyVerifyResult.all_reachable ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : (
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                            )}
+                            Доступность
+                          </span>
+                        </div>
+
+                        {keyVerifyResult.format_error && (
+                          <div className="text-[11px] text-rose-200 leading-snug break-words">
+                            {keyVerifyResult.format_error}
+                          </div>
+                        )}
+
+                        {keyVerifyResult.items.length > 0 && (
+                          <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
+                            {keyVerifyResult.items.map((item, idx) => (
+                              <div
+                                key={`${item.protocol}-${item.server}-${item.port}-${idx}`}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#070b14]/80 border border-white/10 space-y-0.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <ProtocolBadge protocol={item.protocol} lightTheme={isLightTheme} />
+                                    <span className="font-mono text-[10.5px] text-slate-200 truncate">
+                                      {formatHostPort(item.server, item.port)}
+                                    </span>
+                                  </div>
+                                  {!item.credentials_ok ? (
+                                    <span className="text-[10px] font-bold text-rose-300 shrink-0">Ошибка</span>
+                                  ) : item.reachable ? (
+                                    <span className="text-[10px] font-mono font-bold text-emerald-300 shrink-0">
+                                      {item.latency_ms ? `${item.latency_ms} мс` : "OK"}
+                                      {item.route_used === "proxy" ? " · VPN" : ""}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] font-bold text-amber-300 shrink-0">Нет ответа</span>
+                                  )}
+                                </div>
+                                <div
+                                  className={`text-[10px] leading-snug break-words ${
+                                    !item.credentials_ok
+                                      ? "text-rose-200"
+                                      : item.reachable
+                                      ? "text-slate-300"
+                                      : "text-amber-200"
+                                  }`}
+                                >
+                                  {item.message}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Optional manual creation toggle inside Key popup */}
@@ -5471,7 +5855,18 @@ export default function App() {
                         onChange={(e) => setVpsCreds({ ...vpsCreds, block_ru_on_vps: e.target.checked })}
                       />
                       <span className="text-[11px] text-slate-200 leading-snug">
-                        <b className="text-amber-300">Блокировать RU-трафик на VPS</b> (<code className="text-[10px] text-slate-300">geoip:ru</code> + <code className="text-[10px] text-slate-300">.ru / .рф / .su</code>) — серверная страховка, чтобы российские ресурсы гарантированно не утекли через IP сервера.
+                        <b className="text-amber-300">Блокировать RU-трафик на VPS</b> (<code className="text-[10px] text-slate-300">ipset/iptables + geoip:ru + RU-домены</code>) — серверная страховка на уровне ядра, чтобы российские ресурсы гарантированно не утекли через IP сервера.
+                      </span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={Boolean(vpsCreds.disable_qemu_agent)}
+                        onChange={(e) => setVpsCreds({ ...vpsCreds, disable_qemu_agent: e.target.checked })}
+                      />
+                      <span className="text-[11px] text-slate-200 leading-snug">
+                        <b className="text-rose-300">Отключить qemu-guest-agent</b> — защищает от подстановки SSH-ключей и выполнения команд через скомпрометированную панель хостера (сброс пароля из панели перестанет работать).
                       </span>
                     </label>
                     <label className="flex items-start gap-2 cursor-pointer">
@@ -5724,6 +6119,67 @@ export default function App() {
                       </div>
                     </div>
                   )}
+                </div>
+
+                {/* SSH Connection Mode: Direct vs Active VPN Tunnel */}
+                <div className="space-y-1.5">
+                  {(() => {
+                    const useAutoVpn = (vpsCreds.ssh_proxy || "").trim().toLowerCase() === "auto_vpn";
+                    const customProxyVal = useAutoVpn ? "" : vpsCreds.ssh_proxy || "";
+                    return (
+                      <>
+                        <div
+                          onClick={() =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              ssh_proxy: useAutoVpn ? "" : "auto_vpn",
+                            })
+                          }
+                          className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 flex items-center justify-between gap-3 cursor-pointer hover:border-cyan-500/40 transition select-none"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[11.5px] font-semibold text-white">
+                                Подключение SSH через активный VPN-туннель
+                              </span>
+                              {status.connected && (
+                                <span className="text-[9.5px] px-1.5 py-0.5 rounded-full bg-emerald-500/16 text-emerald-300 font-semibold whitespace-nowrap">
+                                  VPN активен
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                              {useAutoVpn
+                                ? "Развёртывание и проверка SSH пойдут сразу через активный VPN-туннель (в обход блокировки IP провайдером)."
+                                : "Прямое SSH-подключение (при сбое всё равно сработает резерв через активный VPN)."}
+                            </div>
+                          </div>
+                          <div
+                            className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
+                              useAutoVpn ? "theme-toggle-on" : "nv-toggle-track"
+                            }`}
+                          >
+                            <div
+                              className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                                useAutoVpn ? "translate-x-4" : "translate-x-0"
+                              }`}
+                            />
+                          </div>
+                        </div>
+                        {!useAutoVpn && (
+                          <input
+                            type="text"
+                            placeholder="Или прокси стороннего VPN (например socks5://127.0.0.1:10808)"
+                            value={customProxyVal}
+                            onChange={(e) =>
+                              setVpsCreds({ ...vpsCreds, ssh_proxy: e.target.value })
+                            }
+                            className="w-full px-3 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700/80 text-[11px] font-mono text-slate-200 placeholder-slate-500 focus:border-cyan-500 focus:outline-none select-text"
+                          />
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {mainCheckStatus.result && (
@@ -10054,6 +10510,105 @@ export default function App() {
                       </button>
                     </div>
 
+                    {/* Server Security Audit & qemu-guest-agent Card */}
+                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${vpsSshSecurityWarnings.length > 0 ? "text-amber-400" : "text-emerald-400"}`} />
+                          <span className="font-bold text-slate-200">
+                            Аудит безопасности VPS
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
+                              vpsQemuAgentActive === true
+                                ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+                                : vpsQemuAgentActive === false
+                                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                                : "bg-slate-800 border-slate-700 text-slate-400"
+                            }`}
+                          >
+                            {vpsQemuAgentActive === true
+                              ? "qemu-agent: АКТИВЕН"
+                              : vpsQemuAgentActive === false
+                              ? "qemu-agent: ОТКЛЮЧЁН"
+                              : "qemu-agent: не установлен"}
+                          </span>
+                        </div>
+                        {vpsQemuAgentActive !== null && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleVpsQemuAgent()}
+                            disabled={vpsQemuAgentBusy}
+                            className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer disabled:opacity-50 transition ${
+                              vpsQemuAgentActive
+                                ? "bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200"
+                                : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
+                            }`}
+                          >
+                            {vpsQemuAgentBusy
+                              ? "Применение..."
+                              : vpsQemuAgentActive
+                              ? "Заблокировать qemu-agent"
+                              : "Включить обратно"}
+                          </button>
+                        )}
+                      </div>
+
+                      {vpsSshSecurityWarnings.length > 0 ? (
+                        <div className="space-y-1">
+                          {vpsSshSecurityWarnings.map((w, idx) => (
+                            <div
+                              key={idx}
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[10.5px] text-amber-200 leading-snug"
+                            >
+                              • {w}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[10.5px] text-emerald-300">
+                          Замечаний не обнаружено: qemu-agent не активен, вход по паролю отключён, подозрительных ключей нет.
+                        </div>
+                      )}
+
+                      {vpsSshRecentLogins.length > 0 && (
+                        <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
+                          <div className="text-[10.5px] font-semibold text-slate-400">
+                            Последние успешные входы по SSH ({vpsSshRecentLogins.length}):
+                          </div>
+                          <div className="max-h-32 overflow-y-auto space-y-1 pr-1 custom-scrollbar">
+                            {vpsSshRecentLogins.map((entry, idx) => (
+                              <div
+                                key={`${entry.timestamp}-${entry.ip}-${idx}`}
+                                className="px-2 py-1 rounded-lg bg-[#111827] border border-slate-800/80 flex items-center justify-between gap-2 text-[10px] font-mono"
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded shrink-0 ${
+                                      entry.method === "publickey"
+                                        ? "bg-cyan-500/15 text-cyan-300"
+                                        : "bg-amber-500/15 text-amber-300"
+                                    }`}
+                                  >
+                                    {entry.method === "publickey" ? "KEY" : "PWD"}
+                                  </span>
+                                  <span className="text-slate-200 truncate">{entry.ip || "?"}</span>
+                                  {entry.key_fingerprint && (
+                                    <span className="text-slate-500 truncate hidden sm:inline">
+                                      {entry.key_fingerprint.slice(0, 19)}…
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-slate-400 shrink-0">
+                                  {entry.timestamp.replace("T", " ").slice(0, 16)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     {/* Step 1: Generate or Load Keypair */}
                     <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2.5">
                       <div className="text-[11px] font-bold text-slate-200">
@@ -12242,6 +12797,15 @@ export default function App() {
               {toast.type === "error" && <XCircle className="w-4 h-4 text-rose-200 shrink-0" />}
               {toast.type === "info" && <Sparkles className="w-4 h-4 text-cyan-300 shrink-0" />}
               <span className="text-white font-medium break-words">{toast.text}</span>
+              {toast.type === "error" && toast.text.includes("SSH_HOST_KEY_CHANGED") && (
+                <button
+                  type="button"
+                  onClick={() => void handleResetVpsHostKey()}
+                  className="ml-1 px-2 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-[10.5px] font-bold text-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Сбросить отпечаток
+                </button>
+              )}
             </div>
             <button
               onClick={() => setToast(null)}
@@ -12601,6 +13165,77 @@ export default function App() {
                 </button>
               );
             })()}
+
+            {/* External / Third-Party VPN Conflict Warning Banner */}
+            {!isMobilePlatform &&
+              externalVpn?.detected && (() => {
+                const sig = `${externalVpn.clients.join(",")}|${externalVpn.adapters.join(",")}|${externalVpn.proxy_ports.join(",")}`;
+                if (dismissedExternalVpnSig === sig) return null;
+                return (
+                  <div
+                    className={`px-3 py-2 rounded-xl border text-[11px] flex items-start justify-between gap-2 ${
+                      isLightTheme
+                        ? "bg-amber-500/12 border-amber-500/40 text-amber-950"
+                        : "bg-amber-950/35 border-amber-500/40 text-amber-100"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${isLightTheme ? "text-amber-600" : "text-amber-400"}`} />
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-bold leading-snug">
+                          Обнаружен сторонний VPN
+                          {externalVpn.clients.length > 0 ? `: ${externalVpn.clients.join(", ")}` : ""}
+                        </div>
+                        <div className={`text-[10px] leading-snug ${isLightTheme ? "text-amber-900/85" : "text-amber-200/85"}`}>
+                          {externalVpn.adapters.length > 0 && (
+                            <span className="mr-1.5">Адаптер: <code className="font-mono">{externalVpn.adapters.join(", ")}</code></span>
+                          )}
+                          {externalVpn.proxy_ports.length > 0 && (
+                            <span>Прокси: <code className="font-mono">{externalVpn.proxy_ports.map((p) => `:${p}`).join(", ")}</code></span>
+                          )}
+                          {externalVpn.adapters.length === 0 && externalVpn.proxy_ports.length === 0 && (
+                            <span>Возможен конфликт маршрутов и TUN-адаптера — отключите его перед подключением.</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={externalVpnBusy}
+                        onClick={async () => {
+                          setExternalVpnBusy(true);
+                          try {
+                            const rep = await invoke<ExternalVpnReport>("detect_external_vpn");
+                            setExternalVpn(rep);
+                            if (!rep.detected) {
+                              showNotice("success", "Сторонние VPN-клиенты не обнаружены");
+                            }
+                          } catch {} finally {
+                            setExternalVpnBusy(false);
+                          }
+                        }}
+                        className={`p-1 rounded-lg transition cursor-pointer disabled:opacity-50 ${
+                          isLightTheme ? "hover:bg-amber-500/20 text-amber-800" : "hover:bg-amber-500/20 text-amber-300"
+                        }`}
+                        title="Перепроверить сторонние VPN"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${externalVpnBusy ? "animate-spin" : ""}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDismissedExternalVpnSig(sig)}
+                        className={`p-1 rounded-lg transition cursor-pointer ${
+                          isLightTheme ? "hover:bg-amber-500/20 text-amber-800" : "hover:bg-amber-500/20 text-amber-300"
+                        }`}
+                        title="Скрыть предупреждение"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
             {/* Live Hydra v2 Telemetry Pill */}
             {(status.connected || Boolean(status.is_connecting) || connecting || reconnectingBusy) &&
@@ -14047,11 +14682,15 @@ export default function App() {
                     </div>
                   </div>
                   <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 font-semibold font-mono">
-                    {routing.mode === "tun" ? "TUN-режим" : "System Proxy"}
+                    {routing.mode === "tun"
+                      ? "TUN-режим"
+                      : routing.mode === "winpkfilter"
+                        ? "WinpkFilter"
+                        : "System Proxy"}
                   </span>
                 </div>
 
-                <div className="nv-stats-strip p-1.5 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <div className="nv-stats-strip p-1.5 rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-1.5">
                   <button
                     type="button"
                     onClick={() => handleQuickSwitchMode("system_proxy")}
@@ -14065,6 +14704,22 @@ export default function App() {
                     </div>
                     <p className="text-[11px] opacity-75 leading-relaxed">
                       Легкий режим без прав администратора (браузеры, Telegram, Discord).
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleQuickSwitchMode("winpkfilter")}
+                    className={`routing-segment-btn p-3 rounded-lg text-left transition-all cursor-pointer ${
+                      routing.mode === "winpkfilter" ? "is-active" : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs font-bold">WinpkFilter</span>
+                      <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
+                    </div>
+                    <p className="text-[11px] opacity-75 leading-relaxed">
+                      По процессам (без Wintun): остальные приложения идут 100% напрямую.
                     </p>
                   </button>
 
@@ -14085,6 +14740,162 @@ export default function App() {
                   </button>
                 </div>
 
+                {routing.mode === "winpkfilter" && (
+                  <div className="pt-3 mt-1 border-t border-white/6 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11.5px] font-bold text-white">
+                          Перехват по процессам (WinpkFilter · встроенный Rust-движок)
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          Без ProxiFyre и без Wintun: исходящие пакеты выбранных приложений идут в SOCKS5, входящие остальных — напрямую в ядре
+                        </div>
+                      </div>
+                      <span
+                        className={`text-[9.5px] font-mono px-2.5 py-0.5 rounded-full font-semibold ${
+                          winpkStatus?.ready
+                            ? "bg-emerald-500/14 text-emerald-300"
+                            : "bg-amber-500/15 text-amber-300"
+                        }`}
+                      >
+                        {winpkChecking
+                          ? "Проверка..."
+                          : winpkStatus?.ready
+                            ? "Готов"
+                            : "Нужен драйвер"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="p-2.5 rounded-xl nv-stats-strip flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] text-slate-300">Драйвер ndisrd</span>
+                        {winpkStatus?.driver_installed ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            {winpkStatus.driver_running ? "Активен" : "Установлен"}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300">
+                            <XCircle className="w-3.5 h-3.5" />
+                            Не найден
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="p-2.5 rounded-xl nv-stats-strip flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] text-slate-300">Движок</span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          Встроенный Rust
+                        </span>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl nv-stats-strip flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] text-slate-300">Приложений в VPN</span>
+                        <span
+                          className={`text-[10.5px] font-mono font-bold ${
+                            (routing.proxy_processes?.length ?? 0) > 0
+                              ? "text-cyan-300"
+                              : "text-amber-300"
+                          }`}
+                        >
+                          {routing.proxy_processes?.length ?? 0}
+                        </span>
+                      </div>
+                    </div>
+
+                    {winpkStatus?.message && (
+                      <div className="text-[10.5px] text-slate-300 leading-relaxed">
+                        {winpkStatus.message}
+                      </div>
+                    )}
+
+                    {(routing.proxy_processes?.length ?? 0) === 0 && (
+                      <div className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/20 text-[10.5px] text-amber-200 leading-relaxed">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                        <span>
+                          Список приложений пуст. В режиме WinpkFilter перехватываются только программы из списка «Через VPN (Процессы)» в разделе Маршрутизация / Предустановки.
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => void checkWinpkFilterStatus(false)}
+                        disabled={winpkChecking}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg nv-stats-strip text-[10.5px] font-semibold text-white hover:bg-white/10 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${winpkChecking ? "animate-spin" : ""}`} />
+                        Проверить
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadWinpkFilter()}
+                        disabled={winpkDownloading}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 text-cyan-200 text-[10.5px] font-semibold hover:bg-cyan-500/25 disabled:opacity-60 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${winpkDownloading ? "animate-spin" : ""}`} />
+                        {winpkDownloading
+                          ? "Загрузка..."
+                          : winpkStatus?.driver_installed
+                            ? "Обновить WinpkFilter"
+                            : "Скачать и установить WinpkFilter"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleOpenExternalUrl(
+                            "https://github.com/wiresock/ndisapi/releases/latest"
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg nv-stats-strip text-[10.5px] font-semibold text-slate-300 hover:bg-white/10 transition-colors cursor-pointer"
+                      >
+                        GitHub
+                      </button>
+                    </div>
+
+                    {winpkProgress && (
+                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span
+                            className={
+                              winpkProgress.phase === "error"
+                                ? "text-rose-300"
+                                : winpkProgress.phase === "done"
+                                  ? "text-emerald-300"
+                                  : "text-cyan-200"
+                            }
+                          >
+                            {winpkProgress.message}
+                          </span>
+                          {winpkProgress.phase === "downloading" && (
+                            <span className="font-mono text-slate-300 shrink-0">
+                              {winpkProgress.percent}%
+                            </span>
+                          )}
+                        </div>
+                        {(winpkProgress.phase === "checking" ||
+                          winpkProgress.phase === "downloading" ||
+                          winpkProgress.phase === "verifying" ||
+                          winpkProgress.phase === "launching") && (
+                          <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-cyan-400 transition-all duration-150"
+                              style={{
+                                width:
+                                  winpkProgress.phase === "checking"
+                                    ? "15%"
+                                    : `${Math.max(8, winpkProgress.percent)}%`,
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {routing.mode === "tun" && (
                   <div className="pt-3 mt-1 border-t border-white/6 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -14097,7 +14908,7 @@ export default function App() {
                         </div>
                       </div>
                       <span className="text-[9.5px] font-mono px-2.5 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-semibold">
-                        {(routing.tun_stack || "gvisor").toUpperCase()} · MTU {routing.tun_mtu || 1500} · UDP {Math.round((routing.udp_timeout_secs || 1200) / 60)}m
+                        {(routing.tun_stack || "mixed").toUpperCase()} · MTU {routing.tun_mtu || 1500} · UDP {Math.round((routing.udp_timeout_secs || 1200) / 60)}m
                       </span>
                     </div>
 
@@ -14113,7 +14924,7 @@ export default function App() {
                               { id: "system", label: "System" },
                             ] as const
                           ).map((opt) => {
-                            const active = (routing.tun_stack || "gvisor") === opt.id;
+                            const active = (routing.tun_stack || "mixed") === opt.id;
                             return (
                               <button
                                 key={opt.id}
@@ -14134,7 +14945,7 @@ export default function App() {
                           })}
                         </div>
                         <div className="text-[9.5px] text-slate-400 leading-tight">
-                          gVisor стабильнее в Windows 11 и онлайн-играх
+                          Mixed (рек.): TCP через ядро Windows, UDP — Full Cone
                         </div>
                       </div>
 
