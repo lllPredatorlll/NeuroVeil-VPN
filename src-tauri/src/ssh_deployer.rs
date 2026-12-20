@@ -11734,6 +11734,66 @@ fi
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct LiveWgPeerSample {
+    latest_handshake: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+#[derive(Default)]
+struct LiveTrafficSnapshot {
+    ts_ms: u64,
+    ipt_in: String,
+    ipt_out: String,
+    ipt_fwd: String,
+    wg_port_ip: std::collections::HashMap<(u16, String), LiveWgPeerSample>,
+    wg_ip: std::collections::HashMap<String, LiveWgPeerSample>,
+}
+
+struct LiveSshSessionState {
+    creds_key: (String, u16, String, u64),
+    session: Handle<SshClientHandler>,
+    prev_snapshot: Option<LiveTrafficSnapshot>,
+    docker_wg_containers: Option<Vec<String>>,
+    docker_scan_ticks: u32,
+}
+
+fn live_creds_key(creds: &VpsCredentials) -> (String, u16, String, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    creds.ssh_auth_mode.trim().hash(&mut hasher);
+    creds.ssh_proxy.trim().hash(&mut hasher);
+    creds.password.hash(&mut hasher);
+    creds.ssh_private_key.hash(&mut hasher);
+    creds.ssh_key_passphrase.hash(&mut hasher);
+    (
+        creds.host.trim().to_string(),
+        creds.ssh_port,
+        creds.username.trim().to_string(),
+        hasher.finish(),
+    )
+}
+
+fn live_ssh_pool() -> &'static tokio::sync::Mutex<Option<LiveSshSessionState>> {
+    static POOL: std::sync::OnceLock<tokio::sync::Mutex<Option<LiveSshSessionState>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+pub async fn stop_vps_live_traffic() {
+    let prev = {
+        let mut guard = live_ssh_pool().lock().await;
+        guard.take()
+    };
+    if let Some(state) = prev {
+        let _ = state
+            .session
+            .disconnect(russh::Disconnect::ByApplication, "live stopped", "en")
+            .await;
+    }
+}
+
 pub async fn poll_vps_live_traffic(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -11742,56 +11802,159 @@ pub async fn poll_vps_live_traffic(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let sess = connect_ssh(app, creds).await?;
 
-    let probe_cmd_1 = concat!(
-        "echo '===TS==='; date +%s%3N 2>/dev/null || echo \"$(date +%s)000\"\n",
-        "echo '===IN==='; iptables -nvxL INPUT 2>/dev/null || true\n",
-        "echo '===OUT==='; iptables -nvxL OUTPUT 2>/dev/null || true\n",
-        "echo '===FWD==='; iptables -nvxL FORWARD 2>/dev/null || true\n",
-        "echo '===WG==='; wg show all dump 2>/dev/null || true; awg show all dump 2>/dev/null || true\n",
-        "if command -v docker >/dev/null 2>&1; then ",
-        "for cn in $(docker ps --format '{{.Names}}' 2>/dev/null); do ",
-        "docker exec \"$cn\" sh -c 'wg show all dump 2>/dev/null; awg show all dump 2>/dev/null' 2>/dev/null || true; ",
-        "done; fi\n"
-    );
-    let started = std::time::Instant::now();
-    let (_, raw_1) = run_remote_cmd(&sess, probe_cmd_1)
-        .await
-        .unwrap_or((1, String::new()));
+    let needs_wg = targets.iter().any(|t| {
+        t.awg_local_address
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            || matches!(
+                t.protocol.as_str(),
+                "wireguard" | "amnezia" | "awg" | "awg_reality"
+            )
+    });
+    let needs_tcp = targets.iter().any(|t| {
+        t.protocol == "vless"
+            || t.protocol == "vless_ws"
+            || t.protocol == "webrtc"
+            || t.protocol == "shadowsocks"
+            || t.protocol == "shadowtls"
+            || t.protocol == "ssh"
+            || is_hydra_protocol(&t.protocol)
+            || is_veil_family_protocol(&t.protocol)
+    });
+    let needs_udp = targets.iter().any(|t| {
+        t.awg_local_address.is_none()
+            && t.protocol != "vless"
+            && t.protocol != "vless_ws"
+            && t.protocol != "webrtc"
+            && t.protocol != "shadowtls"
+            && t.protocol != "ssh"
+            && !is_hydra_protocol(&t.protocol)
+            && !is_obscure_protocol(&t.protocol)
+    });
 
-    let elapsed_1 = started.elapsed();
-    if elapsed_1 < std::time::Duration::from_millis(400) {
-        tokio::time::sleep(std::time::Duration::from_millis(400).saturating_sub(elapsed_1)).await;
+    let key = live_creds_key(creds);
+    let mut guard = live_ssh_pool().lock().await;
+
+    let creds_changed = guard
+        .as_ref()
+        .map(|s| s.creds_key != key)
+        .unwrap_or(false);
+    if creds_changed {
+        if let Some(old) = guard.take() {
+            let _ = old
+                .session
+                .disconnect(russh::Disconnect::ByApplication, "creds changed", "en")
+                .await;
+        }
     }
 
-    let probe_cmd_2 = concat!(
-        "echo '===TS==='; date +%s%3N 2>/dev/null || echo \"$(date +%s)000\"\n",
-        "echo '===NOW==='; date +%s 2>/dev/null || echo 0\n",
-        "echo '===IN==='; iptables -nvxL INPUT 2>/dev/null || true\n",
-        "echo '===OUT==='; iptables -nvxL OUTPUT 2>/dev/null || true\n",
-        "echo '===FWD==='; iptables -nvxL FORWARD 2>/dev/null || true\n",
-        "echo '===WG==='; wg show all dump 2>/dev/null || true; awg show all dump 2>/dev/null || true\n",
-        "if command -v docker >/dev/null 2>&1; then ",
-        "for cn in $(docker ps --format '{{.Names}}' 2>/dev/null); do ",
-        "docker exec \"$cn\" sh -c 'wg show all dump 2>/dev/null; awg show all dump 2>/dev/null' 2>/dev/null || true; ",
-        "done; fi\n",
-        "echo '===SS_TCP==='; ss -Hnt state established 2>/dev/null || true\n",
-        "echo '===CONNTRACK==='; (conntrack -L 2>/dev/null || cat /proc/net/nf_conntrack 2>/dev/null) | head -n 450 || true\n"
-    );
-    let (_, raw_2) = run_remote_cmd(&sess, probe_cmd_2)
-        .await
-        .unwrap_or((1, String::new()));
-    let fallback_elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    if guard.is_none() {
+        let sess = connect_ssh(app, creds).await?;
+        *guard = Some(LiveSshSessionState {
+            creds_key: key.clone(),
+            session: sess,
+            prev_snapshot: None,
+            docker_wg_containers: None,
+            docker_scan_ticks: 0,
+        });
+    }
 
-    let _ = sess
-        .disconnect(russh::Disconnect::ByApplication, "done", "en")
-        .await;
+    let build_probe_cmd = |cached_containers: &Option<Vec<String>>, rescan_docker: bool| -> String {
+        let mut cmd = String::with_capacity(768);
+        cmd.push_str("echo '===TS==='; date +%s%3N 2>/dev/null || echo \"$(date +%s)000\"\n");
+        cmd.push_str("echo '===NOW==='; date +%s 2>/dev/null || echo 0\n");
+        cmd.push_str("echo '===IN==='; iptables -nvxL INPUT 2>/dev/null || true\n");
+        cmd.push_str("echo '===OUT==='; iptables -nvxL OUTPUT 2>/dev/null || true\n");
+        if needs_wg {
+            cmd.push_str("echo '===FWD==='; iptables -nvxL FORWARD 2>/dev/null || true\n");
+            cmd.push_str(
+                "echo '===WG==='; wg show all dump 2>/dev/null || true; awg show all dump 2>/dev/null || true\n",
+            );
+            if rescan_docker || cached_containers.is_none() {
+                cmd.push_str(
+                    "if command -v docker >/dev/null 2>&1; then \
+                     echo '===DCONT==='; docker ps --format '{{.Names}}' 2>/dev/null || true; \
+                     echo '===DWG==='; for cn in $(docker ps --format '{{.Names}}' 2>/dev/null); do \
+                     docker exec \"$cn\" sh -c 'wg show all dump 2>/dev/null; awg show all dump 2>/dev/null' 2>/dev/null || true; \
+                     done; fi\n",
+                );
+            } else if let Some(ref cnames) = cached_containers {
+                if !cnames.is_empty() {
+                    cmd.push_str("echo '===DWG===';\n");
+                    for cn in cnames {
+                        if cn
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+                        {
+                            cmd.push_str(&format!(
+                                "docker exec '{}' sh -c 'wg show all dump 2>/dev/null; awg show all dump 2>/dev/null' 2>/dev/null || true\n",
+                                cn
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if needs_tcp {
+            cmd.push_str("echo '===SS_TCP==='; ss -Hnt state established 2>/dev/null || true\n");
+        }
+        if needs_udp {
+            cmd.push_str(
+                "echo '===CONNTRACK==='; (conntrack -L -p udp 2>/dev/null || grep -m 250 udp /proc/net/nf_conntrack 2>/dev/null) | head -n 250 || true\n",
+            );
+        }
+        cmd
+    };
 
-    let extract_section = |raw: &str, marker: &str| -> String {
+    let (raw, prev_snapshot_opt) = {
+        let mut attempt = 0u8;
+        loop {
+            let state = guard.as_mut().unwrap();
+            let rescan_docker = state.docker_wg_containers.is_none() || state.docker_scan_ticks >= 10;
+            let probe_cmd = build_probe_cmd(&state.docker_wg_containers, rescan_docker);
+            match run_remote_cmd(&state.session, &probe_cmd).await {
+                Ok((_, out)) => {
+                    if needs_wg {
+                        if rescan_docker {
+                            state.docker_scan_ticks = 0;
+                        } else {
+                            state.docker_scan_ticks = state.docker_scan_ticks.saturating_add(1);
+                        }
+                    }
+                    let prev_snap = state.prev_snapshot.take();
+                    break (out, prev_snap);
+                }
+                Err(e) if attempt == 0 => {
+                    attempt += 1;
+                    if let Some(old) = guard.take() {
+                        let _ = old
+                            .session
+                            .disconnect(russh::Disconnect::ByApplication, "reconnect", "en")
+                            .await;
+                    }
+                    let sess = connect_ssh(app, creds).await.map_err(|_| e)?;
+                    *guard = Some(LiveSshSessionState {
+                        creds_key: key.clone(),
+                        session: sess,
+                        prev_snapshot: None,
+                        docker_wg_containers: None,
+                        docker_scan_ticks: 0,
+                    });
+                }
+                Err(e) => {
+                    let _ = guard.take();
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    let extract_section = |src: &str, marker: &str| -> String {
         let mut out = String::new();
         let mut active = false;
-        for line in raw.lines() {
+        for line in src.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("===") && trimmed.ends_with("===") {
                 active = trimmed == marker;
@@ -11805,53 +11968,72 @@ pub async fn poll_vps_live_traffic(
         out
     };
 
-    let ipt_in_1 = extract_section(&raw_1, "===IN===");
-    let ipt_out_1 = extract_section(&raw_1, "===OUT===");
-    let ipt_fwd_1 = extract_section(&raw_1, "===FWD===");
-    let wg_dump_1 = extract_section(&raw_1, "===WG===");
-    let ts1_ms = extract_section(&raw_1, "===TS===")
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
-
-    let ipt_in_2 = extract_section(&raw_2, "===IN===");
-    let ipt_out_2 = extract_section(&raw_2, "===OUT===");
-    let ipt_fwd_2 = extract_section(&raw_2, "===FWD===");
-    let wg_dump_2 = extract_section(&raw_2, "===WG===");
-    let ss_tcp_raw = extract_section(&raw_2, "===SS_TCP===");
-    let conntrack_raw = extract_section(&raw_2, "===CONNTRACK===");
-    let ts2_ms = extract_section(&raw_2, "===TS===")
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
-    let server_now_secs = extract_section(&raw_2, "===NOW===")
-        .trim()
-        .parse::<u64>()
-        .unwrap_or(0);
-    let sample_elapsed_ms = if ts2_ms > ts1_ms && ts1_ms > 0 {
-        (ts2_ms - ts1_ms).max(200)
+    let ipt_in = extract_section(&raw, "===IN===");
+    let ipt_out = extract_section(&raw, "===OUT===");
+    let ipt_fwd = if needs_wg {
+        extract_section(&raw, "===FWD===")
     } else {
-        fallback_elapsed_ms.max(200)
+        String::new()
     };
-
-    #[derive(Clone, Copy, Default)]
-    struct WgPeerSample {
-        latest_handshake: u64,
-        rx_bytes: u64,
-        tx_bytes: u64,
+    let mut wg_dump = if needs_wg {
+        extract_section(&raw, "===WG===")
+    } else {
+        String::new()
+    };
+    if needs_wg {
+        let dwg = extract_section(&raw, "===DWG===");
+        if !dwg.is_empty() {
+            wg_dump.push('\n');
+            wg_dump.push_str(&dwg);
+        }
+        if raw.contains("===DCONT===") {
+            let dcont = extract_section(&raw, "===DCONT===");
+            let parsed_cnames: Vec<String> = dcont
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if let Some(state) = guard.as_mut() {
+                state.docker_wg_containers = Some(parsed_cnames);
+            }
+        }
     }
 
-    let parse_wg_dump = |raw: &str| -> (
-        std::collections::HashMap<(u16, String), WgPeerSample>,
-        std::collections::HashMap<String, WgPeerSample>,
+    let ss_tcp_raw = if needs_tcp {
+        extract_section(&raw, "===SS_TCP===")
+    } else {
+        String::new()
+    };
+    let conntrack_raw = if needs_udp {
+        extract_section(&raw, "===CONNTRACK===")
+    } else {
+        String::new()
+    };
+    let ts_ms = extract_section(&raw, "===TS===")
+        .trim()
+        .parse::<u64>()
+        .unwrap_or_else(|_| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        });
+    let server_now_secs = extract_section(&raw, "===NOW===")
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(ts_ms / 1000);
+
+    let parse_wg_dump = |dump: &str| -> (
+        std::collections::HashMap<(u16, String), LiveWgPeerSample>,
+        std::collections::HashMap<String, LiveWgPeerSample>,
     ) {
         let mut iface_ports: std::collections::HashMap<String, u16> =
             std::collections::HashMap::new();
-        let mut by_port_ip: std::collections::HashMap<(u16, String), WgPeerSample> =
+        let mut by_port_ip: std::collections::HashMap<(u16, String), LiveWgPeerSample> =
             std::collections::HashMap::new();
-        let mut by_ip: std::collections::HashMap<String, WgPeerSample> =
+        let mut by_ip: std::collections::HashMap<String, LiveWgPeerSample> =
             std::collections::HashMap::new();
-        for line in raw.lines() {
+        for line in dump.lines() {
             let cols: Vec<&str> = line.split('\t').collect();
             if cols.len() == 5 {
                 if let Ok(lp) = cols[3].trim().parse::<u16>() {
@@ -11862,7 +12044,7 @@ pub async fn poll_vps_live_traffic(
                 let latest_handshake = cols[5].trim().parse::<u64>().unwrap_or(0);
                 let rx_bytes = cols[6].trim().parse::<u64>().unwrap_or(0);
                 let tx_bytes = cols[7].trim().parse::<u64>().unwrap_or(0);
-                let sample = WgPeerSample {
+                let sample = LiveWgPeerSample {
                     latest_handshake,
                     rx_bytes,
                     tx_bytes,
@@ -11892,8 +12074,29 @@ pub async fn poll_vps_live_traffic(
         (by_port_ip, by_ip)
     };
 
-    let (wg_port_ip_1, wg_ip_1) = parse_wg_dump(&wg_dump_1);
-    let (wg_port_ip_2, wg_ip_2) = parse_wg_dump(&wg_dump_2);
+    let (wg_port_ip_2, wg_ip_2) = if needs_wg {
+        parse_wg_dump(&wg_dump)
+    } else {
+        (
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+        )
+    };
+
+    let sample_elapsed_ms = prev_snapshot_opt
+        .as_ref()
+        .and_then(|prev| {
+            if ts_ms > prev.ts_ms && prev.ts_ms > 0 {
+                let dt = ts_ms - prev.ts_ms;
+                if dt <= 120_000 {
+                    Some(dt.max(500))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
 
     let mut tcp_conns_by_port: std::collections::HashMap<u16, u32> =
         std::collections::HashMap::new();
@@ -11937,10 +12140,10 @@ pub async fn poll_vps_live_traffic(
         }
     }
 
-    let parse_port_bytes = |raw: &str, marker_prefix: &str, port: u16| -> u64 {
+    let parse_port_bytes = |src: &str, marker_prefix: &str, port: u16| -> u64 {
         let needle = format!("{}:{}", marker_prefix, port);
         let mut sum = 0u64;
-        for line in raw.lines() {
+        for line in src.lines() {
             if line.split_whitespace().any(|tok| tok == needle) {
                 let mut parts = line.split_whitespace();
                 let _pkts = parts.next();
@@ -11954,15 +12157,15 @@ pub async fn poll_vps_live_traffic(
         sum
     };
 
-    let parse_ip_bytes = |raw: &str, ip_clean: &str, is_src: bool| -> u64 {
+    let parse_ip_bytes = |src: &str, ip_clean: &str, is_src: bool| -> u64 {
         let mut sum = 0u64;
-        for line in raw.lines() {
+        for line in src.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 9 {
                 let bytes_val = cols[1].parse::<u64>().unwrap_or(0);
-                let src = cols[7].trim_end_matches("/32");
-                let dst = cols[8].trim_end_matches("/32");
-                if (is_src && src == ip_clean) || (!is_src && dst == ip_clean) {
+                let src_ip = cols[7].trim_end_matches("/32");
+                let dst_ip = cols[8].trim_end_matches("/32");
+                if (is_src && src_ip == ip_clean) || (!is_src && dst_ip == ip_clean) {
                     sum = sum.saturating_add(bytes_val);
                 }
             }
@@ -11989,10 +12192,17 @@ pub async fn poll_vps_live_traffic(
             && !is_hydra_protocol(&t.protocol)
             && !is_obscure_protocol(&t.protocol);
 
-        let port_up_1 = parse_port_bytes(&ipt_in_1, "dpt", port);
-        let port_dn_1 = parse_port_bytes(&ipt_out_1, "spt", port);
-        let port_up_2 = parse_port_bytes(&ipt_in_2, "dpt", port);
-        let port_dn_2 = parse_port_bytes(&ipt_out_2, "spt", port);
+        let port_up_2 = parse_port_bytes(&ipt_in, "dpt", port);
+        let port_dn_2 = parse_port_bytes(&ipt_out, "spt", port);
+        let (port_up_1, port_dn_1) = prev_snapshot_opt
+            .as_ref()
+            .map(|p| {
+                (
+                    parse_port_bytes(&p.ipt_in, "dpt", port),
+                    parse_port_bytes(&p.ipt_out, "spt", port),
+                )
+            })
+            .unwrap_or((port_up_2, port_dn_2));
 
         let mut up_b = port_up_2;
         let mut down_b = port_dn_2;
@@ -12006,15 +12216,24 @@ pub async fn poll_vps_live_traffic(
         if let Some(ref peer_ip_cidr) = t.awg_local_address {
             let ip_only = peer_ip_cidr.split('/').next().unwrap_or("").trim();
             if ip_only.parse::<std::net::Ipv4Addr>().is_ok() {
-                let peer_up_1 = parse_ip_bytes(&ipt_fwd_1, ip_only, true);
-                let peer_dn_1 = parse_ip_bytes(&ipt_fwd_1, ip_only, false);
-                let peer_up_2 = parse_ip_bytes(&ipt_fwd_2, ip_only, true);
-                let peer_dn_2 = parse_ip_bytes(&ipt_fwd_2, ip_only, false);
+                let peer_up_2 = parse_ip_bytes(&ipt_fwd, ip_only, true);
+                let peer_dn_2 = parse_ip_bytes(&ipt_fwd, ip_only, false);
+                let (peer_up_1, peer_dn_1) = prev_snapshot_opt
+                    .as_ref()
+                    .map(|p| {
+                        (
+                            parse_ip_bytes(&p.ipt_fwd, ip_only, true),
+                            parse_ip_bytes(&p.ipt_fwd, ip_only, false),
+                        )
+                    })
+                    .unwrap_or((peer_up_2, peer_dn_2));
 
-                let wg1 = wg_port_ip_1
-                    .get(&(port, ip_only.to_string()))
-                    .or_else(|| wg_ip_1.get(ip_only))
-                    .copied();
+                let wg1 = prev_snapshot_opt.as_ref().and_then(|p| {
+                    p.wg_port_ip
+                        .get(&(port, ip_only.to_string()))
+                        .or_else(|| p.wg_ip.get(ip_only))
+                        .copied()
+                });
                 let wg2 = wg_port_ip_2
                     .get(&(port, ip_only.to_string()))
                     .or_else(|| wg_ip_2.get(ip_only))
@@ -12024,21 +12243,23 @@ pub async fn poll_vps_live_traffic(
                     handled_per_peer = true;
                     up_b = peer_up_2.max(w2.rx_bytes);
                     down_b = peer_dn_2.max(w2.tx_bytes);
-                    let wg_delta = wg1
-                        .map(|w1| {
-                            w2.rx_bytes
-                                .saturating_sub(w1.rx_bytes)
-                                .saturating_add(w2.tx_bytes.saturating_sub(w1.tx_bytes))
-                        })
-                        .unwrap_or(0);
-                    let fwd_delta = peer_up_2
-                        .saturating_sub(peer_up_1)
-                        .saturating_add(peer_dn_2.saturating_sub(peer_dn_1));
-                    let peer_delta = wg_delta.max(fwd_delta);
-                    if peer_delta > 0 {
-                        data_flowing = true;
-                        is_active = true;
-                        active_bps = peer_delta.saturating_mul(1000) / sample_elapsed_ms;
+                    if let Some(elapsed_ms) = sample_elapsed_ms {
+                        let wg_delta = wg1
+                            .map(|w1| {
+                                w2.rx_bytes
+                                    .saturating_sub(w1.rx_bytes)
+                                    .saturating_add(w2.tx_bytes.saturating_sub(w1.tx_bytes))
+                            })
+                            .unwrap_or(0);
+                        let fwd_delta = peer_up_2
+                            .saturating_sub(peer_up_1)
+                            .saturating_add(peer_dn_2.saturating_sub(peer_dn_1));
+                        let peer_delta = wg_delta.max(fwd_delta);
+                        if peer_delta > 0 {
+                            data_flowing = true;
+                            is_active = true;
+                            active_bps = peer_delta.saturating_mul(1000) / elapsed_ms;
+                        }
                     }
                     if w2.latest_handshake > 0 && server_now_secs >= w2.latest_handshake {
                         let age = server_now_secs - w2.latest_handshake;
@@ -12054,23 +12275,22 @@ pub async fn poll_vps_live_traffic(
                     handled_per_peer = true;
                     up_b = peer_up_2;
                     down_b = peer_dn_2;
-                    let fwd_delta = peer_up_2
-                        .saturating_sub(peer_up_1)
-                        .saturating_add(peer_dn_2.saturating_sub(peer_dn_1));
-                    if fwd_delta > 0 {
-                        data_flowing = true;
-                        is_active = true;
-                        active_bps = fwd_delta.saturating_mul(1000) / sample_elapsed_ms;
-                        active_conns = 1;
+                    if let Some(elapsed_ms) = sample_elapsed_ms {
+                        let fwd_delta = peer_up_2
+                            .saturating_sub(peer_up_1)
+                            .saturating_add(peer_dn_2.saturating_sub(peer_dn_1));
+                        if fwd_delta > 0 {
+                            data_flowing = true;
+                            is_active = true;
+                            active_bps = fwd_delta.saturating_mul(1000) / elapsed_ms;
+                            active_conns = 1;
+                        }
                     }
                 }
             }
         }
 
         if !handled_per_peer {
-            let port_delta = port_up_2
-                .saturating_sub(port_up_1)
-                .saturating_add(port_dn_2.saturating_sub(port_dn_1));
             let tcp_c = if is_tcp {
                 tcp_conns_by_port.get(&port).copied().unwrap_or(0)
             } else {
@@ -12082,10 +12302,15 @@ pub async fn poll_vps_live_traffic(
                 0
             };
             active_conns = tcp_c.saturating_add(udp_c);
-            if port_delta > 0 {
-                data_flowing = true;
-                is_active = true;
-                active_bps = port_delta.saturating_mul(1000) / sample_elapsed_ms;
+            if let Some(elapsed_ms) = sample_elapsed_ms {
+                let port_delta = port_up_2
+                    .saturating_sub(port_up_1)
+                    .saturating_add(port_dn_2.saturating_sub(port_dn_1));
+                if port_delta > 0 {
+                    data_flowing = true;
+                    is_active = true;
+                    active_bps = port_delta.saturating_mul(1000) / elapsed_ms;
+                }
             }
             if active_conns > 0 {
                 is_active = true;
@@ -12101,6 +12326,17 @@ pub async fn poll_vps_live_traffic(
             vps_active_bps: active_bps,
             vps_last_handshake_secs: last_handshake_secs,
             vps_active_conns: active_conns,
+        });
+    }
+
+    if let Some(state) = guard.as_mut() {
+        state.prev_snapshot = Some(LiveTrafficSnapshot {
+            ts_ms,
+            ipt_in,
+            ipt_out,
+            ipt_fwd,
+            wg_port_ip: wg_port_ip_2,
+            wg_ip: wg_ip_2,
         });
     }
 

@@ -7785,6 +7785,12 @@ async fn poll_vps_live_traffic_cmd(
 }
 
 #[tauri::command]
+async fn stop_vps_live_traffic_cmd() -> Result<(), String> {
+    ssh_deployer::stop_vps_live_traffic().await;
+    Ok(())
+}
+
+#[tauri::command]
 async fn manage_vps_container_cmd(
     app: AppHandle,
     creds: VpsCredentials,
@@ -9005,11 +9011,27 @@ fn apply_frameless_dark_border(window: &tauri::WebviewWindow) {
 fn apply_frameless_dark_border(_window: &tauri::WebviewWindow) {}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64) {
-    let _ = window.set_maximizable(false);
+static MAIN_SIDEBAR_EXPANDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static MAIN_SIDEBAR_ANIM_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAIN_BASE_WIDTH_COLLAPSED: f64 = 460.0;
+// Keep expanded width strictly below Tailwind's `sm:` breakpoint (640px)
+// so buttons, grids and forms inside `<main>` never change layout when expanding the sidebar.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAIN_BASE_WIDTH_EXPANDED: f64 = 608.0;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAIN_BASE_HEIGHT: f64 = 748.0;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn compute_main_window_scale(window: &tauri::WebviewWindow, user_scale: f64) -> (f64, f64, f64) {
     let (base_k, sw, sh) = compute_screen_scale_factor(window);
-    let max_k_w = (sw * 0.90) / 460.0;
-    let max_k_h = (sh * 0.92) / 748.0;
+    let max_k_w = (sw * 0.90) / MAIN_BASE_WIDTH_COLLAPSED;
+    let max_k_h = (sh * 0.92) / MAIN_BASE_HEIGHT;
     let clamped_user = if user_scale.is_finite() {
         user_scale.clamp(0.65, 1.25)
     } else {
@@ -9019,9 +9041,63 @@ fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64)
         .min(max_k_w)
         .min(max_k_h)
         .clamp(0.55, 1.35);
+    (k, sw, sh)
+}
 
-    let target_w = (460.0 * k).round();
-    let target_h = (748.0 * k).round();
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static MAIN_ACRYLIC_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn apply_acrylic_backdrop(window: &tauri::WebviewWindow, enabled: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = window.hwnd() {
+            #[link(name = "dwmapi")]
+            extern "system" {
+                fn DwmSetWindowAttribute(
+                    hwnd: isize,
+                    dw_attribute: u32,
+                    pv_attribute: *const std::ffi::c_void,
+                    cb_attribute: u32,
+                ) -> i32;
+            }
+            unsafe {
+                let h = hwnd.0 as isize;
+                // DWMWA_SYSTEMBACKDROP_TYPE = 38:
+                // DWMSBT_NONE = 1, DWMSBT_MAINWINDOW (Mica) = 2, DWMSBT_TRANSIENTWINDOW (Acrylic) = 3
+                let backdrop: i32 = if enabled { 3 } else { 1 };
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    38,
+                    &backdrop as *const i32 as *const std::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, enabled);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64) {
+    let _ = window.set_maximizable(false);
+    let acrylic = MAIN_ACRYLIC_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
+    if acrylic {
+        let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+    } else {
+        let _ = window.set_background_color(Some(tauri::window::Color(9, 13, 22, 255)));
+    }
+    let (k, sw, _sh) = compute_main_window_scale(window, user_scale);
+    let expanded = MAIN_SIDEBAR_EXPANDED.load(std::sync::atomic::Ordering::SeqCst);
+    let base_w = if expanded {
+        MAIN_BASE_WIDTH_EXPANDED
+    } else {
+        MAIN_BASE_WIDTH_COLLAPSED
+    };
+    let target_w = (base_w * k).min(sw * 0.98).round();
+    let target_h = (MAIN_BASE_HEIGHT * k).round();
     let fixed_size = tauri::Size::Logical(tauri::LogicalSize {
         width: target_w,
         height: target_h,
@@ -9034,6 +9110,145 @@ fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64)
     let _ = window.set_zoom(k);
     install_non_resizable_frameless_hook(window);
     apply_frameless_dark_border(window);
+    apply_acrylic_backdrop(window, acrylic);
+}
+
+#[tauri::command]
+fn set_window_bg_color(
+    app: tauri::AppHandle,
+    r: u8,
+    g: u8,
+    b: u8,
+    acrylic: Option<bool>,
+) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let use_acrylic = acrylic.unwrap_or(false);
+        MAIN_ACRYLIC_ENABLED.store(use_acrylic, std::sync::atomic::Ordering::SeqCst);
+        if let Some(window) = app.get_webview_window("main") {
+            apply_acrylic_backdrop(&window, use_acrylic);
+            if use_acrylic {
+                let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+            } else {
+                let _ = window.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
+            }
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, r, g, b, acrylic);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_sidebar_expanded(
+    app: tauri::AppHandle,
+    expanded: bool,
+    state: State<'_, SharedState>,
+) -> Result<bool, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        MAIN_SIDEBAR_EXPANDED.store(expanded, std::sync::atomic::Ordering::SeqCst);
+        let my_gen = MAIN_SIDEBAR_ANIM_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let user_scale = state
+            .lock()
+            .map(|rt| rt.persistent.window_scale)
+            .unwrap_or(1.0);
+
+        let Some(window) = app.get_webview_window("main") else {
+            return Ok(expanded);
+        };
+
+        let (k, sw, _sh) = compute_main_window_scale(&window, user_scale);
+        let target_base_w = if expanded {
+            MAIN_BASE_WIDTH_EXPANDED
+        } else {
+            MAIN_BASE_WIDTH_COLLAPSED
+        };
+        let target_w_logical = (target_base_w * k).min(sw * 0.98).round();
+        let target_h_logical = (MAIN_BASE_HEIGHT * k).round();
+
+        let sf = window.scale_factor().unwrap_or(1.0);
+        let start_inner = window
+            .inner_size()
+            .unwrap_or(tauri::PhysicalSize {
+                width: (MAIN_BASE_WIDTH_COLLAPSED * k * sf).round() as u32,
+                height: (target_h_logical * sf).round() as u32,
+            });
+        let start_w_logical = start_inner.width as f64 / sf;
+
+        // Expand RIGHT keeping left edge fixed (avoids DWM left-edge texture shift & white tear).
+        // Shift left once before expanding only if the expanded window would go off the right edge.
+        if expanded {
+            if let (Ok(pos), Ok(outer), Ok(Some(mon))) = (
+                window.outer_position(),
+                window.outer_size(),
+                window.current_monitor(),
+            ) {
+                let inset_w = (outer.width as i32 - start_inner.width as i32).max(0);
+                let target_outer_w = (target_w_logical * sf).round() as i32 + inset_w;
+                let mon_right = mon.position().x + mon.size().width as i32;
+                let mon_left = mon.position().x;
+                if pos.x + target_outer_w > mon_right {
+                    let clamped_x = (mon_right - target_outer_w).max(mon_left);
+                    let _ = window.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition {
+                            x: clamped_x,
+                            y: pos.y,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let _ = window.set_min_size(None::<tauri::Size>);
+        let _ = window.set_max_size(None::<tauri::Size>);
+
+        let duration = std::time::Duration::from_millis(280);
+        let start_time = std::time::Instant::now();
+        let frame_step = std::time::Duration::from_millis(14);
+        let mut last_w = start_w_logical.round() as i32;
+
+        while (start_w_logical - target_w_logical).abs() > 0.5 {
+            if MAIN_SIDEBAR_ANIM_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                return Ok(MAIN_SIDEBAR_EXPANDED.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            let raw_t = (start_time.elapsed().as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
+            // Smooth cubic ease-out
+            let eased = 1.0 - (1.0 - raw_t).powi(3);
+            let cur_w = (start_w_logical + (target_w_logical - start_w_logical) * eased).round();
+            if cur_w as i32 != last_w {
+                last_w = cur_w as i32;
+                let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+                    width: cur_w,
+                    height: target_h_logical,
+                }));
+            }
+            if raw_t >= 1.0 {
+                break;
+            }
+            tokio::time::sleep(frame_step).await;
+        }
+
+        if MAIN_SIDEBAR_ANIM_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            return Ok(MAIN_SIDEBAR_EXPANDED.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        let final_size = tauri::Size::Logical(tauri::LogicalSize {
+            width: target_w_logical,
+            height: target_h_logical,
+        });
+        let _ = window.set_size(final_size);
+        let _ = window.set_min_size(Some(final_size));
+        let _ = window.set_max_size(Some(final_size));
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        let _ = state;
+    }
+    Ok(expanded)
 }
 
 #[tauri::command]
@@ -13366,6 +13581,7 @@ pub fn run() {
             login_vps_admin,
             get_vps_admin_state,
             poll_vps_live_traffic_cmd,
+            stop_vps_live_traffic_cmd,
             manage_vps_container_cmd,
             exec_vps_console_cmd,
             open_vps_system_terminal_cmd,
@@ -13390,6 +13606,8 @@ pub fn run() {
             emit_window_event,
             app_show_window,
             set_window_scale,
+            set_window_bg_color,
+            set_sidebar_expanded,
             save_system_settings,
             export_backup_file,
             import_backup_file,

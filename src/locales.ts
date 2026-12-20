@@ -9,6 +9,10 @@ export interface Translations {
   navRouting: string;
   navSettings: string;
   navAbout: string;
+  navSpeedtest: string;
+  navCore: string;
+  sidebarExpand: string;
+  sidebarCollapse: string;
   badgeThemes: string;
   coreInstalled: string;
   coreRequired: string;
@@ -81,9 +85,13 @@ export const LOCALES: Record<Language, Translations> = {
     navDashboard: "Подключение",
     navVps: "VPS Автодеплой",
     navProfiles: "Устройства и Ключи",
-    navRouting: "Маршруты и Ядро",
+    navRouting: "Туннелирование",
     navSettings: "Настройки",
     navAbout: "О программе",
+    navSpeedtest: "Тест скорости",
+    navCore: "Ядро sing-box",
+    sidebarExpand: "Развернуть меню",
+    sidebarCollapse: "Свернуть меню",
     badgeThemes: "Темы",
     coreInstalled: "Готово",
     coreRequired: "Не скачано",
@@ -120,7 +128,7 @@ export const LOCALES: Record<Language, Translations> = {
     aboutSubtitle: "Технологический стек, архитектура безопасности и системная информация",
     aboutAppDesc: "NeuroVeil VPN — высокоскоростной защищенный клиент нового поколения на базе ядра sing-box с поддержкой 8 современных протоколов, включая Veil Hybrid, Obscure Stealth, Enigma v2 «Hydra», Amnezia 3.1, VLESS Reality, гибрид AWG + Reality и Hysteria 2.",
     specCore: "Ядро маршрутизации: sing-box-lx v1.14+ (Go Runtime)",
-    specDriver: "Виртуальный адаптер: WinTun Layer-3 High-Performance Driver (wintun.dll)",
+    specDriver: "Перехват трафика: WinTun L3 (mixed), WinpkFilter (NDISRD) и System Proxy",
     specProtocols: "Протоколы: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, Amnezia 3.1, AWG + Reality, VLESS Reality, Hysteria 2, WireGuard",
     specSecurity: "Безопасность: ECDSA prime256v1 TLS, Zero-Logs, Root SSH Inbound Auth",
     specPlatform: "Архитектура клиента: Tauri v2 (Rust Backend + React 18 + Vite)",
@@ -148,9 +156,13 @@ export const LOCALES: Record<Language, Translations> = {
     navDashboard: "Connection",
     navVps: "VPS Auto-deploy",
     navProfiles: "Devices & Keys",
-    navRouting: "Routing & Core",
+    navRouting: "Split Tunneling",
     navSettings: "Settings",
     navAbout: "About NeuroVeil",
+    navSpeedtest: "Speed Test",
+    navCore: "sing-box Core",
+    sidebarExpand: "Expand menu",
+    sidebarCollapse: "Collapse menu",
     badgeThemes: "Themes",
     coreInstalled: "Ready",
     coreRequired: "Not Installed",
@@ -187,7 +199,7 @@ export const LOCALES: Record<Language, Translations> = {
     aboutSubtitle: "Technology stack, security architecture and system specifications",
     aboutAppDesc: "NeuroVeil VPN is a high-performance, next-generation secure VPN client built on the sing-box core, supporting 8 modern protocols including Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, Amnezia 3.1, VLESS Reality, hybrid AWG + Reality and Hysteria 2.",
     specCore: "Routing Engine: sing-box-lx v1.14+ (Go Runtime)",
-    specDriver: "Virtual Adapter: WinTun Layer-3 High-Performance Driver (wintun.dll)",
+    specDriver: "Traffic Capture: WinTun L3 (mixed), WinpkFilter (NDISRD) & System Proxy",
     specProtocols: "Protocols: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, Amnezia 3.1, AWG + Reality, VLESS Reality, Hysteria 2, WireGuard",
     specSecurity: "Security: ECDSA prime256v1 TLS, Zero-Logs, Root SSH Inbound Auth",
     specPlatform: "Client Framework: Tauri v2 (Rust Backend + React 18 + Vite)",
