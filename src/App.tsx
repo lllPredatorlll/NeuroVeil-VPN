@@ -67,8 +67,7 @@ import {
   BarChart3,
   Clock,
   Crown,
-  PanelLeftOpen,
-  PanelLeftClose,
+  ChevronRight,
 } from "lucide-react";
 import QRCode from "qrcode";
 import appIconLogo from "./assets/app-icon.png";
@@ -76,6 +75,9 @@ import nvConnectLogo from "./assets/nv-connect-logo.png";
 import modieSoftwareLogo from "./assets/modie-software-logo.jpg";
 import { THEMES, resolveThemeId } from "./themes";
 import { LOCALES, Language } from "./locales";
+import { PrivacyPolicyModal } from "./components/PrivacyPolicyModal";
+import { AppArchitectureModal } from "./components/AppArchitectureModal";
+import { OnboardingTour } from "./components/OnboardingTour";
 import {
   AppPersistentState,
   AppUpdateInfo,
@@ -105,6 +107,9 @@ import {
   VpsMultiProtocolGroup,
   VpsSshKeyInfo,
   VpsSshLoginEntry,
+  VpsTrafficFilterCheckResult,
+  VpsTrafficFilterConfig,
+  VpsTrafficFilterStatus,
 } from "./types";
 import {
   APP_VERSION,
@@ -362,6 +367,22 @@ export default function App() {
     : currentThemeId;
   const currentTheme = THEMES.find((t) => t.id === effectiveThemeId) || THEMES[0];
 
+  const [windowFocused, setWindowFocused] = useState<boolean>(() =>
+    typeof document !== "undefined" ? document.hasFocus() : true
+  );
+
+  useEffect(() => {
+    if (isMobilePlatform) return;
+    const onFocus = () => setWindowFocused(true);
+    const onBlur = () => setWindowFocused(false);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [isMobilePlatform]);
+
   useEffect(() => {
     if (isMobilePlatform) return;
     const isAcrylic = Boolean(currentTheme?.isAcrylic);
@@ -392,6 +413,45 @@ export default function App() {
   const [autoConnect, setAutoConnect] = useState(false);
   const [killExternalVpnOnConnect, setKillExternalVpnOnConnect] = useState(true);
   const [windowScale, setWindowScale] = useState<number>(1.0);
+  const [showPrivacyPolicy, setShowPrivacyPolicy] = useState<boolean>(false);
+  const [privacyPolicyLang, setPrivacyPolicyLang] = useState<"ru" | "en">("ru");
+  const [showArchitectureDoc, setShowArchitectureDoc] = useState<boolean>(false);
+  const [architectureDocLang, setArchitectureDocLang] = useState<"ru" | "en">("ru");
+  const [showOnboardingTour, setShowOnboardingTour] = useState<boolean>(false);
+  const [tourReturnTab, setTourReturnTab] = useState<"dashboard" | "about">("about");
+  const [showWelcomeOverlay, setShowWelcomeOverlay] = useState<boolean>(() => {
+    if (popupMode) return false;
+    try {
+      return localStorage.getItem("neuroveil_welcome_seen_v1") !== "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const dismissWelcomeOverlay = (startTour: boolean) => {
+    try {
+      localStorage.setItem("neuroveil_welcome_seen_v1", "1");
+    } catch {
+      // ignore storage errors
+    }
+    setShowWelcomeOverlay(false);
+    if (startTour) {
+      setTourReturnTab("dashboard");
+      setActiveTab("dashboard");
+      setShowOnboardingTour(true);
+    }
+  };
+
+  useEffect(() => {
+    if (!showWelcomeOverlay) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        dismissWelcomeOverlay(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showWelcomeOverlay]);
 
   const handleSetWindowScale = async (nextScale: number) => {
     const clamped = Math.round(Math.max(0.65, Math.min(1.25, nextScale)) * 100) / 100;
@@ -654,7 +714,9 @@ export default function App() {
   const [expandedMultiGroupIds, setExpandedMultiGroupIds] = useState<string[]>([]);
   const [copiedMultiId, setCopiedMultiId] = useState<string | null>(null);
   const [deletingMultiGroupId, setDeletingMultiGroupId] = useState<string | null>(null);
-  const [vpsAdminView, setVpsAdminView] = useState<"containers" | "container_keys" | "new_key">("containers");
+  const [vpsAdminView, setVpsAdminView] = useState<
+    "containers" | "container_keys" | "new_key" | "traffic_filter"
+  >("containers");
   const [selectedAdminContainerId, setSelectedAdminContainerId] = useState<string>("");
   const [vpsLiveMonitor, setVpsLiveMonitor] = useState<boolean>(false);
   const [vpsLiveTicking, setVpsLiveTicking] = useState<boolean>(false);
@@ -689,7 +751,28 @@ export default function App() {
   const [vpsUfwEnabled, setVpsUfwEnabled] = useState(false);
   const [vpsUfwBusy, setVpsUfwBusy] = useState(false);
   const [vpsBlockRuEnabled, setVpsBlockRuEnabled] = useState(false);
-  const [vpsBlockRuBusy, setVpsBlockRuBusy] = useState(false);
+  const [vpsFilterStatus, setVpsFilterStatus] = useState<VpsTrafficFilterStatus | null>(null);
+  const [vpsFilterDraft, setVpsFilterDraft] = useState<VpsTrafficFilterConfig>({
+    enabled: false,
+    enable_kernel_ipset: true,
+    enable_geoip: true,
+    enable_domains: true,
+    allow_domains: [],
+    allow_ips: [],
+    custom_block_domains: [],
+    custom_block_ips: [],
+  });
+  const [vpsFilterAllowDomainsText, setVpsFilterAllowDomainsText] = useState("");
+  const [vpsFilterAllowIpsText, setVpsFilterAllowIpsText] = useState("");
+  const [vpsFilterBlockDomainsText, setVpsFilterBlockDomainsText] = useState("");
+  const [vpsFilterBlockIpsText, setVpsFilterBlockIpsText] = useState("");
+  const [vpsFilterLoading, setVpsFilterLoading] = useState(false);
+  const [vpsFilterApplying, setVpsFilterApplying] = useState(false);
+  const [vpsFilterUpdatingZones, setVpsFilterUpdatingZones] = useState(false);
+  const [vpsFilterCheckInput, setVpsFilterCheckInput] = useState("");
+  const [vpsFilterCheckBusy, setVpsFilterCheckBusy] = useState(false);
+  const [vpsFilterCheckResult, setVpsFilterCheckResult] =
+    useState<VpsTrafficFilterCheckResult | null>(null);
   const [showSshKeysPanel, setShowSshKeysPanel] = useState(false);
   const [vpsSshPasswordAuthEnabled, setVpsSshPasswordAuthEnabled] = useState(true);
   const [vpsSshAuthorizedKeys, setVpsSshAuthorizedKeys] = useState<VpsSshKeyInfo[]>([]);
@@ -2986,7 +3069,7 @@ export default function App() {
       logMessages.push(`[UFW] Автоматический фаервол закроет все входящие порты, кроме SSH и активных портов VPN.`);
     }
     if (deployedCreds.block_ru_on_vps) {
-      logMessages.push(`[Анти-утечка RU] На VPS будет включена жёсткая блокировка исходящего RU-трафика (geoip:ru + .ru / .рф / .su).`);
+      logMessages.push(`[Фильтр трафика] На VPS будет включён серверный фильтр исходящего трафика (ipset/iptables + GeoIP + домены).`);
     }
     if (deployedCreds.setup_ssh_key_on_deploy) {
       logMessages.push(
@@ -4067,6 +4150,9 @@ export default function App() {
     setVpsAntiSleepEnabled(false);
     setVpsUfwEnabled(false);
     setVpsBlockRuEnabled(false);
+    setVpsFilterStatus(null);
+    setVpsFilterCheckResult(null);
+    setVpsFilterCheckInput("");
     setVpsSshPasswordAuthEnabled(true);
     setVpsSshAuthorizedKeys([]);
     setVpsQemuAgentActive(null);
@@ -4235,29 +4321,115 @@ export default function App() {
     }
   };
 
-  const handleToggleVpsBlockRu = async () => {
+  const syncFilterDraftFromStatus = (st: VpsTrafficFilterStatus) => {
+    setVpsFilterStatus(st);
+    setVpsFilterDraft(st.config);
+    setVpsBlockRuEnabled(Boolean(st.config.enabled));
+    setVpsFilterAllowDomainsText((st.config.allow_domains || []).join("\n"));
+    setVpsFilterAllowIpsText((st.config.allow_ips || []).join("\n"));
+    setVpsFilterBlockDomainsText((st.config.custom_block_domains || []).join("\n"));
+    setVpsFilterBlockIpsText((st.config.custom_block_ips || []).join("\n"));
+  };
+
+  const handleLoadVpsTrafficFilter = async (silent = false) => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      if (!silent) showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
+      return;
+    }
+    setVpsFilterLoading(true);
+    try {
+      const st = await invoke<VpsTrafficFilterStatus>("get_vps_traffic_filter_cmd", {
+        creds: vpsCreds,
+      });
+      syncFilterDraftFromStatus(st);
+      if (!silent) {
+        showNotice("info", st.summary || "Статус фильтра обновлён");
+      }
+    } catch (err: any) {
+      if (!silent) showNotice("error", String(err));
+    } finally {
+      setVpsFilterLoading(false);
+    }
+  };
+
+  const handleOpenVpsTrafficFilter = () => {
+    if (vpsAdminView === "traffic_filter") {
+      setVpsAdminView("containers");
+      return;
+    }
+    setVpsAdminView("traffic_filter");
+    void handleLoadVpsTrafficFilter(true);
+  };
+
+  const handleApplyVpsTrafficFilter = async (
+    options?: { forceZoneUpdate?: boolean; overrideEnabled?: boolean }
+  ) => {
     if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
       showNotice("error", "Введите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
-    const nextEnable = !vpsBlockRuEnabled;
-    setVpsBlockRuBusy(true);
+    const forceZone = Boolean(options?.forceZoneUpdate);
+    const nextConfig: VpsTrafficFilterConfig = {
+      enabled:
+        options?.overrideEnabled !== undefined ? options.overrideEnabled : vpsFilterDraft.enabled,
+      enable_kernel_ipset: vpsFilterDraft.enable_kernel_ipset,
+      enable_geoip: vpsFilterDraft.enable_geoip,
+      enable_domains: vpsFilterDraft.enable_domains,
+      allow_domains: parseRoutingListText(vpsFilterAllowDomainsText),
+      allow_ips: parseRoutingListText(vpsFilterAllowIpsText),
+      custom_block_domains: parseRoutingListText(vpsFilterBlockDomainsText),
+      custom_block_ips: parseRoutingListText(vpsFilterBlockIpsText),
+    };
+    if (forceZone) setVpsFilterUpdatingZones(true);
+    else setVpsFilterApplying(true);
     try {
-      const result = await invoke<boolean>("toggle_vps_block_ru_cmd", {
+      const st = await invoke<VpsTrafficFilterStatus>("apply_vps_traffic_filter_cmd", {
         creds: vpsCreds,
-        enable: nextEnable,
+        config: nextConfig,
+        forceZoneUpdate: forceZone,
       });
-      setVpsBlockRuEnabled(result);
+      syncFilterDraftFromStatus(st);
+      setVpsFilterCheckResult(null);
       showNotice(
-        result ? "success" : "info",
-        result
-          ? "Блокировка RU-трафика на VPS включена (geoip:ru + .ru / .рф / .su)"
-          : "Блокировка RU-трафика на VPS отключена"
+        st.config.enabled ? "success" : "info",
+        forceZone
+          ? `Базы IP и правила фильтра обновлены (${st.ipset_v4_entries} IPv4 / ${st.ipset_v6_entries} IPv6, исключений: ${st.ipset_allow_v4_entries + st.ipset_allow_v6_entries})`
+          : st.config.enabled
+          ? st.summary || "Правила фильтра трафика применены на VPS"
+          : "Фильтр исходящего трафика отключён на VPS"
       );
     } catch (err: any) {
       showNotice("error", String(err));
     } finally {
-      setVpsBlockRuBusy(false);
+      setVpsFilterApplying(false);
+      setVpsFilterUpdatingZones(false);
+    }
+  };
+
+  const handleCheckVpsTrafficFilterTarget = async () => {
+    const target = vpsFilterCheckInput.trim();
+    if (!target) {
+      showNotice("error", "Введите домен или IP для проверки");
+      return;
+    }
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Нет активных SSH-данных сервера");
+      return;
+    }
+    setVpsFilterCheckBusy(true);
+    try {
+      const res = await invoke<VpsTrafficFilterCheckResult>(
+        "check_vps_traffic_filter_target_cmd",
+        {
+          creds: vpsCreds,
+          target,
+        }
+      );
+      setVpsFilterCheckResult(res);
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setVpsFilterCheckBusy(false);
     }
   };
 
@@ -4956,10 +5128,14 @@ export default function App() {
       return;
     }
 
-    const effectiveOutbound =
-      (popupParamsRef.current.submode as "direct" | "proxy" | null) ||
-      routing.default_outbound ||
-      "direct";
+    const effectiveOutbound: "direct" | "proxy" =
+      popupParamsRef.current.submode === "proxy"
+        ? "proxy"
+        : popupParamsRef.current.submode === "direct"
+        ? "direct"
+        : routing.default_outbound === "proxy"
+        ? "proxy"
+        : "direct";
 
     const curProxyDomains = parseRoutingListText(proxyDomainsText);
     const curDirectDomains = parseRoutingListText(directDomainsText);
@@ -5148,13 +5324,18 @@ export default function App() {
       popupMode === "processes" ||
       popupMode === "speedtest";
     const [rawPopupRulesTarget, rawPopupEditPresetId] = (popupParams.submode || "proxy").split("|");
-    const popupRulesTarget = rawPopupRulesTarget === "direct" ? "direct" : "proxy";
+    const popupRulesTarget: "proxy" | "direct" =
+      rawPopupRulesTarget === "direct" ? "direct" : "proxy";
     const popupEditPresetId = rawPopupEditPresetId?.trim() || null;
     const popupProcTarget = popupParams.submode === "direct" ? "direct" : "proxy";
-    const popupPresetOutbound =
-      (popupParams.submode === "proxy" ? "proxy" : popupParams.submode === "direct" ? "direct" : null) ||
-      routing.default_outbound ||
-      "direct";
+    const popupPresetOutbound: "proxy" | "direct" =
+      popupParams.submode === "proxy"
+        ? "proxy"
+        : popupParams.submode === "direct"
+        ? "direct"
+        : routing.default_outbound === "proxy"
+        ? "proxy"
+        : "direct";
 
     const popupHeaderTitle =
       popupMode === "file"
@@ -5195,6 +5376,7 @@ export default function App() {
       <div
         data-theme={currentTheme.id}
         data-theme-mode={isLightTheme ? "light" : "dark"}
+        data-window-inactive={!isMobilePlatform && !windowFocused ? "true" : undefined}
         style={{
           ...cssVarsStyle,
           opacity: overlayMode ? 1 : windowOpacity / 100,
@@ -5976,7 +6158,7 @@ export default function App() {
                         onChange={(e) => setVpsCreds({ ...vpsCreds, block_ru_on_vps: e.target.checked })}
                       />
                       <span className="text-[11px] text-slate-200 leading-snug">
-                        <b className="text-amber-300">Блокировать RU-трафик на VPS</b> (<code className="text-[10px] text-slate-300">ipset/iptables + geoip:ru + RU-домены</code>) — серверная страховка на уровне ядра, чтобы российские ресурсы гарантированно не утекли через IP сервера.
+                        <b className="text-amber-300">Фильтр исходящего трафика на VPS</b> (<code className="text-[10px] text-slate-300">ipset/iptables + GeoIP + домены</code>) — серверная фильтрация на уровне ядра и контейнеров (с настройкой исключений в разделе «Фильтр трафика»).
                       </span>
                     </label>
                     <label className="flex items-start gap-2 cursor-pointer">
@@ -9054,450 +9236,558 @@ export default function App() {
           </div>
         )}
 
-        {/* POPUP 7: НАСТРОЙКА ПРАВИЛ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ */}
-        {popupMode === "routing_rules" && (
-          <div className="flex-1 flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-[#0b101d] shrink-0">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    popupRulesTarget === "proxy"
-                      ? "bg-cyan-500/20 border border-cyan-500/40 text-cyan-300"
-                      : "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
-                  }`}
-                >
-                  {popupRulesTarget === "proxy" ? (
-                    <Shield className="w-4 h-4" />
-                  ) : (
-                    <Zap className="w-4 h-4" />
-                  )}
+        {/* POPUP 7: РАСШИРЕННАЯ НАСТРОЙКА ПРАВИЛ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ (ДВОЙНОЕ ОКНО ДЛЯ ОБОИХ РЕЖИМОВ) */}
+        {popupMode === "routing_rules" && (() => {
+          const isOnlySelectedModeModal = popupRulesTarget === "proxy";
+          const proxyDomCount = parseRoutingListText(proxyDomainsText).length;
+          const proxyIpCount = parseRoutingListText(proxyIpsText).length;
+          const directDomCount = parseRoutingListText(directDomainsText).length;
+          const directIpCount = parseRoutingListText(directIpsText).length;
+          const proxyTotal = proxyProcessesList.length + proxyDomCount + proxyIpCount;
+          const directTotal = directProcessesList.length + directDomCount + directIpCount;
+
+          const appendRuDirectDomains = () => {
+            const current = parseRoutingListText(directDomainsText);
+            const set = new Set(current.map((s) => s.toLowerCase()));
+            const toAdd = [".ru", ".su", ".xn--p1ai"].filter((d) => !set.has(d));
+            if (toAdd.length === 0) return;
+            setDirectDomainsText([...current, ...toAdd].join("\n"));
+          };
+
+          const renderProxyColumn = (isPrimary: boolean) => (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-cyan-500/12 border border-cyan-500/30">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Shield className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-cyan-200 uppercase tracking-wide">
+                      {isPrimary ? "Через VPN (основной список)" : "Принудительно через VPN (исключения)"}
+                    </div>
+                    <div className="text-[10px] text-cyan-300/75 truncate">
+                      {isPrimary
+                        ? "Эти приложения, домены и IP идут в VPN-туннель"
+                        : "Идут через VPN даже поверх исключений из левого столбца"}
+                    </div>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <h3 className="text-xs font-bold text-white truncate">
-                    {popupEditPresetId ? "Редактирование предустановки" : "Новая предустановка"} •{" "}
-                    {popupRulesTarget === "proxy"
-                      ? "Только выбранное через VPN"
-                      : "Весь трафик через VPN (исключения)"}
-                  </h3>
-                  <p className="text-[10px] text-slate-400 truncate">
-                    {popupRulesTarget === "proxy"
-                      ? "Укажите название и список программ, доменов и IP, идущих ЧЕРЕЗ VPN"
-                      : "Укажите название и список программ, доменов и IP, идущих МИМО VPN"}
-                  </p>
+                <span className="text-[10.5px] font-mono font-bold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 shrink-0">
+                  {proxyTotal}
+                </span>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5" />
+                    {isMobilePlatform
+                      ? `Приложения Android ЧЕРЕЗ VPN (${proxyProcessesList.length})`
+                      : `Приложения, процессы и папки (${proxyProcessesList.length})`}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {!isMobilePlatform && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handlePickExeFile("proxy")}
+                        className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                      >
+                        <FileCode className="w-3 h-3" /> + Файл (.exe)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePickFolder("proxy")}
+                        className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
+                      >
+                        <FolderOpen className="w-3 h-3" /> + Папка
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenProcessModal("proxy")}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
+                  </button>
+                </div>
+
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder={
+                      isMobilePlatform
+                        ? "ID пакета Android (например org.telegram.messenger)..."
+                        : "Имя процесса (chrome.exe, Discord.exe) или папка..."
+                    }
+                    value={manualProxyProcInput}
+                    onChange={(e) => setManualProxyProcInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        addProcessItem("proxy", manualProxyProcInput);
+                        setManualProxyProcInput("");
+                      }
+                    }}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      addProcessItem("proxy", manualProxyProcInput);
+                      setManualProxyProcInput("");
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
+                  >
+                    Добавить
+                  </button>
+                </div>
+
+                <div className="h-36 overflow-y-auto rounded-lg bg-[#050811] border border-slate-800/80 p-1.5 space-y-1 custom-scrollbar">
+                  {proxyProcessesList.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-[11px] text-slate-500 text-center px-3">
+                      {isMobilePlatform
+                        ? "Список пуст. Выберите приложение Android из установленных или введите ID пакета."
+                        : "Список пуст. Добавьте .exe файл, папку или выберите из запущенных процессов."}
+                    </div>
+                  ) : (
+                    proxyProcessesList.map((item, idx) => {
+                      const isPath = item.includes("\\") || item.includes("/");
+                      const isExe = item.toLowerCase().endsWith(".exe");
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between px-2 py-1 rounded bg-[#0e1628] border border-slate-800 text-xs"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
+                            {isPath && !isExe ? (
+                              <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : isPath ? (
+                              <FileCode className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                            ) : (
+                              <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                            )}
+                            <div className="truncate font-mono text-[11px] text-slate-200" title={item}>
+                              {item}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => removeProcessItem("proxy", item)}
+                            className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
+                            title="Удалить"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               </div>
-            </div>
 
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-3 custom-scrollbar select-text">
-              {/* Строка ввода имени предустановки */}
-              <div
-                className={`p-3 rounded-xl border space-y-1.5 transition ${
-                  presetNameError
-                    ? "bg-rose-950/25 border-rose-500/70"
-                    : popupRulesTarget === "proxy"
-                    ? "bg-[#080d19] border-cyan-500/30"
-                    : "bg-[#061111] border-emerald-500/30"
-                }`}
-              >
-                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-200 flex items-center justify-between gap-2">
+              <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
                   <span className="flex items-center gap-1.5">
-                    <Bookmark
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        presetNameError
-                          ? "text-rose-400"
-                          : popupRulesTarget === "proxy"
-                          ? "text-cyan-400"
-                          : "text-emerald-400"
-                      }`}
-                    />
-                    <span>Название предустановки *</span>
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>Домены ЧЕРЕЗ VPN</span>
                   </span>
-                  {presetNameError && (
-                    <span className="text-[10px] normal-case tracking-normal font-semibold text-rose-400">
-                      Обязательное поле
-                    </span>
-                  )}
+                  <span className="text-[10px] font-mono text-cyan-300/80">
+                    {proxyDomCount}
+                  </span>
                 </label>
-                <input
-                  ref={presetNameInputRef}
-                  type="text"
-                  autoFocus
-                  value={presetDraftName}
+                <textarea
+                  rows={3}
+                  value={proxyDomainsText}
+                  placeholder="youtube.com, discord.com, openai.com&#10;или по одному на строку"
                   onChange={(e) => {
-                    setPresetDraftName(e.target.value);
-                    if (presetNameError && e.target.value.trim()) {
-                      setPresetNameError(false);
-                    }
+                    setProxyDomainsText(e.target.value);
                   }}
-                  placeholder="Например: Игры и Discord, Работа, Мой ПК..."
-                  className={`w-full px-3 py-2 rounded-lg bg-[#0b101d] border text-xs font-semibold text-white placeholder:text-slate-500 focus:outline-none transition ${
-                    presetNameError
-                      ? "border-rose-500 focus:border-rose-400"
-                      : "border-slate-700/80 focus:border-cyan-500"
-                  }`}
+                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
                 />
               </div>
 
-              {popupRulesTarget === "proxy" ? (
-                <>
-                  <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                        <Cpu className="w-3.5 h-3.5" />
-                        {isMobilePlatform
-                          ? `Приложения Android ЧЕРЕЗ VPN (${proxyProcessesList.length})`
-                          : `Приложения, процессы и папки (${proxyProcessesList.length})`}
-                      </span>
-                    </div>
+              <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
+                  <span className="flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    <span>IP-адреса и CIDR ЧЕРЕЗ VPN</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-cyan-300/80">
+                    {proxyIpCount}
+                  </span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={proxyIpsText}
+                  placeholder="1.1.1.1, 8.8.8.8, 149.154.160.0/20"
+                  onChange={(e) => {
+                    setProxyIpsText(e.target.value);
+                  }}
+                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          );
 
-                    <div className="flex flex-wrap gap-1.5">
-                      {!isMobilePlatform && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handlePickExeFile("proxy")}
-                            className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
-                          >
-                            <FileCode className="w-3 h-3" /> + Файл (.exe)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handlePickFolder("proxy")}
-                            className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
-                          >
-                            <FolderOpen className="w-3 h-3" /> + Папка
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleOpenProcessModal("proxy")}
-                        className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 flex items-center gap-1 transition cursor-pointer"
-                      >
-                        <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
-                      </button>
+          const renderDirectColumn = (isPrimary: boolean) => (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/12 border border-emerald-500/30">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Zap className="w-4 h-4 text-emerald-300 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-extrabold text-emerald-200 uppercase tracking-wide">
+                      {isPrimary ? "Мимо VPN (исключения)" : "Исключения мимо VPN (напрямую)"}
                     </div>
-
-                    <div className="flex gap-1.5">
-                      <input
-                        type="text"
-                        placeholder={
-                          isMobilePlatform
-                            ? "ID пакета Android (например org.telegram.messenger)..."
-                            : "Имя процесса (Discord.exe) или путь к папке..."
-                        }
-                        value={manualProxyProcInput}
-                        onChange={(e) => setManualProxyProcInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            addProcessItem("proxy", manualProxyProcInput);
-                            setManualProxyProcInput("");
-                          }
-                        }}
-                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          addProcessItem("proxy", manualProxyProcInput);
-                          setManualProxyProcInput("");
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
-                      >
-                        Добавить
-                      </button>
-                    </div>
-
-                    <div className="h-36 overflow-y-auto rounded-lg bg-[#050811] border border-slate-800/80 p-1.5 space-y-1">
-                      {proxyProcessesList.length === 0 ? (
-                        <div className="h-full flex items-center justify-center text-[11px] text-slate-500 text-center px-3">
-                          {isMobilePlatform
-                            ? "Список пуст. Выберите приложение Android из установленных или введите ID пакета."
-                            : "Список пуст. Добавьте .exe файл, папку или выберите из запущенных процессов."}
-                        </div>
-                      ) : (
-                        proxyProcessesList.map((item, idx) => {
-                          const isPath = item.includes("\\") || item.includes("/");
-                          const isExe = item.toLowerCase().endsWith(".exe");
-                          return (
-                            <div
-                              key={idx}
-                              className="flex items-center justify-between px-2 py-1 rounded bg-[#0e1628] border border-slate-800 text-xs"
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
-                                {isPath && !isExe ? (
-                                  <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                                ) : isPath ? (
-                                  <FileCode className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                                ) : (
-                                  <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                                )}
-                                <div className="truncate font-mono text-[11px] text-slate-200" title={item}>
-                                  {item}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => removeProcessItem("proxy", item)}
-                                className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
-                                title="Удалить"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          );
-                        })
-                      )}
+                    <div className="text-[10px] text-emerald-300/75 truncate">
+                      {isPrimary
+                        ? "Эти приложения, домены и IP идут напрямую в обход VPN"
+                        : "Идут напрямую даже внутри приложений из левого столбца (напр. .ru в Chrome)"}
                     </div>
                   </div>
+                </div>
+                <span className="text-[10.5px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 shrink-0">
+                  {directTotal}
+                </span>
+              </div>
 
-                  <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
-                      <span className="flex items-center gap-1.5">
-                        <Globe className="w-3.5 h-3.5 shrink-0" />
-                        <span>Домены ЧЕРЕЗ VPN (через запятую или с новой строки)</span>
-                      </span>
-                      <span className="text-[10px] font-mono text-cyan-300/80">
-                        {parseRoutingListText(proxyDomainsText).length}
-                      </span>
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={proxyDomainsText}
-                      placeholder="youtube.com, discord.com, openai.com&#10;или по одному на строку"
-                      onChange={(e) => {
-                        setProxyDomainsText(e.target.value);
-                      }}
-                      className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
-                    />
-                  </div>
+              <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5" />
+                    {isMobilePlatform
+                      ? `Приложения Android МИМО VPN (${directProcessesList.length})`
+                      : `Приложения, процессы и папки МИМО VPN (${directProcessesList.length})`}
+                  </span>
+                </div>
 
-                  <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
-                      <span className="flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 shrink-0" />
-                        <span>IP-адреса и подсети CIDR ЧЕРЕЗ VPN (через запятую или с новой строки)</span>
-                      </span>
-                      <span className="text-[10px] font-mono text-cyan-300/80">
-                        {parseRoutingListText(proxyIpsText).length}
-                      </span>
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={proxyIpsText}
-                      placeholder="1.1.1.1, 8.8.8.8, 149.154.160.0/20"
-                      onChange={(e) => {
-                        setProxyIpsText(e.target.value);
-                      }}
-                      className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
-                    />
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                        <Cpu className="w-3.5 h-3.5" />
-                        {isMobilePlatform
-                          ? `Приложения Android МИМО VPN (${directProcessesList.length})`
-                          : `Приложения, процессы и папки МИМО VPN (${directProcessesList.length})`}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap gap-1.5">
-                      {!isMobilePlatform && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handlePickExeFile("direct")}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
-                          >
-                            <FileCode className="w-3 h-3" /> + Файл (.exe)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handlePickFolder("direct")}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
-                          >
-                            <FolderOpen className="w-3 h-3" /> + Папка
-                          </button>
-                        </>
-                      )}
+                <div className="flex flex-wrap gap-1.5">
+                  {!isMobilePlatform && (
+                    <>
                       <button
                         type="button"
-                        onClick={() => handleOpenProcessModal("direct")}
-                        className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 flex items-center gap-1 transition cursor-pointer"
+                        onClick={() => handlePickExeFile("direct")}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
                       >
-                        <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
+                        <FileCode className="w-3 h-3" /> + Файл (.exe)
                       </button>
-                      {isMobilePlatform && (
-                        <button
-                          type="button"
-                          onClick={() => void handleAddInstalledRuApps()}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                      <button
+                        type="button"
+                        onClick={() => handlePickFolder("direct")}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                      >
+                        <FolderOpen className="w-3 h-3" /> + Папка
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenProcessModal("direct")}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
+                  </button>
+                  {isMobilePlatform && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAddInstalledRuApps()}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
+                    >
+                      <Sparkles className="w-3 h-3" /> + Все РУ-приложения
+                    </button>
+                  )}
+                </div>
+
+                {isMobilePlatform && (
+                  <p className="text-[10px] leading-snug text-emerald-300/80 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2.5 py-1.5">
+                    На Android приложения вроде Ozon, Wildberries и банков проверяют наличие VPN-транспорта в системе — добавьте само приложение в этот список (не только домены .ru) и перезапустите его из списка недавних.
+                  </p>
+                )}
+
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder={
+                      isMobilePlatform
+                        ? "ID пакета Android (например com.whatsapp)..."
+                        : "Имя процесса (cs2.exe, Tanki.exe) или папка..."
+                    }
+                    value={manualDirectProcInput}
+                    onChange={(e) => setManualDirectProcInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        addProcessItem("direct", manualDirectProcInput);
+                        setManualDirectProcInput("");
+                      }
+                    }}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      addProcessItem("direct", manualDirectProcInput);
+                      setManualDirectProcInput("");
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
+                  >
+                    Добавить
+                  </button>
+                </div>
+
+                <div className="h-36 overflow-y-auto rounded-lg bg-[#040b0b] border border-slate-800/80 p-1.5 space-y-1 custom-scrollbar">
+                  {directProcessesList.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-[11px] text-slate-500 text-center px-3">
+                      {isMobilePlatform
+                        ? "Список пуст. Выберите приложение Android из установленных или введите ID пакета."
+                        : "Список пуст. Добавьте .exe файл, папку или выберите из запущенных процессов."}
+                    </div>
+                  ) : (
+                    directProcessesList.map((item, idx) => {
+                      const isPath = item.includes("\\") || item.includes("/");
+                      const isExe = item.toLowerCase().endsWith(".exe");
+                      return (
+                        <div
+                          key={idx}
+                          className="flex items-center justify-between px-2 py-1 rounded bg-[#091818] border border-slate-800 text-xs"
                         >
-                          <Sparkles className="w-3 h-3" /> + Все РУ-приложения
-                        </button>
-                      )}
-                    </div>
-
-                    {isMobilePlatform && (
-                      <p className="text-[10px] leading-snug text-emerald-300/80 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2.5 py-1.5">
-                        На Android приложения вроде Ozon, Wildberries и банков проверяют наличие VPN-транспорта в системе — добавьте само приложение в этот список (не только домены .ru) и перезапустите его из списка недавних.
-                      </p>
-                    )}
-
-                    <div className="flex gap-1.5">
-                      <input
-                        type="text"
-                        placeholder={
-                          isMobilePlatform
-                            ? "ID пакета Android (например com.whatsapp)..."
-                            : "Имя процесса (cs2.exe) или путь к папке..."
-                        }
-                        value={manualDirectProcInput}
-                        onChange={(e) => setManualDirectProcInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            addProcessItem("direct", manualDirectProcInput);
-                            setManualDirectProcInput("");
-                          }
-                        }}
-                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-emerald-500 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          addProcessItem("direct", manualDirectProcInput);
-                          setManualDirectProcInput("");
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
-                      >
-                        Добавить
-                      </button>
-                    </div>
-
-                    <div className="h-36 overflow-y-auto rounded-lg bg-[#040b0b] border border-slate-800/80 p-1.5 space-y-1">
-                      {directProcessesList.length === 0 ? (
-                        <div className="h-full flex items-center justify-center text-[11px] text-slate-500 text-center px-3">
-                          {isMobilePlatform
-                            ? "Список пуст. Выберите приложение Android из установленных или введите ID пакета."
-                            : "Список пуст. Добавьте .exe файл, папку или выберите из запущенных процессов."}
-                        </div>
-                      ) : (
-                        directProcessesList.map((item, idx) => {
-                          const isPath = item.includes("\\") || item.includes("/");
-                          const isExe = item.toLowerCase().endsWith(".exe");
-                          return (
-                            <div
-                              key={idx}
-                              className="flex items-center justify-between px-2 py-1 rounded bg-[#091818] border border-slate-800 text-xs"
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
-                                {isPath && !isExe ? (
-                                  <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                                ) : isPath ? (
-                                  <FileCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                ) : (
-                                  <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                                )}
-                                <div className="truncate font-mono text-[11px] text-slate-200" title={item}>
-                                  {item}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => removeProcessItem("direct", item)}
-                                className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
-                                title="Удалить"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
+                            {isPath && !isExe ? (
+                              <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            ) : isPath ? (
+                              <FileCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            ) : (
+                              <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                            )}
+                            <div className="truncate font-mono text-[11px] text-slate-200" title={item}>
+                              {item}
                             </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => removeProcessItem("direct", item)}
+                            className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
+                            title="Удалить"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
 
-                  <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between gap-1.5">
-                      <span className="flex items-center gap-1.5">
-                        <Globe className="w-3.5 h-3.5 shrink-0" />
-                        <span>Домены МИМО VPN (через запятую или с новой строки)</span>
-                      </span>
-                      <span className="text-[10px] font-mono text-emerald-300/80">
-                        {parseRoutingListText(directDomainsText).length}
-                      </span>
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={directDomainsText}
-                      placeholder=".ru, vk.com, yandex.ru&#10;или по одному на строку"
-                      onChange={(e) => {
-                        setDirectDomainsText(e.target.value);
-                      }}
-                      className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
-                    />
+              <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>Домены МИМО VPN</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={appendRuDirectDomains}
+                      className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] font-mono font-semibold text-emerald-200 cursor-pointer transition"
+                      title="Добавить .ru, .su, .рф в список доменов мимо VPN"
+                    >
+                      + .ru / .su / .рф
+                    </button>
+                    <span className="text-[10px] font-mono text-emerald-300/80">
+                      {directDomCount}
+                    </span>
                   </div>
+                </div>
+                <textarea
+                  rows={3}
+                  value={directDomainsText}
+                  placeholder=".ru, adminvps.ru, vk.com, yandex.ru&#10;или по одному на строку"
+                  onChange={(e) => {
+                    setDirectDomainsText(e.target.value);
+                  }}
+                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
 
-                  <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
-                    <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between gap-1.5">
-                      <span className="flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 shrink-0" />
-                        <span>IP-адреса и подсети CIDR МИМО VPN (через запятую или с новой строки)</span>
-                      </span>
-                      <span className="text-[10px] font-mono text-emerald-300/80">
-                        {parseRoutingListText(directIpsText).length}
-                      </span>
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={directIpsText}
-                      placeholder="192.168.0.0/16, 10.0.0.0/8"
-                      onChange={(e) => {
-                        setDirectIpsText(e.target.value);
-                      }}
-                      className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-                </>
-              )}
+              <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between gap-1.5">
+                  <span className="flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
+                    <span>IP-адреса и CIDR МИМО VPN</span>
+                  </span>
+                  <span className="text-[10px] font-mono text-emerald-300/80">
+                    {directIpCount}
+                  </span>
+                </label>
+                <textarea
+                  rows={3}
+                  value={directIpsText}
+                  placeholder="192.168.0.0/16, 10.0.0.0/8"
+                  onChange={(e) => {
+                    setDirectIpsText(e.target.value);
+                  }}
+                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
             </div>
+          );
 
-            <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] shrink-0">
-              <button
-                type="button"
-                onClick={async () => {
-                  if (isMobilePlatform) {
-                    setProxyProcessesList(routing.proxy_processes || []);
-                    setDirectProcessesList(routing.direct_processes || []);
-                    setProxyDomainsText((routing.proxy_domains || []).join("\n"));
-                    setDirectDomainsText((routing.direct_domains || []).join("\n"));
-                    setProxyIpsText((routing.proxy_ips || []).join("\n"));
-                    setDirectIpsText((routing.direct_ips || []).join("\n"));
+          return (
+            <div className="flex-1 flex flex-col overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-[#0b101d] shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      isOnlySelectedModeModal
+                        ? "bg-cyan-500/20 border border-cyan-500/40 text-cyan-300"
+                        : "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
+                    }`}
+                  >
+                    {isOnlySelectedModeModal ? (
+                      <Shield className="w-4 h-4" />
+                    ) : (
+                      <Zap className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-bold text-white truncate">
+                      {popupEditPresetId ? "Редактирование предустановки" : "Новая предустановка"} •{" "}
+                      {isOnlySelectedModeModal
+                        ? "Только выбранное через VPN (с исключениями)"
+                        : "Весь трафик через VPN (исключения и переопределения)"}
+                    </h3>
+                    <p className="text-[10px] text-slate-400 truncate">
+                      {isOnlySelectedModeModal
+                        ? "Слева — что пускать через VPN, справа — домены/IP/процессы-исключения, идущие напрямую. Остальное на ПК идёт напрямую."
+                        : "Слева — что пускать мимо VPN, справа — домены/IP/процессы, идущие через VPN поверх исключений."}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-3.5 space-y-3 custom-scrollbar select-text">
+                {/* Строка ввода имени предустановки */}
+                <div
+                  className={`p-3 rounded-xl border space-y-1.5 transition ${
+                    presetNameError
+                      ? "bg-rose-950/25 border-rose-500/70"
+                      : isOnlySelectedModeModal
+                      ? "bg-[#080d19] border-cyan-500/30"
+                      : "bg-[#061111] border-emerald-500/30"
+                  }`}
+                >
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-200 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <Bookmark
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          presetNameError
+                            ? "text-rose-400"
+                            : isOnlySelectedModeModal
+                            ? "text-cyan-400"
+                            : "text-emerald-400"
+                        }`}
+                      />
+                      <span>Название предустановки *</span>
+                    </span>
+                    {presetNameError && (
+                      <span className="text-[10px] normal-case tracking-normal font-semibold text-rose-400">
+                        Обязательное поле
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    ref={presetNameInputRef}
+                    type="text"
+                    autoFocus
+                    value={presetDraftName}
+                    onChange={(e) => {
+                      setPresetDraftName(e.target.value);
+                      if (presetNameError && e.target.value.trim()) {
+                        setPresetNameError(false);
+                      }
+                    }}
+                    placeholder="Например: Chrome + обход .ru, Игры и Discord, Мой ПК..."
+                    className={`w-full px-3 py-2 rounded-lg bg-[#0b101d] border text-xs font-semibold text-white placeholder:text-slate-500 focus:outline-none transition ${
+                      presetNameError
+                        ? "border-rose-500 focus:border-rose-400"
+                        : "border-slate-700/80 focus:border-cyan-500"
+                    }`}
+                  />
+                </div>
+
+                {/* Двойное расширенное окно для ОБОИХ режимов */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  {isOnlySelectedModeModal ? (
+                    <>
+                      {renderProxyColumn(true)}
+                      {renderDirectColumn(false)}
+                    </>
+                  ) : (
+                    <>
+                      {renderDirectColumn(true)}
+                      {renderProxyColumn(false)}
+                    </>
+                  )}
+                </div>
+
+                <div
+                  className={`px-3 py-2 rounded-xl border text-[11px] flex items-start gap-2 leading-snug ${
+                    isOnlySelectedModeModal
+                      ? "bg-cyan-500/8 border-cyan-500/25 text-cyan-100/90"
+                      : "bg-emerald-500/8 border-emerald-500/25 text-emerald-100/90"
+                  }`}
+                >
+                  <Sparkles
+                    className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                      isOnlySelectedModeModal ? "text-cyan-400" : "text-emerald-400"
+                    }`}
+                  />
+                  <span>
+                    {isOnlySelectedModeModal ? (
+                      <>
+                        <b>Приоритет:</b> если слева добавлен <code className="font-mono text-cyan-300">chrome.exe</code>, а справа <code className="font-mono text-emerald-300">.ru</code> — Chrome работает через VPN, но все <code className="font-mono text-emerald-300">.ru</code> сайты внутри него идут напрямую мимо VPS. Все невыбранные программы ПК работают напрямую.
+                      </>
+                    ) : (
+                      <>
+                        <b>Приоритет:</b> весь трафик ПК идёт через VPN, кроме списка слева. Если справа указан конкретный домен или IP (например <code className="font-mono text-cyan-300">youtube.com</code>), он пойдёт через VPN даже поверх исключений из левого столбца.
+                      </>
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] shrink-0">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (isMobilePlatform) {
+                      setProxyProcessesList(routing.proxy_processes || []);
+                      setDirectProcessesList(routing.direct_processes || []);
+                      setProxyDomainsText((routing.proxy_domains || []).join("\n"));
+                      setDirectDomainsText((routing.direct_domains || []).join("\n"));
+                      setProxyIpsText((routing.proxy_ips || []).join("\n"));
+                      setDirectIpsText((routing.direct_ips || []).join("\n"));
+                    }
+                    await closePopupWindow();
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer transition"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={savingPresetDraft}
+                  onClick={() =>
+                    void handleSavePresetFromRulesModal(popupRulesTarget, popupEditPresetId)
                   }
-                  await closePopupWindow();
-                }}
-                className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer transition"
-              >
-                Отмена
-              </button>
-              <button
-                type="button"
-                disabled={savingPresetDraft}
-                onClick={() =>
-                  void handleSavePresetFromRulesModal(popupRulesTarget, popupEditPresetId)
-                }
-                className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-bold text-white shadow-md shadow-cyan-600/25 flex items-center gap-1.5 cursor-pointer transition keep-white"
-              >
-                <Save className="w-3.5 h-3.5 shrink-0" />
-                <span>{savingPresetDraft ? "Сохранение..." : "Сохранить"}</span>
-              </button>
+                  className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-bold text-white shadow-md shadow-cyan-600/25 flex items-center gap-1.5 cursor-pointer transition keep-white"
+                >
+                  <Save className="w-3.5 h-3.5 shrink-0" />
+                  <span>{savingPresetDraft ? "Сохранение..." : "Сохранить"}</span>
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* POPUP 8: ВЫБОР ИЗ ЗАПУЩЕННЫХ ПРОЦЕССОВ / ПРИЛОЖЕНИЙ */}
         {popupMode === "processes" && (
@@ -10304,26 +10594,26 @@ export default function App() {
 
                         <button
                           type="button"
-                          onClick={() => void handleToggleVpsBlockRu()}
-                          disabled={vpsBlockRuBusy}
+                          onClick={handleOpenVpsTrafficFilter}
+                          disabled={vpsFilterApplying || vpsFilterUpdatingZones}
                           className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                            vpsBlockRuEnabled ? "is-on" : ""
-                          }`}
-                          title={
-                            vpsBlockRuEnabled
-                              ? "Серверная блокировка RU-трафика активна (geoip:ru + .ru / .рф / .su). Нажмите для отключения."
-                              : "Включить жёсткую серверную блокировку RU-трафика (geoip:ru + .ru / .рф / .su) на всех контейнерах VPS."
-                          }
-                        >
-                          <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${vpsBlockRuBusy ? "animate-pulse" : ""}`} />
-                          <span>
-                            {vpsBlockRuBusy
-                              ? "Блок RU..."
+                            vpsAdminView === "traffic_filter"
+                              ? "is-open"
                               : vpsBlockRuEnabled
-                                ? "Блок RU"
-                                : "Блок RU: ВЫКЛ"}
+                                ? "is-on"
+                                : ""
+                          }`}
+                          title="Открыть раздел «Фильтр трафика»: ipset/iptables, GeoIP, домены и исключения"
+                        >
+                          <ShieldAlert
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              vpsFilterApplying || vpsFilterUpdatingZones ? "animate-pulse" : ""
+                            }`}
+                          />
+                          <span>
+                            {vpsBlockRuEnabled ? "Фильтр трафика" : "Фильтр: ВЫКЛ"}
                           </span>
-                          {!vpsBlockRuBusy && vpsBlockRuEnabled && (
+                          {vpsBlockRuEnabled && (
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                           )}
                         </button>
@@ -12392,6 +12682,438 @@ export default function App() {
                       </div>
                     );
                   })()}
+
+                  {/* VIEW 4: TRAFFIC FILTER (ipset/iptables + GeoIP + Domains + Exceptions) */}
+                  {vpsAdminView === "traffic_filter" && (() => {
+                    const allowDomCount = parseRoutingListText(vpsFilterAllowDomainsText).length;
+                    const allowIpCount = parseRoutingListText(vpsFilterAllowIpsText).length;
+                    const blockDomCount = parseRoutingListText(vpsFilterBlockDomainsText).length;
+                    const blockIpCount = parseRoutingListText(vpsFilterBlockIpsText).length;
+                    const busyAny = vpsFilterApplying || vpsFilterUpdatingZones;
+
+                    return (
+                      <div className="space-y-3 min-w-0">
+                        {/* Section Header */}
+                        <div className="p-3.5 rounded-2xl nv-vps-card flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => setVpsAdminView("containers")}
+                              className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5" />
+                              <span>Контейнеры</span>
+                            </button>
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-white flex items-center gap-2 flex-wrap">
+                                <span>Фильтр исходящего трафика</span>
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                                    vpsFilterDraft.enabled
+                                      ? "bg-emerald-500/18 text-emerald-300"
+                                      : "bg-slate-700/60 text-slate-300"
+                                  }`}
+                                >
+                                  {vpsFilterDraft.enabled ? "Активен" : "Выключен"}
+                                </span>
+                              </div>
+                              <div className="text-[10.5px] text-slate-400 mt-0.5">
+                                Управление ядром ipset / iptables, базой GeoIP, доменами и исключениями на VPS
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                            <button
+                              type="button"
+                              disabled={vpsFilterLoading || busyAny}
+                              onClick={() => void handleLoadVpsTrafficFilter(false)}
+                              className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                              title="Перечитать текущий статус ipset, iptables, GeoIP и исключений с VPS"
+                            >
+                              <RefreshCw
+                                className={`w-3.5 h-3.5 ${vpsFilterLoading ? "animate-spin" : ""}`}
+                              />
+                              <span>Статус</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAny}
+                              onClick={() =>
+                                void handleApplyVpsTrafficFilter({
+                                  overrideEnabled: !vpsFilterDraft.enabled,
+                                })
+                              }
+                              className={`h-8 px-3 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 transition ${
+                                vpsFilterDraft.enabled
+                                  ? "bg-rose-500/18 hover:bg-rose-500/28 text-rose-200"
+                                  : "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200"
+                              }`}
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                              <span>
+                                {vpsFilterDraft.enabled ? "Выключить фильтр" : "Включить фильтр"}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 3-Layer Diagnostics & Layer Toggles */}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                          {/* Layer 1: Kernel ipset / iptables */}
+                          <div className="p-3 rounded-2xl nv-vps-card space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
+                                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                <span>ipset / iptables</span>
+                              </span>
+                              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={vpsFilterDraft.enable_kernel_ipset}
+                                  onChange={(e) =>
+                                    setVpsFilterDraft((prev) => ({
+                                      ...prev,
+                                      enable_kernel_ipset: e.target.checked,
+                                    }))
+                                  }
+                                />
+                                <span>Вкл</span>
+                              </label>
+                            </div>
+                            <div className="text-[10.5px] text-slate-300 space-y-1 font-mono">
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">IPv4 / IPv6:</span>
+                                <span className="text-white">
+                                  {vpsFilterStatus?.ipset_v4_entries ?? 0} /{" "}
+                                  {vpsFilterStatus?.ipset_v6_entries ?? 0}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">Белый список:</span>
+                                <span className="text-emerald-300">
+                                  {(vpsFilterStatus?.ipset_allow_v4_entries ?? 0) +
+                                    (vpsFilterStatus?.ipset_allow_v6_entries ?? 0)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">Правила ядра:</span>
+                                <span
+                                  className={
+                                    vpsFilterStatus?.iptables_v4_active
+                                      ? "text-emerald-300"
+                                      : "text-slate-500"
+                                  }
+                                >
+                                  {vpsFilterStatus?.iptables_v4_active ? "Активны" : "Неактивны"}
+                                </span>
+                              </div>
+                              {vpsFilterStatus?.zone_updated_at && (
+                                <div className="text-[9.5px] text-slate-500 truncate">
+                                  База: {vpsFilterStatus.zone_updated_at}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busyAny || !vpsFilterDraft.enabled}
+                              onClick={() =>
+                                void handleApplyVpsTrafficFilter({ forceZoneUpdate: true })
+                              }
+                              className="w-full py-1.5 px-2.5 rounded-xl nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                              title="Принудительно скачать свежие IP-зоны и обновить ipset + GeoIP"
+                            >
+                              <RefreshCw
+                                className={`w-3 h-3 ${vpsFilterUpdatingZones ? "animate-spin" : ""}`}
+                              />
+                              <span>
+                                {vpsFilterUpdatingZones ? "Обновление баз..." : "Обновить базы IP"}
+                              </span>
+                            </button>
+                          </div>
+
+                          {/* Layer 2: GeoIP (sing-box) */}
+                          <div className="p-3 rounded-2xl nv-vps-card space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
+                                <Globe className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                <span>GeoIP (sing-box)</span>
+                              </span>
+                              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={vpsFilterDraft.enable_geoip}
+                                  onChange={(e) =>
+                                    setVpsFilterDraft((prev) => ({
+                                      ...prev,
+                                      enable_geoip: e.target.checked,
+                                    }))
+                                  }
+                                />
+                                <span>Вкл</span>
+                              </label>
+                            </div>
+                            <div className="text-[10.5px] text-slate-300 space-y-1 font-mono">
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">База .srs:</span>
+                                <span
+                                  className={
+                                    vpsFilterStatus?.geoip_srs_present
+                                      ? "text-emerald-300"
+                                      : "text-amber-300"
+                                  }
+                                >
+                                  {vpsFilterStatus?.geoip_srs_present
+                                    ? `${Math.max(1, Math.round((vpsFilterStatus.geoip_srs_size || 0) / 1024))} КБ`
+                                    : "Нет файла"}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">Контейнеров:</span>
+                                <span className="text-white">
+                                  {vpsFilterStatus?.singbox_containers_filtered ?? 0} /{" "}
+                                  {vpsFilterStatus?.singbox_containers_total ?? 0}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="text-[10px] text-slate-400 leading-snug pt-0.5">
+                              Включает <code className="font-mono text-slate-300">sniff</code> и{" "}
+                              <code className="font-mono text-slate-300">resolve</code> до проверки GeoIP; исключения проверяются первыми.
+                            </div>
+                          </div>
+
+                          {/* Layer 3: Domains (sing-box + Veil / Obscure) */}
+                          <div className="p-3 rounded-2xl nv-vps-card space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
+                                <Sliders className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                <span>Доменный фильтр</span>
+                              </span>
+                              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={vpsFilterDraft.enable_domains}
+                                  onChange={(e) =>
+                                    setVpsFilterDraft((prev) => ({
+                                      ...prev,
+                                      enable_domains: e.target.checked,
+                                    }))
+                                  }
+                                />
+                                <span>Вкл</span>
+                              </label>
+                            </div>
+                            <div className="text-[10.5px] text-slate-300 space-y-1 font-mono">
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">Veil / Obscure:</span>
+                                <span className="text-white">
+                                  {vpsFilterStatus?.veil_services_filtered ?? 0} /{" "}
+                                  {vpsFilterStatus?.veil_services_total ?? 0}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-slate-400">Исключений:</span>
+                                <span className="text-emerald-300">
+                                  {allowDomCount} дом. • {allowIpCount} IP
+                                </span>
+                              </div>
+                            </div>
+                            <div className="text-[10px] text-slate-400 leading-snug pt-0.5">
+                              Домены из исключений автоматически резолвятся в белый список{" "}
+                              <code className="font-mono text-slate-300">ipset</code> каждые 30 мин.
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Exceptions (Allowlist) */}
+                        <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                              <CheckCircle2 className="w-4 h-4 shrink-0" />
+                              <span>Исключения (разрешить через VPS в обход фильтра)</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400">
+                              По одному значению на строку
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="text-[11px] font-semibold text-slate-200">
+                                  Исключения по доменам
+                                </label>
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/14 text-emerald-300">
+                                  {allowDomCount}
+                                </span>
+                              </div>
+                              <textarea
+                                rows={4}
+                                value={vpsFilterAllowDomainsText}
+                                onChange={(e) => setVpsFilterAllowDomainsText(e.target.value)}
+                                placeholder={"example.com\napi.service.org\nsubdomain.site.net"}
+                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-emerald-500/60 text-xs font-mono text-emerald-200 placeholder-slate-500 focus:outline-none select-text resize-y"
+                              />
+                              <p className="text-[10px] text-slate-400 leading-snug">
+                                Пропускаются в <code className="font-mono">sing-box</code> и{" "}
+                                <code className="font-mono">Veil/Obscure</code>, а их IPv4/IPv6 попадают в{" "}
+                                <code className="font-mono">ipset ACCEPT</code> перед блокировкой.
+                              </p>
+                            </div>
+
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="text-[11px] font-semibold text-slate-200">
+                                  Исключения по IP / CIDR
+                                </label>
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/14 text-emerald-300">
+                                  {allowIpCount}
+                                </span>
+                              </div>
+                              <textarea
+                                rows={4}
+                                value={vpsFilterAllowIpsText}
+                                onChange={(e) => setVpsFilterAllowIpsText(e.target.value)}
+                                placeholder={"1.2.3.4\n5.6.7.0/24\n2a00:1450::/32"}
+                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-emerald-500/60 text-xs font-mono text-emerald-200 placeholder-slate-500 focus:outline-none select-text resize-y"
+                              />
+                              <p className="text-[10px] text-slate-400 leading-snug">
+                                Добавляются в белый список <code className="font-mono">ipset</code> (правило{" "}
+                                <code className="font-mono">ACCEPT</code> выше <code className="font-mono">REJECT</code>) и в{" "}
+                                <code className="font-mono">direct</code>-правило <code className="font-mono">sing-box</code>.
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Custom Extra Blocks */}
+                        <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                              <ShieldAlert className="w-4 h-4 shrink-0" />
+                              <span>Дополнительные правила блокировки (опционально)</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400">
+                              Свои домены и подсети сверх базового фильтра
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="text-[11px] font-semibold text-slate-200">
+                                  Заблокировать домены
+                                </label>
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/14 text-amber-300">
+                                  {blockDomCount}
+                                </span>
+                              </div>
+                              <textarea
+                                rows={3}
+                                value={vpsFilterBlockDomainsText}
+                                onChange={(e) => setVpsFilterBlockDomainsText(e.target.value)}
+                                placeholder={"telemetry.example.com\ntracker.net"}
+                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-amber-500/60 text-xs font-mono text-amber-200 placeholder-slate-500 focus:outline-none select-text resize-y"
+                              />
+                            </div>
+
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="text-[11px] font-semibold text-slate-200">
+                                  Заблокировать IP / CIDR
+                                </label>
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/14 text-amber-300">
+                                  {blockIpCount}
+                                </span>
+                              </div>
+                              <textarea
+                                rows={3}
+                                value={vpsFilterBlockIpsText}
+                                onChange={(e) => setVpsFilterBlockIpsText(e.target.value)}
+                                placeholder={"203.0.113.10\n198.51.100.0/24"}
+                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-amber-500/60 text-xs font-mono text-amber-200 placeholder-slate-500 focus:outline-none select-text resize-y"
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Live Rule Checker + Save & Apply */}
+                        <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={vpsFilterCheckInput}
+                              onChange={(e) => setVpsFilterCheckInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !vpsFilterCheckBusy) {
+                                  void handleCheckVpsTrafficFilterTarget();
+                                }
+                              }}
+                              placeholder="Проверить домен или IP на VPS (например: example.com или 77.88.55.88)"
+                              className="flex-1 min-w-[200px] px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs font-mono text-white placeholder-slate-500 focus:outline-none select-text"
+                            />
+                            <button
+                              type="button"
+                              disabled={vpsFilterCheckBusy || !vpsFilterCheckInput.trim()}
+                              onClick={() => void handleCheckVpsTrafficFilterTarget()}
+                              className="h-9 px-3.5 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 shrink-0"
+                            >
+                              <Activity
+                                className={`w-3.5 h-3.5 ${vpsFilterCheckBusy ? "animate-pulse" : ""}`}
+                              />
+                              <span>{vpsFilterCheckBusy ? "Проверка..." : "Проверить"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAny}
+                              onClick={() => void handleApplyVpsTrafficFilter({ forceZoneUpdate: false })}
+                              className="h-9 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-45 text-xs font-extrabold text-white flex items-center gap-1.5 cursor-pointer shadow-md shadow-cyan-500/20 shrink-0 keep-white"
+                            >
+                              {vpsFilterApplying ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {vpsFilterApplying ? "Применение на VPS..." : "Сохранить и применить"}
+                              </span>
+                            </button>
+                          </div>
+
+                          {vpsFilterCheckResult && (
+                            <div
+                              className={`p-2.5 rounded-xl text-[11px] space-y-1 border ${
+                                vpsFilterCheckResult.verdict === "allowed_exception"
+                                  ? "bg-emerald-500/12 border-emerald-500/35 text-emerald-200"
+                                  : vpsFilterCheckResult.verdict === "blocked"
+                                  ? "bg-rose-500/12 border-rose-500/35 text-rose-200"
+                                  : "bg-cyan-500/10 border-cyan-500/30 text-cyan-200"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="font-mono font-bold">
+                                  {vpsFilterCheckResult.target}
+                                </span>
+                                <span className="text-[10px] font-bold uppercase">
+                                  {vpsFilterCheckResult.verdict === "allowed_exception"
+                                    ? "Разрешён (исключение)"
+                                    : vpsFilterCheckResult.verdict === "blocked"
+                                    ? "Заблокирован"
+                                    : "Прямой доступ"}
+                                </span>
+                              </div>
+                              <div>{vpsFilterCheckResult.details}</div>
+                              {vpsFilterCheckResult.resolved_ips.length > 0 && (
+                                <div className="text-[10px] font-mono opacity-85">
+                                  IP: {vpsFilterCheckResult.resolved_ips.join(", ")}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
             </div>
           ))}
@@ -12421,6 +13143,7 @@ export default function App() {
     <div
       data-theme={currentTheme.id}
       data-theme-mode={isLightTheme ? "light" : "dark"}
+      data-window-inactive={!isMobilePlatform && !windowFocused ? "true" : undefined}
       style={{
         ...cssVarsStyle,
         opacity: isMobilePlatform ? 1 : windowOpacity / 100,
@@ -12437,6 +13160,24 @@ export default function App() {
           }}
           className="relative flex-1 min-w-[60px] max-w-[208px] pl-[10px] pr-[9px] bg-[#0d1322] border-r flex flex-col justify-between pt-[18px] pb-2.5 select-none z-30"
         >
+            {/* Edge Pull-Tab Flag to Expand / Collapse Sidebar */}
+            <button
+              type="button"
+              onClick={() => void handleToggleSidebar()}
+              title={sidebarExpanded ? t.sidebarCollapse : t.sidebarExpand}
+              aria-label={sidebarExpanded ? t.sidebarCollapse : t.sidebarExpand}
+              aria-expanded={sidebarExpanded}
+              className="nv-sidebar-flag group absolute -right-[15px] top-1/2 -translate-y-1/2 z-40 w-[15px] hover:w-[18px] h-[54px] rounded-r-xl border border-l-0 flex items-center justify-center cursor-pointer transition-all duration-200 focus:outline-none"
+            >
+              <span
+                className={`nv-sidebar-flag-arrow flex items-center justify-center transition-transform duration-300 ease-out ${
+                  sidebarExpanded ? "rotate-180" : "rotate-0"
+                }`}
+              >
+                <ChevronRight className="w-3.5 h-3.5 stroke-[2.4]" />
+              </span>
+            </button>
+
             <div className="flex flex-col items-stretch w-full">
               {/* Vertical Navigation Column (Logo = Home + 6 sections) */}
               <nav className="relative flex flex-col items-stretch gap-1.5 w-full">
@@ -12478,6 +13219,12 @@ export default function App() {
                     const strokePath = isHome
                       ? "M57.5 0A18 18 0 0 1 39.5 18H20.5A20 20 0 0 0 0.5 38V56A20 20 0 0 0 20.5 76H39.5A18 18 0 0 1 57.5 94"
                       : "M53.5 0A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76";
+                    const homeIsLive = status.connected || status.is_connecting;
+                    const homeProtoMeta = getProtocolMeta(
+                      status.active_protocol || selectedProfile?.protocol || ""
+                    );
+                    const cutoutStroke =
+                      isHome && homeIsLive ? homeProtoMeta.border : "var(--color-accent-border)";
                     return (
                       <div
                         style={{
@@ -12490,7 +13237,14 @@ export default function App() {
                         className="pointer-events-none absolute top-0 -right-[10px] z-0"
                       >
                         <svg
-                          style={{ height: `${svgH}px` }}
+                          style={{
+                            height: `${svgH}px`,
+                            filter:
+                              isHome && homeIsLive
+                                ? `drop-shadow(0 0 6px ${homeProtoMeta.accent}66)`
+                                : undefined,
+                            transition: "filter 240ms ease",
+                          }}
                           className="pointer-events-none absolute -top-[18px] left-0 w-full overflow-visible"
                           viewBox={`0 0 ${svgW} ${svgH}`}
                           fill="none"
@@ -12499,7 +13253,7 @@ export default function App() {
                           <path d={fillPath} fill="var(--bg-app)" />
                           <path
                             d={strokePath}
-                            stroke="var(--color-accent-border)"
+                            stroke={cutoutStroke}
                             strokeWidth="1"
                             strokeLinecap="butt"
                           />
@@ -12521,7 +13275,33 @@ export default function App() {
                       ? protoMeta.gradientLine
                       : protoMeta.accent
                     : "transparent";
-                  const ringGlow = isLive ? `0 0 14px ${protoMeta.accent}b3` : "none";
+                  const ringGlow = isLive
+                    ? `0 0 ${activeTab === "dashboard" ? "18px" : "14px"} ${protoMeta.accent}cc`
+                    : "none";
+                  const liveTextColor = isLightTheme ? protoMeta.accent : protoMeta.text;
+                  const expandedLiveStyle: React.CSSProperties | undefined = sidebarMounted
+                    ? isLive
+                      ? {
+                          background: protoMeta.gradient || protoMeta.bg,
+                          borderColor: protoMeta.border,
+                          boxShadow:
+                            activeTab === "dashboard"
+                              ? `0 0 18px ${protoMeta.accent}44, inset 0 0 12px ${protoMeta.accent}22`
+                              : `0 0 12px ${protoMeta.accent}28`,
+                          color: liveTextColor,
+                        }
+                      : activeTab === "dashboard"
+                      ? {
+                          backgroundColor: "var(--color-accent-bg)",
+                          borderColor: "var(--color-accent-border)",
+                        }
+                      : undefined
+                    : isLive && activeTab !== "dashboard"
+                    ? {
+                        background: protoMeta.bg,
+                        boxShadow: `0 0 14px ${protoMeta.accent}33`,
+                      }
+                    : undefined;
                   const connSubtitle = status.connected
                     ? status.is_handshaking
                       ? language === "en"
@@ -12541,22 +13321,17 @@ export default function App() {
                       onClick={() => {
                         setActiveTab("dashboard");
                       }}
-                      style={
-                        sidebarMounted && activeTab === "dashboard"
-                          ? {
-                              backgroundColor: "var(--color-accent-bg)",
-                              borderColor: "var(--color-accent-border)",
-                            }
-                          : undefined
-                      }
-                      className={`relative z-10 w-full h-[58px] rounded-xl flex items-center shrink-0 cursor-pointer transition-colors duration-200 ${
+                      style={expandedLiveStyle}
+                      className={`relative z-10 w-full h-[58px] rounded-xl flex items-center shrink-0 cursor-pointer transition-all duration-300 ${
                         sidebarMounted
                           ? `border pl-2 pr-1.5 ${
-                              activeTab === "dashboard"
+                              isLive
+                                ? ""
+                                : activeTab === "dashboard"
                                 ? "text-cyan-300"
                                 : "border-transparent text-slate-200 hover:bg-slate-800/50"
                             }`
-                          : ""
+                          : "justify-center"
                       }`}
                       title={`NeuroVeil VPN v${APP_VERSION} — ${t.navDashboard} (${connSubtitle})`}
                     >
@@ -12566,7 +13341,7 @@ export default function App() {
                             background: ringBg,
                             boxShadow: ringGlow,
                           }}
-                          className={`${sidebarMounted ? "w-9 h-9" : "w-10 h-10"} rounded-xl p-[2px] flex items-center justify-center transition-transform duration-200 ease-out ${
+                          className={`${sidebarMounted ? "w-9 h-9" : "w-10 h-10"} rounded-xl p-[2px] flex items-center justify-center transition-all duration-300 ease-out ${
                             activeTab === "dashboard" && !sidebarMounted
                               ? "scale-[1.08]"
                               : "scale-100"
@@ -12587,11 +13362,30 @@ export default function App() {
                             sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
                           }`}
                         >
-                          <span className="text-[13px] font-semibold leading-tight truncate w-full text-left">
+                          <span
+                            style={isLive ? { color: liveTextColor } : undefined}
+                            className="text-[13px] font-semibold leading-tight truncate w-full text-left"
+                          >
                             {t.navDashboard}
                           </span>
-                          <span className="text-[10.5px] opacity-70 leading-tight truncate w-full text-left mt-0.5">
-                            {connSubtitle}
+                          <span className="flex items-center gap-1.5 min-w-0 w-full mt-0.5">
+                            {isLive && (
+                              <span
+                                style={{
+                                  backgroundColor: protoMeta.accent,
+                                  boxShadow: `0 0 6px ${protoMeta.accent}`,
+                                }}
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  isPulsing ? "animate-ping" : ""
+                                }`}
+                              />
+                            )}
+                            <span
+                              style={isLive ? { color: liveTextColor, opacity: 0.9 } : undefined}
+                              className="text-[10.5px] opacity-70 leading-tight truncate text-left"
+                            >
+                              {connSubtitle}
+                            </span>
                           </span>
                         </span>
                       )}
@@ -12904,32 +13698,8 @@ export default function App() {
               </nav>
             </div>
 
-            {/* Bottom Controls: Expand Toggle, Speedtest & Core Status */}
-            <div className="flex flex-col items-stretch gap-1.5 w-full">
-              <button
-                type="button"
-                onClick={() => void handleToggleSidebar()}
-                className="w-full h-10 rounded-xl bg-transparent hover:bg-slate-800/50 text-slate-400 hover:text-cyan-300 flex items-center cursor-pointer transition-colors"
-                title={sidebarExpanded ? t.sidebarCollapse : t.sidebarExpand}
-              >
-                <span className="w-10 h-10 shrink-0 flex items-center justify-center">
-                  {sidebarExpanded ? (
-                    <PanelLeftClose className="w-[18px] h-[18px]" />
-                  ) : (
-                    <PanelLeftOpen className="w-[18px] h-[18px]" />
-                  )}
-                </span>
-                {sidebarMounted && (
-                  <span
-                    className={`text-[12px] font-medium whitespace-nowrap truncate overflow-hidden pr-2 transition-opacity duration-200 ${
-                      sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
-                    }`}
-                  >
-                    {t.sidebarCollapse}
-                  </span>
-                )}
-              </button>
-
+            {/* Bottom Controls: Speedtest & Core Status */}
+            <div data-tour="sidebar-tools" className="flex flex-col items-stretch gap-1.5 w-full">
               <button
                 type="button"
                 onClick={() => {
@@ -13475,7 +14245,7 @@ export default function App() {
                 : undefined;
 
               return (
-                <div className="flex items-stretch gap-2">
+                <div data-tour="connect-btn" className="flex items-stretch gap-2">
                 <button
                   onClick={handleToggleConnect}
                   disabled={disconnecting || reconnectCooldown}
@@ -13845,7 +14615,10 @@ export default function App() {
           </div>
 
           {/* 3. QUICK PRESET BAR (Предустановки) */}
-          <div className="p-2.5 rounded-2xl bg-[#111827] border border-slate-800/90 soft-edge-block space-y-2 shrink-0">
+          <div
+            data-tour="presets-bar"
+            className="p-2.5 rounded-2xl bg-[#111827] border border-slate-800/90 soft-edge-block space-y-2 shrink-0"
+          >
             <div className="flex items-center justify-between gap-2">
               <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                 <Bookmark className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
@@ -13906,6 +14679,7 @@ export default function App() {
 
           {/* 4. ADDED TUNNELS LIST (Добавленные туннели) */}
           <div
+            data-tour="keys-list"
             className={`flex-1 flex flex-col p-3 rounded-2xl bg-[#111827] border border-slate-800/90 soft-edge-block overflow-hidden ${
               isMobilePlatform ? "min-h-[220px]" : "min-h-0"
             }`}
@@ -14200,7 +14974,7 @@ export default function App() {
               </div>
 
               {/* Main Action Buttons — Clean Borderless Surface */}
-              <div className="p-2.5 rounded-2xl nv-vps-card space-y-1.5">
+              <div data-tour="vps-actions" className="p-2.5 rounded-2xl nv-vps-card space-y-1.5">
                 {/* 0. Сканировать QR-код (Android) */}
                 {isMobilePlatform && (
                   <button
@@ -14756,22 +15530,17 @@ export default function App() {
 
         {/* TAB 4: ROUTING & CORE */}
         {activeTab === "routing" && (() => {
-          const isOnlySelectedMode = routing.default_outbound === "direct";
-          const activeProcessesCount = isOnlySelectedMode
-            ? proxyProcessesList.length
-            : directProcessesList.length;
-          const activeDomainsCount = parseRoutingListText(
-            isOnlySelectedMode ? proxyDomainsText : directDomainsText
-          ).length;
-          const activeIpsCount = parseRoutingListText(
-            isOnlySelectedMode ? proxyIpsText : directIpsText
-          ).length;
+          const isOnlySelectedMode = routing.default_outbound !== "proxy";
+          const proxyDomCount = parseRoutingListText(proxyDomainsText).length;
+          const proxyIpCount = parseRoutingListText(proxyIpsText).length;
+          const directDomCount = parseRoutingListText(directDomainsText).length;
+          const directIpCount = parseRoutingListText(directIpsText).length;
           const currentActivePreset = routingPresets.find((p) => p.id === activePresetId) || null;
 
           return (
             <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 animate-tab-enter">
               {/* 1. ВЫКЛЮЧАТЕЛЬ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ */}
-              <div className="flex items-center justify-between gap-3 pb-2">
+              <div data-tour="split-toggle" className="flex items-center justify-between gap-3 pb-2">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="text-[15px] font-bold text-white tracking-tight">
@@ -14862,12 +15631,12 @@ export default function App() {
                   </span>
                   <span className="text-[10.5px] text-slate-400">
                     {isOnlySelectedMode
-                      ? "Через VPN — только список правил"
+                      ? "Через VPN — выбранное (с исключениями)"
                       : "Через VPN — всё, кроме исключений"}
                   </span>
                 </div>
 
-                {/* Два режима в одной мягкой плитке */}
+                {/* Два режима в одной мягкой плитке (оба с двойным расширенным окном) */}
                 <div className="nv-stats-strip grid grid-cols-2 gap-1.5 p-1.5 rounded-xl">
                   <button
                     type="button"
@@ -14900,7 +15669,7 @@ export default function App() {
                       </span>
                     </div>
                     <span className="text-[10.5px] opacity-75 leading-snug">
-                      Остальной трафик идёт напрямую
+                      Остальное напрямую · исключения доменов и IP внутри VPN-программ
                     </span>
                   </button>
 
@@ -14935,24 +15704,44 @@ export default function App() {
                       </span>
                     </div>
                     <span className="text-[10.5px] opacity-75 leading-snug">
-                      Кроме выбранных исключений (мимо VPN)
+                      Кроме выбранных исключений (мимо VPN) + принудительно через VPN
                     </span>
                   </button>
                 </div>
 
-                {/* Единая полоса счётчиков активных правил */}
-                <div className="nv-stats-strip rounded-xl px-3 py-2 grid grid-cols-3 divide-x divide-white/8 text-[11px] font-mono">
-                  <div className="flex items-center justify-center gap-1.5 pr-2">
-                    <span className="text-slate-400">Программ</span>
-                    <b className="text-white">{activeProcessesCount}</b>
+                {/* Двойная полоса счётчиков активных правил для обоих режимов */}
+                <div className="nv-stats-strip rounded-xl px-3 py-2 space-y-1.5 text-[11px] font-mono">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-cyan-300 font-sans font-semibold text-[10.5px]">
+                      Через VPN
+                    </span>
+                    <div className="flex items-center gap-2.5 text-slate-400">
+                      <span>
+                        Прог: <b className="text-white">{proxyProcessesList.length}</b>
+                      </span>
+                      <span>
+                        Дом: <b className="text-white">{proxyDomCount}</b>
+                      </span>
+                      <span>
+                        IP: <b className="text-white">{proxyIpCount}</b>
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex items-center justify-center gap-1.5 px-2">
-                    <span className="text-slate-400">Доменов</span>
-                    <b className="text-white">{activeDomainsCount}</b>
-                  </div>
-                  <div className="flex items-center justify-center gap-1.5 pl-2">
-                    <span className="text-slate-400">IP / CIDR</span>
-                    <b className="text-white">{activeIpsCount}</b>
+                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/6">
+                    <span className="text-emerald-300 font-sans font-semibold text-[10.5px]">
+                      Мимо VPN (исключения)
+                    </span>
+                    <div className="flex items-center gap-2.5 text-slate-400">
+                      <span>
+                        Прог: <b className="text-white">{directProcessesList.length}</b>
+                      </span>
+                      <span>
+                        Дом: <b className="text-white">{directDomCount}</b>
+                      </span>
+                      <span>
+                        IP: <b className="text-white">{directIpCount}</b>
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -14988,7 +15777,7 @@ export default function App() {
                         );
                       }}
                       className="h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
-                      title="Создать новую предустановку (программы, домены, IP)"
+                      title="Открыть расширенное двойное окно настройки маршрутизации"
                     >
                       <Plus className="w-3.5 h-3.5 shrink-0" />
                       <span>Добавить</span>
@@ -15007,7 +15796,7 @@ export default function App() {
                           (pr.direct_domains || []).length +
                           (pr.proxy_ips || []).length +
                           (pr.direct_ips || []).length;
-                        const prTarget = pr.default_outbound === "direct" ? "proxy" : "direct";
+                        const prTarget = pr.default_outbound === "proxy" ? "direct" : "proxy";
                         return (
                           <div
                             key={pr.id}
@@ -15112,7 +15901,7 @@ export default function App() {
 
             {/* NETWORK OPERATING MODE SECTION */}
             {isMobilePlatform ? (
-              <div className="p-4 rounded-2xl nv-vps-card space-y-2.5">
+              <div data-tour="network-mode" className="p-4 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -15134,7 +15923,7 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div className="p-4 rounded-2xl nv-vps-card space-y-3">
+              <div data-tour="network-mode" className="p-4 rounded-2xl nv-vps-card space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -16782,6 +17571,126 @@ export default function App() {
               </div>
             </div>
 
+            {/* Documentation & Privacy Policy Section (RU / EN) */}
+            <div className="p-4 rounded-2xl nv-vps-card space-y-2.5">
+              {/* Interactive Onboarding Tour */}
+              <div className="p-3 rounded-xl nv-stats-strip flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="w-8 h-8 rounded-xl bg-amber-500/14 flex items-center justify-center shrink-0">
+                    <Sparkles className="w-4 h-4 text-amber-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-bold text-white leading-tight">
+                      {language === "en" ? "Interactive Tutorial" : "Обучение"}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "Step-by-step guided spotlight walkthrough with arrows across all key sections"
+                        : "Пошаговое руководство со стрелками и подсветкой основных возможностей клиента"}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTourReturnTab("about");
+                      setActiveTab("dashboard");
+                      setShowOnboardingTour(true);
+                    }}
+                    className="h-8 px-3.5 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition shadow-sm shadow-cyan-600/20 keep-white whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                    <span>{language === "en" ? "Start Guide" : "Обучение"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Architecture & How It Works */}
+              <div className="p-3 rounded-xl nv-stats-strip flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="w-8 h-8 rounded-xl bg-cyan-500/14 flex items-center justify-center shrink-0">
+                    <FileText className="w-4 h-4 text-cyan-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-bold text-white leading-tight">
+                      {language === "en" ? "How It Works & Technologies" : "Описание работы и технологии"}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "Architecture, 8 protocols, WinpkFilter/TUN engines, Split Tunneling & security"
+                        : "Архитектура, 8 протоколов, движки WinpkFilter/TUN, маршрутизация и безопасность"}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setArchitectureDocLang("ru");
+                      setShowArchitectureDoc(true);
+                    }}
+                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                  >
+                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                    <span>Открыть (RU)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setArchitectureDocLang("en");
+                      setShowArchitectureDoc(true);
+                    }}
+                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                  >
+                    <span>EN</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Privacy Policy */}
+              <div className="p-3 rounded-xl nv-stats-strip flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="w-8 h-8 rounded-xl bg-emerald-500/14 flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-bold text-white leading-tight">
+                      {language === "en" ? "Privacy Policy" : "Политика конфиденциальности"}
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "No-Logs policy, local-first storage, DPAPI encryption & system permissions"
+                        : "Принцип No-Logs, локальное хранение, DPAPI-шифрование и системные разрешения"}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrivacyPolicyLang("ru");
+                      setShowPrivacyPolicy(true);
+                    }}
+                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-emerald-300 hover:text-emerald-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>Открыть (RU)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrivacyPolicyLang("en");
+                      setShowPrivacyPolicy(true);
+                    }}
+                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                  >
+                    <span>EN</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {/* Updates Section */}
             <div className="p-4 rounded-2xl nv-vps-card space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -16908,25 +17817,47 @@ export default function App() {
             }}
             className="mobile-safe-bottom border-t px-1 pt-1.5 grid grid-cols-7 gap-0.5 shrink-0 z-30 select-none"
           >
-            <button
-              type="button"
-              onClick={() => setActiveTab("dashboard")}
-              style={
-                activeTab === "dashboard"
-                  ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
-                  : undefined
-              }
-              className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
-                activeTab === "dashboard" ? "font-bold" : "text-slate-400"
-              }`}
-            >
-              <Shield
-                className={`w-[18px] h-[18px] shrink-0 transition-transform duration-200 ease-out ${
-                  activeTab === "dashboard" ? "scale-[1.18]" : "scale-100"
-                }`}
-              />
-              <span className="text-[8.5px] leading-none truncate max-w-full">Главная</span>
-            </button>
+            {(() => {
+              const mobLive = status.connected || status.is_connecting;
+              const mobPulsing =
+                status.is_connecting || (status.connected && status.is_handshaking);
+              const mobProto = getProtocolMeta(
+                status.active_protocol || selectedProfile?.protocol || ""
+              );
+              const mobColor = isLightTheme ? mobProto.accent : mobProto.text;
+              const mobStyle: React.CSSProperties | undefined = mobLive
+                ? {
+                    color: mobColor,
+                    background:
+                      activeTab === "dashboard"
+                        ? mobProto.gradient || mobProto.bg
+                        : mobProto.bg,
+                    boxShadow:
+                      activeTab === "dashboard"
+                        ? `0 0 12px ${mobProto.accent}44`
+                        : `0 0 8px ${mobProto.accent}24`,
+                  }
+                : activeTab === "dashboard"
+                ? { color: "var(--color-accent)", backgroundColor: "var(--color-accent-bg)" }
+                : undefined;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("dashboard")}
+                  style={mobStyle}
+                  className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition-all duration-300 cursor-pointer ${
+                    activeTab === "dashboard" || mobLive ? "font-bold" : "text-slate-400"
+                  }`}
+                >
+                  <Shield
+                    className={`w-[18px] h-[18px] shrink-0 transition-transform duration-200 ease-out ${
+                      activeTab === "dashboard" ? "scale-[1.18]" : "scale-100"
+                    } ${mobPulsing ? "animate-pulse" : ""}`}
+                  />
+                  <span className="text-[8.5px] leading-none truncate max-w-full">Главная</span>
+                </button>
+              );
+            })()}
 
             <button
               type="button"
@@ -17157,8 +18088,8 @@ export default function App() {
             <div className="w-full max-w-sm flex flex-col items-center text-center space-y-5">
               {/* Glowing Logo */}
               <div className="relative">
-                <div className="absolute -inset-3 rounded-3xl bg-gradient-to-tr from-cyan-500/35 via-sky-400/20 to-indigo-500/35 blur-xl animate-pulse" />
-                <div className="update-overlay-logo-box relative w-24 h-24 rounded-3xl overflow-hidden border-2 p-2.5 shadow-2xl shadow-cyan-500/30 flex items-center justify-center">
+                <div className="update-overlay-glow absolute -inset-3 rounded-3xl blur-xl animate-pulse" />
+                <div className="update-overlay-logo-box relative w-24 h-24 rounded-3xl overflow-hidden border-2 p-2.5 flex items-center justify-center">
                   <img
                     src={appIconLogo}
                     alt="NeuroVeil VPN"
@@ -17173,7 +18104,7 @@ export default function App() {
                   Обновление NeuroVeil VPN
                 </h2>
                 <div className="flex items-center justify-center gap-2 flex-wrap">
-                  <span className="update-overlay-accent text-[11px] px-2.5 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-500/35 font-mono font-semibold">
+                  <span className="update-overlay-badge text-[11px] px-2.5 py-0.5 rounded-full border font-mono font-semibold">
                     v{displayVersion}
                   </span>
                   {displayAssetName && (
@@ -17189,7 +18120,7 @@ export default function App() {
               <div className="w-full space-y-2">
                 <div className="update-overlay-track w-full h-2.5 rounded-full border overflow-hidden shadow-inner">
                   <div
-                    className={`h-full rounded-full bg-gradient-to-r from-cyan-500 via-sky-400 to-indigo-500 transition-all duration-200 ease-out ${
+                    className={`update-overlay-bar h-full rounded-full transition-all duration-200 ease-out ${
                       isIndeterminate ? "animate-pulse" : ""
                     }`}
                     style={{
@@ -17265,6 +18196,169 @@ export default function App() {
           </div>
         );
       })()}
+      {/* First-Launch Welcome Overlay (styled identically to the update overlay) */}
+      {showWelcomeOverlay && !installingUpdate && !showOnboardingTour && (
+        <div
+          className="app-update-overlay fixed inset-0 z-[195] flex flex-col items-center justify-center p-5 overflow-y-auto select-none animate-fade-in"
+          role="dialog"
+          aria-modal="true"
+          aria-label={language === "en" ? "Welcome to NeuroVeil VPN" : "Добро пожаловать в NeuroVeil VPN"}
+        >
+          <div className="w-full max-w-sm flex flex-col items-center text-center space-y-4 my-auto">
+            {/* Glowing Logo */}
+            <div className="relative">
+              <div className="update-overlay-glow absolute -inset-3 rounded-3xl blur-xl animate-pulse" />
+              <div className="update-overlay-logo-box relative w-20 h-20 rounded-3xl overflow-hidden border-2 p-2 flex items-center justify-center">
+                <img
+                  src={appIconLogo}
+                  alt="NeuroVeil VPN"
+                  className="w-full h-full object-cover rounded-2xl pointer-events-none"
+                />
+              </div>
+            </div>
+
+            {/* Title, Badge & Description */}
+            <div className="space-y-2">
+              <h2 className="update-overlay-title text-xl font-extrabold tracking-tight">
+                {language === "en" ? "Welcome to NeuroVeil VPN" : "Добро пожаловать в NeuroVeil VPN"}
+              </h2>
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <span className="update-overlay-badge text-[11px] px-2.5 py-0.5 rounded-full border font-mono font-semibold">
+                  v{APP_VERSION}
+                </span>
+                <span className="update-overlay-muted text-[11px] font-medium">
+                  MoDiE Software
+                </span>
+              </div>
+              <p className="update-overlay-sub text-xs leading-relaxed pt-0.5 max-w-[320px] mx-auto">
+                {language === "en"
+                  ? "Next-generation privacy client for Windows and Android."
+                  : "Защищённый VPN-клиент нового поколения для Windows и Android."}
+              </p>
+            </div>
+
+            {/* Compact Feature Highlights */}
+            <div className="update-overlay-card w-full rounded-2xl border p-3 text-left space-y-2">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="update-overlay-title text-[11.5px] font-bold leading-tight">
+                    {language === "en" ? "8 Modern Protocols" : "8 современных протоколов"}
+                  </div>
+                  <div className="update-overlay-sub text-[10.5px] leading-snug mt-0.5">
+                    {language === "en"
+                      ? "Veil Hybrid, Obscure Stealth, Hydra v2, VLESS Reality, AmneziaWG & Hysteria 2"
+                      : "Veil Hybrid, Obscure Stealth, Hydra v2, VLESS Reality, AmneziaWG и Hysteria 2"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2.5">
+                <Globe className="update-overlay-accent w-4 h-4 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="update-overlay-title text-[11.5px] font-bold leading-tight">
+                    {language === "en" ? "Smart Split Tunneling & Presets" : "Раздельное туннелирование и пресеты"}
+                  </div>
+                  <div className="update-overlay-sub text-[10.5px] leading-snug mt-0.5">
+                    {language === "en"
+                      ? "Per-app, domain & IP routing with direct exclusions switched live in 1 click"
+                      : "Правила по программам, доменам и IP с исключениями и переключением «на лету»"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2.5">
+                <Layers className="w-4 h-4 text-teal-500 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="update-overlay-title text-[11.5px] font-bold leading-tight">
+                    {language === "en"
+                      ? isMobilePlatform
+                        ? "Native Android VpnService"
+                        : "WinpkFilter, WinTun & Proxy Modes"
+                      : isMobilePlatform
+                      ? "Нативный Android VpnService"
+                      : "Режимы WinpkFilter, TUN и Proxy"}
+                  </div>
+                  <div className="update-overlay-sub text-[10.5px] leading-snug mt-0.5">
+                    {language === "en"
+                      ? isMobilePlatform
+                        ? "Built-in libbox core with per-app filtering, QR scanner & quick tile"
+                        : "Route only selected apps through VPN while games & other apps run natively"
+                      : isMobilePlatform
+                      ? "Встроенное ядро libbox, выбор приложений, QR-сканер и плитка быстрых настроек"
+                      : "Выбранные программы идут в VPN, а игры и остальные приложения — напрямую в ядре"}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2.5">
+                <Server className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="update-overlay-title text-[11.5px] font-bold leading-tight">
+                    {language === "en" ? "1-Click VPS Deploy & Premium" : "Свой VPS в 1 клик и Premium"}
+                  </div>
+                  <div className="update-overlay-sub text-[10.5px] leading-snug mt-0.5">
+                    {language === "en"
+                      ? "Import existing keys, deploy your own VPS over SSH, or use Premium locations"
+                      : "Импорт ключей с проверкой, автодеплой собственного VPS или готовые локации Premium"}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="w-full max-w-[270px] flex flex-col gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => dismissWelcomeOverlay(true)}
+                className="update-overlay-primary-btn w-full h-10 px-4 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer active:scale-[0.99]"
+              >
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span>{language === "en" ? "Start Tutorial" : "Пройти обучение"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => dismissWelcomeOverlay(false)}
+                className="update-overlay-secondary-btn w-full h-9 px-4 rounded-xl border text-xs font-medium transition cursor-pointer"
+              >
+                {language === "en" ? "Skip for now" : "Пропустить"}
+              </button>
+            </div>
+
+            <p className="update-overlay-muted text-[10px]">
+              {language === "en"
+                ? "You can reopen the tutorial anytime in About"
+                : "Обучение всегда можно запустить повторно в разделе «О программе»"}
+            </p>
+          </div>
+        </div>
+      )}
+
+      <PrivacyPolicyModal
+        open={showPrivacyPolicy}
+        initialLang={privacyPolicyLang}
+        isLightTheme={isLightTheme}
+        onClose={() => setShowPrivacyPolicy(false)}
+        onOpenExternalUrl={handleOpenExternalUrl}
+      />
+      <AppArchitectureModal
+        open={showArchitectureDoc}
+        initialLang={architectureDocLang}
+        isLightTheme={isLightTheme}
+        onClose={() => setShowArchitectureDoc(false)}
+        onOpenExternalUrl={handleOpenExternalUrl}
+      />
+      <OnboardingTour
+        open={showOnboardingTour}
+        language={language}
+        isMobilePlatform={isMobilePlatform}
+        isLightTheme={isLightTheme}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        onClose={(completed) => {
+          setShowOnboardingTour(false);
+          setActiveTab(completed ? "dashboard" : tourReturnTab);
+        }}
+      />
     </div>
   );
 }

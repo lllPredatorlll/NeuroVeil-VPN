@@ -23,7 +23,8 @@ use models::{
     RunningProcessInfo, SpeedTestHistoryRecord, SpeedTestProgressEvent, SpeedTestServiceCheck,
     TelemetryProtocolSummary, TelemetryReportResponse, TelemetrySessionRecord, TelemetryStore,
     VpnProfile, VpnStatus, VpsAdminState, VpsConsoleExecResult, VpsCredentials,
-    VpsLiveProfileStat, VpsLiveProfileTarget,
+    VpsLiveProfileStat, VpsLiveProfileTarget, VpsTrafficFilterCheckResult, VpsTrafficFilterConfig,
+    VpsTrafficFilterStatus,
 };
 #[allow(unused_imports)]
 use singbox::{
@@ -2113,11 +2114,13 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
         if !sb_exists {
             rt.singbox_installed = false;
             rt.singbox_version = "Не установлен".to_string();
-        } else if !rt.singbox_installed {
+        } else if rt.child.is_some() && rt.singbox_version.starts_with("Повреждён") {
+            // Core is actively running — clear any stale false-positive corruption message
             rt.singbox_installed = true;
-            if rt.singbox_version.is_empty() || rt.singbox_version == "Не установлен" {
-                rt.singbox_version = "sing-box (установлен)".to_string();
-            }
+            rt.singbox_version = "sing-box (установлен)".to_string();
+        } else if !rt.singbox_installed && (rt.singbox_version.is_empty() || rt.singbox_version == "Не установлен") {
+            rt.singbox_installed = true;
+            rt.singbox_version = "sing-box (установлен)".to_string();
         }
 
         let enigma_rotor_info = rt
@@ -2279,6 +2282,43 @@ async fn get_vpn_status(state: State<'_, SharedState>) -> Result<VpnStatus, Stri
 async fn download_core(state: State<'_, SharedState>) -> Result<String, String> {
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_os = "android"))]
+        let detached_for_update = {
+            if let Ok(mut rt) = state_clone.lock() {
+                let was_running = is_vpn_running(&rt);
+                let detached = if was_running {
+                    push_log(
+                        &mut rt.logs,
+                        "Остановка активного туннеля перед обновлением ядра sing-box...".to_string(),
+                    );
+                    Some(detach_desktop_tunnel(&mut rt))
+                } else {
+                    None
+                };
+                push_log(
+                    &mut rt.logs,
+                    "Скачивание официального ядра sing-box с GitHub Releases...".to_string(),
+                );
+                detached
+            } else {
+                None
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        if let Some(dt) = detached_for_update {
+            cleanup_detached_desktop_tunnel(dt, false);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Ensure no orphaned sing-box.exe locks the binary/DLLs during replacement
+            let mut kill_cmd = Command::new("taskkill");
+            kill_cmd
+                .args(["/F", "/IM", "sing-box.exe"])
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = kill_cmd.output();
+            thread::sleep(Duration::from_millis(250));
+        }
+        #[cfg(target_os = "android")]
         {
             if let Ok(mut rt) = state_clone.lock() {
                 push_log(
@@ -2383,6 +2423,20 @@ fn assign_child_to_kill_job(child: &Child) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn wait_for_tcp_ports_free(ports: &[u16], max_wait_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    loop {
+        let all_free = ports.iter().all(|&p| {
+            p == 0 || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, p)).is_ok()
+        });
+        if all_free || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
 fn start_singbox_child(
     state_clone: &Arc<Mutex<RuntimeState>>,
     profile: &VpnProfile,
@@ -2398,6 +2452,17 @@ fn start_singbox_child(
                 .to_string(),
         );
     }
+
+    // Ensure local inbound/Clash ports are released before spawning a new sing-box instance
+    #[cfg(not(target_os = "android"))]
+    wait_for_tcp_ports_free(
+        &[
+            routing_snapshot.local_mixed_port,
+            2081,
+            routing_snapshot.clash_api_port,
+        ],
+        800,
+    );
 
     let config_json = generate_singbox_config_with_bridge(
         profile,
@@ -2428,12 +2493,19 @@ fn start_singbox_child(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let startup_err_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let state_for_stdout = state_clone.clone();
+    let startup_out = startup_err_lines.clone();
     if let Some(out) = stdout {
         thread::spawn(move || {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
+                if let Ok(mut buf) = startup_out.lock() {
+                    if buf.len() < 12 {
+                        buf.push(line.clone());
+                    }
+                }
                 let formatted = if let Ok(mut guard) = state_for_stdout.lock() {
                     Some(push_log_mem(&mut guard.logs, line))
                 } else {
@@ -2447,10 +2519,16 @@ fn start_singbox_child(
     }
 
     let state_for_stderr = state_clone.clone();
+    let startup_err = startup_err_lines.clone();
     if let Some(err) = stderr {
         thread::spawn(move || {
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
+                if let Ok(mut buf) = startup_err.lock() {
+                    if buf.len() < 12 {
+                        buf.push(line.clone());
+                    }
+                }
                 let formatted = if let Ok(mut guard) = state_for_stderr.lock() {
                     Some(push_log_mem(&mut guard.logs, line))
                 } else {
@@ -2461,6 +2539,42 @@ fn start_singbox_child(
                 }
             }
         });
+    }
+
+    // Verify sing-box survives initial config load / port bind (~200ms) so fatal startup errors
+    // are immediately surfaced instead of reporting a fake "Connected" state.
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(40));
+        if let Ok(Some(exit_status)) = child.try_wait() {
+            thread::sleep(Duration::from_millis(60));
+            let diag = startup_err_lines
+                .lock()
+                .ok()
+                .and_then(|lines| {
+                    lines
+                        .iter()
+                        .rev()
+                        .find(|l| {
+                            let low = l.to_lowercase();
+                            low.contains("fatal")
+                                || low.contains("error")
+                                || low.contains("bind")
+                                || low.contains("failed")
+                        })
+                        .or_else(|| lines.last())
+                        .cloned()
+                })
+                .unwrap_or_default();
+            let code = exit_status.code().unwrap_or(-1);
+            return Err(if diag.is_empty() {
+                format!("Ядро sing-box сразу завершилось после запуска (код: {}).", code)
+            } else {
+                format!(
+                    "Ядро sing-box завершилось при запуске (код: {}): {}",
+                    code, diag
+                )
+            });
+        }
     }
 
     Ok(child)
@@ -3644,6 +3758,64 @@ fn spawn_and_monitor_singbox(
                         });
                     }
                 }
+            } else {
+                // Clash API did not respond: check proactively if sing-box exited unexpectedly
+                // so tunnel resources (WinpkFilter / system proxy / Veil) are released immediately.
+                let exited_code = state_for_traffic.lock().ok().and_then(|mut guard| {
+                    if guard.tunnel_gen != session_gen {
+                        return None;
+                    }
+                    let exit_status = guard
+                        .child
+                        .as_mut()
+                        .and_then(|c| c.try_wait().ok().flatten())?;
+                    let code = exit_status.code().unwrap_or(-1);
+                    push_log(
+                        &mut guard.logs,
+                        format!("Процесс sing-box неожиданно завершился (код: {}).", code),
+                    );
+                    let _ = set_windows_system_proxy(false, guard.persistent.routing.local_mixed_port);
+                    guard.tunnel_gen = guard.tunnel_gen.wrapping_add(1);
+                    mark_active_handshake_failed_if_pending(&mut guard);
+                    finalize_active_telemetry(&mut guard, &format!("unexpected_exit_{}", code));
+                    if let Some(et) = guard.enigma_tunnel.take() {
+                        et.stop();
+                    }
+                    if let Some(ht) = guard.hydra_tunnel.take() {
+                        ht.stop();
+                    }
+                    if let Some(vt) = guard.veil_tunnel.take() {
+                        vt.stop();
+                    }
+                    if let Some(ot) = guard.obscure_tunnel.take() {
+                        ot.stop();
+                    }
+                    if let Some(wf) = guard.winpkfilter_tunnel.take() {
+                        wf.stop();
+                    }
+                    ssh_deployer::set_active_tunnel_socks_port(0);
+                    guard.child = None;
+                    guard.active_profile_id = None;
+                    guard.active_profile_name = None;
+                    guard.active_protocol = None;
+                    guard.active_port = None;
+                    guard.active_listen_port = None;
+                    guard.port_hunting_status = None;
+                    guard.is_handshaking = false;
+                    guard.handshake_status = None;
+                    guard.up_speed = 0;
+                    guard.down_speed = 0;
+                    guard.bridge_active = false;
+                    guard.bridge_entry_profile_id = None;
+                    guard.bridge_entry_name = None;
+                    guard.bridge_exit_name = None;
+                    guard.bridge_entry_protocol = None;
+                    guard.bridge_exit_protocol = None;
+                    Some(code)
+                });
+                if exited_code.is_some() {
+                    break;
+                }
             }
             thread::sleep(Duration::from_millis(500));
         }
@@ -3797,6 +3969,16 @@ fn hot_reload_or_restart_singbox(
     }
 
     // Detect structural config changes that sing-box cannot reload via fsnotify alone
+    let has_direct_override = |r: &RoutingConfig| -> bool {
+        r.split_tunneling
+            && (r.direct_domains.iter().any(|d| !d.trim().is_empty())
+                || r.direct_ips.iter().any(|ip| !ip.trim().is_empty()))
+    };
+    let has_proxy_override = |r: &RoutingConfig| -> bool {
+        r.split_tunneling
+            && (r.proxy_domains.iter().any(|d| !d.trim().is_empty())
+                || r.proxy_ips.iter().any(|ip| !ip.trim().is_empty()))
+    };
     let structural_change = old_routing.mode != routing_snapshot.mode
         || old_routing.remote_dns != routing_snapshot.remote_dns
         || old_routing.direct_dns != routing_snapshot.direct_dns
@@ -3811,6 +3993,8 @@ fn hot_reload_or_restart_singbox(
         || old_routing.direct_ips != routing_snapshot.direct_ips
         || old_routing.split_tunneling != routing_snapshot.split_tunneling
         || old_routing.default_outbound != routing_snapshot.default_outbound
+        || has_direct_override(old_routing) != has_direct_override(routing_snapshot)
+        || has_proxy_override(old_routing) != has_proxy_override(routing_snapshot)
         || desktop_routing_needs_sniff(old_routing) != desktop_routing_needs_sniff(routing_snapshot);
 
     if structural_change {
@@ -3829,6 +4013,20 @@ fn hot_reload_or_restart_singbox(
         };
         if old_routing.mode == "system_proxy" && routing_snapshot.mode != "system_proxy" {
             let _ = set_windows_system_proxy(false, old_routing.local_mixed_port);
+        }
+        // Wait for old sing-box sockets & Wintun adapter to release cleanly before respawning
+        wait_for_tcp_ports_free(
+            &[
+                old_routing.local_mixed_port,
+                routing_snapshot.local_mixed_port,
+                2081,
+                old_routing.clash_api_port,
+                routing_snapshot.clash_api_port,
+            ],
+            1200,
+        );
+        if old_routing.mode == "tun" || routing_snapshot.mode == "tun" {
+            thread::sleep(Duration::from_millis(200));
         }
         return spawn_and_monitor_singbox(
             state_clone,
@@ -3888,16 +4086,17 @@ fn hot_reload_or_restart_singbox(
     }
 
     // 3. Switch default-outbound selector if split tunneling fallback changed
-    let old_target = if old_routing.split_tunneling && old_routing.default_outbound == "direct" {
-        "direct"
-    } else {
-        "proxy"
+    let resolve_target = |r: &RoutingConfig| -> &'static str {
+        if r.mode == "winpkfilter" {
+            "proxy"
+        } else if r.split_tunneling && r.default_outbound != "proxy" {
+            "direct"
+        } else {
+            "proxy"
+        }
     };
-    let target = if routing_snapshot.split_tunneling && routing_snapshot.default_outbound == "direct" {
-        "direct"
-    } else {
-        "proxy"
-    };
+    let old_target = resolve_target(old_routing);
+    let target = resolve_target(routing_snapshot);
     let default_mode_changed = old_target != target;
     let selector_url = format!(
         "http://127.0.0.1:{}/proxies/default-outbound",
@@ -3980,6 +4179,10 @@ fn hot_reload_or_restart_singbox(
         && (old_routing.proxy_processes != routing_snapshot.proxy_processes
             || old_routing.proxy_domains != routing_snapshot.proxy_domains
             || old_routing.proxy_ips != routing_snapshot.proxy_ips
+            || old_routing.direct_processes != routing_snapshot.direct_processes
+            || old_routing.direct_domains != routing_snapshot.direct_domains
+            || old_routing.direct_ips != routing_snapshot.direct_ips
+            || old_routing.default_outbound != routing_snapshot.default_outbound
             || old_routing.bypass_lan != routing_snapshot.bypass_lan)
     {
         let tcp_only = profile.protocol == "ssh" || profile.protocol == "shadowtls";
@@ -5374,7 +5577,11 @@ async fn apply_routing_preset(
                         preset.name,
                         preset.proxy_processes.len(),
                         preset.direct_processes.len(),
-                        if preset.default_outbound == "direct" { "только выбранные" } else { "весь трафик" }
+                        if preset.default_outbound != "proxy" {
+                            "только выбранные"
+                        } else {
+                            "весь трафик"
+                        }
                     ),
                 );
             }
@@ -8213,6 +8420,48 @@ async fn toggle_vps_block_ru_cmd(
 }
 
 #[tauri::command]
+async fn get_vps_traffic_filter_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+) -> Result<VpsTrafficFilterStatus, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::fetch_vps_traffic_filter_status(&app, &creds).await
+}
+
+#[tauri::command]
+async fn apply_vps_traffic_filter_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    config: VpsTrafficFilterConfig,
+    force_zone_update: Option<bool>,
+) -> Result<VpsTrafficFilterStatus, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::apply_vps_traffic_filter(
+        &app,
+        &creds,
+        &config,
+        force_zone_update.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn check_vps_traffic_filter_target_cmd(
+    app: AppHandle,
+    creds: VpsCredentials,
+    target: String,
+) -> Result<VpsTrafficFilterCheckResult, String> {
+    if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
+        return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
+    }
+    ssh_deployer::check_vps_traffic_filter_target(&app, &creds, &target).await
+}
+
+#[tauri::command]
 async fn toggle_vps_qemu_agent_cmd(
     app: AppHandle,
     creds: VpsCredentials,
@@ -9302,11 +9551,77 @@ fn compute_main_window_scale(window: &tauri::WebviewWindow, user_scale: f64) -> 
 static MAIN_ACRYLIC_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(target_os = "windows")]
+unsafe fn set_window_composition_acrylic(hwnd: isize, enabled: bool, gradient_abgr: u32) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: i32,
+        accent_flags: i32,
+        gradient_color: u32,
+        animation_id: i32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: i32,
+        pv_data: *mut std::ffi::c_void,
+        cb_data: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> isize;
+    }
+
+    const WCA_ACCENT_POLICY: i32 = 19;
+    const ACCENT_DISABLED: i32 = 0;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
+
+    let h_user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+    if h_user32 == 0 {
+        return;
+    }
+    let proc = GetProcAddress(h_user32, b"SetWindowCompositionAttribute\0".as_ptr());
+    if proc == 0 {
+        return;
+    }
+    type SetWcaFn = unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
+    let set_wca: SetWcaFn = std::mem::transmute(proc);
+
+    let mut policy = if enabled {
+        AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            accent_flags: 0,
+            gradient_color: gradient_abgr,
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy {
+            accent_state: ACCENT_DISABLED,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: WCA_ACCENT_POLICY,
+        pv_data: &mut policy as *mut AccentPolicy as *mut std::ffi::c_void,
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    let _ = set_wca(hwnd, &mut data);
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn apply_acrylic_backdrop(window: &tauri::WebviewWindow, enabled: bool) {
     #[cfg(target_os = "windows")]
     {
         if let Ok(hwnd) = window.hwnd() {
+            #[repr(C)]
+            struct DwmMargins {
+                cx_left_width: i32,
+                cx_right_width: i32,
+                cy_top_height: i32,
+                cy_bottom_height: i32,
+            }
             #[link(name = "dwmapi")]
             extern "system" {
                 fn DwmSetWindowAttribute(
@@ -9315,17 +9630,53 @@ fn apply_acrylic_backdrop(window: &tauri::WebviewWindow, enabled: bool) {
                     pv_attribute: *const std::ffi::c_void,
                     cb_attribute: u32,
                 ) -> i32;
+                fn DwmExtendFrameIntoClientArea(
+                    hwnd: isize,
+                    p_mar_inset: *const DwmMargins,
+                ) -> i32;
             }
             unsafe {
                 let h = hwnd.0 as isize;
-                // DWMWA_SYSTEMBACKDROP_TYPE = 38:
-                // DWMSBT_NONE = 1, DWMSBT_MAINWINDOW (Mica) = 2, DWMSBT_TRANSIENTWINDOW (Acrylic) = 3
-                let backdrop: i32 = if enabled { 3 } else { 1 };
+                // Keep DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE (1) and drive Acrylic exclusively via
+                // SetWindowCompositionAttribute so Windows never destroys/recreates the backdrop on
+                // focus changes (zero flicker) and CSS handles the smooth active <-> inactive cross-fade.
+                let backdrop: i32 = 1;
                 let _ = DwmSetWindowAttribute(
                     h,
                     38,
                     &backdrop as *const i32 as *const std::ffi::c_void,
                     std::mem::size_of::<i32>() as u32,
+                );
+                if enabled {
+                    // Extend glass across the full client area (-1) so Tauri's default 1px top shadow
+                    // margin never shows up as a thin black line at the top edge under Acrylic.
+                    let full_glass = DwmMargins {
+                        cx_left_width: -1,
+                        cx_right_width: -1,
+                        cy_top_height: -1,
+                        cy_bottom_height: -1,
+                    };
+                    let _ = DwmExtendFrameIntoClientArea(h, &full_glass);
+                    // Light pure-black DWM tint (alpha 0x0A ≈ 4%); all active/inactive shading &
+                    // 180ms transition are GPU-composited cleanly in CSS without flickering.
+                    set_window_composition_acrylic(h, true, 0x0A_00_00_00);
+                } else {
+                    set_window_composition_acrylic(h, false, 0);
+                    let default_shadow = DwmMargins {
+                        cx_left_width: 0,
+                        cx_right_width: 0,
+                        cy_top_height: 1,
+                        cy_bottom_height: 0,
+                    };
+                    let _ = DwmExtendFrameIntoClientArea(h, &default_shadow);
+                }
+                // Preserve Windows 11 rounded corners
+                let round_corners: u32 = 2;
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    33,
+                    &round_corners as *const u32 as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
                 );
             }
         }
@@ -9633,6 +9984,29 @@ async fn open_popup_window(
             .map(|rt| rt.persistent.window_scale)
             .unwrap_or(1.0)
             .clamp(0.65, 1.25);
+        let (title, width, height, min_w, min_h) = match mode.as_str() {
+            "file" => ("NeuroVeil VPN — Добавить из файла", 480.0, 390.0, 400.0, 320.0),
+            "key" => ("NeuroVeil VPN — Вставить ключ", 500.0, 430.0, 400.0, 340.0),
+            "vps" => ("NeuroVeil VPN — Добавить VPS (Автодеплой по SSH)", 740.0, 660.0, 520.0, 460.0),
+            "vps_admin" => ("NeuroVeil VPN — Авторизация на VPS", 470.0, 560.0, 420.0, 440.0),
+            "logs" => ("NeuroVeil VPN — Журнал ядра sing-box", 720.0, 520.0, 460.0, 340.0),
+            "qr" => ("NeuroVeil VPN — QR-код и подключение смартфона", 540.0, 640.0, 420.0, 480.0),
+            "edit" => ("NeuroVeil VPN — Редактирование конфигурации", 660.0, 650.0, 460.0, 440.0),
+            "routing_rules" => (
+                "NeuroVeil VPN — Расширенная настройка маршрутизации",
+                980.0,
+                700.0,
+                760.0,
+                520.0,
+            ),
+            "processes" => ("NeuroVeil VPN — Выбор из запущенных процессов", 640.0, 540.0, 460.0, 380.0),
+            "save_preset" => ("NeuroVeil VPN — Новая предустановка маршрутов", 480.0, 430.0, 380.0, 340.0),
+            "confirm_clean" => ("NeuroVeil VPN — Подтвердите очистку сервера", 440.0, 235.0, 360.0, 200.0),
+            "speedtest" => ("NeuroVeil VPN — Тест соединения, скорость и аналитика", 760.0, 670.0, 560.0, 500.0),
+            "premium_buy" => ("NeuroVeil VPN — Оформление подписки Premium", 520.0, 620.0, 440.0, 480.0),
+            _ => ("NeuroVeil VPN", 500.0, 420.0, 380.0, 300.0),
+        };
+
         let label = format!("popup_{}", mode);
         if let Some(existing) = app.get_webview_window(&label) {
             let _ = app.emit_to(
@@ -9644,6 +10018,23 @@ async fn open_popup_window(
                     "submode": submode,
                 }),
             );
+            if mode == "routing_rules" {
+                let (k, sw, sh) = compute_screen_scale_factor(&existing);
+                let max_k_w = (sw * 0.92) / width;
+                let max_k_h = (sh * 0.86) / height;
+                let popup_k = (k * user_scale).min(max_k_w).min(max_k_h).clamp(0.58, 1.35);
+                let _ = existing.set_title(title);
+                let _ = existing.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
+                    width: min_w,
+                    height: min_h,
+                })));
+                let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize {
+                    width: (width * popup_k).round(),
+                    height: (height * popup_k).round(),
+                }));
+                let _ = existing.set_zoom(popup_k);
+                let _ = existing.center();
+            }
             let _ = existing.show();
             if let Ok(true) = existing.is_minimized() {
                 let _ = existing.unminimize();
@@ -9651,23 +10042,6 @@ async fn open_popup_window(
             let _ = existing.set_focus();
             return Ok(());
         }
-
-        let (title, width, height, min_w, min_h) = match mode.as_str() {
-            "file" => ("NeuroVeil VPN — Добавить из файла", 480.0, 390.0, 400.0, 320.0),
-            "key" => ("NeuroVeil VPN — Вставить ключ", 500.0, 430.0, 400.0, 340.0),
-            "vps" => ("NeuroVeil VPN — Добавить VPS (Автодеплой по SSH)", 740.0, 660.0, 520.0, 460.0),
-            "vps_admin" => ("NeuroVeil VPN — Авторизация на VPS", 470.0, 560.0, 420.0, 440.0),
-            "logs" => ("NeuroVeil VPN — Журнал ядра sing-box", 720.0, 520.0, 460.0, 340.0),
-            "qr" => ("NeuroVeil VPN — QR-код и подключение смартфона", 540.0, 640.0, 420.0, 480.0),
-            "edit" => ("NeuroVeil VPN — Редактирование конфигурации", 660.0, 650.0, 460.0, 440.0),
-            "routing_rules" => ("NeuroVeil VPN — Настройка правил маршрутизации", 560.0, 640.0, 440.0, 440.0),
-            "processes" => ("NeuroVeil VPN — Выбор из запущенных процессов", 640.0, 540.0, 460.0, 380.0),
-            "save_preset" => ("NeuroVeil VPN — Новая предустановка маршрутов", 480.0, 430.0, 380.0, 340.0),
-            "confirm_clean" => ("NeuroVeil VPN — Подтвердите очистку сервера", 440.0, 235.0, 360.0, 200.0),
-            "speedtest" => ("NeuroVeil VPN — Тест соединения, скорость и аналитика", 760.0, 670.0, 560.0, 500.0),
-            "premium_buy" => ("NeuroVeil VPN — Оформление подписки Premium", 520.0, 620.0, 440.0, 480.0),
-            _ => ("NeuroVeil VPN", 500.0, 420.0, 380.0, 300.0),
-        };
 
         let mut query = format!("index.html?popup={}", simple_url_encode(&mode));
         if let Some(ref pid) = profile_id {
@@ -13641,9 +14015,11 @@ async fn premium_ping_servers(
 
 #[tauri::command]
 async fn premium_fetch_catalog(
+    app: AppHandle,
     api_url: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<Vec<PremiumServerPublic>, String> {
+    use tauri::Emitter;
     let resolved_url = {
         let rt = state.lock().map_err(|_| "Lock error".to_string())?;
         let candidate = api_url
@@ -13675,11 +14051,12 @@ async fn premium_fetch_catalog(
         .unwrap_or_default();
 
     if let Ok(mut rt) = state.lock() {
-        if rt.persistent.premium.api_url.trim().is_empty() {
-            rt.persistent.premium.api_url = resolved_url;
-            save_persistent_state(&rt.persistent);
-        }
+        apply_premium_meta_from_payload(&mut rt.persistent.premium, &val, &resolved_url);
+        rt.persistent.premium.last_sync_at =
+            chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+        save_persistent_state(&rt.persistent);
     }
+    let _ = app.emit("state-updated", ());
 
     Ok(servers)
 }
@@ -13887,16 +14264,21 @@ pub fn run() {
         }));
         app.manage(shared_state.clone());
 
-        // Check exact sing-box / libbox version in background thread so UI never blocks
-        let ver_state = shared_state.clone();
-        thread::spawn(move || {
-            let (installed, ver) = check_singbox_version();
-            if let Ok(mut rt) = ver_state.lock() {
-                rt.singbox_installed = installed;
-                rt.singbox_version = ver;
-                sync_android_tile_from_state(&rt);
-            }
-        });
+        // On non-Windows platforms, check exact sing-box / libbox version immediately in background.
+        // On Windows, version verification runs right AFTER startup orphan cleanup so `taskkill /IM sing-box.exe`
+        // can never race with and kill our own `sing-box.exe version` check.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let ver_state = shared_state.clone();
+            thread::spawn(move || {
+                let (installed, ver) = check_singbox_version();
+                if let Ok(mut rt) = ver_state.lock() {
+                    rt.singbox_installed = installed;
+                    rt.singbox_version = ver;
+                    sync_android_tile_from_state(&rt);
+                }
+            });
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -14055,6 +14437,14 @@ pub fn run() {
                             .creation_flags(CREATE_NO_WINDOW);
                         let _ = kill_cmd.output();
                         let _ = set_windows_system_proxy(false, local_port);
+                    }
+
+                    // Run exact sing-box version check strictly AFTER orphan taskkill completes
+                    // so taskkill can never kill our own `sing-box.exe version` probe.
+                    let (installed, ver) = check_singbox_version();
+                    if let Ok(mut rt) = cleanup_state.lock() {
+                        rt.singbox_installed = installed;
+                        rt.singbox_version = ver;
                     }
                 })
                 .await;
@@ -14234,6 +14624,9 @@ pub fn run() {
             toggle_vps_antisleep_cmd,
             toggle_vps_ufw_cmd,
             toggle_vps_block_ru_cmd,
+            get_vps_traffic_filter_cmd,
+            apply_vps_traffic_filter_cmd,
+            check_vps_traffic_filter_target_cmd,
             toggle_vps_qemu_agent_cmd,
             reset_vps_host_key_cmd,
             generate_ssh_keypair_cmd,

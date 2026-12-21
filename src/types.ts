@@ -499,6 +499,47 @@ export interface KillExternalVpnResult {
   remaining: ExternalVpnReport;
 }
 
+export interface VpsTrafficFilterConfig {
+  enabled: boolean;
+  enable_kernel_ipset: boolean;
+  enable_geoip: boolean;
+  enable_domains: boolean;
+  allow_domains: string[];
+  allow_ips: string[];
+  custom_block_domains: string[];
+  custom_block_ips: string[];
+}
+
+export interface VpsTrafficFilterStatus {
+  config: VpsTrafficFilterConfig;
+  ipset_available: boolean;
+  ipset_v4_entries: number;
+  ipset_v6_entries: number;
+  ipset_allow_v4_entries: number;
+  ipset_allow_v6_entries: number;
+  iptables_v4_active: boolean;
+  iptables_v6_active: boolean;
+  geoip_srs_present: boolean;
+  geoip_srs_size: number;
+  singbox_containers_total: number;
+  singbox_containers_filtered: number;
+  veil_services_total: number;
+  veil_services_filtered: number;
+  zone_updated_at: string;
+  summary: string;
+}
+
+export interface VpsTrafficFilterCheckResult {
+  target: string;
+  resolved_ips: string[];
+  matched_allow_domain: boolean;
+  matched_block_domain: boolean;
+  matched_ipset_allow: boolean;
+  matched_ipset_block: boolean;
+  verdict: "allowed_exception" | "blocked" | "direct" | string;
+  details: string;
+}
+
 export interface VpsAdminState {
   containers: VpsContainerInfo[];
   profiles: VpnProfile[];
@@ -711,6 +752,8 @@ export interface PremiumPlan {
   id: string;
   name: string;
   price: string;
+  old_price?: string;
+  discount_pct?: number;
   period: string;
   duration_days: number;
   max_devices: number;

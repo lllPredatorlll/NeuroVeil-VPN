@@ -160,6 +160,9 @@ impl VeilHybridTransport {
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(2 * 1024 * 1024);
+        transport.stream_receive_window((4 * 1024 * 1024u32).into());
+        transport.receive_window((16 * 1024 * 1024u32).into());
+        transport.send_window(8 * 1024 * 1024);
         transport.keep_alive_interval(Some(Duration::from_secs(12)));
         transport.max_concurrent_bidi_streams(256u32.into());
         transport.max_concurrent_uni_streams(64u32.into());
@@ -415,14 +418,14 @@ impl VeilHybridTransport {
         &self,
         session: &Arc<ActiveQuicSession>,
         target: &TargetAddr,
-    ) -> Result<tokio::io::DuplexStream, String> {
+    ) -> Result<tokio::io::DuplexStream, QuicStreamOpenError> {
         let (mut q_send, mut q_recv) = tokio::time::timeout(
             Duration::from_secs(5),
             session.conn.open_bi(),
         )
         .await
-        .map_err(|_| "QUIC open_bi timeout".to_string())?
-        .map_err(|e| format!("QUIC open_bi failed: {}", e))?;
+        .map_err(|_| QuicStreamOpenError::Transport("QUIC open_bi timeout".to_string()))?
+        .map_err(|e| QuicStreamOpenError::Transport(format!("QUIC open_bi failed: {}", e)))?;
 
         // Send framed open header
         let mut init_payload = Vec::with_capacity(64);
@@ -433,22 +436,28 @@ impl VeilHybridTransport {
         let mut padder = SmartPadder::new(self.padding);
         write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &init_payload)
             .await
-            .map_err(|e| format!("QUIC write target failed: {}", e))?;
+            .map_err(|e| QuicStreamOpenError::Transport(format!("QUIC write target failed: {}", e)))?;
 
         let ack_frame = tokio::time::timeout(Duration::from_secs(10), read_frame_async(&mut q_recv))
             .await
-            .map_err(|_| "QUIC stream status ACK timeout".to_string())?
-            .map_err(|e| format!("QUIC stream status read failed: {}", e))?;
+            .map_err(|_| QuicStreamOpenError::Transport("QUIC stream status ACK timeout".to_string()))?
+            .map_err(|e| QuicStreamOpenError::Transport(format!("QUIC stream status read failed: {}", e)))?;
 
         match ack_frame {
             Some((FRAME_DATA, payload)) if !payload.is_empty() && payload[0] == STATUS_OK => {}
             Some((FRAME_DATA, payload)) => {
-                return Err(format!(
+                // Server explicitly rejected the target (e.g. block-ru policy or target refused).
+                // QUIC transport itself is healthy — do NOT trigger Stealth H2 fallback.
+                return Err(QuicStreamOpenError::TargetRejected(format!(
                     "Veil server rejected target (status={:?})",
                     payload.first()
+                )));
+            }
+            _ => {
+                return Err(QuicStreamOpenError::Transport(
+                    "Veil QUIC stream closed before status ACK".to_string(),
                 ));
             }
-            _ => return Err("Veil QUIC stream closed before status ACK".to_string()),
         }
 
         let (client_side, server_side) = tokio::io::duplex(512 * 1024);
@@ -552,6 +561,11 @@ impl VeilHybridTransport {
     }
 }
 
+enum QuicStreamOpenError {
+    TargetRejected(String),
+    Transport(String),
+}
+
 impl VeilTransport for VeilHybridTransport {
     fn open_tcp(
         &self,
@@ -561,13 +575,14 @@ impl VeilTransport for VeilHybridTransport {
             match self.get_quic_session().await {
                 Ok(session) => match self.open_quic_tcp_stream(&session, &target).await {
                     Ok(stream) => return Ok(stream),
-                    Err(e) if self.auto_fallback => {
+                    Err(QuicStreamOpenError::TargetRejected(e)) => return Err(e),
+                    Err(QuicStreamOpenError::Transport(e)) if self.auto_fallback => {
                         push_log(
                             &self.logs,
                             format!("[Veil] QUIC stream error ({}) -> using Stealth H2 fallback", e),
                         );
                     }
-                    Err(e) => return Err(e),
+                    Err(QuicStreamOpenError::Transport(e)) => return Err(e),
                 },
                 Err(e) if !self.auto_fallback => return Err(e),
                 Err(_) => {}

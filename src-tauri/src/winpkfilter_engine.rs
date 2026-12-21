@@ -610,10 +610,14 @@ impl Drop for NativeEngineHandle {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 pub fn start_native_engine(
     _proxy_processes: &[String],
     _proxy_domains: &[String],
     _proxy_ips: &[String],
+    _direct_processes: &[String],
+    _direct_domains: &[String],
+    _direct_ips: &[String],
     _socks_port: u16,
     _bypass_lan: bool,
     _tcp_only: bool,
@@ -622,10 +626,14 @@ pub fn start_native_engine(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 pub fn start_native_engine(
     proxy_processes: &[String],
     proxy_domains: &[String],
     proxy_ips: &[String],
+    direct_processes: &[String],
+    direct_domains: &[String],
+    direct_ips: &[String],
     socks_port: u16,
     bypass_lan: bool,
     tcp_only: bool,
@@ -671,6 +679,7 @@ pub fn start_native_engine(
         .filter(|s| !s.trim().is_empty())
         .count();
     let proxy_targets = Arc::new(ProxyTargetSet::new(proxy_domains, proxy_ips));
+    let direct_targets = Arc::new(ProxyTargetSet::new(direct_domains, direct_ips));
     let domain_rule_count = proxy_targets.domain_suffixes.len();
     let ip_rule_count = proxy_targets.cidrs.len();
 
@@ -729,14 +738,17 @@ pub fn start_native_engine(
 
     // Clone handles for worker thread
     let proxy_procs_owned = proxy_processes.to_vec();
+    let direct_procs_owned = direct_processes.to_vec();
     let stop_for_thread = stop_flag.clone();
     let nat_for_tcp = nat_table.clone();
     let stop_for_tcp = stop_flag.clone();
     let stop_for_udp = stop_flag.clone();
     let stop_for_dns = stop_flag.clone();
     let targets_for_thread = proxy_targets.clone();
+    let direct_targets_for_thread = direct_targets.clone();
     let targets_for_udp = proxy_targets.clone();
     let targets_for_dns = proxy_targets.clone();
+    let direct_targets_for_dns = direct_targets.clone();
     let event_ptrs_usize: Vec<(usize, usize)> = event_handles
         .into_iter()
         .map(|(h, ev)| (h, ev as usize))
@@ -745,31 +757,38 @@ pub fn start_native_engine(
     let worker = std::thread::Builder::new()
         .name("nv-winpkfilter".to_string())
         .spawn(move || {
-            // Seed & refresh IPv4 cache for `proxy_domains` asynchronously (handles DoH browsers too)
-            let dns_task = if targets_for_dns.has_domains() {
+            // Seed & refresh IPv4 cache for `proxy_domains` (and `direct_domains` in strict mode) asynchronously
+            let dns_task = if targets_for_dns.has_domains() || direct_targets_for_dns.has_domains() {
                 let tset = targets_for_dns.clone();
+                let dset = direct_targets_for_dns.clone();
                 let sflag = stop_for_dns.clone();
                 Some(rt.spawn(async move {
                     loop {
-                        let domains = tset.domain_suffixes.clone();
-                        for d in domains {
-                            if sflag.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            for candidate in [d.clone(), format!("www.{}", d)] {
-                                if let Ok(Ok(addrs)) = tokio::time::timeout(
-                                    Duration::from_secs(3),
-                                    tokio::net::lookup_host((candidate.as_str(), 443)),
-                                )
-                                .await
-                                {
-                                    let v4s: Vec<Ipv4Addr> = addrs
-                                        .filter_map(|sa| match sa.ip() {
-                                            std::net::IpAddr::V4(ip) => Some(ip),
-                                            _ => None,
-                                        })
-                                        .collect();
-                                    tset.record_dns_ips(&v4s, bypass_lan);
+                        for set_ref in [&tset, &dset] {
+                            let domains = set_ref.domain_suffixes.clone();
+                            for d in domains {
+                                if sflag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                // Skip bare TLD suffixes (e.g. "ru", "su") from proactive DNS seeding
+                                if !d.contains('.') {
+                                    continue;
+                                }
+                                for candidate in [d.clone(), format!("www.{}", d)] {
+                                    if let Ok(Ok(addrs)) = tokio::time::timeout(
+                                        Duration::from_secs(3),
+                                        tokio::net::lookup_host((candidate.as_str(), 443)),
+                                    )
+                                    .await
+                                    {
+                                        let v4s: Vec<Ipv4Addr> = addrs
+                                            .filter_map(|sa| match sa.ip() {
+                                                std::net::IpAddr::V4(ip) => Some(ip),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        set_ref.record_dns_ips(&v4s, bypass_lan);
+                                    }
                                 }
                             }
                         }
@@ -898,17 +917,21 @@ pub fn start_native_engine(
                                 sess.last_seen = Instant::now();
                                 match sess.tx.try_send((msg.dst_ip, msg.dst_port, msg.payload)) {
                                     Ok(()) => continue,
-                                    Err(err) => {
-                                        // Closed/full/dead session — recreate below using returned payload
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        // Burst overflow: drop this single UDP datagram instead of
+                                        // tearing down a live QUIC/HTTP3/game session.
+                                        continue;
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(payload)) => {
                                         sessions.remove(&key);
-                                        err.into_inner()
+                                        payload
                                     }
                                 }
                             } else {
                                 (msg.dst_ip, msg.dst_port, msg.payload)
                             };
 
-                            let (s_tx, mut s_rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(128);
+                            let (s_tx, mut s_rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(512);
                             let _ = s_tx.try_send(pending);
                             let ad_handle = msg.adapter_handle;
                             let app_mac = msg.app_mac;
@@ -970,13 +993,15 @@ pub fn start_native_engine(
 
                                 let mut recv_buf = vec![0u8; 2048];
                                 let mut frame_buf = [0u8; MAX_ETHER_FRAME];
-                                let mut idle = tokio::time::interval(Duration::from_secs(120));
-                                idle.tick().await;
+                                let mut last_activity = Instant::now();
+                                let mut idle_check = tokio::time::interval(Duration::from_secs(2));
+                                idle_check.tick().await;
 
                                 loop {
                                     tokio::select! {
                                         out = s_rx.recv() => {
                                             let Some((dst_ip, dst_port, payload)) = out else { break; };
+                                            last_activity = Instant::now();
                                             let mut pkt = Vec::with_capacity(10 + payload.len());
                                             pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
                                             pkt.extend_from_slice(&dst_ip.octets());
@@ -986,6 +1011,7 @@ pub fn start_native_engine(
                                         }
                                         inc = udp_sock.recv(&mut recv_buf) => {
                                             let Ok(n) = inc else { break; };
+                                            last_activity = Instant::now();
                                             if n < 10 || recv_buf[2] != 0x00 || recv_buf[3] != 0x01 {
                                                 continue;
                                             }
@@ -1016,11 +1042,12 @@ pub fn start_native_engine(
                                                 let _ = tx_h.send_to_mstcp(ad_handle, &mut ibuf);
                                             }
                                         }
-                                        _ = idle.tick() => {
-                                            if stop_inner.load(Ordering::Relaxed) {
+                                        _ = idle_check.tick() => {
+                                            if stop_inner.load(Ordering::Relaxed)
+                                                || last_activity.elapsed() >= Duration::from_secs(120)
+                                            {
                                                 break;
                                             }
-                                            break;
                                         }
                                     }
                                 }
@@ -1046,6 +1073,7 @@ pub fn start_native_engine(
 
             // Packet capture & rewrite loop (runs on dedicated OS thread for minimal latency)
             let mut proc_mapper = ProcessSocketMapper::new(&proxy_procs_owned, true);
+            let mut direct_proc_mapper = ProcessSocketMapper::new(&direct_procs_owned, true);
             let mut buf = IntermediateBuffer::default();
             let raw_events: Vec<*mut std::ffi::c_void> = event_ptrs_usize
                 .iter()
@@ -1152,29 +1180,43 @@ pub fn start_native_engine(
                                 continue;
                             }
 
+                            // Explicit Direct exceptions (process or IP/domain) bypass VPN at wire speed
+                            if is_syn {
+                                let match_direct_proc = !direct_proc_mapper.is_empty()
+                                    && direct_proc_mapper.matches_tcp(src_ip, src_port);
+                                let match_direct_target = !match_direct_proc
+                                    && direct_targets_for_thread.has_ip_or_domain_rules()
+                                    && direct_targets_for_thread.matches_ip(dst_ip);
+                                if match_direct_proc || match_direct_target {
+                                    driver.send_to_adapter(ad_handle, &mut buf);
+                                    continue;
+                                }
+                            }
+
                             // Direction 3: New SYN from a matched app process OR matching proxy_domains / proxy_ips
-                            let match_by_proc =
-                                !proc_mapper.is_empty() && proc_mapper.matches_tcp(src_ip, src_port);
-                            let match_by_target = is_syn
-                                && !match_by_proc
-                                && targets_for_thread.has_ip_or_domain_rules()
-                                && targets_for_thread.matches_ip(dst_ip)
-                                && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
-                            if is_syn && (match_by_proc || match_by_target) {
-                                let new_nat = nat_table
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut t| t.get_or_insert(src_ip, src_port, dst_ip, dst_port));
-                                if let Some(nat_port) = new_nat {
-                                    if rewrite_tcp_hairpin(
-                                        &mut buf.ibuffer[..pkt_len],
-                                        dst_ip,
-                                        nat_port,
-                                        src_ip,
-                                        relay_port,
-                                    ) {
-                                        driver.send_to_mstcp(ad_handle, &mut buf);
-                                        continue;
+                            if is_syn {
+                                let match_by_proc =
+                                    !proc_mapper.is_empty() && proc_mapper.matches_tcp(src_ip, src_port);
+                                let match_by_target = !match_by_proc
+                                    && targets_for_thread.has_ip_or_domain_rules()
+                                    && targets_for_thread.matches_ip(dst_ip)
+                                    && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
+                                if match_by_proc || match_by_target {
+                                    let new_nat = nat_table
+                                        .lock()
+                                        .ok()
+                                        .and_then(|mut t| t.get_or_insert(src_ip, src_port, dst_ip, dst_port));
+                                    if let Some(nat_port) = new_nat {
+                                        if rewrite_tcp_hairpin(
+                                            &mut buf.ibuffer[..pkt_len],
+                                            dst_ip,
+                                            nat_port,
+                                            src_ip,
+                                            relay_port,
+                                        ) {
+                                            driver.send_to_mstcp(ad_handle, &mut buf);
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -1195,13 +1237,42 @@ pub fn start_native_engine(
                             }
                             if udp_len >= 8 && l4 + udp_len <= pkt_len {
                                 let payload_slice = &buf.ibuffer[l4 + 8..l4 + udp_len];
+
+                                // Explicit Direct exceptions (process, direct DNS, or direct IP/domain) bypass VPN
+                                let match_direct_proc = !direct_proc_mapper.is_empty()
+                                    && direct_proc_mapper.matches_udp(src_ip, src_port);
+                                let match_direct_dns = !match_direct_proc
+                                    && dst_port == 53
+                                    && direct_targets_for_thread.has_domains()
+                                    && parse_dns_qname(payload_slice)
+                                        .map(|q| {
+                                            domain_matches_list(
+                                                &q,
+                                                &direct_targets_for_thread.domain_suffixes,
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                let match_direct_target = !match_direct_proc
+                                    && !match_direct_dns
+                                    && direct_targets_for_thread.has_ip_or_domain_rules()
+                                    && direct_targets_for_thread.matches_ip(dst_ip);
+                                if match_direct_proc || match_direct_dns || match_direct_target {
+                                    driver.send_to_adapter(ad_handle, &mut buf);
+                                    continue;
+                                }
+
                                 let match_by_proc = !proc_mapper.is_empty()
                                     && proc_mapper.matches_udp(src_ip, src_port);
                                 let match_by_dns = !match_by_proc
                                     && dst_port == 53
                                     && targets_for_thread.has_domains()
                                     && parse_dns_qname(payload_slice)
-                                        .map(|q| domain_matches_list(&q, &targets_for_thread.domain_suffixes))
+                                        .map(|q| {
+                                            domain_matches_list(
+                                                &q,
+                                                &targets_for_thread.domain_suffixes,
+                                            )
+                                        })
                                         .unwrap_or(false)
                                     && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
                                 let match_by_target = !match_by_proc

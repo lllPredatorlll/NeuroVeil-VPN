@@ -131,6 +131,97 @@ pub fn get_singbox_bin_path() -> PathBuf {
     dir.join("sing-box.exe")
 }
 
+#[cfg(target_os = "windows")]
+pub fn replace_file_atomic(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    let src_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        last_err = Some(err);
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(35 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("MoveFileExW failed")))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn replace_file_atomic(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    fs::rename(tmp, target)
+}
+
+#[cfg(not(target_os = "android"))]
+fn run_singbox_version_probe(bin: &std::path::Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("version");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("не удалось запустить sing-box: {}", e))?;
+    if !out.status.success() {
+        let stderr_line = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        return Err(format!(
+            "код выхода {:?}{}",
+            out.status.code(),
+            if stderr_line.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", stderr_line)
+            }
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first_line = text
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sing-box")
+        .to_string();
+    Ok(first_line)
+}
+
 pub fn check_singbox_version() -> (bool, String) {
     #[cfg(target_os = "android")]
     {
@@ -142,25 +233,16 @@ pub fn check_singbox_version() -> (bool, String) {
         if !bin.exists() {
             return (false, "Не установлен".to_string());
         }
-        let mut cmd = Command::new(&bin);
-        cmd.arg("version");
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        match cmd.output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let first_line = text
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("sing-box")
-                    .to_string();
-                (true, first_line)
+        // Retry once after a brief delay in case Windows Defender or a transient launch lock interfered
+        for attempt in 0..2 {
+            if let Ok(ver) = run_singbox_version_probe(&bin) {
+                return (true, ver);
             }
-            _ => (false, "Повреждён (переустановите)".to_string()),
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
         }
+        (false, "Повреждён (переустановите)".to_string())
     }
 }
 
@@ -178,18 +260,27 @@ pub fn download_singbox_core() -> Result<String, String> {
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(120))
         .build();
-    // Query latest release from GitHub API (sing-box-lx with native AmneziaWG support)
+    // Query latest release from GitHub API (sing-box-lx with native AmneziaWG support).
+    // Never silently fall back to vanilla SagerNet/sing-box because it lacks with_awg support.
     let api_resp = match agent
         .get("https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest")
         .set("User-Agent", user_agent)
         .call()
     {
         Ok(r) => r,
-        Err(_) => agent
-            .get("https://api.github.com/repos/SagerNet/sing-box/releases/latest")
-            .set("User-Agent", user_agent)
-            .call()
-            .map_err(|e| format!("Ошибка запроса к GitHub API: {}", e))?,
+        Err(first_err) => {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            agent
+                .get("https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest")
+                .set("User-Agent", user_agent)
+                .call()
+                .map_err(|e| {
+                    format!(
+                        "Не удалось получить релиз sing-box-lx с GitHub API ({} / {})",
+                        first_err, e
+                    )
+                })?
+        }
     };
     let release_resp: Value = api_resp
         .into_json()
@@ -227,47 +318,107 @@ pub fn download_singbox_core() -> Result<String, String> {
         .map_err(|e| format!("Ошибка распаковки ZIP: {}", e))?;
 
     let bin_dir = bin_path.parent().unwrap_or(&bin_path);
-    let write_atomic = |target: &std::path::Path, src: &mut dyn std::io::Read, label: &str| -> Result<(), String> {
-        let tmp = target.with_extension(format!("tmp.{}", Uuid::new_v4()));
-        {
-            let mut out_file = fs::File::create(&tmp)
-                .map_err(|e| format!("Не удалось создать {}: {}", label, e))?;
-            std::io::copy(src, &mut out_file)
-                .map_err(|e| format!("Ошибка записи {}: {}", label, e))?;
-            let _ = out_file.sync_all();
+    let _ = fs::create_dir_all(bin_dir);
+    let batch_id = Uuid::new_v4();
+
+    // Stage extracted files into temp paths first, verify the new sing-box binary BEFORE
+    // atomically replacing existing binaries so a failed/corrupted download never breaks the core.
+    let mut staged_exe: Option<PathBuf> = None;
+    let mut staged_dlls: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+
+    let cleanup_staged = |exe: &Option<PathBuf>, dlls: &[(PathBuf, PathBuf, &'static str)]| {
+        if let Some(p) = exe {
+            let _ = fs::remove_file(p);
         }
-        if fs::rename(&tmp, target).is_err() {
-            let res = fs::copy(&tmp, target)
-                .map(|_| ())
-                .map_err(|e| format!("Не удалось обновить {} (возможно процесс запущен): {}", label, e));
-            let _ = fs::remove_file(&tmp);
-            res?;
+        for (tmp, _, _) in dlls {
+            let _ = fs::remove_file(tmp);
         }
+    };
+
+    let write_stage = |tmp: &std::path::Path, src: &mut dyn std::io::Read, label: &str| -> Result<(), String> {
+        let mut out_file = fs::File::create(tmp)
+            .map_err(|e| format!("Не удалось создать временный {}: {}", label, e))?;
+        std::io::copy(src, &mut out_file)
+            .map_err(|e| format!("Ошибка записи {}: {}", label, e))?;
+        let _ = out_file.sync_all();
         Ok(())
     };
 
-    let mut extracted = false;
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+        let mut file = match archive.by_index(i) {
+            Ok(f) => f,
+            Err(e) => {
+                cleanup_staged(&staged_exe, &staged_dlls);
+                return Err(e.to_string());
+            }
+        };
         let name = file.name().to_string();
         if name.ends_with("sing-box.exe") {
-            write_atomic(&bin_path, &mut file, "sing-box.exe")?;
-            extracted = true;
+            let tmp = bin_dir.join(format!("sing-box.tmp.{}.exe", batch_id));
+            if let Err(e) = write_stage(&tmp, &mut file, "sing-box.exe") {
+                cleanup_staged(&staged_exe, &staged_dlls);
+                return Err(e);
+            }
+            staged_exe = Some(tmp);
         } else if name.ends_with("wintun.dll") {
-            let wintun_path = bin_dir.join("wintun.dll");
-            let _ = write_atomic(&wintun_path, &mut file, "wintun.dll");
+            let tmp = bin_dir.join(format!("wintun.tmp.{}.dll", batch_id));
+            if write_stage(&tmp, &mut file, "wintun.dll").is_ok() {
+                staged_dlls.push((tmp, bin_dir.join("wintun.dll"), "wintun.dll"));
+            }
         } else if name.ends_with("libcronet.dll") {
-            let cronet_path = bin_dir.join("libcronet.dll");
-            let _ = write_atomic(&cronet_path, &mut file, "libcronet.dll");
+            let tmp = bin_dir.join(format!("libcronet.tmp.{}.dll", batch_id));
+            if write_stage(&tmp, &mut file, "libcronet.dll").is_ok() {
+                staged_dlls.push((tmp, bin_dir.join("libcronet.dll"), "libcronet.dll"));
+            }
         }
     }
 
-    if !extracted {
+    let Some(tmp_exe) = staged_exe.clone() else {
+        cleanup_staged(&staged_exe, &staged_dlls);
         return Err("В архиве не найден файл sing-box.exe".to_string());
+    };
+
+    // Validate the newly extracted sing-box binary before touching the installed one
+    let staged_ver = match run_singbox_version_probe(&tmp_exe) {
+        Ok(v) => v,
+        Err(first_err) => {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            match run_singbox_version_probe(&tmp_exe) {
+                Ok(v) => v,
+                Err(_) => {
+                    cleanup_staged(&staged_exe, &staged_dlls);
+                    return Err(format!(
+                        "Скачанный sing-box.exe не прошёл проверку запуска ({}). Старое ядро не изменено.",
+                        first_err
+                    ));
+                }
+            }
+        }
+    };
+
+    // Atomically swap DLLs first, then sing-box.exe
+    for (tmp_dll, target_dll, label) in &staged_dlls {
+        if let Err(e) = replace_file_atomic(tmp_dll, target_dll) {
+            let _ = fs::remove_file(tmp_dll);
+            // Non-fatal if wintun/libcronet is locked by another tool, unless sing-box itself fails below
+            eprintln!("[NeuroVeil] Warning replacing {}: {}", label, e);
+        }
     }
 
-    let (_, ver) = check_singbox_version();
-    Ok(ver)
+    if let Err(e) = replace_file_atomic(&tmp_exe, &bin_path) {
+        let _ = fs::remove_file(&tmp_exe);
+        return Err(format!(
+            "Не удалось обновить sing-box.exe (возможно процесс занят): {}",
+            e
+        ));
+    }
+
+    let (ok, ver) = check_singbox_version();
+    if ok {
+        Ok(ver)
+    } else {
+        Ok(staged_ver)
+    }
     }
 }
 
@@ -816,6 +967,10 @@ pub fn write_routing_rulesets(routing: &RoutingConfig) -> Result<(), String> {
     let write_and_sync = |p: &std::path::Path, content: &Value, name: &str| -> Result<(), String> {
         use std::io::Write;
         let data = serde_json::to_string_pretty(content).unwrap_or_default();
+        // Skip rewriting unchanged rulesets so sing-box fsnotify does not reload untouched files
+        if std::fs::read_to_string(p).ok().as_deref() == Some(data.as_str()) {
+            return Ok(());
+        }
         let tmp = p.with_extension(format!("tmp.{}", Uuid::new_v4()));
         {
             let mut f = std::fs::File::create(&tmp)
@@ -824,16 +979,9 @@ pub fn write_routing_rulesets(routing: &RoutingConfig) -> Result<(), String> {
                 .map_err(|e| format!("Не удалось записать {}: {}", name, e))?;
             let _ = f.sync_all();
         }
-        if std::fs::rename(&tmp, p).is_err() {
-            let copy_res = std::fs::copy(&tmp, p);
+        if let Err(e) = replace_file_atomic(&tmp, p) {
             let _ = std::fs::remove_file(&tmp);
-            if copy_res.is_err() {
-                let mut f = std::fs::File::create(p)
-                    .map_err(|e| format!("Не удалось открыть {}: {}", name, e))?;
-                f.write_all(data.as_bytes())
-                    .map_err(|e| format!("Не удалось записать {}: {}", name, e))?;
-                let _ = f.sync_all();
-            }
+            return Err(format!("Не удалось атомарно обновить {}: {}", name, e));
         }
         Ok(())
     };
@@ -1324,14 +1472,10 @@ pub fn desktop_routing_needs_sniff(routing: &RoutingConfig) -> bool {
     if !routing.split_tunneling {
         return false;
     }
-    if routing.mode == "winpkfilter" {
-        return routing.direct_domains.iter().any(|d| !d.trim().is_empty());
-    }
-    if routing.default_outbound == "direct" {
-        routing.proxy_domains.iter().any(|d| !d.trim().is_empty())
-    } else {
-        routing.direct_domains.iter().any(|d| !d.trim().is_empty())
-    }
+    // Both "direct" (only selected via VPN + direct exceptions) and "proxy" (all via VPN + exceptions/overrides)
+    // as well as WinpkFilter mode can use both direct_domains and proxy_domains simultaneously.
+    routing.direct_domains.iter().any(|d| !d.trim().is_empty())
+        || routing.proxy_domains.iter().any(|d| !d.trim().is_empty())
 }
 
 pub fn generate_singbox_config_internal(
@@ -1761,6 +1905,13 @@ pub fn generate_singbox_config_with_bridge(
         inbounds.push(tun_obj);
     }
 
+    // Treat legacy "block" (if any saved from earlier test) safely as "direct"
+    let effective_default_outbound = if routing.default_outbound == "proxy" {
+        "proxy"
+    } else {
+        "direct"
+    };
+
     // 3. Route & DNS rules
     // CRITICAL: On desktop, match TUN DNS gateway (172.19.0.2:53) BEFORE TUN self-loop drop and
     // BEFORE process rules — and match generic port 53 AFTER process rules — so games reusing
@@ -1844,23 +1995,21 @@ pub fn generate_singbox_config_with_bridge(
         }));
     }
 
-    let mut dns_rules = vec![
-        json!({
-            "domain_suffix": [
-                "steamcontent.com",
-                "steamserver.net"
-            ],
-            "server": "dns-direct"
-        }),
-    ];
+    let mut dns_rules = vec![json!({
+        "domain_suffix": [
+            "steamcontent.com",
+            "steamserver.net"
+        ],
+        "server": "dns-direct"
+    })];
 
-    // In WinpkFilter mode, only explicitly listed apps enter sing-box via ProxiFyre;
-    // all other Windows apps bypass both ProxiFyre and sing-box natively.
-    // Therefore sing-box's default outbound must always be "proxy" (while direct_domains /
+    // In WinpkFilter mode, only explicitly listed apps/domains/IPs enter sing-box via our Rust engine;
+    // all other Windows apps bypass both WinpkFilter and sing-box natively.
+    // Therefore sing-box's default outbound in WinpkFilter stays "proxy" (while direct_domains /
     // direct_ips / bypass_lan still route direct inside proxied apps).
     let final_target = if routing.mode == "winpkfilter" {
         "proxy"
-    } else if routing.split_tunneling && routing.default_outbound == "direct" {
+    } else if routing.split_tunneling && effective_default_outbound == "direct" {
         "direct"
     } else {
         "proxy"
@@ -1985,25 +2134,45 @@ pub fn generate_singbox_config_with_bridge(
         let proxy_path_str = get_rules_proxy_path().to_string_lossy().to_string();
         let proxy_ip_path_str = get_rules_proxy_ip_path().to_string_lossy().to_string();
 
-        // Process rulesets run BEFORE generic port-53 hijack and sniff so explicit game/app processes
-        // (e.g. Tanki.exe, Discord.exe) match with 0ms overhead and cannot trigger sing-box #4199.
-        route_rules.push(json!({
-            "rule_set": "direct-proc-rules",
-            "outbound": "direct"
-        }));
-        route_rules.push(json!({
-            "rule_set": "proxy-proc-rules",
-            "outbound": "proxy"
-        }));
-        route_rules.push(json!({
-            "rule_set": "proxy-proc-ip-rules",
-            "outbound": "proxy"
-        }));
+        let has_direct_domain_or_ip = routing.split_tunneling
+            && (routing.direct_domains.iter().any(|d| !d.trim().is_empty())
+                || routing.direct_ips.iter().any(|ip| !ip.trim().is_empty()));
+        let has_proxy_domain_or_ip = routing.split_tunneling
+            && (routing.proxy_domains.iter().any(|d| !d.trim().is_empty())
+                || routing.proxy_ips.iter().any(|ip| !ip.trim().is_empty()));
+        let whitelist_mode =
+            routing.mode != "winpkfilter" && routing.split_tunneling && final_target == "direct";
+        let all_vpn_mode =
+            routing.mode != "winpkfilter" && routing.split_tunneling && final_target == "proxy";
+
+        // Fast-path process rules when no conflicting domain/IP override exists;
+        // when the user configured exceptions (e.g. `.ru` direct inside proxied `chrome.exe`,
+        // or `youtube.com` proxy inside direct `chrome.exe`), evaluate sniff + domain/IP rules
+        // BEFORE the opposite process rule so exceptions always work as expected!
+        let defer_direct_proc_for_proxy_override = all_vpn_mode && has_proxy_domain_or_ip;
+        let defer_proxy_proc_for_direct_override =
+            (whitelist_mode || routing.mode == "winpkfilter") && has_direct_domain_or_ip;
+
+        if !defer_direct_proc_for_proxy_override {
+            route_rules.push(json!({
+                "rule_set": "direct-proc-rules",
+                "outbound": "direct"
+            }));
+        }
+        if !defer_proxy_proc_for_direct_override {
+            route_rules.push(json!({
+                "rule_set": "proxy-proc-rules",
+                "outbound": "proxy"
+            }));
+            route_rules.push(json!({
+                "rule_set": "proxy-proc-ip-rules",
+                "outbound": "proxy"
+            }));
+        }
+
         // In whitelist mode (default_outbound == "direct"), do NOT hijack arbitrary external
         // port-53 DNS servers used by non-tunneled apps (ISP, corporate, game resolvers).
         // System/browser DNS sent to TUN gateway 172.19.0.2:53 is still hijacked above.
-        let whitelist_mode =
-            routing.mode != "winpkfilter" && routing.split_tunneling && final_target == "direct";
         if !whitelist_mode {
             route_rules.push(json!({
                 "port": 53,
@@ -2046,41 +2215,99 @@ pub fn generate_singbox_config_with_bridge(
             ],
             "outbound": "direct"
         }));
-        route_rules.push(json!({
-            "rule_set": "direct-rules",
-            "outbound": "direct"
-        }));
-        route_rules.push(json!({
-            "rule_set": "direct-ip-rules",
-            "outbound": "direct"
-        }));
-        route_rules.push(json!({
-            "rule_set": "proxy-rules",
-            "outbound": "proxy"
-        }));
-        route_rules.push(json!({
-            "rule_set": "proxy-ip-rules",
-            "outbound": "proxy"
-        }));
+
+        if all_vpn_mode {
+            // In "All traffic via VPN (except Direct)": explicit proxy domain/IP overrides run BEFORE direct rules
+            route_rules.push(json!({
+                "rule_set": "proxy-rules",
+                "outbound": "proxy"
+            }));
+            route_rules.push(json!({
+                "rule_set": "proxy-ip-rules",
+                "outbound": "proxy"
+            }));
+            if defer_direct_proc_for_proxy_override {
+                route_rules.push(json!({
+                    "rule_set": "direct-proc-rules",
+                    "outbound": "direct"
+                }));
+            }
+            route_rules.push(json!({
+                "rule_set": "direct-rules",
+                "outbound": "direct"
+            }));
+            route_rules.push(json!({
+                "rule_set": "direct-ip-rules",
+                "outbound": "direct"
+            }));
+        } else {
+            // In "Only selected via VPN (+ Direct exceptions)" & WinpkFilter:
+            // explicit direct domain/IP exceptions run BEFORE proxy process/domain rules
+            route_rules.push(json!({
+                "rule_set": "direct-rules",
+                "outbound": "direct"
+            }));
+            route_rules.push(json!({
+                "rule_set": "direct-ip-rules",
+                "outbound": "direct"
+            }));
+            if defer_proxy_proc_for_direct_override {
+                route_rules.push(json!({
+                    "rule_set": "proxy-proc-rules",
+                    "outbound": "proxy"
+                }));
+                route_rules.push(json!({
+                    "rule_set": "proxy-proc-ip-rules",
+                    "outbound": "proxy"
+                }));
+            }
+            route_rules.push(json!({
+                "rule_set": "proxy-rules",
+                "outbound": "proxy"
+            }));
+            route_rules.push(json!({
+                "rule_set": "proxy-ip-rules",
+                "outbound": "proxy"
+            }));
+        }
 
         // DNS rules reference ONLY the IP-free rulesets (never *-ip-rules), preventing sing-box 1.14
         // from activating legacy address filtering and rejecting unrelated DNS responses.
-        dns_rules.push(json!({
-            "rule_set": "direct-proc-rules",
-            "server": "dns-direct"
-        }));
-        dns_rules.push(json!({
-            "rule_set": "proxy-proc-rules",
-            "server": "dns-remote"
-        }));
-        dns_rules.push(json!({
-            "rule_set": "direct-rules",
-            "server": "dns-direct"
-        }));
-        dns_rules.push(json!({
-            "rule_set": "proxy-rules",
-            "server": "dns-remote"
-        }));
+        if all_vpn_mode {
+            dns_rules.push(json!({
+                "rule_set": "proxy-rules",
+                "server": "dns-remote"
+            }));
+            dns_rules.push(json!({
+                "rule_set": "direct-proc-rules",
+                "server": "dns-direct"
+            }));
+            dns_rules.push(json!({
+                "rule_set": "direct-rules",
+                "server": "dns-direct"
+            }));
+            dns_rules.push(json!({
+                "rule_set": "proxy-proc-rules",
+                "server": "dns-remote"
+            }));
+        } else {
+            dns_rules.push(json!({
+                "rule_set": "direct-proc-rules",
+                "server": "dns-direct"
+            }));
+            dns_rules.push(json!({
+                "rule_set": "direct-rules",
+                "server": "dns-direct"
+            }));
+            dns_rules.push(json!({
+                "rule_set": "proxy-proc-rules",
+                "server": "dns-remote"
+            }));
+            dns_rules.push(json!({
+                "rule_set": "proxy-rules",
+                "server": "dns-remote"
+            }));
+        }
 
         outbounds.push(json!({
             "type": "selector",
@@ -2439,16 +2666,21 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             }
 
             if routing.split_tunneling {
-                if routing.default_outbound == "direct" {
+                if routing.default_outbound != "proxy" {
                     if !proxy_pkgs.is_empty()
                         && routing.proxy_domains.is_empty()
                         && routing.proxy_ips.is_empty()
+                        && routing.direct_domains.is_empty()
+                        && routing.direct_ips.is_empty()
                     {
                         tun_map.insert("include_package".to_string(), json!(proxy_pkgs));
                     } else if !direct_pkgs.is_empty() {
                         tun_map.insert("exclude_package".to_string(), json!(direct_pkgs));
                     }
-                } else if !direct_pkgs.is_empty() {
+                } else if !direct_pkgs.is_empty()
+                    && routing.proxy_domains.is_empty()
+                    && routing.proxy_ips.is_empty()
+                {
                     tun_map.insert("exclude_package".to_string(), json!(direct_pkgs));
                 }
             }
@@ -3041,13 +3273,11 @@ pub fn generate_multi_singbox_config(
         "server": "dns-direct"
     })];
 
-    // In WinpkFilter mode, only explicitly listed apps enter sing-box via ProxiFyre;
-    // all other Windows apps bypass both ProxiFyre and sing-box natively.
-    // Therefore sing-box's default outbound must always be "proxy" (while direct_domains /
-    // direct_ips / bypass_lan still route direct inside proxied apps).
+    // In WinpkFilter mode, only explicitly listed apps enter sing-box via our Rust engine;
+    // all other Windows apps bypass both WinpkFilter and sing-box natively.
     let final_target = if routing.mode == "winpkfilter" {
         "proxy"
-    } else if routing.split_tunneling && routing.default_outbound == "direct" {
+    } else if routing.split_tunneling && routing.default_outbound != "proxy" {
         "direct"
     } else {
         "proxy"

@@ -3,7 +3,8 @@ use crate::models::{
     is_veil_protocol, strip_ip_brackets, BridgeClientConfig, CreateBridgeClientRequest,
     DeployResult, GeneratedSshKeyPair, VpnProfile, VpsAdminState, VpsConsoleExecResult,
     VpsContainerInfo, VpsCredentials, VpsLiveProfileStat, VpsLiveProfileTarget,
-    VpsMultiProtocolGroup, VpsSshKeyInfo, VpsSshLoginEntry,
+    VpsMultiProtocolGroup, VpsSshKeyInfo, VpsSshLoginEntry, VpsTrafficFilterCheckResult,
+    VpsTrafficFilterConfig, VpsTrafficFilterStatus,
 };
 use crate::singbox::{build_awg_conf, build_bridge_exit_nodes, build_profile_uri, urlencoding};
 use base64::Engine as _;
@@ -4674,7 +4675,7 @@ fi
 rm -f /usr/local/bin/neuroveil-block-ru.sh
 rm -f /etc/systemd/system/neuroveil-block-ru.service
 rm -f /etc/cron.d/neuroveil-block-ru
-rm -f /opt/neuroveil/block_ru.enabled /opt/neuroveil/geoip-ru.srs /opt/neuroveil/ru-ipv4.zone /opt/neuroveil/ru-ipv6.zone
+rm -f /opt/neuroveil/block_ru.enabled /opt/neuroveil/geoip-ru.srs /opt/neuroveil/ru-ipv4.zone /opt/neuroveil/ru-ipv6.zone /opt/neuroveil/traffic-filter.json /opt/neuroveil/allow-ips.list /opt/neuroveil/allow-domains.list /opt/neuroveil/custom-block-ips.list /opt/neuroveil/custom-block-domains.list
 rm -f /etc/sysctl.d/99-neuroveil-vpn.conf
 rm -f /etc/sysctl.d/99-neuroveil-antisleep.conf
 rm -f /etc/sysctl.d/99-aegis-vpn.conf
@@ -9091,9 +9092,148 @@ pub async fn set_vps_antisleep(
     }
 }
 
-fn patch_singbox_config_block_ru(
+const DEFAULT_REGIONAL_DOMAIN_SUFFIXES: &[&str] = &[
+    ".ru",
+    ".xn--p1ai",
+    ".su",
+    "vk.com",
+    "vk.me",
+    "vk.cc",
+    "vkuservideo.net",
+    "vkusercdn.net",
+    "vk-cdn.net",
+    "userapi.com",
+    "mycdn.me",
+    "yandex.net",
+    "yandex.com",
+    "yandex.by",
+    "yandex.kz",
+    "yastatic.net",
+    "yandexcloud.net",
+    "wbstatic.net",
+    "wildberries.by",
+    "ozon.com",
+    "ozonusercontent.com",
+    "avito.st",
+    "2gis.com",
+    "sberbank.com",
+    "tinkoff.com",
+    "gosuslugi.com",
+    "rt.com",
+];
+
+fn sanitize_filter_domain_entry(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+        s = rest.to_string();
+    }
+    if let Some((host_part, _)) = s.split_once('/') {
+        s = host_part.to_string();
+    }
+    if let Some((host_part, _)) = s.split_once(':') {
+        s = host_part.to_string();
+    }
+    let clean = s.trim().trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.').to_string();
+    if clean.is_empty() || clean.len() > 253 {
+        return None;
+    }
+    if !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+        return None;
+    }
+    Some(clean)
+}
+
+fn sanitize_filter_domains(raw_list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw_list {
+        for part in item.split(|c: char| c == '\n' || c == '\r' || c == ',' || c == ';' || c.is_whitespace()) {
+            if let Some(d) = sanitize_filter_domain_entry(part) {
+                if seen.insert(d.clone()) {
+                    out.push(d);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_filter_ip_cidr(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if let Some((ip_part, mask_part)) = s.split_once('/') {
+        let ip: std::net::IpAddr = ip_part.trim().parse().ok()?;
+        let prefix: u8 = mask_part.trim().parse().ok()?;
+        let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix > max_prefix {
+            return None;
+        }
+        Some(format!("{}/{}", ip, prefix))
+    } else {
+        let ip: std::net::IpAddr = s.parse().ok()?;
+        let prefix = if ip.is_ipv4() { 32 } else { 128 };
+        Some(format!("{}/{}", ip, prefix))
+    }
+}
+
+fn sanitize_filter_ips(raw_list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw_list {
+        for part in item.split(|c: char| c == '\n' || c == '\r' || c == ',' || c == ';' || c.is_whitespace()) {
+            if let Some(cidr) = sanitize_filter_ip_cidr(part) {
+                if seen.insert(cidr.clone()) {
+                    out.push(cidr);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_traffic_filter_config(cfg: &VpsTrafficFilterConfig) -> VpsTrafficFilterConfig {
+    VpsTrafficFilterConfig {
+        enabled: cfg.enabled,
+        enable_kernel_ipset: cfg.enable_kernel_ipset,
+        enable_geoip: cfg.enable_geoip,
+        enable_domains: cfg.enable_domains,
+        allow_domains: sanitize_filter_domains(&cfg.allow_domains),
+        allow_ips: sanitize_filter_ips(&cfg.allow_ips),
+        custom_block_domains: sanitize_filter_domains(&cfg.custom_block_domains),
+        custom_block_ips: sanitize_filter_ips(&cfg.custom_block_ips),
+    }
+}
+
+fn domain_matches_suffix_list(domain: &str, list: &[String]) -> bool {
+    let h = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    list.iter().any(|item| {
+        let d = item.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+        !d.is_empty() && (h == d || h.ends_with(&format!(".{}", d)))
+    })
+}
+
+fn domain_matches_default_regional(domain: &str) -> bool {
+    let h = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    DEFAULT_REGIONAL_DOMAIN_SUFFIXES.iter().any(|item| {
+        let d = item.trim_start_matches('.');
+        h == d || h.ends_with(&format!(".{}", d))
+    })
+}
+
+fn patch_singbox_config_traffic_filter(
     cfg: &mut serde_json::Value,
-    enable: bool,
+    filter: &VpsTrafficFilterConfig,
     srs_path: Option<&str>,
 ) {
     let Some(root) = cfg.as_object_mut() else {
@@ -9111,7 +9251,7 @@ fn patch_singbox_config_block_ru(
         route_obj.insert("final".to_string(), json!("direct"));
     }
 
-    // 1. Clean any previously injected NeuroVeil RU-block rules (idempotent)
+    // 1. Clean any previously injected NeuroVeil filter rules (both legacy and inline rule_set tags)
     let mut existing_rules: Vec<serde_json::Value> = route_obj
         .get("rules")
         .and_then(|v| v.as_array())
@@ -9119,19 +9259,28 @@ fn patch_singbox_config_block_ru(
         .unwrap_or_default();
 
     existing_rules.retain(|r| {
+        let has_managed_rs = r
+            .get("rule_set")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|x| {
+                    x.as_str()
+                        .map(|s| s == "geoip-ru" || s.starts_with("nv-filter-"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if has_managed_rs {
+            return false;
+        }
         let action = r.get("action").and_then(|v| v.as_str()).unwrap_or("");
         if action == "reject" {
-            let is_ru_domain = r
+            let is_legacy_domain = r
                 .get("domain_suffix")
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().any(|x| x.as_str() == Some(".xn--p1ai")))
                 .unwrap_or(false);
-            let is_ru_geoip = r
-                .get("rule_set")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().any(|x| x.as_str() == Some("geoip-ru")))
-                .unwrap_or(false);
-            if is_ru_domain || is_ru_geoip {
+            if is_legacy_domain {
                 return false;
             }
         }
@@ -9144,50 +9293,116 @@ fn patch_singbox_config_block_ru(
         true
     });
 
-    // 2. Clean any previously injected geoip-ru rule_set
+    // 2. Clean any previously injected managed rule_sets
     let mut existing_sets: Vec<serde_json::Value> = route_obj
         .get("rule_set")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    existing_sets.retain(|rs| rs.get("tag").and_then(|v| v.as_str()) != Some("geoip-ru"));
+    existing_sets.retain(|rs| {
+        rs.get("tag")
+            .and_then(|v| v.as_str())
+            .map(|tag| tag != "geoip-ru" && !tag.starts_with("nv-filter-"))
+            .unwrap_or(true)
+    });
 
-    if enable {
-        let mut prefix_rules: Vec<serde_json::Value> = vec![
-            json!({
-                "action": "sniff",
-                "timeout": "100ms"
-            }),
-            json!({
-                "domain_suffix": [
-                    ".ru", ".xn--p1ai", ".su",
-                    "vk.com", "vk.me", "vk.cc", "vkuservideo.net", "vkusercdn.net", "vk-cdn.net", "userapi.com", "mycdn.me",
-                    "yandex.net", "yandex.com", "yandex.by", "yandex.kz", "yastatic.net", "yandexcloud.net",
-                    "wbstatic.net", "wildberries.by", "ozon.com", "ozonusercontent.com", "avito.st",
-                    "2gis.com", "sberbank.com", "tinkoff.com", "gosuslugi.com", "rt.com"
-                ],
-                "action": "reject"
-            }),
-        ];
-        if let Some(p) = srs_path {
+    if filter.enabled {
+        let mut prefix_rules: Vec<serde_json::Value> = vec![json!({
+            "action": "sniff",
+            "timeout": "100ms"
+        })];
+
+        // A. Domain exceptions (route direct BEFORE any domain/IP reject)
+        if !filter.allow_domains.is_empty() {
             prefix_rules.push(json!({
-                "action": "resolve"
+                "rule_set": ["nv-filter-allow-domains"],
+                "outbound": "direct"
             }));
+            existing_sets.push(json!({
+                "type": "inline",
+                "tag": "nv-filter-allow-domains",
+                "rules": [{ "domain_suffix": filter.allow_domains }]
+            }));
+        }
+
+        // B. Domain blocks (default regional domains + custom blocked domains)
+        let mut block_domains: Vec<String> = Vec::new();
+        if filter.enable_domains {
+            block_domains.extend(DEFAULT_REGIONAL_DOMAIN_SUFFIXES.iter().map(|s| s.to_string()));
+        }
+        for cd in &filter.custom_block_domains {
+            if !block_domains.iter().any(|x| x.eq_ignore_ascii_case(cd)) {
+                block_domains.push(cd.clone());
+            }
+        }
+        if !block_domains.is_empty() {
             prefix_rules.push(json!({
-                "rule_set": ["geoip-ru"],
+                "rule_set": ["nv-filter-block-domains"],
                 "action": "reject"
             }));
             existing_sets.push(json!({
-                "type": "local",
-                "tag": "geoip-ru",
-                "format": "binary",
-                "path": p
+                "type": "inline",
+                "tag": "nv-filter-block-domains",
+                "rules": [{ "domain_suffix": block_domains }]
             }));
         }
+
+        // C. Resolve domains before IP/GeoIP matching
+        let need_ip_phase = (filter.enable_geoip && srs_path.is_some())
+            || !filter.allow_ips.is_empty()
+            || !filter.custom_block_ips.is_empty();
+        if need_ip_phase {
+            prefix_rules.push(json!({ "action": "resolve" }));
+        }
+
+        // D. IP/CIDR exceptions (route direct BEFORE GeoIP & custom IP reject)
+        if !filter.allow_ips.is_empty() {
+            prefix_rules.push(json!({
+                "rule_set": ["nv-filter-allow-ips"],
+                "outbound": "direct"
+            }));
+            existing_sets.push(json!({
+                "type": "inline",
+                "tag": "nv-filter-allow-ips",
+                "rules": [{ "ip_cidr": filter.allow_ips }]
+            }));
+        }
+
+        // E. Custom IP/CIDR blocks
+        if !filter.custom_block_ips.is_empty() {
+            prefix_rules.push(json!({
+                "rule_set": ["nv-filter-block-ips"],
+                "action": "reject"
+            }));
+            existing_sets.push(json!({
+                "type": "inline",
+                "tag": "nv-filter-block-ips",
+                "rules": [{ "ip_cidr": filter.custom_block_ips }]
+            }));
+        }
+
+        // F. GeoIP binary rule_set
+        if filter.enable_geoip {
+            if let Some(p) = srs_path {
+                prefix_rules.push(json!({
+                    "rule_set": ["geoip-ru"],
+                    "action": "reject"
+                }));
+                existing_sets.push(json!({
+                    "type": "local",
+                    "tag": "geoip-ru",
+                    "format": "binary",
+                    "path": p
+                }));
+            }
+        }
+
         prefix_rules.extend(existing_rules);
         route_obj.insert("rules".to_string(), serde_json::Value::Array(prefix_rules));
         if !existing_sets.is_empty() {
             route_obj.insert("rule_set".to_string(), serde_json::Value::Array(existing_sets));
+        } else {
+            route_obj.remove("rule_set");
         }
     } else {
         route_obj.insert("rules".to_string(), serde_json::Value::Array(existing_rules));
@@ -9508,14 +9723,26 @@ ACTION="${1:-apply}"
 ZONE_DIR="/opt/neuroveil"
 ZONE_V4="$ZONE_DIR/ru-ipv4.zone"
 ZONE_V6="$ZONE_DIR/ru-ipv6.zone"
+ALLOW_IPS="$ZONE_DIR/allow-ips.list"
+ALLOW_DOMAINS="$ZONE_DIR/allow-domains.list"
+CUSTOM_BLOCK_IPS="$ZONE_DIR/custom-block-ips.list"
+CUSTOM_BLOCK_DOMAINS="$ZONE_DIR/custom-block-domains.list"
+
 SET_V4="neuroveil_ru"
 SET_V4_TMP="neuroveil_ru_tmp"
 SET_V6="neuroveil_ru6"
 SET_V6_TMP="neuroveil_ru6_tmp"
+SET_ALLOW_V4="neuroveil_allow"
+SET_ALLOW_V4_TMP="neuroveil_allow_tmp"
+SET_ALLOW_V6="neuroveil_allow6"
+SET_ALLOW_V6_TMP="neuroveil_allow6_tmp"
 
 remove_rules() {
     if command -v iptables >/dev/null 2>&1; then
         for CHAIN in OUTPUT FORWARD; do
+            while iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V4" dst -j ACCEPT 2>/dev/null; do
+                iptables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V4" dst -j ACCEPT 2>/dev/null || break
+            done
             while iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do
                 iptables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || break
             done
@@ -9523,16 +9750,18 @@ remove_rules() {
     fi
     if command -v ip6tables >/dev/null 2>&1; then
         for CHAIN in OUTPUT FORWARD; do
+            while ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V6" dst -j ACCEPT 2>/dev/null; do
+                ip6tables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V6" dst -j ACCEPT 2>/dev/null || break
+            done
             while ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do
                 ip6tables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || break
             done
         done
     fi
     if command -v ipset >/dev/null 2>&1; then
-        ipset destroy "$SET_V4_TMP" 2>/dev/null || true
-        ipset destroy "$SET_V4" 2>/dev/null || true
-        ipset destroy "$SET_V6_TMP" 2>/dev/null || true
-        ipset destroy "$SET_V6" 2>/dev/null || true
+        for S in "$SET_ALLOW_V4_TMP" "$SET_ALLOW_V4" "$SET_ALLOW_V6_TMP" "$SET_ALLOW_V6" "$SET_V4_TMP" "$SET_V4" "$SET_V6_TMP" "$SET_V6"; do
+            ipset destroy "$S" 2>/dev/null || true
+        done
     fi
     echo "KERNEL_RU_REMOVED"
 }
@@ -9559,6 +9788,84 @@ fi
 
 if ! command -v ipset >/dev/null 2>&1 || ! command -v iptables >/dev/null 2>&1; then
     echo "KERNEL_RU_NO_IPSET"
+    exit 0
+fi
+
+resolve_domains_v4() {
+    FILE="$1"
+    [ -f "$FILE" ] || return 0
+    while IFS= read -r DOM || [ -n "$DOM" ]; do
+        DOM="$(printf '%s' "$DOM" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$DOM" ] && continue
+        case "$DOM" in \#*) continue ;; esac
+        if command -v getent >/dev/null 2>&1; then
+            getent ahostsv4 "$DOM" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | sort -u || true
+        elif command -v dig >/dev/null 2>&1; then
+            dig +short A "$DOM" 2>/dev/null | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | sort -u || true
+        fi
+    done < "$FILE" | grep -Ev '^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' | sort -u || true
+}
+
+resolve_domains_v6() {
+    FILE="$1"
+    [ -f "$FILE" ] || return 0
+    while IFS= read -r DOM || [ -n "$DOM" ]; do
+        DOM="$(printf '%s' "$DOM" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$DOM" ] && continue
+        case "$DOM" in \#*) continue ;; esac
+        if command -v getent >/dev/null 2>&1; then
+            getent ahostsv6 "$DOM" 2>/dev/null | awk '{print $1}' | grep -E '^[0-9a-fA-F:]+$' | grep ':' | sort -u || true
+        elif command -v dig >/dev/null 2>&1; then
+            dig +short AAAA "$DOM" 2>/dev/null | grep -E '^[0-9a-fA-F:]+$' | grep ':' | sort -u || true
+        fi
+    done < "$FILE" | grep -Ev '^(::1|fe80:|fc00:|fd00:)' | sort -u || true
+}
+
+build_allow_sets() {
+    ALLOW_V4_LIST="$ZONE_DIR/.allow_v4.merged"
+    ALLOW_V6_LIST="$ZONE_DIR/.allow_v6.merged"
+    : > "$ALLOW_V4_LIST"
+    : > "$ALLOW_V6_LIST"
+    if [ -f "$ALLOW_IPS" ]; then
+        grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' "$ALLOW_IPS" >> "$ALLOW_V4_LIST" 2>/dev/null || true
+        grep -E '^[0-9a-fA-F:]+(/[0-9]{1,3})?$' "$ALLOW_IPS" | grep ':' >> "$ALLOW_V6_LIST" 2>/dev/null || true
+    fi
+    resolve_domains_v4 "$ALLOW_DOMAINS" >> "$ALLOW_V4_LIST" || true
+    resolve_domains_v6 "$ALLOW_DOMAINS" >> "$ALLOW_V6_LIST" || true
+    sort -u "$ALLOW_V4_LIST" -o "$ALLOW_V4_LIST" 2>/dev/null || true
+    sort -u "$ALLOW_V6_LIST" -o "$ALLOW_V6_LIST" 2>/dev/null || true
+
+    ipset create "$SET_ALLOW_V4" hash:net family inet hashsize 1024 maxelem 16384 -exist 2>/dev/null || true
+    ipset destroy "$SET_ALLOW_V4_TMP" 2>/dev/null || true
+    {
+        echo "create $SET_ALLOW_V4_TMP hash:net family inet hashsize 1024 maxelem 16384"
+        sed "s/^/add $SET_ALLOW_V4_TMP /" "$ALLOW_V4_LIST"
+    } | ipset restore -! 2>/dev/null || true
+    ipset swap "$SET_ALLOW_V4_TMP" "$SET_ALLOW_V4" 2>/dev/null || true
+    ipset destroy "$SET_ALLOW_V4_TMP" 2>/dev/null || true
+    ALLOW_V4_CNT="$(wc -l < "$ALLOW_V4_LIST" 2>/dev/null | tr -d ' ')"
+
+    ALLOW_V6_CNT=0
+    if command -v ip6tables >/dev/null 2>&1; then
+        if ipset create "$SET_ALLOW_V6" hash:net family inet6 hashsize 1024 maxelem 16384 -exist 2>/dev/null; then
+            ipset destroy "$SET_ALLOW_V6_TMP" 2>/dev/null || true
+            {
+                echo "create $SET_ALLOW_V6_TMP hash:net family inet6 hashsize 1024 maxelem 16384"
+                sed "s/^/add $SET_ALLOW_V6_TMP /" "$ALLOW_V6_LIST"
+            } | ipset restore -! 2>/dev/null || true
+            ipset swap "$SET_ALLOW_V6_TMP" "$SET_ALLOW_V6" 2>/dev/null || true
+            ipset destroy "$SET_ALLOW_V6_TMP" 2>/dev/null || true
+            ALLOW_V6_CNT="$(wc -l < "$ALLOW_V6_LIST" 2>/dev/null | tr -d ' ')"
+        fi
+    fi
+    rm -f "$ALLOW_V4_LIST" "$ALLOW_V6_LIST"
+}
+
+if [ "$ACTION" = "refresh-exceptions" ]; then
+    if ipset list -n "$SET_V4" >/dev/null 2>&1; then
+        build_allow_sets
+        echo "KERNEL_ALLOW_OK v4=${ALLOW_V4_CNT:-0} v6=${ALLOW_V6_CNT:-0}"
+    fi
     exit 0
 fi
 
@@ -9623,46 +9930,75 @@ if [ "$NEED_DL_V6" = "1" ]; then
     download_v6 || true
 fi
 
-V4_CNT=0
-if [ -f "$ZONE_V4" ]; then
-    V4_CNT="$(wc -l < "$ZONE_V4" 2>/dev/null | tr -d ' ')"
+V4_MERGED="$ZONE_DIR/.block_v4.merged"
+: > "$V4_MERGED"
+[ -f "$ZONE_V4" ] && cat "$ZONE_V4" >> "$V4_MERGED"
+if [ -f "$CUSTOM_BLOCK_IPS" ]; then
+    grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' "$CUSTOM_BLOCK_IPS" >> "$V4_MERGED" 2>/dev/null || true
 fi
-if [ "${V4_CNT:-0}" -lt 500 ]; then
+resolve_domains_v4 "$CUSTOM_BLOCK_DOMAINS" >> "$V4_MERGED" || true
+sort -u "$V4_MERGED" -o "$V4_MERGED" 2>/dev/null || true
+
+V4_CNT="$(wc -l < "$V4_MERGED" 2>/dev/null | tr -d ' ')"
+if [ "${V4_CNT:-0}" -lt 1 ]; then
+    rm -f "$V4_MERGED"
     echo "KERNEL_RU_NO_ZONE"
     exit 0
 fi
 
-ipset create "$SET_V4" hash:net family inet hashsize 4096 maxelem 65536 -exist 2>/dev/null || { echo "KERNEL_RU_NO_MOD"; exit 0; }
+ipset create "$SET_V4" hash:net family inet hashsize 4096 maxelem 65536 -exist 2>/dev/null || { rm -f "$V4_MERGED"; echo "KERNEL_RU_NO_MOD"; exit 0; }
 ipset destroy "$SET_V4_TMP" 2>/dev/null || true
 {
     echo "create $SET_V4_TMP hash:net family inet hashsize 4096 maxelem 65536"
-    sed "s/^/add $SET_V4_TMP /" "$ZONE_V4"
+    sed "s/^/add $SET_V4_TMP /" "$V4_MERGED"
 } | ipset restore -!
 ipset swap "$SET_V4_TMP" "$SET_V4"
 ipset destroy "$SET_V4_TMP" 2>/dev/null || true
+rm -f "$V4_MERGED"
 
+build_allow_sets
+
+# Enforce strict iptables ordering: Position 1 = ACCEPT allowlist, Position 2 = REJECT blocklist
 for CHAIN in OUTPUT FORWARD; do
-    if ! iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; then
-        iptables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || { echo "KERNEL_RU_NO_IPT"; exit 0; }
-    fi
+    while iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V4" dst -j ACCEPT 2>/dev/null; do
+        iptables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V4" dst -j ACCEPT 2>/dev/null || break
+    done
+    while iptables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do
+        iptables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || break
+    done
+    iptables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_V4" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null || { echo "KERNEL_RU_NO_IPT"; exit 0; }
+    iptables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V4" dst -j ACCEPT 2>/dev/null || true
 done
 
 V6_CNT=0
-if [ -f "$ZONE_V6" ] && command -v ip6tables >/dev/null 2>&1; then
-    V6_CNT="$(wc -l < "$ZONE_V6" 2>/dev/null | tr -d ' ')"
-    if [ "${V6_CNT:-0}" -ge 50 ]; then
+if command -v ip6tables >/dev/null 2>&1; then
+    V6_MERGED="$ZONE_DIR/.block_v6.merged"
+    : > "$V6_MERGED"
+    [ -f "$ZONE_V6" ] && cat "$ZONE_V6" >> "$V6_MERGED"
+    if [ -f "$CUSTOM_BLOCK_IPS" ]; then
+        grep -E '^[0-9a-fA-F:]+(/[0-9]{1,3})?$' "$CUSTOM_BLOCK_IPS" | grep ':' >> "$V6_MERGED" 2>/dev/null || true
+    fi
+    resolve_domains_v6 "$CUSTOM_BLOCK_DOMAINS" >> "$V6_MERGED" || true
+    sort -u "$V6_MERGED" -o "$V6_MERGED" 2>/dev/null || true
+    V6_CNT="$(wc -l < "$V6_MERGED" 2>/dev/null | tr -d ' ')"
+    if [ "${V6_CNT:-0}" -ge 1 ]; then
         if ipset create "$SET_V6" hash:net family inet6 hashsize 2048 maxelem 65536 -exist 2>/dev/null; then
             ipset destroy "$SET_V6_TMP" 2>/dev/null || true
             {
                 echo "create $SET_V6_TMP hash:net family inet6 hashsize 2048 maxelem 65536"
-                sed "s/^/add $SET_V6_TMP /" "$ZONE_V6"
+                sed "s/^/add $SET_V6_TMP /" "$V6_MERGED"
             } | ipset restore -! 2>/dev/null || true
             ipset swap "$SET_V6_TMP" "$SET_V6" 2>/dev/null || true
             ipset destroy "$SET_V6_TMP" 2>/dev/null || true
             for CHAIN in OUTPUT FORWARD; do
-                if ! ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; then
-                    ip6tables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
-                fi
+                while ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V6" dst -j ACCEPT 2>/dev/null; do
+                    ip6tables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V6" dst -j ACCEPT 2>/dev/null || break
+                done
+                while ip6tables -C "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do
+                    ip6tables -D "$CHAIN" -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || break
+                done
+                ip6tables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_V6" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null || true
+                ip6tables -I "$CHAIN" 1 -m conntrack --ctstate NEW -m set --match-set "$SET_ALLOW_V6" dst -j ACCEPT 2>/dev/null || true
             done
         else
             V6_CNT=0
@@ -9670,27 +10006,240 @@ if [ -f "$ZONE_V6" ] && command -v ip6tables >/dev/null 2>&1; then
     else
         V6_CNT=0
     fi
+    rm -f "$V6_MERGED"
 fi
 
-echo "KERNEL_RU_OK v4=$V4_CNT v6=$V6_CNT"
+echo "KERNEL_RU_OK v4=$V4_CNT v6=$V6_CNT allow_v4=${ALLOW_V4_CNT:-0} allow_v6=${ALLOW_V6_CNT:-0}"
 "#
 }
 
-async fn apply_vps_block_ru_on_session(
+async fn load_vps_traffic_filter_config_on_session(
+    sess: &Handle<SshClientHandler>,
+) -> VpsTrafficFilterConfig {
+    let (_, raw) = run_remote_cmd(
+        sess,
+        r#"if [ -f /opt/neuroveil/traffic-filter.json ]; then
+    echo "HAS_CFG=1"
+    cat /opt/neuroveil/traffic-filter.json
+elif [ -f /opt/neuroveil/block_ru.enabled ]; then
+    echo "HAS_CFG=0"
+    echo "LEGACY_ENABLED=1"
+else
+    echo "HAS_CFG=0"
+    echo "LEGACY_ENABLED=0"
+fi"#,
+    )
+    .await
+    .unwrap_or((1, String::new()));
+
+    if let Some(idx) = raw.find("HAS_CFG=1") {
+        let json_part = raw[idx + "HAS_CFG=1".len()..].trim();
+        if let Ok(parsed) = serde_json::from_str::<VpsTrafficFilterConfig>(json_part) {
+            return sanitize_traffic_filter_config(&parsed);
+        }
+    }
+    let legacy_enabled = raw.lines().any(|l| l.trim() == "LEGACY_ENABLED=1");
+    VpsTrafficFilterConfig {
+        enabled: legacy_enabled,
+        enable_kernel_ipset: true,
+        enable_geoip: true,
+        enable_domains: true,
+        allow_domains: vec![],
+        allow_ips: vec![],
+        custom_block_domains: vec![],
+        custom_block_ips: vec![],
+    }
+}
+
+async fn collect_vps_traffic_filter_status_on_session(
+    sess: &Handle<SshClientHandler>,
+    cfg_override: Option<VpsTrafficFilterConfig>,
+) -> VpsTrafficFilterStatus {
+    let config = match cfg_override {
+        Some(c) => sanitize_traffic_filter_config(&c),
+        None => load_vps_traffic_filter_config_on_session(sess).await,
+    };
+
+    let (_, probe) = run_remote_cmd(
+        sess,
+        r#"
+IPSET_AVAIL=0
+V4_ENT=0
+V6_ENT=0
+ALLOW_V4_ENT=0
+ALLOW_V6_ENT=0
+if command -v ipset >/dev/null 2>&1; then
+    IPSET_AVAIL=1
+    V4_ENT=$(ipset list neuroveil_ru 2>/dev/null | awk '/Number of entries:/ {print $4}' | head -n1)
+    V6_ENT=$(ipset list neuroveil_ru6 2>/dev/null | awk '/Number of entries:/ {print $4}' | head -n1)
+    ALLOW_V4_ENT=$(ipset list neuroveil_allow 2>/dev/null | awk '/Number of entries:/ {print $4}' | head -n1)
+    ALLOW_V6_ENT=$(ipset list neuroveil_allow6 2>/dev/null | awk '/Number of entries:/ {print $4}' | head -n1)
+fi
+IPT4=0
+if command -v iptables >/dev/null 2>&1 && iptables -C OUTPUT -m conntrack --ctstate NEW -m set --match-set neuroveil_ru dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; then
+    IPT4=1
+fi
+IPT6=0
+if command -v ip6tables >/dev/null 2>&1 && ip6tables -C OUTPUT -m conntrack --ctstate NEW -m set --match-set neuroveil_ru6 dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; then
+    IPT6=1
+fi
+SRS_OK=0
+SRS_SZ=0
+if [ -f /opt/neuroveil/geoip-ru.srs ]; then
+    SRS_SZ=$(wc -c < /opt/neuroveil/geoip-ru.srs 2>/dev/null | tr -d ' ')
+    if [ "${SRS_SZ:-0}" -ge 1000 ]; then SRS_OK=1; fi
+fi
+SB_TOT=0
+SB_FILT=0
+for f in /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json; do
+    [ -f "$f" ] || continue
+    SB_TOT=$((SB_TOT + 1))
+    if grep -qE '"geoip-ru"|"nv-filter-|\.xn--p1ai"' "$f" 2>/dev/null; then
+        SB_FILT=$((SB_FILT + 1))
+    fi
+done
+VEIL_TOT=0
+VEIL_FILT=0
+for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
+    [ -f "$svc" ] || continue
+    VEIL_TOT=$((VEIL_TOT + 1))
+    if grep -q -- '--block-ru' "$svc" 2>/dev/null; then
+        VEIL_FILT=$((VEIL_FILT + 1))
+    fi
+done
+ZONE_TS=""
+if [ -f /opt/neuroveil/ru-ipv4.zone ]; then
+    ZONE_TS=$(date -r /opt/neuroveil/ru-ipv4.zone '+%d.%m.%Y %H:%M' 2>/dev/null || stat -c '%y' /opt/neuroveil/ru-ipv4.zone 2>/dev/null | cut -d'.' -f1 || true)
+fi
+echo "IPSET_AVAIL=$IPSET_AVAIL"
+echo "V4_ENT=${V4_ENT:-0}"
+echo "V6_ENT=${V6_ENT:-0}"
+echo "ALLOW_V4_ENT=${ALLOW_V4_ENT:-0}"
+echo "ALLOW_V6_ENT=${ALLOW_V6_ENT:-0}"
+echo "IPT4=$IPT4"
+echo "IPT6=$IPT6"
+echo "SRS_OK=$SRS_OK"
+echo "SRS_SZ=${SRS_SZ:-0}"
+echo "SB_TOT=$SB_TOT"
+echo "SB_FILT=$SB_FILT"
+echo "VEIL_TOT=$VEIL_TOT"
+echo "VEIL_FILT=$VEIL_FILT"
+echo "ZONE_TS=$ZONE_TS"
+"#,
+    )
+    .await
+    .unwrap_or((1, String::new()));
+
+    let mut st = VpsTrafficFilterStatus {
+        config,
+        ..Default::default()
+    };
+    for line in probe.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("IPSET_AVAIL=") {
+            st.ipset_available = v == "1";
+        } else if let Some(v) = t.strip_prefix("V4_ENT=") {
+            st.ipset_v4_entries = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("V6_ENT=") {
+            st.ipset_v6_entries = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("ALLOW_V4_ENT=") {
+            st.ipset_allow_v4_entries = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("ALLOW_V6_ENT=") {
+            st.ipset_allow_v6_entries = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("IPT4=") {
+            st.iptables_v4_active = v == "1";
+        } else if let Some(v) = t.strip_prefix("IPT6=") {
+            st.iptables_v6_active = v == "1";
+        } else if let Some(v) = t.strip_prefix("SRS_OK=") {
+            st.geoip_srs_present = v == "1";
+        } else if let Some(v) = t.strip_prefix("SRS_SZ=") {
+            st.geoip_srs_size = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("SB_TOT=") {
+            st.singbox_containers_total = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("SB_FILT=") {
+            st.singbox_containers_filtered = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("VEIL_TOT=") {
+            st.veil_services_total = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("VEIL_FILT=") {
+            st.veil_services_filtered = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("ZONE_TS=") {
+            st.zone_updated_at = v.trim().to_string();
+        }
+    }
+
+    st.summary = if st.config.enabled {
+        format!(
+            "Фильтр активен • ipset: {} v4 / {} v6 (исключений: {}) • sing-box: {}/{}",
+            st.ipset_v4_entries,
+            st.ipset_v6_entries,
+            st.ipset_allow_v4_entries + st.ipset_allow_v6_entries,
+            st.singbox_containers_filtered,
+            st.singbox_containers_total
+        )
+    } else {
+        "Фильтр исходящего трафика отключён".to_string()
+    };
+    st
+}
+
+async fn apply_vps_traffic_filter_on_session(
     app: &AppHandle,
     sess: &Handle<SshClientHandler>,
-    enable: bool,
-) -> Result<bool, String> {
+    raw_config: &VpsTrafficFilterConfig,
+    force_zone_update: bool,
+) -> Result<VpsTrafficFilterStatus, String> {
+    let filter = sanitize_traffic_filter_config(raw_config);
+    let enable = filter.enabled;
+
+    // 1. Persist canonical filter config and plain lists on VPS
+    let filter_json = serde_json::to_string_pretty(&filter)
+        .map_err(|e| format!("Ошибка сериализации настроек фильтра: {}", e))?;
+    let allow_ips_txt = filter.allow_ips.join("\n");
+    let allow_domains_txt = filter.allow_domains.join("\n");
+    let custom_block_ips_txt = filter.custom_block_ips.join("\n");
+    let custom_block_domains_txt = filter.custom_block_domains.join("\n");
+
+    let save_files_cmd = format!(
+        r#"set -e
+mkdir -p /opt/neuroveil
+cat << 'EOF_NV_FILTER_JSON' > /opt/neuroveil/traffic-filter.json
+{filter_json}
+EOF_NV_FILTER_JSON
+cat << 'EOF_NV_ALLOW_IPS' > /opt/neuroveil/allow-ips.list
+{allow_ips_txt}
+EOF_NV_ALLOW_IPS
+cat << 'EOF_NV_ALLOW_DOM' > /opt/neuroveil/allow-domains.list
+{allow_domains_txt}
+EOF_NV_ALLOW_DOM
+cat << 'EOF_NV_BLOCK_IPS' > /opt/neuroveil/custom-block-ips.list
+{custom_block_ips_txt}
+EOF_NV_BLOCK_IPS
+cat << 'EOF_NV_BLOCK_DOM' > /opt/neuroveil/custom-block-domains.list
+{custom_block_domains_txt}
+EOF_NV_BLOCK_DOM
+"#,
+        filter_json = filter_json,
+        allow_ips_txt = allow_ips_txt,
+        allow_domains_txt = allow_domains_txt,
+        custom_block_ips_txt = custom_block_ips_txt,
+        custom_block_domains_txt = custom_block_domains_txt
+    );
+    let (sc, so) = run_remote_cmd(sess, &save_files_cmd).await?;
+    if sc != 0 {
+        return Err(format!("Не удалось сохранить конфигурацию фильтра на VPS: {}", so.trim()));
+    }
+
+    // 2. Download/refresh GeoIP SRS file when enabled & GeoIP layer is on
     let mut has_srs = false;
-    if enable {
-        let (_, dl_out) = run_remote_cmd(
-            sess,
+    if enable && filter.enable_geoip {
+        let force_flag = if force_zone_update { "1" } else { "0" };
+        let dl_script = format!(
             r#"
 mkdir -p /opt/neuroveil
 NEED_DL=1
-if [ -f /opt/neuroveil/geoip-ru.srs ]; then
+if [ "{force_flag}" = "0" ] && [ -f /opt/neuroveil/geoip-ru.srs ]; then
     SZ=$(wc -c < /opt/neuroveil/geoip-ru.srs 2>/dev/null | tr -d ' ')
-    if [ "${SZ:-0}" -ge 1000 ]; then NEED_DL=0; fi
+    if [ "${{SZ:-0}}" -ge 1000 ]; then NEED_DL=0; fi
 fi
 if [ "$NEED_DL" = "1" ]; then
     curl -fsSL --connect-timeout 10 --max-time 25 "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs" -o /opt/neuroveil/geoip-ru.srs.tmp 2>/dev/null \
@@ -9698,7 +10247,7 @@ if [ "$NEED_DL" = "1" ]; then
       || true
     if [ -f /opt/neuroveil/geoip-ru.srs.tmp ]; then
         SZ=$(wc -c < /opt/neuroveil/geoip-ru.srs.tmp 2>/dev/null | tr -d ' ')
-        if [ "${SZ:-0}" -ge 1000 ]; then
+        if [ "${{SZ:-0}}" -ge 1000 ]; then
             mv -f /opt/neuroveil/geoip-ru.srs.tmp /opt/neuroveil/geoip-ru.srs
         else
             rm -f /opt/neuroveil/geoip-ru.srs.tmp
@@ -9711,18 +10260,21 @@ else
     echo "SRS_MISSING"
 fi
 "#,
-        )
-        .await
-        .unwrap_or((1, String::new()));
+            force_flag = force_flag
+        );
+        let (_, dl_out) = run_remote_cmd(sess, &dl_script)
+            .await
+            .unwrap_or((1, String::new()));
         has_srs = dl_out.lines().any(|l| l.trim() == "SRS_OK");
         if !has_srs {
             emit_log(
                 app,
-                "Предупреждение: не удалось скачать базу geoip-ru.srs — будет применена блокировка доменов .ru / .рф / .su.",
+                "Предупреждение: не удалось скачать базу GeoIP (.srs) — применяются доменные и ipset-правила.",
             );
         }
     }
 
+    // 3. Patch sing-box configs across all containers + legacy /etc/sing-box
     let (_, dirs_out) = run_remote_cmd(
         sess,
         r#"
@@ -9782,7 +10334,7 @@ done 2>/dev/null || true
             }
         };
 
-        let srs_path_owned = if enable && has_srs {
+        let srs_path_owned = if enable && filter.enable_geoip && has_srs {
             Some(if is_docker {
                 "/etc/sing-box/geoip-ru.srs".to_string()
             } else {
@@ -9792,11 +10344,11 @@ done 2>/dev/null || true
             None
         };
 
-        patch_singbox_config_block_ru(&mut cfg, enable, srs_path_owned.as_deref());
+        patch_singbox_config_traffic_filter(&mut cfg, &filter, srs_path_owned.as_deref());
         let new_cfg_str = serde_json::to_string_pretty(&cfg)
             .map_err(|e| format!("Ошибка сериализации config.json: {}", e))?;
 
-        let copy_srs_cmd = if enable && has_srs {
+        let copy_srs_cmd = if enable && filter.enable_geoip && has_srs {
             format!("cp -f /opt/neuroveil/geoip-ru.srs \"{}/geoip-ru.srs\"", dir)
         } else {
             String::new()
@@ -9830,11 +10382,11 @@ systemctl restart "neuroveil-{cid}" >/dev/null 2>&1 || true"#,
         let update_cmd = format!(
             r#"set -e
 {copy_srs_cmd}
-cat << 'EOF_RU_CFG' > "{dir}/config.json.tmp"
+cat << 'EOF_FILTER_CFG' > "{dir}/config.json.tmp"
 {new_cfg_str}
-EOF_RU_CFG
+EOF_FILTER_CFG
 {check_and_restart}
-echo "CONTAINER_RU_OK"
+echo "CONTAINER_FILTER_OK"
 "#,
             copy_srs_cmd = copy_srs_cmd,
             dir = dir,
@@ -9843,10 +10395,10 @@ echo "CONTAINER_RU_OK"
         );
 
         let (uc, uo) = run_remote_cmd(sess, &update_cmd).await?;
-        if uc != 0 || !uo.contains("CONTAINER_RU_OK") {
+        if uc != 0 || !uo.contains("CONTAINER_FILTER_OK") {
             let _ = run_remote_cmd(sess, &format!("rm -f \"{}/config.json.tmp\"", dir)).await;
             return Err(format!(
-                "Ошибка применения правила блокировки RU в контейнере {}: {}",
+                "Ошибка применения правил фильтра в контейнере {}: {}",
                 cid,
                 uo.trim()
             ));
@@ -9854,9 +10406,29 @@ echo "CONTAINER_RU_OK"
         updated_count += 1;
     }
 
-    // Sync --block-ru flag across all Veil and Obscure systemd services (fixes hole where
-    // toggling "Блок RU" later in VPS Admin never updated neuroveil-veil-* / neuroveil-obscure-*).
-    let veil_sync_cmd = if enable {
+    // 4. Sync Veil/Obscure systemd services cleanly.
+    // If domain exceptions exist for regional TLDs and the installed veil-srv binary predates allow-domains.list,
+    // delegate enforcement to kernel ipset/iptables (with allowlist priority) so exceptions are never blocked.
+    let has_regional_exception = filter
+        .allow_domains
+        .iter()
+        .any(|d| domain_matches_default_regional(d));
+    let veil_supports_allow = if enable && filter.enable_domains && has_regional_exception {
+        let (_, chk) = run_remote_cmd(
+            sess,
+            "grep -qa 'allow-domains.list' /usr/local/bin/neuroveil-veil-srv 2>/dev/null && echo YES || echo NO",
+        )
+        .await
+        .unwrap_or((1, String::new()));
+        chk.lines().any(|l| l.trim() == "YES")
+    } else {
+        true
+    };
+    let enable_veil_flag = enable
+        && filter.enable_domains
+        && (veil_supports_allow || !filter.enable_kernel_ipset);
+
+    let veil_sync_cmd = if enable_veil_flag {
         r#"
 UPDATED_VEIL=0
 for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neuroveil-obscure-*.service; do
@@ -9910,22 +10482,22 @@ echo "VEIL_RU_UPDATED=$UPDATED_VEIL"
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
 
-    // Kernel-level ipset + iptables OUTPUT/FORWARD blocker for NEW outgoing connections to RU CIDRs.
-    // Closes all leaks across Veil, Obscure, sing-box, WireGuard, AWG, raw IPv4/IPv6 and non-.ru domains
-    // while preserving ESTABLISHED replies to Russian VPN/SSH clients.
+    // 5. Kernel-level ipset + iptables/ip6tables (with ACCEPT allowlist before REJECT blocklist)
     let kernel_script = build_kernel_block_ru_script();
-    let kernel_cmd = if enable {
+    let kernel_action = if force_zone_update { "update" } else { "apply" };
+    let kernel_enabled = enable && filter.enable_kernel_ipset;
+    let kernel_cmd = if kernel_enabled {
         format!(
             r#"set -e
 cat << 'EOF_NV_BLOCK_RU' > /usr/local/bin/neuroveil-block-ru.sh
 {script}
 EOF_NV_BLOCK_RU
 chmod +x /usr/local/bin/neuroveil-block-ru.sh
-/usr/local/bin/neuroveil-block-ru.sh apply
+/usr/local/bin/neuroveil-block-ru.sh {kernel_action}
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     cat << 'EOF_NV_BLOCK_RU_SVC' > /etc/systemd/system/neuroveil-block-ru.service
 [Unit]
-Description=NeuroVeil Kernel Outbound RU Block (ipset + iptables)
+Description=NeuroVeil Kernel Outbound Traffic Filter (ipset + iptables)
 After=network-online.target ufw.service
 Wants=network-online.target
 
@@ -9943,11 +10515,13 @@ fi
 if [ -d /etc/cron.d ]; then
     cat << 'EOF_NV_BLOCK_RU_CRON' > /etc/cron.d/neuroveil-block-ru
 15 4 * * 1 root /usr/local/bin/neuroveil-block-ru.sh update >/dev/null 2>&1
+*/30 * * * * root [ -s /opt/neuroveil/allow-domains.list -o -s /opt/neuroveil/custom-block-domains.list ] && /usr/local/bin/neuroveil-block-ru.sh refresh-exceptions >/dev/null 2>&1
 EOF_NV_BLOCK_RU_CRON
     chmod 644 /etc/cron.d/neuroveil-block-ru 2>/dev/null || true
 fi
 "#,
-            script = kernel_script
+            script = kernel_script,
+            kernel_action = kernel_action
         )
     } else {
         r#"
@@ -9981,38 +10555,48 @@ echo "KERNEL_RU_DISABLED"
     };
     let _ = run_remote_cmd(sess, marker_cmd).await;
 
+    let status = collect_vps_traffic_filter_status_on_session(sess, Some(filter.clone())).await;
+
     if enable {
         let kernel_note = if let Some(ks) = kernel_summary {
-            format!(" + ipset/iptables ядра ({})", ks.trim_start_matches("KERNEL_RU_OK").trim())
+            format!(" + ipset/iptables ({})", ks.trim_start_matches("KERNEL_RU_OK").trim())
         } else {
             String::new()
         };
         let veil_note = if updated_veil_count > 0 {
-            format!(", Veil/Obscure сервисов: {}", updated_veil_count)
+            format!(", Veil/Obscure: {}", updated_veil_count)
         } else {
             String::new()
         };
         emit_log(
             app,
             &format!(
-                "Блокировка RU-трафика на VPS включена ({}{}, контейнеров sing-box: {}{}).",
-                if has_srs { "geoip:ru + resolve + RU-домены" } else { "RU-домены" },
-                kernel_note,
-                updated_count,
-                veil_note
+                "Фильтр исходящего трафика на VPS обновлён (sing-box: {}{}{}).",
+                updated_count, kernel_note, veil_note
             ),
         );
-        Ok(true)
     } else {
         emit_log(
             app,
             &format!(
-                "Блокировка RU-трафика на VPS отключена (контейнеров sing-box: {}, Veil/Obscure: {}, ipset/iptables очищен).",
+                "Фильтр исходящего трафика на VPS отключён (sing-box: {}, Veil/Obscure: {}, ipset/iptables очищен).",
                 updated_count, updated_veil_count
             ),
         );
-        Ok(false)
     }
+
+    Ok(status)
+}
+
+async fn apply_vps_block_ru_on_session(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    enable: bool,
+) -> Result<bool, String> {
+    let mut cfg = load_vps_traffic_filter_config_on_session(sess).await;
+    cfg.enabled = enable;
+    let st = apply_vps_traffic_filter_on_session(app, sess, &cfg, false).await?;
+    Ok(st.config.enabled)
 }
 
 pub async fn set_vps_block_ru(
@@ -10023,9 +10607,9 @@ pub async fn set_vps_block_ru(
     emit_log(
         app,
         if enable {
-            "Включение серверной блокировки RU-трафика (geoip:ru + .ru/.рф/.su) на VPS..."
+            "Включение фильтра исходящего трафика на VPS..."
         } else {
-            "Отключение серверной блокировки RU-трафика на VPS..."
+            "Отключение фильтра исходящего трафика на VPS..."
         },
     );
     let sess = connect_ssh(app, creds).await?;
@@ -10034,6 +10618,164 @@ pub async fn set_vps_block_ru(
         .disconnect(russh::Disconnect::ByApplication, "done", "en")
         .await;
     res
+}
+
+pub async fn fetch_vps_traffic_filter_status(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+) -> Result<VpsTrafficFilterStatus, String> {
+    let sess = connect_ssh(app, creds).await?;
+    let res = collect_vps_traffic_filter_status_on_session(&sess, None).await;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    Ok(res)
+}
+
+pub async fn apply_vps_traffic_filter(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    config: &VpsTrafficFilterConfig,
+    force_zone_update: bool,
+) -> Result<VpsTrafficFilterStatus, String> {
+    let sess = connect_ssh(app, creds).await?;
+    let res = apply_vps_traffic_filter_on_session(app, &sess, config, force_zone_update).await;
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+    res
+}
+
+pub async fn check_vps_traffic_filter_target(
+    app: &AppHandle,
+    creds: &VpsCredentials,
+    raw_target: &str,
+) -> Result<VpsTrafficFilterCheckResult, String> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Err("Введите домен или IP-адрес для проверки".to_string());
+    }
+
+    let is_ip = trimmed.parse::<std::net::IpAddr>().is_ok();
+    let clean_target = if is_ip {
+        trimmed.to_string()
+    } else {
+        sanitize_filter_domain_entry(trimmed)
+            .ok_or_else(|| "Некорректный домен или IP-адрес".to_string())?
+    };
+
+    let sess = connect_ssh(app, creds).await?;
+    let cfg = load_vps_traffic_filter_config_on_session(&sess).await;
+
+    let matched_allow_domain = !is_ip && domain_matches_suffix_list(&clean_target, &cfg.allow_domains);
+    let matched_block_domain = !is_ip
+        && !matched_allow_domain
+        && ((cfg.enable_domains && domain_matches_default_regional(&clean_target))
+            || domain_matches_suffix_list(&clean_target, &cfg.custom_block_domains));
+
+    let check_cmd = if is_ip {
+        format!(
+            r#"
+IP="{ip}"
+echo "RES_IP=$IP"
+if printf '%s' "$IP" | grep -q ':'; then
+    ipset test neuroveil_allow6 "$IP" >/dev/null 2>&1 && echo "IPSET_ALLOW=1"
+    ipset test neuroveil_ru6 "$IP" >/dev/null 2>&1 && echo "IPSET_BLOCK=1"
+else
+    ipset test neuroveil_allow "$IP" >/dev/null 2>&1 && echo "IPSET_ALLOW=1"
+    ipset test neuroveil_ru "$IP" >/dev/null 2>&1 && echo "IPSET_BLOCK=1"
+fi
+"#,
+            ip = clean_target
+        )
+    } else {
+        format!(
+            r#"
+DOM="{dom}"
+IPS_V4=$(getent ahostsv4 "$DOM" 2>/dev/null | awk '{{print $1}}' | sort -u | head -n 6 || true)
+IPS_V6=$(getent ahostsv6 "$DOM" 2>/dev/null | awk '{{print $1}}' | sort -u | head -n 4 || true)
+for IP in $IPS_V4; do
+    echo "RES_IP=$IP"
+    ipset test neuroveil_allow "$IP" >/dev/null 2>&1 && echo "IPSET_ALLOW=1"
+    ipset test neuroveil_ru "$IP" >/dev/null 2>&1 && echo "IPSET_BLOCK=1"
+done
+for IP in $IPS_V6; do
+    echo "RES_IP=$IP"
+    ipset test neuroveil_allow6 "$IP" >/dev/null 2>&1 && echo "IPSET_ALLOW=1"
+    ipset test neuroveil_ru6 "$IP" >/dev/null 2>&1 && echo "IPSET_BLOCK=1"
+done
+"#,
+            dom = clean_target
+        )
+    };
+
+    let (_, out) = run_remote_cmd(&sess, &check_cmd)
+        .await
+        .unwrap_or((0, String::new()));
+    let _ = sess
+        .disconnect(russh::Disconnect::ByApplication, "done", "en")
+        .await;
+
+    let mut resolved_ips: Vec<String> = Vec::new();
+    let mut matched_ipset_allow = false;
+    let mut matched_ipset_block = false;
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(ip) = t.strip_prefix("RES_IP=") {
+            if !ip.is_empty() && !resolved_ips.iter().any(|x| x == ip) {
+                resolved_ips.push(ip.to_string());
+            }
+        } else if t == "IPSET_ALLOW=1" {
+            matched_ipset_allow = true;
+        } else if t == "IPSET_BLOCK=1" {
+            matched_ipset_block = true;
+        }
+    }
+
+    let (verdict, details) = if !cfg.enabled {
+        (
+            "direct".to_string(),
+            "Фильтр отключён — трафик идёт напрямую через VPS.".to_string(),
+        )
+    } else if matched_allow_domain || matched_ipset_allow {
+        (
+            "allowed_exception".to_string(),
+            if matched_allow_domain && matched_ipset_allow {
+                "Разрешён по белому списку (домен + ipset ACCEPT).".to_string()
+            } else if matched_allow_domain {
+                "Разрешён по доменному исключению (нажмите «Применить правила», если IP ещё не в ipset).".to_string()
+            } else {
+                "Разрешён по IP-исключению (ipset ACCEPT приоритетнее блокировки).".to_string()
+            },
+        )
+    } else if matched_block_domain || matched_ipset_block {
+        (
+            "blocked".to_string(),
+            if matched_block_domain && matched_ipset_block {
+                "Заблокирован на уровне доменов и ядра ipset/iptables.".to_string()
+            } else if matched_block_domain {
+                "Заблокирован доменным правилом (sing-box / Veil).".to_string()
+            } else {
+                "Заблокирован по IP (ipset/iptables + GeoIP).".to_string()
+            },
+        )
+    } else {
+        (
+            "direct".to_string(),
+            "Не попадает под правила фильтра — проходит через VPS напрямую.".to_string(),
+        )
+    };
+
+    Ok(VpsTrafficFilterCheckResult {
+        target: clean_target,
+        resolved_ips,
+        matched_allow_domain,
+        matched_block_domain,
+        matched_ipset_allow,
+        matched_ipset_block,
+        verdict,
+        details,
+    })
 }
 
 async fn apply_vps_qemu_agent_on_session(

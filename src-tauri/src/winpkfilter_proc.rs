@@ -288,11 +288,19 @@ impl ProcessSocketMapper {
         if self.last_tcp_refresh.elapsed() >= Duration::from_millis(250) {
             self.refresh_tcp_table();
         }
-        let pid = self
+        let mut pid = self
             .tcp_by_ip_port
             .get(&(ip_be, local_port))
             .copied()
             .or_else(|| self.tcp_by_port.get(&local_port).copied());
+        if pid.is_none() && self.last_tcp_refresh.elapsed() >= Duration::from_millis(15) {
+            self.refresh_tcp_table();
+            pid = self
+                .tcp_by_ip_port
+                .get(&(ip_be, local_port))
+                .copied()
+                .or_else(|| self.tcp_by_port.get(&local_port).copied());
+        }
         match pid {
             Some(p) => self.pid_is_vpn_core(p),
             None => false,
@@ -304,12 +312,21 @@ impl ProcessSocketMapper {
         if self.last_udp_refresh.elapsed() >= Duration::from_millis(250) {
             self.refresh_udp_table();
         }
-        let pid = self
+        let mut pid = self
             .udp_by_ip_port
             .get(&(ip_be, local_port))
             .copied()
             .or_else(|| self.udp_by_ip_port.get(&(0, local_port)).copied())
             .or_else(|| self.udp_by_port.get(&local_port).copied());
+        if pid.is_none() && self.last_udp_refresh.elapsed() >= Duration::from_millis(15) {
+            self.refresh_udp_table();
+            pid = self
+                .udp_by_ip_port
+                .get(&(ip_be, local_port))
+                .copied()
+                .or_else(|| self.udp_by_ip_port.get(&(0, local_port)).copied())
+                .or_else(|| self.udp_by_port.get(&local_port).copied());
+        }
         match pid {
             Some(p) => self.pid_is_vpn_core(p),
             None => false,

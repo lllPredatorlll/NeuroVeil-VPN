@@ -77,6 +77,68 @@ struct SplitSession {
     down_rx: Option<mpsc::Receiver<Bytes>>,
 }
 
+struct DomainFilterCache {
+    inner: Mutex<(Instant, Vec<String>, Vec<String>)>,
+}
+
+impl DomainFilterCache {
+    const ALLOW_PATH: &'static str = "/opt/neuroveil/allow-domains.list";
+    const BLOCK_PATH: &'static str = "/opt/neuroveil/custom-block-domains.list";
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        let (allow, block) = Self::load_files();
+        Self {
+            inner: Mutex::new((Instant::now(), allow, block)),
+        }
+    }
+
+    fn load_list(path: &str) -> Vec<String> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .map(|l| l.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect()
+    }
+
+    fn load_files() -> (Vec<String>, Vec<String>) {
+        (Self::load_list(Self::ALLOW_PATH), Self::load_list(Self::BLOCK_PATH))
+    }
+
+    fn is_blocked(&self, host: &str) -> bool {
+        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        if let Ok(mut guard) = self.inner.lock() {
+            if now.duration_since(guard.0) >= Self::REFRESH_INTERVAL {
+                let (allow, block) = Self::load_files();
+                guard.0 = now;
+                guard.1 = allow;
+                guard.2 = block;
+            }
+            if guard
+                .1
+                .iter()
+                .any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+            {
+                return false;
+            }
+            if guard
+                .2
+                .iter()
+                .any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+            {
+                return true;
+            }
+        }
+        TargetAddr::is_ru_host_str(&h)
+    }
+}
+
 struct ServerShared {
     secret: [u8; 32],
     mode: VeilServerMode,
@@ -85,8 +147,21 @@ struct ServerShared {
     allow_private_targets: bool,
     replay: ReplayCache,
     dns_cache: DnsCache,
+    domain_filter: DomainFilterCache,
     split_sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SplitSession>>>>>,
     closed_split_sids: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl ServerShared {
+    fn is_target_blocked(&self, target: &TargetAddr) -> bool {
+        if !self.block_ru {
+            return false;
+        }
+        match target {
+            TargetAddr::Domain(host, _) => self.domain_filter.is_blocked(host),
+            _ => false,
+        }
+    }
 }
 
 const MAX_SPLIT_SESSIONS: usize = 256;
@@ -155,7 +230,7 @@ async fn connect_target_tcp(
     shared: &ServerShared,
     target: &TargetAddr,
 ) -> Result<TcpStream, u8> {
-    if shared.block_ru && target.is_ru_domain() {
+    if shared.is_target_blocked(target) {
         return Err(STATUS_BLOCKED);
     }
     let sa = match shared.dns_cache.resolve(target, shared.allow_private_targets).await {
@@ -508,6 +583,7 @@ pub async fn start_veil_server(cfg: VeilServerConfig) -> Result<RunningVeilServe
         allow_private_targets: cfg.allow_private_targets,
         replay: ReplayCache::new(),
         dns_cache: DnsCache::new(),
+        domain_filter: DomainFilterCache::new(),
         split_sessions: Arc::new(Mutex::new(HashMap::new())),
         closed_split_sids: Arc::new(Mutex::new(HashMap::new())),
     });
@@ -928,7 +1004,7 @@ async fn handle_h2_request(
                         match dec.next_frame() {
                             Ok(Some((FRAME_UDP, payload))) => {
                                 if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                                    if shared_up.block_ru && target.is_ru_domain() {
+                                    if shared_up.is_target_blocked(&target) {
                                         continue;
                                     }
                                     if let Ok(dst_sa) = shared_up
@@ -1140,7 +1216,7 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
             let Ok((flow_id, target, payload)) = decode_quic_udp_datagram(&pkt) else {
                 continue;
             };
-            if dgram_shared.block_ru && target.is_ru_domain() {
+            if dgram_shared.is_target_blocked(&target) {
                 continue;
             }
             let Ok(dst_sa) = dgram_shared

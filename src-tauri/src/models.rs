@@ -306,7 +306,7 @@ pub struct RoutingConfig {
     pub bypass_ru: bool,
     pub bypass_lan: bool,
     #[serde(default = "default_outbound_val")]
-    pub default_outbound: String, // "proxy" (all except direct) | "direct" (only proxy list)
+    pub default_outbound: String, // "proxy" (all except direct) | "direct" (only proxy list + direct exceptions)
     pub direct_domains: Vec<String>,
     pub proxy_domains: Vec<String>,
     #[serde(default)]
@@ -1198,6 +1198,93 @@ pub struct KillExternalVpnResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpsTrafficFilterConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub enable_kernel_ipset: bool,
+    #[serde(default = "default_true")]
+    pub enable_geoip: bool,
+    #[serde(default = "default_true")]
+    pub enable_domains: bool,
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+    #[serde(default)]
+    pub allow_ips: Vec<String>,
+    #[serde(default)]
+    pub custom_block_domains: Vec<String>,
+    #[serde(default)]
+    pub custom_block_ips: Vec<String>,
+}
+
+impl Default for VpsTrafficFilterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enable_kernel_ipset: true,
+            enable_geoip: true,
+            enable_domains: true,
+            allow_domains: vec![],
+            allow_ips: vec![],
+            custom_block_domains: vec![],
+            custom_block_ips: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VpsTrafficFilterStatus {
+    pub config: VpsTrafficFilterConfig,
+    #[serde(default)]
+    pub ipset_available: bool,
+    #[serde(default)]
+    pub ipset_v4_entries: u32,
+    #[serde(default)]
+    pub ipset_v6_entries: u32,
+    #[serde(default)]
+    pub ipset_allow_v4_entries: u32,
+    #[serde(default)]
+    pub ipset_allow_v6_entries: u32,
+    #[serde(default)]
+    pub iptables_v4_active: bool,
+    #[serde(default)]
+    pub iptables_v6_active: bool,
+    #[serde(default)]
+    pub geoip_srs_present: bool,
+    #[serde(default)]
+    pub geoip_srs_size: u64,
+    #[serde(default)]
+    pub singbox_containers_total: u32,
+    #[serde(default)]
+    pub singbox_containers_filtered: u32,
+    #[serde(default)]
+    pub veil_services_total: u32,
+    #[serde(default)]
+    pub veil_services_filtered: u32,
+    #[serde(default)]
+    pub zone_updated_at: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VpsTrafficFilterCheckResult {
+    pub target: String,
+    #[serde(default)]
+    pub resolved_ips: Vec<String>,
+    #[serde(default)]
+    pub matched_allow_domain: bool,
+    #[serde(default)]
+    pub matched_block_domain: bool,
+    #[serde(default)]
+    pub matched_ipset_allow: bool,
+    #[serde(default)]
+    pub matched_ipset_block: bool,
+    pub verdict: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VpsAdminState {
     pub containers: Vec<VpsContainerInfo>,
     pub profiles: Vec<VpnProfile>,
@@ -1470,6 +1557,10 @@ pub struct PremiumPlan {
     pub id: String,
     pub name: String,
     pub price: String,
+    #[serde(default)]
+    pub old_price: String,
+    #[serde(default)]
+    pub discount_pct: u8,
     pub period: String,
     #[serde(default)]
     pub duration_days: u32,
@@ -1485,51 +1576,63 @@ fn default_premium_max_devices() -> u32 {
     1
 }
 
+fn format_rub_price(amount: u32) -> String {
+    let s = amount.to_string();
+    let mut out = String::with_capacity(s.len() + 4);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    let formatted: String = out.chars().rev().collect();
+    format!("{} ₽", formatted)
+}
+
+fn format_devices_ru(count: u32) -> String {
+    match count {
+        1 => "1 устройство".to_string(),
+        2..=4 => format!("{} устройства", count),
+        _ => format!("{} устройств", count),
+    }
+}
+
 pub fn default_premium_plans() -> Vec<PremiumPlan> {
-    vec![
-        PremiumPlan {
-            id: "plan_1m".to_string(),
-            name: "1 месяц".to_string(),
-            price: "100 ₽".to_string(),
-            period: "30 дней • 1 устройство".to_string(),
-            duration_days: 30,
-            max_devices: 1,
-            badge: String::new(),
-            features: vec![
-                "Тариф на 1, 3, 5 или 7 устройств".to_string(),
-                "Протокол Veil Hybrid (QUIC / H3)".to_string(),
-                "Высокая скорость без лимита трафика".to_string(),
-            ],
-        },
-        PremiumPlan {
-            id: "plan_3m".to_string(),
-            name: "3 месяца".to_string(),
-            price: "270 ₽".to_string(),
-            period: "90 дней • 1 устройство".to_string(),
-            duration_days: 90,
-            max_devices: 1,
-            badge: "Популярный • -10%".to_string(),
-            features: vec![
-                "Экономия 10% от базового тарифа".to_string(),
-                "Тариф на 1, 3, 5 или 7 устройств".to_string(),
-                "Протокол Veil Hybrid с автообходом DPI".to_string(),
-            ],
-        },
-        PremiumPlan {
-            id: "plan_6m".to_string(),
-            name: "6 месяцев".to_string(),
-            price: "480 ₽".to_string(),
-            period: "180 дней • 1 устройство".to_string(),
-            duration_days: 180,
-            max_devices: 1,
-            badge: "Выгодно -20%".to_string(),
-            features: vec![
-                "Максимальная скидка 20%".to_string(),
-                "Тариф на 1, 3, 5 или 7 устройств".to_string(),
-                "Приоритетные каналы и автообход DPI".to_string(),
-            ],
-        },
-    ]
+    let tiers: [(u32, u32); 4] = [(1, 100), (3, 150), (5, 200), (7, 250)];
+    let periods: [(&str, &str, u32, u32, u8, &str); 3] = [
+        ("1m", "1 месяц", 1, 30, 0, ""),
+        ("3m", "3 месяца", 3, 90, 10, "Популярный • -10%"),
+        ("6m", "6 месяцев", 6, 180, 20, "Выгодно -20%"),
+    ];
+    let mut plans = Vec::with_capacity(12);
+    for (devices, monthly_rub) in tiers {
+        let dev_label = format_devices_ru(devices);
+        for (p_code, p_name, months, days, discount_pct, badge) in periods {
+            let full_rub = monthly_rub * months;
+            let final_rub = (full_rub * (100 - discount_pct as u32) + 50) / 100;
+            plans.push(PremiumPlan {
+                id: format!("plan_{}d_{}", devices, p_code),
+                name: p_name.to_string(),
+                price: format_rub_price(final_rub),
+                old_price: if discount_pct > 0 {
+                    format_rub_price(full_rub)
+                } else {
+                    String::new()
+                },
+                discount_pct,
+                period: format!("{} дней • {}", days, dev_label),
+                duration_days: days,
+                max_devices: devices,
+                badge: badge.to_string(),
+                features: vec![
+                    format!("Тариф на {}", dev_label),
+                    "Протокол Veil Hybrid (QUIC / H3)".to_string(),
+                    "Высокая скорость без лимита трафика".to_string(),
+                ],
+            });
+        }
+    }
+    plans
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.4.3"
-description = "NeuroVeil VPN Client 2.4.3 by MoDiE Software (auto-kill conflicting VPNs, compact VPS login flow, multi-subscription & Premium modal)"
+version = "2.4.4"
+description = "NeuroVeil VPN Client 2.4.4 by MoDiE Software (new NV logo, sing-box & WinpkFilter/Veil stability fixes, flicker-free acrylic, dual routing modal, interactive onboarding tour & privacy/architecture docs)"
 authors = ["vlad"]
 edition = "2021"
 

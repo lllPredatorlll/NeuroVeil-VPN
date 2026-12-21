@@ -104,9 +104,11 @@ export function buildPremiumPlansForDevices(devices: PremiumDeviceTier): Compute
     const fullPriceRub = tier.monthlyRub * p.months;
     const priceRub = Math.round(fullPriceRub * (1 - p.discountPct / 100));
     return {
-      id: p.id,
+      id: `plan_${tier.devices}d_${p.id.replace(/^plan_/, "")}`,
       name: p.name,
       price: formatRubPrice(priceRub),
+      old_price: p.discountPct > 0 ? formatRubPrice(fullPriceRub) : "",
+      discount_pct: p.discountPct,
       priceRub,
       fullPriceRub,
       fullPrice: formatRubPrice(fullPriceRub),
@@ -124,7 +126,27 @@ export function buildPremiumPlansForDevices(devices: PremiumDeviceTier): Compute
   });
 }
 
-export const PREMIUM_PLANS: PremiumPlan[] = buildPremiumPlansForDevices(1);
+export function buildAllDefaultPremiumPlans(): PremiumPlan[] {
+  return PREMIUM_DEVICE_TIERS.flatMap((tier) => buildPremiumPlansForDevices(tier.devices));
+}
+
+function parsePriceAmount(raw?: string): number | null {
+  if (!raw) return null;
+  const digits = raw.replace(/[^\d]/g, "");
+  if (!digits) return null;
+  const n = Number(digits);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function formatDeviceListRu(counts: number[]): string {
+  if (counts.length === 0) return "1 устройство";
+  if (counts.length === 1) return formatDevicesLabel(counts[0]);
+  const last = counts[counts.length - 1];
+  const head = counts.slice(0, -1).join(", ");
+  return `${head} или ${formatDevicesLabel(last)}`;
+}
+
+export const PREMIUM_PLANS: PremiumPlan[] = buildAllDefaultPremiumPlans();
 
 interface PremiumTabProps {
   premium: PremiumSubscriptionState;
@@ -209,15 +231,63 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 }) => {
   const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
   const [apiUrlInput, setApiUrlInput] = useState(resolvedDefaultApiUrl);
-  const [buyDevices, setBuyDevices] = useState<PremiumDeviceTier>(1);
-  const [buyPlanId, setBuyPlanId] = useState<string>(PREMIUM_PLANS[0]?.id || "plan_1m");
+  const [buyDevices, setBuyDevices] = useState<number>(1);
+  const [buyPlanId, setBuyPlanId] = useState<string>("");
   const [buyLocationId, setBuyLocationId] = useState<string>("");
   const [buyBusy, setBuyBusy] = useState(false);
   const [catalogServers, setCatalogServers] = useState<PremiumServerPublic[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  const computedPlans = useMemo(() => buildPremiumPlansForDevices(buyDevices), [buyDevices]);
+  const syncedPlans: PremiumPlan[] = useMemo(() => {
+    if (premium.plans && premium.plans.length > 0) {
+      return premium.plans;
+    }
+    return PREMIUM_PLANS;
+  }, [premium.plans]);
+
+  const deviceTiers = useMemo(() => {
+    const map = new Map<number, PremiumPlan[]>();
+    for (const p of syncedPlans) {
+      const dev = Math.max(1, Number(p.max_devices) || 1);
+      const bucket = map.get(dev);
+      if (bucket) bucket.push(p);
+      else map.set(dev, [p]);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([devices, plans]) => {
+        const monthly = plans.find((p) => p.duration_days >= 28 && p.duration_days <= 31);
+        let hint = "";
+        if (monthly) {
+          const num = parsePriceAmount(monthly.price);
+          hint = num ? `${formatRubPrice(num)}/м` : monthly.price;
+        } else {
+          const sorted = [...plans].sort(
+            (a, b) => (a.duration_days || 30) - (b.duration_days || 30)
+          );
+          const first = sorted[0];
+          const num = parsePriceAmount(first?.price);
+          if (num && first?.duration_days) {
+            const perMonth = Math.round(num / Math.max(1, first.duration_days / 30));
+            hint = `${formatRubPrice(perMonth)}/м`;
+          } else {
+            hint = first?.price || "";
+          }
+        }
+        return { devices, plans, hint };
+      });
+  }, [syncedPlans]);
+
+  const activeDevices = useMemo(() => {
+    if (deviceTiers.some((t) => t.devices === buyDevices)) return buyDevices;
+    return deviceTiers[0]?.devices || 1;
+  }, [deviceTiers, buyDevices]);
+
+  const visiblePlans = useMemo(() => {
+    const tier = deviceTiers.find((t) => t.devices === activeDevices);
+    return tier ? tier.plans : syncedPlans;
+  }, [deviceTiers, activeDevices, syncedPlans]);
 
   useEffect(() => {
     if (resolvedDefaultApiUrl && !apiUrlInput) {
@@ -229,7 +299,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     const urlToUse = (overrideUrl ?? apiUrlInput ?? resolvedDefaultApiUrl ?? "").trim();
     if (!urlToUse) {
       setCatalogServers([]);
-      setCatalogError("Не указан адрес Premium API. Введите адрес сервера для синхронизации локаций.");
+      setCatalogError("Не указан адрес Premium API. Введите адрес сервера для синхронизации локаций и тарифов.");
       return;
     }
     setCatalogLoading(true);
@@ -238,6 +308,12 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
       const liveServers = await invoke<PremiumServerPublic[]>("premium_fetch_catalog", {
         apiUrl: urlToUse,
       });
+      try {
+        const freshPrem = await invoke<PremiumSubscriptionState>("premium_get_state");
+        onPremiumUpdated(freshPrem);
+      } catch {
+        // ignore if secondary read fails; state-updated event also propagates
+      }
       const list = (liveServers || []).filter(
         (s) =>
           !s.protocols ||
@@ -290,8 +366,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   );
 
   const activeBuyPlan = useMemo(
-    () => computedPlans.find((p) => p.id === buyPlanId) || computedPlans[0],
-    [computedPlans, buyPlanId]
+    () => visiblePlans.find((p) => p.id === buyPlanId) || visiblePlans[0] || null,
+    [visiblePlans, buyPlanId]
   );
 
   const handleProceedToPayment = async () => {
@@ -304,20 +380,21 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
       showNotice("error", "Не указан адрес сервера Premium API");
       return;
     }
+    const planDevices = Math.max(1, Number(activeBuyPlan.max_devices) || activeDevices || 1);
     setBuyBusy(true);
     try {
       const next = await invoke<PremiumSubscriptionState>("premium_order_and_activate", {
         apiUrl: urlToUse,
-        planName: `${activeBuyPlan.name} (${formatDevicesLabel(buyDevices)})`,
+        planName: `${activeBuyPlan.name} (${formatDevicesLabel(planDevices)})`,
         durationDays: activeBuyPlan.duration_days || 30,
-        maxDevices: buyDevices,
+        maxDevices: planDevices,
         serverId: activeBuyLocation.id,
         protocol: "veil",
       });
       onPremiumUpdated(next);
       showNotice(
         "success",
-        `Подписка «${activeBuyPlan.name}» (${formatDevicesLabel(buyDevices)} • Veil • ${activeBuyLocation.name}) активирована!`
+        `Подписка «${activeBuyPlan.name}» (${formatDevicesLabel(planDevices)} • Veil • ${activeBuyLocation.name}) активирована!`
       );
       onClose();
     } catch (err: any) {
@@ -326,6 +403,13 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
       setBuyBusy(false);
     }
   };
+
+  const switcherGridCols =
+    deviceTiers.length <= 2
+      ? "grid-cols-2"
+      : deviceTiers.length === 3
+      ? "grid-cols-3"
+      : "grid-cols-4";
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden min-h-0 w-full">
@@ -346,7 +430,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           </div>
         </div>
 
-        {/* 1. Tariff selection + Device Tier Switcher */}
+        {/* 1. Tariff selection + Dynamic Device Tier Switcher */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <label className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
@@ -359,46 +443,55 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                   : "bg-amber-500/15 text-amber-200"
               }`}
             >
-              {formatDevicesLabel(buyDevices)}
+              {formatDevicesLabel(activeDevices)}
             </span>
           </div>
 
-          {/* Segmented Device Tier Switcher (1 / 3 / 5 / 7 devices) */}
-          <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl nv-stats-strip">
-            {PREMIUM_DEVICE_TIERS.map((tier) => {
-              const active = buyDevices === tier.devices;
-              return (
-                <button
-                  key={tier.devices}
-                  type="button"
-                  onClick={() => setBuyDevices(tier.devices)}
-                  className={`py-1.5 px-2 rounded-lg text-center transition cursor-pointer border ${
-                    active
-                      ? isLightTheme
-                        ? "bg-amber-500/20 border-amber-500/70 text-amber-950 shadow-sm"
-                        : "bg-amber-500/20 border-amber-400/65 text-white shadow-sm"
-                      : "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.04]"
-                  }`}
-                >
-                  <div className="text-xs font-extrabold leading-tight">
-                    {tier.devices}{" "}
-                    <span className="text-[10px] font-semibold opacity-80">устр.</span>
-                  </div>
-                  <div
-                    className={`text-[9.5px] font-mono mt-0.5 ${
-                      active ? "text-amber-300 font-bold" : "text-slate-500"
+          {/* Segmented Device Tier Switcher (derived dynamically from synced API plans) */}
+          {deviceTiers.length > 1 && (
+            <div className={`grid ${switcherGridCols} gap-1.5 p-1 rounded-xl nv-stats-strip`}>
+              {deviceTiers.map((tier) => {
+                const active = activeDevices === tier.devices;
+                return (
+                  <button
+                    key={tier.devices}
+                    type="button"
+                    onClick={() => setBuyDevices(tier.devices)}
+                    className={`py-1.5 px-2 rounded-lg text-center transition cursor-pointer border ${
+                      active
+                        ? isLightTheme
+                          ? "bg-amber-500/20 border-amber-500/70 text-amber-950 shadow-sm"
+                          : "bg-amber-500/20 border-amber-400/65 text-white shadow-sm"
+                        : "border-transparent text-slate-400 hover:text-white hover:bg-white/[0.04]"
                     }`}
                   >
-                    {tier.monthlyRub} ₽/м
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+                    <div className="text-xs font-extrabold leading-tight">
+                      {tier.devices}{" "}
+                      <span className="text-[10px] font-semibold opacity-80">устр.</span>
+                    </div>
+                    {tier.hint && (
+                      <div
+                        className={`text-[9.5px] font-mono mt-0.5 truncate ${
+                          active ? "text-amber-300 font-bold" : "text-slate-500"
+                        }`}
+                      >
+                        {tier.hint}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="space-y-1.5">
-            {computedPlans.map((plan) => {
+            {visiblePlans.map((plan) => {
               const selected = activeBuyPlan?.id === plan.id;
+              const periodLabel =
+                (plan.period || "").trim() ||
+                `${plan.duration_days || 30} дней • ${formatDevicesLabel(
+                  Math.max(1, plan.max_devices || activeDevices)
+                )}`;
               return (
                 <button
                   key={plan.id}
@@ -427,12 +520,12 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="text-[10.5px] text-slate-400 mt-0.5">{plan.period}</div>
+                    <div className="text-[10.5px] text-slate-400 mt-0.5">{periodLabel}</div>
                   </div>
                   <div className="text-right shrink-0 tabular-nums">
-                    {plan.discountPct > 0 && (
+                    {plan.old_price && (
                       <div className="text-[10px] text-slate-500 line-through leading-none mb-0.5">
-                        {plan.fullPrice}
+                        {plan.old_price}
                       </div>
                     )}
                     <div className="text-sm font-extrabold text-amber-300 leading-tight">
@@ -555,7 +648,11 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Лимит:</span>
-            <span className="font-semibold text-amber-300">{formatDevicesLabel(buyDevices)}</span>
+            <span className="font-semibold text-amber-300">
+              {formatDevicesLabel(
+                Math.max(1, activeBuyPlan?.max_devices || activeDevices || 1)
+              )}
+            </span>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Протокол:</span>
@@ -649,6 +746,33 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
   const isActive = premium.status === "active";
   const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
+
+  // Silently sync latest tariff cards & announcement when Premium tab opens
+  useEffect(() => {
+    if (!resolvedDefaultApiUrl) return;
+    let cancelled = false;
+    invoke<PremiumSubscriptionState>("premium_fetch_plans", {
+      apiUrl: resolvedDefaultApiUrl,
+    })
+      .then((fresh) => {
+        if (!cancelled) onPremiumUpdated(fresh);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolvedDefaultApiUrl]);
+
+  const syncedPlanSummary = useMemo(() => {
+    const src = premium.plans && premium.plans.length > 0 ? premium.plans : PREMIUM_PLANS;
+    const devs = Array.from(
+      new Set(src.map((p) => Math.max(1, Number(p.max_devices) || 1)))
+    ).sort((a, b) => a - b);
+    return {
+      devicesText: formatDeviceListRu(devs),
+    };
+  }, [premium.plans]);
 
   const allSubscriptions: PremiumSubscriptionEntry[] = useMemo(() => {
     if (premium.subscriptions && premium.subscriptions.length > 0) {
@@ -807,6 +931,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     <div className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-5 py-3.5 space-y-4 custom-scrollbar min-h-0">
       {/* Header Hero Banner — Modern Borderless Style */}
       <div
+        data-tour="premium-card"
         className={`relative overflow-hidden p-4 rounded-2xl nv-vps-card space-y-3 ${
           isLightTheme
             ? isActive
@@ -1066,7 +1191,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
             </button>
           </div>
           <p className="text-[10.5px] text-slate-400 leading-relaxed">
-            После активации это устройство привяжется к подписке, а ваш премиум-протокол автоматически появится в общем списке туннелей с золотым уголком.
+            После активации это устройство привяжется к подписке, а ваш премиум-протокол автоматически появится в общем списке ключей.
           </p>
         </div>
       )}
@@ -1285,7 +1410,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               </h3>
             </div>
             <p className="text-[11px] text-slate-300 leading-snug pt-0.5">
-              Тарифы на 1, 3, 5 или 7 устройств (Veil Hybrid) — от 100 ₽/мес.
+              Тарифы на {syncedPlanSummary.devicesText} (протокол Veil Hybrid).
             </p>
           </div>
         </div>
