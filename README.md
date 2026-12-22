@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./app-icon.png" alt="NeuroVeil VPN" width="112" height="112" />
+  <img src="./src/assets/app-icon.png" alt="NeuroVeil VPN" width="112" height="112" />
 
   <h1>NeuroVeil VPN</h1>
 
@@ -45,7 +45,7 @@
 | **AmneziaWG 3.1 / 2.0** | UDP + ChaCha20 HPK | Рандомизация заголовков `H1–H4`, сдвиги `S1–S4`, мусорные пакеты `Jc`, ротация `ListenPort` |
 | **VLESS Reality** | TCP / TLS 1.3 (`xtls-rprx-vision`) | Маскировка под браузер Chrome (uTLS) без покупки собственного домена |
 | **Hysteria 2** | UDP QUIC + Salamander | Контроль перегрузок Brutal/BBR и Port Hopping для каналов с потерями |
-| **WireGuard + Мост 2-Hop** | UDP / Каскад двух серверов | Классический WireGuard и 2-Hop цепочка (`Входной мост → Выходной VPS`) |
+| **WireGuard** | UDP (Noise / ChaCha20) | Классический лёгкий и высокоскоростной UDP-туннель для сетей без жёсткой фильтрации |
 
 ### 3 режима перехвата трафика (Windows) + Android VpnService
 - **WinpkFilter (встроенный Rust-движок):** прямой Win32 IOCTL-клиент к драйверу `\\.\NDISRD` (без ProxiFyre и сторонних DLL). В VPN идёт только исходящий трафик выбранных `.exe` (TCP + UDP + наследование дочерних процессов), а все остальные программы и игры работают на 100% напрямую в ядре Windows. Официальный подписанный MSI-драйвер устанавливается в 1 клик прямо из приложения (с проверкой SHA-256).

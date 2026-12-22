@@ -38,7 +38,7 @@ const ARCH_DOCS: Record<"ru" | "en", ArchDocument> = {
           "Obscure Stealth: TLS 1.3 HTTP/2 и Split-HTTP (<10 КБ POST + GET) с поддержкой CDN/Relay против 16 КБ отсечки и блокировок UDP.",
           "Enigma v2 «Hydra» (.nvkey): пул параллельных TLS/H2 микро-потоков с ротацией портов (443, 8443, 2053, 2083, 2087, 2096).",
           "Гибрид AWG + VLESS Reality (detour): инкапсуляция AmneziaWG/WireGuard внутри TLS 1.3 VLESS Reality (xtls-rprx-vision + xudp).",
-          "AmneziaWG 3.1 / WireGuard, VLESS Reality (Chrome uTLS), Hysteria 2 (Salamander + Port Hopping) и каскадный «Мост 2-Hop».",
+          "AmneziaWG 3.1 / 2.0, классический WireGuard, VLESS Reality (Chrome uTLS) и Hysteria 2 (Salamander + Port Hopping).",
         ],
       },
       {
@@ -91,7 +91,7 @@ const ARCH_DOCS: Record<"ru" | "en", ArchDocument> = {
           "Obscure Stealth: TLS 1.3 HTTP/2 & Split-HTTP (<10 KB POST + GET) with CDN/Relay support against 16 KB cutoffs and UDP throttling.",
           "Enigma v2 Hydra (.nvkey): multi-port TLS/H2 microflow pool with rapid port rotation (443, 8443, 2053, 2083, 2087, 2096).",
           "AWG + VLESS Reality Hybrid (detour): encapsulates AmneziaWG/WireGuard inside TLS 1.3 VLESS Reality (xtls-rprx-vision + xudp).",
-          "AmneziaWG 3.1 / WireGuard, VLESS Reality (Chrome uTLS), Hysteria 2 (Salamander + Port Hopping), and 2-Hop Bridge chaining.",
+          "AmneziaWG 3.1 / 2.0, standard WireGuard, VLESS Reality (Chrome uTLS), and Hysteria 2 (Salamander + Port Hopping).",
         ],
       },
       {
