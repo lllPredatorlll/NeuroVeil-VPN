@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Архитектура и технологии — NeuroVeil VPN</title>
+  <meta name="description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, встроенный движок WinpkFilter, режимы маршрутизации и модель безопасности." />
+  <meta name="theme-color" content="#05070b" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <link rel="canonical" href="https://neuroveil.net/architecture.html" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-page="architecture">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <span>NeuroVeil VPN</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./index.html#protocols"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+        <a class="active" href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
+          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        </div>
+        <a class="btn btn-primary btn-sm header-cta" href="./index.html#download">
+          <span data-lang="ru">Скачать</span>
+          <span data-lang="en">Download</span>
+        </a>
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav">
+      <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+      <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+      <a href="./privacy.html"><span data-lang="ru">Политика конфиденциальности</span><span data-lang="en">Privacy Policy</span></a>
+      <a href="./index.html#download" class="btn btn-primary btn-sm"><span data-lang="ru">Скачать</span><span data-lang="en">Download</span></a>
+    </div>
+  </header>
+
+  <section class="doc-hero">
+    <div class="container">
+      <div class="section-kicker"><span data-lang="ru">Техническая документация</span><span data-lang="en">Technical Overview</span></div>
+      <h1>
+        <span data-lang="ru">Архитектура, технологии и принцип работы</span>
+        <span data-lang="en">Architecture, Technology &amp; How It Works</span>
+      </h1>
+      <p>
+        <span data-lang="ru">Внутреннее устройство NeuroVeil VPN: стек Tauri v2 + Rust, транспортные протоколы veil-proto и sing-box, нативный WinpkFilter-движок, горячая маршрутизация и модель безопасности.</span>
+        <span data-lang="en">Inside NeuroVeil VPN: Tauri v2 + Rust stack, veil-proto and sing-box transports, native Rust WinpkFilter engine, hot-reload routing, and security architecture.</span>
+      </p>
+      <div class="doc-meta-row">
+        <span class="badge emerald">Tauri v2 + Rust</span>
+        <span class="badge cyan">sing-box-lx / libbox</span>
+        <span class="badge violet">veil-proto</span>
+        <span class="badge">Windows x64 &amp; Android ARM64</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container doc-layout">
+    <aside class="doc-toc" aria-label="Table of contents">
+      <div class="doc-toc-title"><span data-lang="ru">Разделы</span><span data-lang="en">Sections</span></div>
+      <a href="#stack"><span data-lang="ru">1. Стек технологий</span><span data-lang="en">1. Tech Stack</span></a>
+      <a href="#protocols-detail"><span data-lang="ru">2. Протоколы</span><span data-lang="en">2. Protocols</span></a>
+      <a href="#capture-detail"><span data-lang="ru">3. Перехват трафика</span><span data-lang="en">3. Traffic Capture</span></a>
+      <a href="#routing-detail"><span data-lang="ru">4. Маршрутизация</span><span data-lang="en">4. Split Tunneling</span></a>
+      <a href="#vps-detail"><span data-lang="ru">5. Автодеплой VPS</span><span data-lang="en">5. VPS Auto-Deploy</span></a>
+      <a href="#security-detail"><span data-lang="ru">6. Модель безопасности</span><span data-lang="en">6. Security Model</span></a>
+    </aside>
+
+    <div class="doc-content">
+      <section class="doc-section" id="stack">
+        <h2><span data-lang="ru">1. Общая архитектура и стек технологий</span><span data-lang="en">1. Overall Architecture &amp; Tech Stack</span></h2>
+        <p>
+          <span data-lang="ru">NeuroVeil VPN построен на гибридной архитектуре <strong>Tauri v2</strong>, объединяющей нативный Rust-бэкенд и лёгкий кроссплатформенный интерфейс без тяжёлого Electron-рантайма.</span>
+          <span data-lang="en">NeuroVeil VPN is built on <strong>Tauri v2</strong>, pairing a high-performance native Rust backend with a lightweight cross-platform UI without Electron overhead.</span>
+        </p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th><span data-lang="ru">Слой</span><span data-lang="en">Layer</span></th>
+                <th><span data-lang="ru">Технологии</span><span data-lang="en">Technologies</span></th>
+                <th><span data-lang="ru">Назначение</span><span data-lang="en">Role</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>UI / Frontend</strong></td>
+                <td>React 18, TypeScript, Vite, Tailwind CSS</td>
+                <td><span data-lang="ru">Единый адаптивный интерфейс для Windows и Android, темы (включая Windows Acrylic), телеметрия и управление VPS</span><span data-lang="en">Adaptive UI for Windows &amp; Android, themes (including Windows Acrylic), telemetry, and VPS Admin</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-lang="ru">Нативное ядро</span><span data-lang="en">Native Core</span></strong></td>
+                <td>Rust (<code>src-tauri</code>), Tokio async runtime</td>
+                <td><span data-lang="ru">Управление туннелями, локальные шлюзы, встроенный WinpkFilter-движок, SSH-деплоер и криптография</span><span data-lang="en">Tunnel orchestration, local protocol gateways, native WinpkFilter engine, SSH deployer, and OS cryptography</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-lang="ru">Прокси-ядро</span><span data-lang="en">Proxy Core</span></strong></td>
+                <td><code>sing-box-lx</code> (Windows) / <code>libbox</code> (Android)</td>
+                <td><span data-lang="ru">Маршрутизация, DNS-резолвинг, горячие <code>rule_set</code>, VLESS, Hysteria 2, AmneziaWG и WireGuard</span><span data-lang="en">Universal routing, DNS resolving, hot-reloadable <code>rule_set</code>, VLESS, Hysteria 2, AmneziaWG, and WireGuard</span></td>
+              </tr>
+              <tr>
+                <td><strong><span data-lang="ru">Фирменные протоколы</span><span data-lang="en">Custom Protocols</span></strong></td>
+                <td>Rust-крейт <code>veil-proto</code> (<code>quinn</code>, <code>rustls</code>, <code>h2</code>, <code>ring</code>)</td>
+                <td><span data-lang="ru">Клиент и Linux-сервер (<code>neuroveil-veil-srv</code>) для протоколов Veil Hybrid и Obscure Stealth</span><span data-lang="en">Client and Linux server (<code>neuroveil-veil-srv</code>) powering Veil Hybrid and Obscure Stealth</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="doc-section" id="protocols-detail">
+        <h2><span data-lang="ru">2. Поддерживаемые VPN-протоколы</span><span data-lang="en">2. Supported VPN Protocols</span></h2>
+        <ol>
+          <li>
+            <strong>Veil Hybrid (QUIC/H3 BBR + TLS 1.3 / H2):</strong>
+            <span data-lang="ru"> высокоскоростной транспорт с BBR и RFC 9221 QUIC DATAGRAM, авто-фоллбэком на Stealth HTTP/2 при блокировке UDP, HMAC anti-replay, паддингом Anti-TLS-in-TLS и HTTPS-фасадом.</span>
+            <span data-lang="en"> high-speed QUIC/H3 transport with BBR and RFC 9221 DATAGRAM, automatic TLS 1.3 H2 fallback when UDP is blocked, HMAC anti-replay, Anti-TLS-in-TLS padding, and HTTPS facade.</span>
+          </li>
+          <li>
+            <strong>Obscure Stealth (TLS 1.3 H2 / Split-HTTP &lt;10 КБ / CDN Relay):</strong>
+            <span data-lang="ru"> маскировка под легитимный HTTPS для сетей с жёстким DPI и 16 КБ отсечкой, разбиение исходящего потока на короткие POST-фрагменты и отдельный GET-стрим через CDN.</span>
+            <span data-lang="en"> mimics standard HTTPS traffic under harsh DPI and 16 KB cutoffs, splitting uplink into &lt;10 KB POST bursts plus a dedicated GET stream over CDN.</span>
+          </li>
+          <li>
+            <strong>Enigma v2 «Hydra» (Multi-Port <code>.nvkey</code>):</strong>
+            <span data-lang="ru"> пул параллельных TLS 1.3 / HTTP2 микро-потоков с ротацией портов (443, 8443, 2053, 2083, 2087, 2096) и HTTP Relay.</span>
+            <span data-lang="en"> parallel TLS 1.3 / HTTP2 micro-stream pool with multi-port rotation (443, 8443, 2053, 2083, 2087, 2096) and HTTP Relay.</span>
+          </li>
+          <li>
+            <strong>AWG + VLESS Reality (<code>detour</code>):</strong>
+            <span data-lang="ru"> двухслойная инкапсуляция пакетов AmneziaWG/WireGuard внутри TLS 1.3 VLESS Reality (<code>xtls-rprx-vision</code> + <code>xudp</code>).</span>
+            <span data-lang="en"> two-layer encapsulation wrapping AmneziaWG/WireGuard inside TLS 1.3 VLESS Reality (<code>xtls-rprx-vision</code> + <code>xudp</code>).</span>
+          </li>
+          <li>
+            <strong>AmneziaWG 3.1 / 2.0:</strong>
+            <span data-lang="ru"> UDP-туннель с ChaCha20 HPK, рандомизацией заголовков <code>H1–H4</code>, сдвигами <code>S1–S4</code>, мусорными пакетами <code>Jc</code> и ротацией <code>ListenPort</code>.</span>
+            <span data-lang="en"> UDP tunnel with ChaCha20 HPK header obfuscation, randomized <code>H1–H4</code>, shifts <code>S1–S4</code>, junk packets <code>Jc</code>, and <code>ListenPort</code> rotation.</span>
+          </li>
+          <li>
+            <strong>VLESS Reality:</strong>
+            <span data-lang="ru"> маскировка под реальный браузер Chrome (uTLS) без обязательной покупки собственного домена.</span>
+            <span data-lang="en"> Chrome browser TLS 1.3 fingerprint impersonation (uTLS) without requiring a dedicated domain.</span>
+          </li>
+          <li>
+            <strong>Hysteria 2:</strong>
+            <span data-lang="ru"> QUIC с обфускацией Salamander, Brutal/BBR контролем перегрузок и Port Hopping для каналов с потерями.</span>
+            <span data-lang="en"> QUIC with Salamander obfuscation, Brutal/BBR congestion control, and Port Hopping for lossy links.</span>
+          </li>
+          <li>
+            <strong>WireGuard:</strong>
+            <span data-lang="ru"> классический лёгкий UDP-туннель на Noise / ChaCha20-Poly1305.</span>
+            <span data-lang="en"> classic lightweight UDP tunnel based on Noise / ChaCha20-Poly1305.</span>
+          </li>
+        </ol>
+      </section>
+
+      <section class="doc-section" id="capture-detail">
+        <h2><span data-lang="ru">3. Режимы перехвата трафика</span><span data-lang="en">3. Traffic Capture Modes</span></h2>
+        <h3><span data-lang="ru">Windows — 3 нативных режима</span><span data-lang="en">Windows — 3 Native Modes</span></h3>
+        <ul>
+          <li>
+            <strong>WinpkFilter (Rust):</strong>
+            <span data-lang="ru"> прямой Win32 IOCTL-клиент к драйверу <code>\\.\NDISRD</code> без ProxiFyre и внешних DLL. Использует <code>MSTCP_FLAG_SENT_TUNNEL</code> (только исходящие пакеты выбранных процессов и их дочерних процессов), hairpin TCP-релей → SOCKS5 <code>CONNECT</code>, UDP → SOCKS5 <code>UDP ASSOCIATE</code> с полным пересчётом контрольных сумм RFC 1071. Весь остальной трафик остаётся в ядре Windows.</span>
+            <span data-lang="en"> direct Win32 IOCTL client to <code>\\.\NDISRD</code> with zero external DLLs. Uses <code>MSTCP_FLAG_SENT_TUNNEL</code> (outbound-only for selected apps and child processes), hairpin TCP relay → SOCKS5 <code>CONNECT</code>, UDP → SOCKS5 <code>UDP ASSOCIATE</code>, and full RFC 1071 checksum recalculation. Non-selected traffic stays 100% in the Windows kernel.</span>
+          </li>
+          <li>
+            <strong>TUN Mixed (<code>wintun.dll</code>):</strong>
+            <span data-lang="ru"> системный L3-интерфейс (TCP через стек Windows, Full Cone UDP через gVisor), защита от UDP self-loop, обход LAN и опциональный Kill Switch (<code>strict_route</code>).</span>
+            <span data-lang="en"> system-wide L3 interface (Windows kernel TCP + gVisor Full Cone UDP), UDP self-loop protection, LAN bypass, and optional Kill Switch (<code>strict_route</code>).</span>
+          </li>
+          <li>
+            <strong>System Proxy:</strong>
+            <span data-lang="ru"> работа без прав администратора через <code>127.0.0.1:2080</code> с автоматическим восстановлением настроек ОС при остановке.</span>
+            <span data-lang="en"> Administrator-free mode via <code>127.0.0.1:2080</code> with automatic OS proxy cleanup on disconnect.</span>
+          </li>
+        </ul>
+
+        <h3>Android</h3>
+        <p>
+          <span data-lang="ru">Нативный системный <code>Android VpnService</code> на базе встроенного <code>libbox</code>, Split Tunneling по пакетам установленных приложений, QR-сканер и плитка Quick Settings Tile.</span>
+          <span data-lang="en">Native <code>Android VpnService</code> powered by embedded <code>libbox</code>, per-app Split Tunneling, QR key scanner, and Android Quick Settings Tile.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="routing-detail">
+        <h2><span data-lang="ru">4. Раздельное туннелирование и горячее обновление правил</span><span data-lang="en">4. Split Tunneling &amp; Hot-Reload Rules</span></h2>
+        <ul>
+          <li>
+            <span data-lang="ru"><strong>«Только выбранное через VPN»:</strong> напрямую идёт всё, кроме указанных программ, доменов и IP — при этом внутри проксируемых приложений (например браузера) работают прямые исключения.</span>
+            <span data-lang="en"><strong>"Selected Only via VPN":</strong> everything goes direct except selected apps, domains, and IPs — while direct exceptions still apply inside proxied apps (such as browsers).</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>«Весь трафик через VPN»:</strong> весь трафик направляется в туннель с гибкими прямыми исключениями по приложениям, доменам и IP.</span>
+            <span data-lang="en"><strong>"All Traffic via VPN":</strong> all traffic routes through the tunnel with flexible app, domain, and IP bypass exceptions.</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>Применение без разрыва:</strong> файлы <code>rules_*.json</code> обновляются атомарно (Win32 <code>MoveFileExW</code>), а <code>sing-box</code> подхватывает их по <code>fsnotify</code>. Умный <code>sniff</code> (HTTP/TLS/QUIC, 50 мс) активируется только при наличии доменных правил.</span>
+            <span data-lang="en"><strong>Zero-drop updates:</strong> <code>rules_*.json</code> files are atomically swapped via Win32 <code>MoveFileExW</code> and reloaded by <code>sing-box</code> via <code>fsnotify</code>. Smart <code>sniff</code> (HTTP/TLS/QUIC, 50 ms) activates only when domain rules are configured.</span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="vps-detail">
+        <h2><span data-lang="ru">5. Автодеплой и управление собственным VPS</span><span data-lang="en">5. Self-Hosted VPS Auto-Deploy &amp; Admin</span></h2>
+        <ul>
+          <li><span data-lang="ru">Автоматическая установка протоколов, фаервола UFW и выпуск клиентских ключей (IPv4/IPv6, <code>.conf</code>, <code>.nvkey</code>, QR) напрямую или через активный VPN-туннель.</span><span data-lang="en">Automated protocol installation, UFW firewall setup, and client key generation (IPv4/IPv6, <code>.conf</code>, <code>.nvkey</code>, QR) directly or over an active VPN tunnel.</span></li>
+          <li><span data-lang="ru">Фильтрация трафика на уровне ядра Linux (<code>ipset</code> + <code>iptables</code>/<code>ip6tables</code>), синхронизация флагов <code>neuroveil-veil-srv</code> и настраиваемый список исключений.</span><span data-lang="en">Linux kernel-level traffic filtering (<code>ipset</code> + <code>iptables</code>/<code>ip6tables</code>), <code>neuroveil-veil-srv</code> flag synchronization, and custom exception lists.</span></li>
+          <li><span data-lang="ru">Щадящий Live-мониторинг (одна SSH-сессия), аудит SSH-входов и отключение <code>qemu-guest-agent</code>.</span><span data-lang="en">Lightweight live monitoring (single SSH session), SSH login auditing, and <code>qemu-guest-agent</code> hardening.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="security-detail">
+        <h2><span data-lang="ru">6. Архитектура безопасности и отказоустойчивости</span><span data-lang="en">6. Security &amp; Reliability Architecture</span></h2>
+        <ul>
+          <li><span data-lang="ru"><strong>Windows DPAPI:</strong> локальные SSH-ключи и пароли шифруются средствами операционной системы.</span><span data-lang="en"><strong>Windows DPAPI:</strong> saved SSH private keys and passwords are encrypted by the OS credential subsystem.</span></li>
+          <li><span data-lang="ru"><strong>SSH TOFU Pinning:</strong> отпечатки серверов проверяются по <code>ssh_known_hosts.json</code> с fail-closed проверкой.</span><span data-lang="en"><strong>SSH TOFU Pinning:</strong> server host keys are verified against <code>ssh_known_hosts.json</code> with fail-closed validation.</span></li>
+          <li><span data-lang="ru"><strong>Защита ядра и процессов:</strong> атомарное обновление <code>sing-box</code> с проверкой запуска и привязка дочерних процессов к Windows Job Object.</span><span data-lang="en"><strong>Process &amp; Core Integrity:</strong> atomic <code>sing-box</code> updates with pre-flight checks and Windows Job Object lifecycle cleanup.</span></li>
+          <li><span data-lang="ru"><strong>Строгий CSP и 3-шаговая проверка ключей:</strong> изолированный WebView без глобального <code>__TAURI__</code> и верификация новых ключей до сохранения.</span><span data-lang="en"><strong>Strict CSP &amp; 3-Step Verification:</strong> hardened WebView CSP without global <code>__TAURI__</code> exposure and 3-step profile validation before saving.</span></li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong style="color: var(--text);">NeuroVeil VPN</strong> • MoDiE Software &copy; 2026</div>
+      <div class="footer-links">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Конфиденциальность</span><span data-lang="en">Privacy Policy</span></a>
+        <a href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer">Discord</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

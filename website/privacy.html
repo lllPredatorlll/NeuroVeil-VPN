@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Политика конфиденциальности — NeuroVeil VPN</title>
+  <meta name="description" content="Политика конфиденциальности NeuroVeil VPN (MoDiE Software). Строгий принцип No-Logs, локальное хранение данных и защита Windows DPAPI." />
+  <meta name="theme-color" content="#05070b" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <link rel="canonical" href="https://neuroveil.net/privacy.html" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-page="privacy">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <span>NeuroVeil VPN</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./index.html#protocols"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+        <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a class="active" href="./privacy.html"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
+          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        </div>
+        <a class="btn btn-primary btn-sm header-cta" href="./index.html#download">
+          <span data-lang="ru">Скачать</span>
+          <span data-lang="en">Download</span>
+        </a>
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav">
+      <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+      <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+      <a href="./privacy.html"><span data-lang="ru">Политика конфиденциальности</span><span data-lang="en">Privacy Policy</span></a>
+      <a href="./index.html#download" class="btn btn-primary btn-sm"><span data-lang="ru">Скачать</span><span data-lang="en">Download</span></a>
+    </div>
+  </header>
+
+  <section class="doc-hero">
+    <div class="container">
+      <div class="section-kicker"><span data-lang="ru">Правовая информация</span><span data-lang="en">Legal</span></div>
+      <h1>
+        <span data-lang="ru">Политика конфиденциальности NeuroVeil VPN</span>
+        <span data-lang="en">NeuroVeil VPN Privacy Policy</span>
+      </h1>
+      <p>
+        <span data-lang="ru">Настоящая Политика описывает, какие данные обрабатываются при использовании приложений NeuroVeil VPN для Windows и Android, как они защищаются и какие права есть у пользователя.</span>
+        <span data-lang="en">This Privacy Policy explains what information is processed when you use NeuroVeil VPN for Windows and Android, how it is protected, and what rights you have regarding your data.</span>
+      </p>
+      <div class="doc-meta-row">
+        <span class="badge emerald"><span data-lang="ru">Обновлено: 22 декабря 2026</span><span data-lang="en">Last Updated: December 22, 2026</span></span>
+        <span class="badge"><span data-lang="ru">Разработчик: MoDiE Software</span><span data-lang="en">Developer: MoDiE Software</span></span>
+        <span class="badge">Windows &amp; Android</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container doc-layout">
+    <aside class="doc-toc" aria-label="Table of contents">
+      <div class="doc-toc-title"><span data-lang="ru">Содержание</span><span data-lang="en">Contents</span></div>
+      <a href="#no-logs"><span data-lang="ru">1. Принцип No-Logs</span><span data-lang="en">1. Strict No-Logs</span></a>
+      <a href="#local-data"><span data-lang="ru">2. Локальные данные</span><span data-lang="en">2. Local Device Data</span></a>
+      <a href="#premium-data"><span data-lang="ru">3. Данные Premium</span><span data-lang="en">3. Premium Data</span></a>
+      <a href="#permissions"><span data-lang="ru">4. Разрешения ОС</span><span data-lang="en">4. System Permissions</span></a>
+      <a href="#third-party"><span data-lang="ru">5. Сторонние сервисы</span><span data-lang="en">5. Third-Party Services</span></a>
+      <a href="#security"><span data-lang="ru">6. Безопасность</span><span data-lang="en">6. Data Security</span></a>
+      <a href="#retention"><span data-lang="ru">7. Хранение и удаление</span><span data-lang="en">7. Retention &amp; Deletion</span></a>
+      <a href="#contact"><span data-lang="ru">8. Контакты</span><span data-lang="en">8. Contact</span></a>
+    </aside>
+
+    <div class="doc-content">
+      <section class="doc-section" id="no-logs">
+        <h2>
+          <span data-lang="ru">1. Главный принцип — отсутствие логов трафика (No-Logs)</span>
+          <span data-lang="en">1. Core Principle — Strict No-Logs Policy</span>
+        </h2>
+        <p>
+          <span data-lang="ru">NeuroVeil VPN разработан с приоритетом приватности пользователя. При работе VPN-туннеля мы <strong>не собираем, не храним, не анализируем и не передаём третьим лицам</strong>:</span>
+          <span data-lang="en">NeuroVeil VPN is built around user privacy. While using a VPN tunnel, we <strong>do not collect, log, inspect, store, or share with third parties</strong>:</span>
+        </p>
+        <ul>
+          <li><span data-lang="ru">историю посещённых сайтов и просмотренных страниц;</span><span data-lang="en">your browsing history or visited websites;</span></li>
+          <li><span data-lang="ru">содержимое передаваемого и принимаемого сетевого трафика;</span><span data-lang="en">the contents of your incoming or outgoing network traffic;</span></li>
+          <li><span data-lang="ru">DNS-запросы пользователя;</span><span data-lang="en">your DNS queries;</span></li>
+          <li><span data-lang="ru">исходные IP-адреса и временные метки сетевых сессий на VPN-серверах.</span><span data-lang="en">your source IP addresses or VPN session timestamps on VPN servers.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="local-data">
+        <h2>
+          <span data-lang="ru">2. Какие данные хранятся локально на вашем устройстве</span>
+          <span data-lang="en">2. Data Stored Locally on Your Device</span>
+        </h2>
+        <p>
+          <span data-lang="ru">Все настройки и диагностические данные клиента хранятся <strong>исключительно локально</strong> на вашем устройстве (в папке <code>data/</code> на Windows или в изолированном хранилище приложения на Android) и <strong>не отправляются</strong> разработчику:</span>
+          <span data-lang="en">All client settings and diagnostics are stored <strong>strictly locally</strong> on your device (in the <code>data/</code> folder on Windows or the app's private sandbox on Android) and are <strong>never sent</strong> to the developer:</span>
+        </p>
+        <ul>
+          <li>
+            <span data-lang="ru"><strong>Профили и правила маршрутизации (<code>state.json</code>):</strong> добавленные вами ключи/конфигурации VPN, выбранные приложения, домены, IP-исключения и настройки интерфейса.</span>
+            <span data-lang="en"><strong>Profiles and routing rules (<code>state.json</code>):</strong> VPN keys/configurations you add, selected apps, domain/IP routing rules, and interface preferences.</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>Учётные данные собственных VPS:</strong> при использовании инструмента «VPS Автодеплой / Управление VPS» SSH-подключение выполняется напрямую с вашего устройства к вашему серверу. На Windows приватные SSH-ключи и пароли шифруются средствами ОС (<strong>Windows DPAPI</strong>), а отпечатки хостов хранятся локально (<code>ssh_known_hosts.json</code>).</span>
+            <span data-lang="en"><strong>Self-hosted VPS credentials:</strong> when using "VPS Auto-Deploy / VPS Admin", SSH connections run directly from your device to your own server. On Windows, saved SSH private keys and passwords are encrypted with <strong>Windows DPAPI</strong>, and host fingerprints are stored locally (<code>ssh_known_hosts.json</code>).</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>Локальная телеметрия и журналы (<code>telemetry_history.json</code>, <code>singbox.log</code>):</strong> при включённой опции пассивной диагностики локально фиксируются время соединения, пинг, объём трафика и код завершения ядра. Данные никогда не покидают устройство и могут быть очищены в любой момент.</span>
+            <span data-lang="en"><strong>Local telemetry and logs (<code>telemetry_history.json</code>, <code>singbox.log</code>):</strong> when optional passive diagnostics are enabled, session duration, latency, traffic volume, and core exit codes are recorded locally for troubleshooting. This data never leaves your device and can be cleared anytime.</span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="premium-data">
+        <h2>
+          <span data-lang="ru">3. Какие данные обрабатываются при использовании NeuroVeil Premium</span>
+          <span data-lang="en">3. Data Processed When Using NeuroVeil Premium</span>
+        </h2>
+        <p>
+          <span data-lang="ru">Если вы активируете платную или тестовую подписку <strong>NeuroVeil Premium</strong>, клиент обменивается с сервером подписок минимально необходимым набором технических данных:</span>
+          <span data-lang="en">If you activate a paid or trial <strong>NeuroVeil Premium</strong> subscription, the client exchanges only the minimum technical data required with the subscription server:</span>
+        </p>
+        <ul>
+          <li><span data-lang="ru"><strong>Ключ подписки</strong> (<code>NV-PREM-...</code>) — для проверки срока действия и выдачи актуальной конфигурации;</span><span data-lang="en"><strong>Subscription key</strong> (<code>NV-PREM-...</code>) — to verify validity and deliver your active VPN configuration;</span></li>
+          <li><span data-lang="ru"><strong>Обезличенный идентификатор устройства (<code>device_id</code>)</strong> — криптографический хеш SHA-256 для учёта лимита устройств;</span><span data-lang="en"><strong>Anonymized device identifier (<code>device_id</code>)</strong> — a SHA-256 cryptographic hash used solely to enforce your plan's device limit;</span></li>
+          <li><span data-lang="ru"><strong>Техническое название устройства (<code>device_name</code>)</strong> — отображается для управления вашими устройствами;</span><span data-lang="en"><strong>Technical device label (<code>device_name</code>)</strong> — shown only so you can manage your linked devices;</span></li>
+          <li><span data-lang="ru"><strong>Срок действия, тариф и статус подписки.</strong></span><span data-lang="en"><strong>Subscription plan, status, and expiration date.</strong></span></li>
+        </ul>
+        <p>
+          <span data-lang="ru"><strong>Платёжные данные:</strong> оплата осуществляется через сторонние платёжные сервисы. MoDiE Software <strong>не получает и не хранит</strong> данные банковских карт или кошельков.</span>
+          <span data-lang="en"><strong>Payment information:</strong> subscription payments are handled by third-party payment providers. MoDiE Software <strong>never receives or stores</strong> bank card numbers, wallet credentials, or payment details.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="permissions">
+        <h2>
+          <span data-lang="ru">4. Использование системных разрешений и сетевых компонентов</span>
+          <span data-lang="en">4. System Permissions and Network Components</span>
+        </h2>
+        <h3>Windows</h3>
+        <ul>
+          <li>
+            <span data-lang="ru"><strong>Режимы TUN (<code>wintun.dll</code>), WinpkFilter (<code>ndisrd.sys</code>) и Системный прокси:</strong> используются исключительно для маршрутизации выбранного трафика через зашифрованный туннель. При отключении системные настройки прокси и фильтры драйвера автоматически сбрасываются.</span>
+            <span data-lang="en"><strong>TUN Mode (<code>wintun.dll</code>), WinpkFilter Mode (<code>ndisrd.sys</code>), and System Proxy:</strong> used strictly to route user-selected network traffic through the encrypted tunnel. System proxy settings and packet filters are automatically restored on disconnect.</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>Проверка сторонних VPN-клиентов (опционально):</strong> проверяет локальный список сетевых процессов для предотвращения конфликтов маршрутизации исключительно в оперативной памяти устройства.</span>
+            <span data-lang="en"><strong>Third-party VPN conflict detection (optional):</strong> inspects the local list of running VPN processes strictly in memory to prevent routing conflicts.</span>
+          </li>
+        </ul>
+        <h3>Android</h3>
+        <ul>
+          <li>
+            <span data-lang="ru"><strong>Android <code>VpnService</code>:</strong> используется исключительно для создания зашифрованного туннеля и применения правил Split Tunneling.</span>
+            <span data-lang="en"><strong>Android <code>VpnService</code>:</strong> used exclusively to establish an encrypted device-level VPN tunnel and apply Split Tunneling rules.</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>Список установленных приложений (<code>QUERY_ALL_PACKAGES</code>):</strong> используется <strong>только локально</strong> для отображения выбора программ в Split Tunneling и никогда не отправляется на серверы.</span>
+            <span data-lang="en"><strong>Installed apps list (<code>QUERY_ALL_PACKAGES</code>):</strong> accessed <strong>strictly locally</strong> so you can choose which apps route through or bypass the VPN; it is never uploaded externally.</span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="third-party">
+        <h2>
+          <span data-lang="ru">5. Взаимодействие со сторонними сервисами</span>
+          <span data-lang="en">5. Third-Party Services &amp; External Requests</span>
+        </h2>
+        <ul>
+          <li>
+            <span data-lang="ru"><strong>GitHub (<code>github.com</code> / <code>api.github.com</code>):</strong> проверка обновлений клиента, загрузка ядра <code>sing-box</code> (<code>Leadaxe/sing-box-lx</code>) и опциональная загрузка официального подписанного драйвера WinpkFilter (<code>wiresock/ndisapi</code>).</span>
+            <span data-lang="en"><strong>GitHub (<code>github.com</code> / <code>api.github.com</code>):</strong> checking for app updates, downloading the <code>sing-box</code> core (<code>Leadaxe/sing-box-lx</code>), or optionally fetching the official signed WinpkFilter driver (<code>wiresock/ndisapi</code>).</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>DNS-резолверы и проверка задержки:</strong> выбранные пользователем DNS-серверы (по умолчанию <code>1.1.1.1</code> для VPN и <code>77.88.8.8</code> для прямых исключений) и эндпоинт <code>cp.cloudflare.com/generate_204</code>.</span>
+            <span data-lang="en"><strong>DNS resolvers and latency checks:</strong> user-configured DNS servers (defaulting to <code>1.1.1.1</code> over VPN and <code>77.88.8.8</code> for direct bypasses) and <code>cp.cloudflare.com/generate_204</code>.</span>
+          </li>
+          <li>
+            <span data-lang="ru"><strong>Собственные / сторонние VPS:</strong> при подключении к вашему серверу обработка трафика на сервере регулируется политикой выбранного хостинг-провайдера.</span>
+            <span data-lang="en"><strong>Self-hosted / third-party VPS:</strong> when connecting to your own VPS, server-side traffic handling is governed by that hosting provider's policies.</span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="security">
+        <h2>
+          <span data-lang="ru">6. Безопасность данных</span>
+          <span data-lang="en">6. Data Security</span>
+        </h2>
+        <ul>
+          <li><span data-lang="ru">Современное сквозное шифрование трафика (TLS 1.3, QUIC/HTTP3, X25519, ChaCha20-Poly1305 / AES-GCM).</span><span data-lang="en">Modern end-to-end tunnel encryption (TLS 1.3, QUIC/HTTP3, X25519, ChaCha20-Poly1305 / AES-GCM).</span></li>
+          <li><span data-lang="ru">Защита от подмены SSH-серверов через TOFU host-key pinning (<code>ssh_known_hosts.json</code>).</span><span data-lang="en">SSH host-key TOFU pinning (<code>ssh_known_hosts.json</code>) to prevent man-in-the-middle attacks.</span></li>
+          <li><span data-lang="ru">Шифрование локально сохранённых секретов средствами Windows DPAPI.</span><span data-lang="en">Windows DPAPI encryption for locally stored credentials and SSH private keys.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="retention">
+        <h2>
+          <span data-lang="ru">7. Срок хранения, удаление данных и возрастные ограничения</span>
+          <span data-lang="en">7. Data Retention, Deletion &amp; Children's Privacy</span>
+        </h2>
+        <p>
+          <span data-lang="ru"><strong>Локальные данные:</strong> вы полностью контролируете их и можете удалить все настройки, ключи и логи в любой момент через «Настройки → Сброс данных» или удалив папку <code>data/</code> (Windows) / данные приложения (Android).</span>
+          <span data-lang="en"><strong>Local data:</strong> you retain full control and can erase all settings, keys, diagnostics, and logs anytime via Settings → Reset Data or by removing the <code>data/</code> folder (Windows) / clearing app data (Android).</span>
+        </p>
+        <p>
+          <span data-lang="ru"><strong>Данные подписки Premium:</strong> хранятся в течение срока действия подписки и разумного периода поддержки после окончания. Вы можете запросить полное удаление записи через поддержку.</span>
+          <span data-lang="en"><strong>Premium subscription records:</strong> retained for the active subscription term and a reasonable post-expiration support window. You may request full deletion via support.</span>
+        </p>
+        <p>
+          <span data-lang="ru"><strong>Возрастные ограничения:</strong> приложение не предназначено для лиц младше 13 лет (или минимального возраста цифрового согласия в вашей юрисдикции). Мы сознательно не собираем данные детей.</span>
+          <span data-lang="en"><strong>Children's Privacy:</strong> the Application is not intended for children under 13 (or the minimum digital consent age in your jurisdiction). We do not knowingly collect personal information from children.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="contact">
+        <h2>
+          <span data-lang="ru">8. Изменения и контакты</span>
+          <span data-lang="en">8. Policy Updates &amp; Contact</span>
+        </h2>
+        <p>
+          <span data-lang="ru">Актуальная версия настоящей Политики всегда публикуется на сайте <code>neuroveil.net</code>, в репозитории проекта и внутри приложения. По вопросам приватности и удаления данных свяжитесь с разработчиком:</span>
+          <span data-lang="en">The latest version of this Privacy Policy is always published on <code>neuroveil.net</code>, in the project repository, and inside the Application. For privacy inquiries or deletion requests, contact the developer:</span>
+        </p>
+        <ul>
+          <li><strong><span data-lang="ru">Разработчик:</span><span data-lang="en">Developer:</span></strong> MoDiE Software</li>
+          <li><strong>Discord:</strong> <a href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer" style="color: #38bdf8;">discord.gg/A2yFtWwXnu</a></li>
+          <li><strong>GitHub:</strong> <a href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer" style="color: #38bdf8;">github.com/lllPredatorlll/NeuroVeil-VPN</a></li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong style="color: var(--text);">NeuroVeil VPN</strong> • MoDiE Software &copy; 2026</div>
+      <div class="footer-links">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer">Discord</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>
