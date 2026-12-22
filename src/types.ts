@@ -361,10 +361,15 @@ export interface AppPersistentState {
   close_to_tray?: boolean;
   auto_connect?: boolean;
   kill_external_vpn_on_connect?: boolean;
+  auto_check_updates?: boolean;
+  auto_install_updates?: boolean;
   language?: "ru" | "en";
   window_width?: number | null;
   window_height?: number | null;
   window_maximized?: boolean | null;
+  window_x?: number | null;
+  window_y?: number | null;
+  sidebar_expanded?: boolean;
   window_scale?: number;
   passive_telemetry_enabled?: boolean;
   bridge?: BridgeConfig;

@@ -627,6 +627,10 @@ pub struct AppPersistentState {
     pub auto_connect: bool,
     #[serde(default = "default_true")]
     pub kill_external_vpn_on_connect: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub auto_install_updates: bool,
     #[serde(default = "default_lang")]
     pub language: String,
     #[serde(default)]
@@ -635,6 +639,12 @@ pub struct AppPersistentState {
     pub window_height: Option<f64>,
     #[serde(default)]
     pub window_maximized: Option<bool>,
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(default)]
+    pub sidebar_expanded: bool,
     #[serde(default = "default_window_scale")]
     pub window_scale: f64,
     #[serde(default = "default_true")]
@@ -664,10 +674,15 @@ impl Default for AppPersistentState {
             close_to_tray: true,
             auto_connect: false,
             kill_external_vpn_on_connect: true,
+            auto_check_updates: true,
+            auto_install_updates: false,
             language: "ru".to_string(),
             window_width: None,
             window_height: None,
             window_maximized: None,
+            window_x: None,
+            window_y: None,
+            sidebar_expanded: false,
             window_scale: 1.0,
             passive_telemetry_enabled: true,
             bridge: BridgeConfig::default(),

@@ -79,6 +79,11 @@ import { PrivacyPolicyModal } from "./components/PrivacyPolicyModal";
 import { AppArchitectureModal } from "./components/AppArchitectureModal";
 import { OnboardingTour } from "./components/OnboardingTour";
 import {
+  TrafficStatsStrip,
+  getLiveTrafficSnapshot,
+  publishTrafficSnapshot,
+} from "./components/TrafficStatsStrip";
+import {
   AppPersistentState,
   AppUpdateInfo,
   AppUpdateProgressEvent,
@@ -145,13 +150,39 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<
     "dashboard" | "premium" | "vps" | "profiles" | "routing" | "settings" | "about"
   >("dashboard");
-  const [sidebarExpanded, setSidebarExpanded] = useState(false);
-  const [sidebarMounted, setSidebarMounted] = useState(false);
+  const [settingsCategory, setSettingsCategory] = useState<
+    "all" | "network" | "security" | "system" | "appearance" | "core"
+  >("all");
+  const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() => {
+    try {
+      return (
+        typeof navigator !== "undefined" &&
+        !/android/i.test(navigator.userAgent || "") &&
+        localStorage.getItem("neuroveil_sidebar_expanded") === "1"
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [sidebarMounted, setSidebarMounted] = useState<boolean>(() => {
+    try {
+      return (
+        typeof navigator !== "undefined" &&
+        !/android/i.test(navigator.userAgent || "") &&
+        localStorage.getItem("neuroveil_sidebar_expanded") === "1"
+      );
+    } catch {
+      return false;
+    }
+  });
   const sidebarAnimGenRef = useRef(0);
 
   const handleToggleSidebar = async () => {
     const next = !sidebarExpanded;
     const gen = ++sidebarAnimGenRef.current;
+    try {
+      localStorage.setItem("neuroveil_sidebar_expanded", next ? "1" : "0");
+    } catch {}
     if (next) {
       setSidebarMounted(true);
       requestAnimationFrame(() => {
@@ -412,6 +443,8 @@ export default function App() {
   const [closeToTray, setCloseToTray] = useState(true);
   const [autoConnect, setAutoConnect] = useState(false);
   const [killExternalVpnOnConnect, setKillExternalVpnOnConnect] = useState(true);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [autoInstallUpdates, setAutoInstallUpdates] = useState(false);
   const [windowScale, setWindowScale] = useState<number>(1.0);
   const [showPrivacyPolicy, setShowPrivacyPolicy] = useState<boolean>(false);
   const [privacyPolicyLang, setPrivacyPolicyLang] = useState<"ru" | "en">("ru");
@@ -471,6 +504,8 @@ export default function App() {
       closeToTray: boolean;
       autoConnect: boolean;
       killExternalVpnOnConnect: boolean;
+      autoCheckUpdates: boolean;
+      autoInstallUpdates: boolean;
       language: Language;
     }>
   ) => {
@@ -485,6 +520,10 @@ export default function App() {
       updates.killExternalVpnOnConnect !== undefined
         ? updates.killExternalVpnOnConnect
         : killExternalVpnOnConnect;
+    const newAutoCheckUpdates =
+      updates.autoCheckUpdates !== undefined ? updates.autoCheckUpdates : autoCheckUpdates;
+    const newAutoInstallUpdates =
+      updates.autoInstallUpdates !== undefined ? updates.autoInstallUpdates : autoInstallUpdates;
     const newLang = updates.language !== undefined ? updates.language : language;
 
     if (updates.autostart !== undefined) setAutostart(newAutostart);
@@ -494,6 +533,8 @@ export default function App() {
     if (updates.killExternalVpnOnConnect !== undefined) {
       setKillExternalVpnOnConnect(newKillExtVpn);
     }
+    if (updates.autoCheckUpdates !== undefined) setAutoCheckUpdates(newAutoCheckUpdates);
+    if (updates.autoInstallUpdates !== undefined) setAutoInstallUpdates(newAutoInstallUpdates);
     if (updates.language !== undefined) {
       setLanguage(newLang);
       localStorage.setItem("neuroveil_lang", newLang);
@@ -507,6 +548,8 @@ export default function App() {
         closeToTray: newCloseTray,
         autoConnect: newAutoConn,
         killExternalVpnOnConnect: newKillExtVpn,
+        autoCheckUpdates: newAutoCheckUpdates,
+        autoInstallUpdates: newAutoInstallUpdates,
         language: newLang,
       });
       showNotice(
@@ -803,6 +846,9 @@ export default function App() {
   const [lastUpdateCheck, setLastUpdateCheck] = useState<string | null>(null);
   const checkingUpdateRef = useRef(false);
   const lastNotifiedUpdateVersionRef = useRef<string | null>(null);
+  const lastAutoInstalledVersionRef = useRef<string | null>(null);
+  const autoInstallUpdatesRef = useRef(false);
+  autoInstallUpdatesRef.current = autoInstallUpdates;
   const installingUpdateRef = useRef(false);
   installingUpdateRef.current = installingUpdate;
 
@@ -815,7 +861,17 @@ export default function App() {
       setUpdateInfo(info);
       setLastUpdateCheck(new Date().toLocaleTimeString("ru-RU"));
       if (info.has_update) {
-        if (!silent) {
+        if (
+          silent &&
+          autoInstallUpdatesRef.current &&
+          info.download_url &&
+          !installingUpdateRef.current &&
+          lastAutoInstalledVersionRef.current !== info.latest_version
+        ) {
+          lastAutoInstalledVersionRef.current = info.latest_version;
+          lastNotifiedUpdateVersionRef.current = info.latest_version;
+          void handleInstallUpdateRef.current(info);
+        } else if (!silent) {
           lastNotifiedUpdateVersionRef.current = info.latest_version;
           showNotice(
             "info",
@@ -850,8 +906,9 @@ export default function App() {
   const handleCheckUpdateRef = useRef(handleCheckUpdate);
   handleCheckUpdateRef.current = handleCheckUpdate;
 
-  // Автопроверка обновлений: один раз после запуска (с задержкой 4 сек) и далее раз в 3 часа
+  // Автопроверка обновлений: один раз после запуска (с задержкой 4 сек) и далее раз в 3 часа (если включена)
   useEffect(() => {
+    if (!autoCheckUpdates) return;
     const isDesktopPopupWindow =
       typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).has("popup");
@@ -869,12 +926,16 @@ export default function App() {
       clearTimeout(initialTimer);
       clearInterval(periodicTimer);
     };
-  }, []);
+  }, [autoCheckUpdates]);
 
-  const handleInstallUpdate = async () => {
-    if (!updateInfo?.download_url) {
+  const handleInstallUpdate = async (overrideInfo?: AppUpdateInfo) => {
+    const target =
+      overrideInfo && typeof overrideInfo === "object" && "latest_version" in overrideInfo
+        ? overrideInfo
+        : updateInfo;
+    if (!target?.download_url) {
       await handleOpenExternalUrl(
-        updateInfo?.html_url || "https://github.com/lllPredatorlll/NeuroVeil-VPN"
+        target?.html_url || "https://github.com/lllPredatorlll/NeuroVeil-VPN"
       );
       return;
     }
@@ -886,25 +947,25 @@ export default function App() {
         : {
             stage: "connecting",
             downloaded: 0,
-            total: updateInfo.asset_size || 0,
+            total: target.asset_size || 0,
             percent: 0,
             speed_bps: 0,
-            version: updateInfo.latest_version,
-            asset_name: updateInfo.asset_name ?? undefined,
+            version: target.latest_version,
+            asset_name: target.asset_name ?? undefined,
           }
     );
     showNotice(
       "info",
       isMobilePlatform
-        ? `Загрузка APK обновления NeuroVeil VPN v${updateInfo.latest_version}... Загрузка продолжится даже в фоне.`
-        : `Загрузка обновления NeuroVeil VPN v${updateInfo.latest_version} с GitHub... Приложение перезапустится автоматически.`
+        ? `Загрузка APK обновления NeuroVeil VPN v${target.latest_version}... Загрузка продолжится даже в фоне.`
+        : `Загрузка обновления NeuroVeil VPN v${target.latest_version} с GitHub... Приложение перезапустится автоматически.`
     );
     try {
       const res = await invoke<string>("download_and_install_update", {
-        downloadUrl: updateInfo.download_url,
-        assetName: updateInfo.asset_name ?? null,
-        expectedSize: updateInfo.asset_size ?? null,
-        version: updateInfo.latest_version ?? null,
+        downloadUrl: target.download_url,
+        assetName: target.asset_name ?? null,
+        expectedSize: target.asset_size ?? null,
+        version: target.latest_version ?? null,
       });
       setInstallingUpdate(false);
       setUpdateOverlayMinimized(false);
@@ -919,6 +980,9 @@ export default function App() {
       showNotice("error", `Не удалось установить обновление: ${String(err)}`);
     }
   };
+
+  const handleInstallUpdateRef = useRef(handleInstallUpdate);
+  handleInstallUpdateRef.current = handleInstallUpdate;
 
   const handleInstallDownloadedApk = async () => {
     try {
@@ -1174,10 +1238,27 @@ export default function App() {
       if (restored.kill_external_vpn_on_connect !== undefined) {
         setKillExternalVpnOnConnect(restored.kill_external_vpn_on_connect);
       }
+      if (restored.auto_check_updates !== undefined) {
+        setAutoCheckUpdates(restored.auto_check_updates);
+      }
+      if (restored.auto_install_updates !== undefined) {
+        setAutoInstallUpdates(restored.auto_install_updates);
+      }
       if (typeof restored.window_scale === "number" && Number.isFinite(restored.window_scale)) {
         const clampedScale = Math.max(0.65, Math.min(1.25, restored.window_scale));
         setWindowScale(clampedScale);
         invoke("set_window_scale", { scale: clampedScale }).catch(() => {});
+      }
+      if (!isMobilePlatformRef.current && typeof restored.sidebar_expanded === "boolean") {
+        setSidebarMounted(restored.sidebar_expanded);
+        setSidebarExpanded(restored.sidebar_expanded);
+        try {
+          localStorage.setItem(
+            "neuroveil_sidebar_expanded",
+            restored.sidebar_expanded ? "1" : "0"
+          );
+        } catch {}
+        invoke("set_sidebar_expanded", { expanded: restored.sidebar_expanded }).catch(() => {});
       }
       if (restored.saved_vps) {
         vpsCredsHydratedRef.current = true;
@@ -1256,8 +1337,15 @@ export default function App() {
       setCloseToTray(true);
       setAutoConnect(false);
       setKillExternalVpnOnConnect(true);
+      setAutoCheckUpdates(true);
+      setAutoInstallUpdates(false);
       setWindowScale(1.0);
       invoke("set_window_scale", { scale: 1.0 }).catch(() => {});
+      setSidebarExpanded(false);
+      setSidebarMounted(false);
+      if (!isMobilePlatformRef.current) {
+        invoke("set_sidebar_expanded", { expanded: false }).catch(() => {});
+      }
       vpsCredsHydratedRef.current = false;
       setVpsCreds((prev) => ({
         ...prev,
@@ -1277,6 +1365,7 @@ export default function App() {
         localStorage.removeItem("aegis_window_opacity");
         localStorage.removeItem("neuroveil_lang");
         localStorage.removeItem("neuroveil_qr_profile");
+        localStorage.removeItem("neuroveil_sidebar_expanded");
         await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
       } catch {}
 
@@ -1338,8 +1427,95 @@ export default function App() {
     }
   };
 
+  const pendingTrafficDeltaRef = useRef<{ pid: string | null; up: number; down: number }>({
+    pid: null,
+    up: 0,
+    down: 0,
+  });
+
+  const flushPendingTrafficDelta = () => {
+    const cur = pendingTrafficDeltaRef.current;
+    if (!cur.pid || (cur.up <= 0 && cur.down <= 0)) {
+      pendingTrafficDeltaRef.current = { pid: null, up: 0, down: 0 };
+      return;
+    }
+    const { pid, up, down } = cur;
+    pendingTrafficDeltaRef.current = { pid: null, up: 0, down: 0 };
+    setProfiles((prev) =>
+      prev.some((p) => p.id === pid)
+        ? prev.map((p) =>
+            p.id === pid
+              ? {
+                  ...p,
+                  total_up_bytes: (p.total_up_bytes || 0) + up,
+                  total_down_bytes: (p.total_down_bytes || 0) + down,
+                }
+              : p
+          )
+        : prev
+    );
+    setSyncedServerProfiles((prev) =>
+      prev.some((p) => p.id === pid)
+        ? prev.map((p) =>
+            p.id === pid
+              ? {
+                  ...p,
+                  total_up_bytes: (p.total_up_bytes || 0) + up,
+                  total_down_bytes: (p.total_down_bytes || 0) + down,
+                }
+              : p
+          )
+        : prev
+    );
+  };
+
+  useEffect(() => {
+    if (activeTab === "profiles") {
+      flushPendingTrafficDelta();
+    }
+  }, [activeTab]);
+
   const applyStatusUpdate = (st: VpnStatus) => {
-    setStatus(st);
+    const curDelta = pendingTrafficDeltaRef.current;
+    const activePid = st.connected ? st.active_profile_id || null : null;
+    publishTrafficSnapshot({
+      downSpeed: st.connected ? st.down_speed || 0 : 0,
+      upSpeed: st.connected ? st.up_speed || 0 : 0,
+      activeProfileId: activePid,
+      activeDeltaBytes:
+        activePid && curDelta.pid === activePid ? curDelta.up + curDelta.down : 0,
+    });
+    setStatus((prev) => {
+      const prevLogs = prev.logs || [];
+      const nextLogs = st.logs || [];
+      const sameLogs =
+        prevLogs.length === nextLogs.length &&
+        (prevLogs.length === 0 || prevLogs[prevLogs.length - 1] === nextLogs[nextLogs.length - 1]);
+      if (
+        sameLogs &&
+        prev.connected === st.connected &&
+        prev.active_profile_id === st.active_profile_id &&
+        prev.active_profile_name === st.active_profile_name &&
+        prev.active_protocol === st.active_protocol &&
+        prev.mode === st.mode &&
+        prev.split_tunneling === st.split_tunneling &&
+        prev.singbox_installed === st.singbox_installed &&
+        prev.singbox_version === st.singbox_version &&
+        prev.active_port === st.active_port &&
+        prev.active_listen_port === st.active_listen_port &&
+        prev.port_hunting_status === st.port_hunting_status &&
+        prev.is_handshaking === st.is_handshaking &&
+        prev.handshake_status === st.handshake_status &&
+        prev.is_connecting === st.is_connecting &&
+        prev.enigma_rotor_info === st.enigma_rotor_info &&
+        prev.veil_transport_info === st.veil_transport_info &&
+        prev.bridge_active === st.bridge_active &&
+        prev.bridge_entry_profile_id === st.bridge_entry_profile_id
+      ) {
+        return prev;
+      }
+      return st;
+    });
     const wasConnectingBg = prevConnectingStatusRef.current;
     const isConnectingBg = !st.connected && Boolean(st.is_connecting);
     prevConnectingStatusRef.current = isConnectingBg;
@@ -1819,8 +1995,24 @@ export default function App() {
         if (appState.kill_external_vpn_on_connect !== undefined) {
           setKillExternalVpnOnConnect(appState.kill_external_vpn_on_connect);
         }
+        if (appState.auto_check_updates !== undefined) {
+          setAutoCheckUpdates(appState.auto_check_updates);
+        }
+        if (appState.auto_install_updates !== undefined) {
+          setAutoInstallUpdates(appState.auto_install_updates);
+        }
         if (typeof appState.window_scale === "number" && Number.isFinite(appState.window_scale)) {
           setWindowScale(Math.max(0.65, Math.min(1.25, appState.window_scale)));
+        }
+        if (!isMobilePlatformRef.current && typeof appState.sidebar_expanded === "boolean") {
+          setSidebarMounted(appState.sidebar_expanded);
+          setSidebarExpanded(appState.sidebar_expanded);
+          try {
+            localStorage.setItem(
+              "neuroveil_sidebar_expanded",
+              appState.sidebar_expanded ? "1" : "0"
+            );
+          } catch {}
         }
         if (appState.language) {
           setLanguage(appState.language as Language);
@@ -1831,6 +2023,7 @@ export default function App() {
 
         const st = await invoke<VpnStatus>("get_vpn_status");
         if (!cancelled) {
+          pendingTrafficDeltaRef.current = { pid: null, up: 0, down: 0 };
           applyStatusUpdate(st);
         }
       } catch (err) {
@@ -1845,59 +2038,61 @@ export default function App() {
     let lastTrackedPid: string | null = null;
     let lastUp = 0;
     let lastDown = 0;
-    const interval = setInterval(async () => {
-      if (cancelled || isPolling) return;
+    const pollStatusOnce = async () => {
+      if (cancelled || isPolling || document.hidden) return;
       isPolling = true;
       try {
         const st = await invoke<VpnStatus>("get_vpn_status");
         if (cancelled) return;
-        applyStatusUpdate(st);
         if (st.connected && st.active_profile_id) {
           if (lastTrackedPid !== st.active_profile_id) {
+            flushPendingTrafficDelta();
             lastTrackedPid = st.active_profile_id;
             lastUp = st.up_bytes;
             lastDown = st.down_bytes;
+            pendingTrafficDeltaRef.current = { pid: st.active_profile_id, up: 0, down: 0 };
           } else {
             const deltaUp = st.up_bytes >= lastUp ? st.up_bytes - lastUp : st.up_bytes;
             const deltaDown = st.down_bytes >= lastDown ? st.down_bytes - lastDown : st.down_bytes;
             lastUp = st.up_bytes;
             lastDown = st.down_bytes;
             if (deltaUp > 0 || deltaDown > 0) {
-              const activePid = st.active_profile_id;
-              setProfiles((prev) =>
-                prev.map((p) =>
-                  p.id === activePid
-                    ? {
-                        ...p,
-                        total_up_bytes: (p.total_up_bytes || 0) + deltaUp,
-                        total_down_bytes: (p.total_down_bytes || 0) + deltaDown,
-                      }
-                    : p
-                )
-              );
-              setSyncedServerProfiles((prev) =>
-                prev.map((p) =>
-                  p.id === activePid
-                    ? {
-                        ...p,
-                        total_up_bytes: (p.total_up_bytes || 0) + deltaUp,
-                        total_down_bytes: (p.total_down_bytes || 0) + deltaDown,
-                      }
-                    : p
-                )
-              );
+              const cur = pendingTrafficDeltaRef.current;
+              if (cur.pid === st.active_profile_id) {
+                cur.up += deltaUp;
+                cur.down += deltaDown;
+              } else {
+                pendingTrafficDeltaRef.current = {
+                  pid: st.active_profile_id,
+                  up: deltaUp,
+                  down: deltaDown,
+                };
+              }
             }
           }
         } else {
+          if (lastTrackedPid !== null) {
+            flushPendingTrafficDelta();
+          }
           lastTrackedPid = null;
           lastUp = 0;
           lastDown = 0;
         }
+        applyStatusUpdate(st);
       } catch (_) {
       } finally {
         isPolling = false;
       }
+    };
+    const interval = setInterval(() => {
+      void pollStatusOnce();
     }, 1000);
+    const handleVisibilityPoll = () => {
+      if (!document.hidden) {
+        void pollStatusOnce();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityPoll);
 
     const syncPrefsFromStorage = () => {
       try {
@@ -2021,6 +2216,7 @@ export default function App() {
       }
       window.removeEventListener("focus", refreshBatteryOptStatus);
       document.removeEventListener("visibilitychange", refreshBatteryOptStatus);
+      document.removeEventListener("visibilitychange", handleVisibilityPoll);
       window.removeEventListener("storage", syncPrefsFromStorage);
       window.removeEventListener("popstate", handlePopState);
       unlistenUiPrefsPromise.then((u) => u()).catch(() => {});
@@ -3818,7 +4014,8 @@ export default function App() {
 
   const getVpsKeyActivity = (p: VpnProfile) => {
     const isLocalMatch = isServerProfileActiveLocally(p);
-    const localBps = isLocalMatch ? (status.down_speed || 0) + (status.up_speed || 0) : 0;
+    const liveSnap = getLiveTrafficSnapshot();
+    const localBps = isLocalMatch ? (liveSnap.downSpeed || 0) + (liveSnap.upSpeed || 0) : 0;
     const serverBps = p.vps_active_bps || 0;
     const refreshBps = vpsRefreshDeltaBps[getVpsProfileStableKey(p)] || 0;
     const bps = Math.max(localBps, serverBps, refreshBps);
@@ -3870,10 +4067,11 @@ export default function App() {
         title={tipParts.join(" • ")}
       >
         <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-          {act.dataFlowing && (
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-          )}
-          <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
+          <span
+            className={`relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400 ${
+              act.dataFlowing ? "shadow-[0_0_6px_#34d399]" : ""
+            }`}
+          />
         </span>
         <span>{label}</span>
       </span>
@@ -5559,7 +5757,7 @@ export default function App() {
                 title="Открыть описание обновления в разделе «О программе»"
               >
                 <Sparkles
-                  className={`w-4 h-4 shrink-0 animate-pulse ${
+                  className={`w-4 h-4 shrink-0 ${
                     isLightTheme ? "text-amber-600" : "text-amber-400"
                   }`}
                 />
@@ -5580,7 +5778,7 @@ export default function App() {
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={handleInstallUpdate}
+                  onClick={() => void handleInstallUpdate()}
                   className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-bold text-white transition flex items-center gap-1 cursor-pointer keep-white"
                 >
                   <Download className="w-3 h-3 shrink-0" />
@@ -13158,7 +13356,7 @@ export default function App() {
           style={{
             borderRightColor: "var(--color-accent-border)",
           }}
-          className="relative flex-1 min-w-[60px] max-w-[208px] pl-[10px] pr-[9px] bg-[#0d1322] border-r flex flex-col justify-between pt-[18px] pb-2.5 select-none z-30"
+          className="relative flex-1 min-w-[60px] max-w-[180px] pl-[9px] pr-[8px] bg-[#0d1322] border-r flex flex-col justify-between pt-[18px] pb-2.5 select-none z-30"
         >
             {/* Edge Pull-Tab Flag to Expand / Collapse Sidebar */}
             <button
@@ -13167,14 +13365,14 @@ export default function App() {
               title={sidebarExpanded ? t.sidebarCollapse : t.sidebarExpand}
               aria-label={sidebarExpanded ? t.sidebarCollapse : t.sidebarExpand}
               aria-expanded={sidebarExpanded}
-              className="nv-sidebar-flag group absolute -right-[15px] top-1/2 -translate-y-1/2 z-40 w-[15px] hover:w-[18px] h-[54px] rounded-r-xl border border-l-0 flex items-center justify-center cursor-pointer transition-all duration-200 focus:outline-none"
+              className="nv-sidebar-flag group absolute left-full top-1/2 -translate-y-1/2 z-40 w-[10px] hover:w-[13px] h-[108px] rounded-r-lg border border-l-0 flex items-center justify-center cursor-pointer transition-[width,background-color,border-color,color] duration-200 focus:outline-none"
             >
               <span
-                className={`nv-sidebar-flag-arrow flex items-center justify-center transition-transform duration-300 ease-out ${
+                className={`nv-sidebar-flag-arrow flex items-center justify-center transition-transform duration-200 ease-out ${
                   sidebarExpanded ? "rotate-180" : "rotate-0"
                 }`}
               >
-                <ChevronRight className="w-3.5 h-3.5 stroke-[2.4]" />
+                <ChevronRight className="w-3 h-3 stroke-[2.4]" />
               </span>
             </button>
 
@@ -13302,12 +13500,14 @@ export default function App() {
                         boxShadow: `0 0 14px ${protoMeta.accent}33`,
                       }
                     : undefined;
-                  const connSubtitle = status.connected
+                  const connStatusLine = status.connected
                     ? status.is_handshaking
                       ? language === "en"
                         ? "Handshaking..."
                         : "Рукопожатие..."
-                      : `${language === "en" ? "Connected" : "Подключён"} • ${protoMeta.label}`
+                      : language === "en"
+                      ? "Connected"
+                      : "Подключён"
                     : status.is_connecting
                     ? language === "en"
                       ? "Connecting..."
@@ -13315,6 +13515,11 @@ export default function App() {
                     : language === "en"
                     ? "Disconnected"
                     : "Отключён";
+                  const connProtoLine =
+                    status.connected && !status.is_handshaking ? protoMeta.label : null;
+                  const connTooltip = connProtoLine
+                    ? `${connStatusLine} • ${connProtoLine}`
+                    : connStatusLine;
                   return (
                     <button
                       type="button"
@@ -13322,26 +13527,24 @@ export default function App() {
                         setActiveTab("dashboard");
                       }}
                       style={expandedLiveStyle}
-                      className={`relative z-10 w-full h-[58px] rounded-xl flex items-center shrink-0 cursor-pointer transition-all duration-300 ${
+                      className={`relative z-10 w-full h-[58px] rounded-xl border border-transparent flex items-center shrink-0 cursor-pointer transition-[background-color,color,box-shadow] duration-200 ${
                         sidebarMounted
-                          ? `border pl-2 pr-1.5 ${
-                              isLive
-                                ? ""
-                                : activeTab === "dashboard"
-                                ? "text-cyan-300"
-                                : "border-transparent text-slate-200 hover:bg-slate-800/50"
-                            }`
-                          : "justify-center"
+                          ? isLive
+                            ? ""
+                            : activeTab === "dashboard"
+                            ? "text-cyan-300"
+                            : "text-slate-200 hover:bg-slate-800/50"
+                          : ""
                       }`}
-                      title={`NeuroVeil VPN v${APP_VERSION} — ${t.navDashboard} (${connSubtitle})`}
+                      title={`NeuroVeil VPN v${APP_VERSION} — ${t.navDashboard} (${connTooltip})`}
                     >
-                      <span className={`${sidebarMounted ? "w-9 h-9" : "w-10 h-10"} shrink-0 flex items-center justify-center`}>
+                      <span className="w-10 h-10 shrink-0 flex items-center justify-center">
                         <span
                           style={{
                             background: ringBg,
                             boxShadow: ringGlow,
                           }}
-                          className={`${sidebarMounted ? "w-9 h-9" : "w-10 h-10"} rounded-xl p-[2px] flex items-center justify-center transition-all duration-300 ease-out ${
+                          className={`w-9 h-9 rounded-xl p-[2px] flex items-center justify-center transition-transform duration-200 ease-out ${
                             activeTab === "dashboard" && !sidebarMounted
                               ? "scale-[1.08]"
                               : "scale-100"
@@ -13358,13 +13561,13 @@ export default function App() {
                       </span>
                       {sidebarMounted && (
                         <span
-                          className={`flex flex-col items-start min-w-0 flex-1 overflow-hidden pl-2 pr-1.5 transition-opacity duration-200 ${
+                          className={`flex flex-col items-start justify-center min-w-0 flex-1 overflow-hidden pl-1.5 pr-2 transition-opacity duration-200 ${
                             sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
                           }`}
                         >
                           <span
                             style={isLive ? { color: liveTextColor } : undefined}
-                            className="text-[13px] font-semibold leading-tight truncate w-full text-left"
+                            className="text-[12.5px] font-semibold leading-[1.15] truncate w-full text-left"
                           >
                             {t.navDashboard}
                           </span>
@@ -13381,12 +13584,20 @@ export default function App() {
                               />
                             )}
                             <span
-                              style={isLive ? { color: liveTextColor, opacity: 0.9 } : undefined}
-                              className="text-[10.5px] opacity-70 leading-tight truncate text-left"
+                              style={isLive ? { color: liveTextColor, opacity: 0.92 } : undefined}
+                              className="text-[10.5px] opacity-75 leading-[1.15] truncate text-left"
                             >
-                              {connSubtitle}
+                              {connStatusLine}
                             </span>
                           </span>
+                          {connProtoLine && (
+                            <span
+                              style={{ color: liveTextColor, opacity: 0.85 }}
+                              className="text-[10px] font-medium leading-[1.15] whitespace-nowrap mt-0.5 text-left"
+                            >
+                              {connProtoLine}
+                            </span>
+                          )}
                         </span>
                       )}
                     </button>
@@ -13412,9 +13623,7 @@ export default function App() {
                       ? `Премиум (${premiumState.plan_name || "Активен"} • ${premiumState.days_left} дн.)`
                       : "Премиум подписка"
                   }
-                  className={`relative z-10 w-full h-10 rounded-xl flex items-center transition-colors duration-200 cursor-pointer ${
-                    sidebarMounted ? "border border-transparent" : ""
-                  } ${
+                  className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${
                     activeTab === "premium"
                       ? "text-amber-300"
                       : "text-amber-400/80 hover:text-amber-300 hover:bg-amber-500/10"
@@ -13451,7 +13660,7 @@ export default function App() {
                   )}
                 </button>
 
-                {/* 2. Настройка конфигураций (Неактивна, если нет добавленных туннелей или VPS) */}
+                {/* 2. Ключи (Неактивна, если нет добавленных туннелей или VPS) */}
                 <button
                   type="button"
                   disabled={!hasTunnelsOrVps}
@@ -13469,12 +13678,10 @@ export default function App() {
                   }
                   title={
                     hasTunnelsOrVps
-                      ? `Настройка конфигураций (${totalVisibleTunnelCount})`
-                      : "Настройка конфигураций (Сначала добавьте туннель или VPS)"
+                      ? `${t.navProfiles} (${totalVisibleTunnelCount})`
+                      : `${t.navProfiles} (${language === "en" ? "Add a key or VPS first" : "Сначала добавьте ключ или VPS"})`
                   }
-                  className={`relative z-10 w-full h-10 rounded-xl flex items-center transition-colors duration-200 ${
-                    sidebarMounted ? "border border-transparent" : ""
-                  } ${
+                  className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 ${
                     !hasTunnelsOrVps
                       ? "text-slate-600 opacity-35 cursor-not-allowed"
                       : activeTab === "profiles"
@@ -13524,9 +13731,7 @@ export default function App() {
                       ? "Раздельное туннелирование"
                       : "Раздельное туннелирование (Сначала добавьте туннель или VPS)"
                   }
-                  className={`relative z-10 w-full h-10 rounded-xl flex items-center transition-colors duration-200 ${
-                    sidebarMounted ? "border border-transparent" : ""
-                  } ${
+                  className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 ${
                     !hasTunnelsOrVps
                       ? "text-slate-600 opacity-35 cursor-not-allowed"
                       : activeTab === "routing"
@@ -13569,9 +13774,7 @@ export default function App() {
                       : undefined
                   }
                   title="Добавление конфигураций и Автодеплой VPS"
-                  className={`relative z-10 w-full h-10 rounded-xl flex items-center transition-colors duration-200 cursor-pointer ${
-                    sidebarMounted ? "border border-transparent" : ""
-                  } ${
+                  className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${
                     activeTab === "vps"
                       ? "text-cyan-300"
                       : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
@@ -13612,9 +13815,7 @@ export default function App() {
                       : undefined
                   }
                   title={t.navSettings}
-                  className={`relative z-10 w-full h-10 rounded-xl flex items-center transition-colors duration-200 cursor-pointer ${
-                    sidebarMounted ? "border border-transparent" : ""
-                  } ${
+                  className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${
                     activeTab === "settings"
                       ? "text-cyan-300"
                       : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
@@ -13659,11 +13860,9 @@ export default function App() {
                       ? `${t.navAbout} — Доступно обновление v${updateInfo.latest_version}`
                       : t.navAbout
                   }
-                  className={`relative z-10 w-full h-10 rounded-xl flex items-center transition-colors duration-200 cursor-pointer ${
-                    sidebarMounted ? "border border-transparent" : ""
-                  } ${
+                  className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${
                     updateInfo?.has_update
-                      ? "text-amber-400 animate-pulse drop-shadow-[0_0_8px_rgba(251,191,36,0.85)]"
+                      ? "text-amber-400 drop-shadow-[0_0_8px_rgba(251,191,36,0.75)]"
                       : activeTab === "about"
                       ? "text-cyan-300"
                       : "text-slate-400 hover:text-slate-100 hover:bg-slate-800/50"
@@ -13705,31 +13904,20 @@ export default function App() {
                 onClick={() => {
                   void openPopupWindow("speedtest");
                 }}
-                className={`w-full h-10 rounded-xl bg-transparent hover:bg-slate-800/50 text-slate-300 hover:text-cyan-300 flex items-center cursor-pointer transition-colors group ${
-                  sidebarMounted ? "" : "flex-col justify-center"
-                }`}
+                className="w-full h-10 rounded-xl border border-transparent bg-transparent hover:bg-slate-800/50 text-slate-300 hover:text-cyan-300 flex items-center cursor-pointer transition-[background-color,color] duration-200 group"
                 title="Тест соединения: скорость (мин/макс), пинг, джиттер и диагностика"
               >
-                {sidebarMounted ? (
-                  <>
-                    <span className="w-10 h-10 shrink-0 flex items-center justify-center">
-                      <Gauge className="w-[18px] h-[18px] text-cyan-400 group-hover:scale-110 transition-transform" />
-                    </span>
-                    <span
-                      className={`text-[12px] font-medium whitespace-nowrap truncate overflow-hidden pr-2 transition-opacity duration-200 ${
-                        sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
-                      }`}
-                    >
-                      {t.navSpeedtest}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Gauge className="w-[18px] h-[18px] text-cyan-400 group-hover:scale-110 transition-transform" />
-                    <span className="text-[7px] font-mono text-slate-400 mt-0.5 leading-none">
-                      {language === "en" ? "TEST" : "ТЕСТ"}
-                    </span>
-                  </>
+                <span className="w-10 h-10 shrink-0 flex items-center justify-center">
+                  <Gauge className="w-[18px] h-[18px] text-cyan-400 group-hover:scale-110 transition-transform" />
+                </span>
+                {sidebarMounted && (
+                  <span
+                    className={`text-[12px] font-medium whitespace-nowrap truncate overflow-hidden pl-1 pr-2 transition-opacity duration-200 ${
+                      sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
+                    }`}
+                  >
+                    {t.navSpeedtest}
+                  </span>
                 )}
               </button>
 
@@ -13742,53 +13930,36 @@ export default function App() {
                     void openPopupWindow("logs");
                   }
                 }}
-                className={`w-full h-10 rounded-xl bg-transparent hover:bg-slate-800/50 flex items-center cursor-pointer transition-colors ${
-                  sidebarMounted ? "" : "flex-col justify-center"
-                }`}
+                className="w-full h-10 rounded-xl border border-transparent bg-transparent hover:bg-slate-800/50 flex items-center cursor-pointer transition-[background-color,color] duration-200"
                 title={`Ядро sing-box: ${
                   status.singbox_installed
                     ? "Готово (" + (status.singbox_version || "") + ") — Нажмите для просмотра логов"
                     : "Не скачано — Нажмите для загрузки"
                 }`}
               >
-                {sidebarMounted ? (
-                  <>
-                    <span className="w-10 h-10 shrink-0 flex items-center justify-center">
-                      <span
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          status.singbox_installed
-                            ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                            : "bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse"
-                        }`}
-                      />
+                <span className="w-10 h-10 shrink-0 flex items-center justify-center">
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ${
+                      status.singbox_installed
+                        ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                        : "bg-amber-400 shadow-[0_0_8px_#fbbf24]"
+                    }`}
+                  />
+                </span>
+                {sidebarMounted && (
+                  <span
+                    className={`flex flex-col items-start min-w-0 flex-1 overflow-hidden pl-1 pr-2 transition-opacity duration-200 ${
+                      sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
+                    }`}
+                  >
+                    <span className="text-[12px] font-medium whitespace-nowrap truncate leading-tight">
+                      {t.navCore}
                     </span>
-                    <span
-                      className={`flex flex-col items-start min-w-0 flex-1 overflow-hidden pr-2 transition-opacity duration-200 ${
-                        sidebarExpanded ? "opacity-100 delay-75" : "opacity-0"
-                      }`}
-                    >
-                      <span className="text-[12px] font-medium whitespace-nowrap truncate leading-tight">
-                        {t.navCore}
-                      </span>
-                      <span className="text-[10px] font-mono opacity-65 whitespace-nowrap truncate leading-tight mt-0.5">
-                        {status.singbox_installed ? t.coreInstalled : t.coreRequired} • v
-                        {APP_VERSION}
-                      </span>
+                    <span className="text-[10px] font-mono opacity-65 whitespace-nowrap truncate leading-tight mt-0.5">
+                      {status.singbox_installed ? t.coreInstalled : t.coreRequired} • v
+                      {APP_VERSION}
                     </span>
-                  </>
-                ) : (
-                  <>
-                    <span
-                      className={`w-2.5 h-2.5 rounded-full ${
-                        status.singbox_installed
-                          ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                          : "bg-amber-400 shadow-[0_0_8px_#fbbf24] animate-pulse"
-                      }`}
-                    />
-                    <span className="text-[7.5px] font-mono text-slate-400 mt-1">
-                      v{APP_VERSION}
-                    </span>
-                  </>
+                  </span>
                 )}
               </button>
             </div>
@@ -13908,7 +14079,7 @@ export default function App() {
                   className={`w-2 h-2 rounded-full shrink-0 ${
                     status.singbox_installed
                       ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
-                      : "bg-amber-400 animate-pulse"
+                      : "bg-amber-400"
                   }`}
                 />
                 <span>libbox</span>
@@ -14027,7 +14198,7 @@ export default function App() {
                 title="Открыть описание обновления в разделе «О программе»"
               >
                 <Sparkles
-                  className={`w-4 h-4 shrink-0 animate-pulse ${
+                  className={`w-4 h-4 shrink-0 ${
                     isLightTheme ? "text-amber-600" : "text-amber-400"
                   }`}
                 />
@@ -14048,7 +14219,7 @@ export default function App() {
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={handleInstallUpdate}
+                  onClick={() => void handleInstallUpdate()}
                   className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-bold text-white transition flex items-center gap-1 cursor-pointer keep-white"
                 >
                   <Download className="w-3 h-3 shrink-0" />
@@ -14075,7 +14246,7 @@ export default function App() {
         {/* ========================================================================= */}
         {activeTab === "dashboard" && (
           !hasTunnelsOrVps ? (
-          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center select-none relative overflow-hidden">
+          <div key="tab-dashboard-empty" className="flex-1 flex flex-col items-center justify-center p-6 text-center select-none relative overflow-hidden animate-tab-enter">
             {/* Subtle background glow behind the logo */}
             <div className="w-56 h-56 rounded-full bg-cyan-500/10 blur-3xl absolute pointer-events-none" />
 
@@ -14112,13 +14283,14 @@ export default function App() {
             </div>
           </div>
         ) : (
-        <div
-          className={
-            isMobilePlatform
-              ? "flex-1 flex flex-col p-3 gap-2.5 overflow-y-auto mobile-scroll-touch min-h-0"
-              : "flex-1 flex flex-col p-3.5 gap-3 overflow-hidden h-full min-h-0"
-          }
-        >
+          <div
+            key="tab-dashboard"
+            className={
+              isMobilePlatform
+                ? "flex-1 flex flex-col p-3 gap-2.5 overflow-y-auto mobile-scroll-touch min-h-0 animate-tab-enter"
+                : "flex-1 flex flex-col p-3.5 gap-3 overflow-hidden h-full min-h-0 animate-tab-enter"
+            }
+          >
           {/* Missing Core Warning Banner (desktop only, after initial status check) */}
           {!isMobilePlatform &&
             !/Android/i.test(navigator.userAgent || "") &&
@@ -14269,11 +14441,11 @@ export default function App() {
                       }
                       className={`absolute inset-0 ${
                         isWarmStage
-                          ? "bg-amber-400/15"
+                          ? "bg-amber-400/15 animate-pulse"
                           : !powerTheme
                           ? "bg-emerald-400/10"
                           : ""
-                      } animate-pulse pointer-events-none`}
+                      } pointer-events-none`}
                     />
                   )}
 
@@ -14572,46 +14744,16 @@ export default function App() {
                 );
               })()}
 
-            {/* Unified Borderless Metrics Strip (Download, Upload, Session/Profile Traffic) */}
-            <div
-              className={`nv-stats-strip grid grid-cols-3 rounded-xl divide-x ${
-                isLightTheme ? "divide-slate-300/60" : "divide-white/[0.06]"
-              }`}
-            >
-              <div className="px-2.5 py-2 flex items-center gap-2 min-w-0">
-                <Download className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[8.5px] text-slate-400 uppercase tracking-wider leading-none">Входящий</div>
-                  <div className="text-[11px] font-bold text-white font-mono truncate mt-0.5">
-                    {formatBytes(status.down_speed)}/с
-                  </div>
-                </div>
-              </div>
-
-              <div className="px-2.5 py-2 flex items-center gap-2 min-w-0">
-                <Upload className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[8.5px] text-slate-400 uppercase tracking-wider leading-none">Исходящий</div>
-                  <div className="text-[11px] font-bold text-white font-mono truncate mt-0.5">
-                    {formatBytes(status.up_speed)}/с
-                  </div>
-                </div>
-              </div>
-
-              <div
-                onClick={() => void openPopupWindow("logs")}
-                className="px-2.5 py-2 flex items-center gap-2 min-w-0 cursor-pointer rounded-r-xl hover:bg-white/[0.04] transition"
-                title="Всего передано трафика по выбранному туннелю (нажмите для открытия журнала ядра)"
-              >
-                <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <div className="min-w-0">
-                  <div className="text-[8.5px] text-slate-400 uppercase tracking-wider leading-none">Трафик</div>
-                  <div className="text-[11px] font-bold text-emerald-300 font-mono truncate mt-0.5">
-                    {formatBytes((selectedProfile?.total_down_bytes || 0) + (selectedProfile?.total_up_bytes || 0))}
-                  </div>
-                </div>
-              </div>
-            </div>
+            {/* Unified Borderless Metrics Strip (isolated component — traffic ticks repaint only these 3 numbers) */}
+            <TrafficStatsStrip
+              isLightTheme={isLightTheme}
+              selectedProfileId={selectedProfile?.id ?? null}
+              selectedProfileBaseTotalBytes={
+                (selectedProfile?.total_down_bytes || 0) + (selectedProfile?.total_up_bytes || 0)
+              }
+              formatBytes={formatBytes}
+              onOpenLogs={() => void openPopupWindow("logs")}
+            />
           </div>
 
           {/* 3. QUICK PRESET BAR (Предустановки) */}
@@ -14925,6 +15067,7 @@ export default function App() {
 
         {/* TAB 2: ПРЕМИУМ ПОДПИСКА */}
         {activeTab === "premium" && (
+          <div key="tab-premium" className="flex-1 flex flex-col min-h-0 overflow-hidden animate-tab-enter">
           <PremiumTab
             premium={premiumState}
             status={status}
@@ -14956,11 +15099,12 @@ export default function App() {
             onOpenBuyModal={() => void openPopupWindow("premium_buy")}
             showNotice={showNotice}
           />
+          </div>
         )}
 
         {/* TAB 4: ДОБАВЛЕНИЕ КОНФИГУРАЦИЙ И АВТОДЕПЛОЙ VPS */}
         {activeTab === "vps" && (
-          <div className="flex-1 overflow-y-auto p-4 flex flex-col justify-between h-full min-h-0 space-y-3 animate-tab-enter">
+          <div key="tab-vps" className="flex-1 overflow-y-auto p-4 flex flex-col justify-between h-full min-h-0 space-y-3 animate-tab-enter">
             <div className="space-y-3">
               {/* Section Header */}
               <div>
@@ -15154,7 +15298,7 @@ export default function App() {
 
         {/* TAB 2: НАСТРОЙКА КОНФИГУРАЦИЙ */}
         {activeTab === "profiles" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
+          <div key="tab-profiles" className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
             {/* Header */}
             <div className="flex items-center justify-between">
               <div>
@@ -15538,7 +15682,7 @@ export default function App() {
           const currentActivePreset = routingPresets.find((p) => p.id === activePresetId) || null;
 
           return (
-            <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 animate-tab-enter">
+            <div key="tab-routing" className="flex-1 overflow-y-auto px-4 py-3.5 space-y-3.5 animate-tab-enter">
               {/* 1. ВЫКЛЮЧАТЕЛЬ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ */}
               <div data-tour="split-toggle" className="flex items-center justify-between gap-3 pb-2">
                 <div className="min-w-0 flex-1">
@@ -15889,7 +16033,7 @@ export default function App() {
 
         {/* TAB 5: SETTINGS & THEMES */}
         {activeTab === "settings" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
+          <div key="tab-settings" className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
             {/* Header */}
             <div>
               <h2 className="text-[15px] font-bold text-white flex items-center gap-2 tracking-tight">
@@ -15899,8 +16043,62 @@ export default function App() {
               <p className="text-[11px] text-slate-400 mt-0.5">{t.settingsSubtitle}</p>
             </div>
 
+            {/* Category Filter Bar */}
+            <div className="nv-stats-strip p-1.5 rounded-xl flex flex-wrap gap-1.5">
+              {(
+                [
+                  {
+                    id: "all",
+                    label: language === "en" ? "All" : "Все",
+                    Icon: Sliders,
+                  },
+                  {
+                    id: "network",
+                    label: language === "en" ? "Network" : "Сеть",
+                    Icon: Globe,
+                  },
+                  {
+                    id: "security",
+                    label: language === "en" ? "Security" : "Безопасность",
+                    Icon: ShieldAlert,
+                  },
+                  {
+                    id: "system",
+                    label: language === "en" ? "System" : "Система",
+                    Icon: Monitor,
+                  },
+                  {
+                    id: "appearance",
+                    label: language === "en" ? "Appearance" : "Оформление",
+                    Icon: Palette,
+                  },
+                  {
+                    id: "core",
+                    label: language === "en" ? "Core & Data" : "Ядро и данные",
+                    Icon: Cpu,
+                  },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = settingsCategory === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSettingsCategory(id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all nv-preset-chip ${
+                      active ? "is-active" : ""
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
             {/* NETWORK OPERATING MODE SECTION */}
-            {isMobilePlatform ? (
+            {(settingsCategory === "all" || settingsCategory === "network") &&
+              (isMobilePlatform ? (
               <div data-tour="network-mode" className="p-4 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
@@ -16272,9 +16470,10 @@ export default function App() {
                   </div>
                 )}
               </div>
-            )}
+            ))}
 
             {/* SECURITY & KILL SWITCH SECTION */}
+            {(settingsCategory === "all" || settingsCategory === "security") && (
             <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -16427,9 +16626,10 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
 
             {/* MOBILE QUICK SETTINGS TILE SECTION */}
-            {isMobilePlatform && (
+            {(settingsCategory === "all" || settingsCategory === "system") && isMobilePlatform && (
               <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -16470,7 +16670,7 @@ export default function App() {
             )}
 
             {/* MOBILE BATTERY OPTIMIZATION EXEMPTION */}
-            {isMobilePlatform && (
+            {(settingsCategory === "all" || settingsCategory === "system") && isMobilePlatform && (
               <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -16524,6 +16724,7 @@ export default function App() {
             )}
 
             {/* SYSTEM AUTOSTART & TRAY BEHAVIOR SECTION */}
+            {(settingsCategory === "all" || settingsCategory === "system") && (
             <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -16695,11 +16896,79 @@ export default function App() {
                     </div>
                   </div>
                 )}
+                {/* Auto-check for updates Toggle */}
+                <div
+                  onClick={() =>
+                    handleUpdateSystemSettings({
+                      autoCheckUpdates: !autoCheckUpdates,
+                      ...(autoCheckUpdates ? { autoInstallUpdates: false } : {}),
+                    })
+                  }
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
+                >
+                  <div className="min-w-0 pr-1">
+                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
+                      {language === "en"
+                        ? "Automatic update check"
+                        : "Автопроверка обновлений"}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "Check for new versions at startup and every 3 hours (turn off for manual checks only)"
+                        : "Проверять наличие новых версий при запуске и каждые 3 часа (отключите для ручной проверки)"}
+                    </div>
+                  </div>
+                  <div
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
+                      autoCheckUpdates ? "theme-toggle-on" : "nv-toggle-track"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                        autoCheckUpdates ? "translate-x-4" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                {/* Auto-install updates Toggle */}
+                <div
+                  onClick={() =>
+                    handleUpdateSystemSettings({
+                      autoInstallUpdates: !autoInstallUpdates,
+                      ...(!autoInstallUpdates && !autoCheckUpdates ? { autoCheckUpdates: true } : {}),
+                    })
+                  }
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
+                >
+                  <div className="min-w-0 pr-1">
+                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
+                      {language === "en" ? "Auto-update" : "Автообновление"}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "Automatically download and install new releases as soon as they are detected"
+                        : "Автоматически скачивать и устанавливать новые версии сразу после обнаружения"}
+                    </div>
+                  </div>
+                  <div
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
+                      autoInstallUpdates ? "theme-toggle-on" : "nv-toggle-track"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                        autoInstallUpdates ? "translate-x-4" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </div>
               </div>
             </div>
+            )}
 
             {/* DESKTOP WINDOW SCALING SECTION (PC ONLY) */}
-            {!isMobilePlatform && (
+            {(settingsCategory === "all" || settingsCategory === "appearance") && !isMobilePlatform && (
               <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -16790,6 +17059,7 @@ export default function App() {
             )}
 
             {/* INTERFACE LANGUAGE SECTION */}
+            {(settingsCategory === "all" || settingsCategory === "appearance") && (
             <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -16863,8 +17133,10 @@ export default function App() {
                 </button>
               </div>
             </div>
+            )}
 
             {/* THEMES & APPEARANCE SECTION */}
+            {(settingsCategory === "all" || settingsCategory === "appearance") && (
             <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex items-center gap-2.5">
@@ -17080,8 +17352,10 @@ export default function App() {
                 </div>
               )}
             </div>
+            )}
 
             {/* SYSTEM & CORE SECTION */}
+            {(settingsCategory === "all" || settingsCategory === "core") && (
             <div className="p-4 rounded-2xl nv-vps-card space-y-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -17155,8 +17429,10 @@ export default function App() {
                 </button>
               </div>
             </div>
+            )}
 
             {/* BACKUPS & FACTORY RESET SECTION */}
+            {(settingsCategory === "all" || settingsCategory === "core") && (
             <div className="p-4 rounded-2xl nv-vps-card space-y-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
@@ -17245,6 +17521,7 @@ export default function App() {
                 )}
               </div>
             </div>
+            )}
 
             {/* Bottom Footer Bar */}
             <div className="py-2.5 px-3 rounded-xl nv-stats-strip text-[10.5px] text-slate-400 text-center">
@@ -17256,7 +17533,7 @@ export default function App() {
 
         {/* TAB 6: ABOUT & DEVELOPER (MoDiE) */}
         {activeTab === "about" && (
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
+          <div key="tab-about" className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
             {/* Header + Top Update Actions */}
             <div className="space-y-1">
               <h2 className="text-[16px] font-bold text-white flex items-center gap-2 tracking-tight">
@@ -17282,7 +17559,7 @@ export default function App() {
                     <button
                       type="button"
                       disabled={installingUpdate}
-                      onClick={handleInstallUpdate}
+                      onClick={() => void handleInstallUpdate()}
                       title={`Обновить до v${updateInfo.latest_version}`}
                       className="h-8 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-bold text-white transition flex items-center gap-1 cursor-pointer shadow-sm shadow-emerald-600/25 keep-white whitespace-nowrap"
                     >
@@ -17574,23 +17851,23 @@ export default function App() {
             {/* Documentation & Privacy Policy Section (RU / EN) */}
             <div className="p-4 rounded-2xl nv-vps-card space-y-2.5">
               {/* Interactive Onboarding Tour */}
-              <div className="p-3 rounded-xl nv-stats-strip flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <div className="w-8 h-8 rounded-xl bg-amber-500/14 flex items-center justify-center shrink-0">
+              <div className="p-3 rounded-xl nv-stats-strip flex flex-col gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-amber-500/14 flex items-center justify-center shrink-0 mt-0.5">
                     <Sparkles className="w-4 h-4 text-amber-400" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <h3 className="text-xs font-bold text-white leading-tight">
                       {language === "en" ? "Interactive Tutorial" : "Обучение"}
                     </h3>
-                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
                       {language === "en"
                         ? "Step-by-step guided spotlight walkthrough with arrows across all key sections"
                         : "Пошаговое руководство со стрелками и подсветкой основных возможностей клиента"}
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-2 pl-10">
                   <button
                     type="button"
                     onClick={() => {
@@ -17607,33 +17884,33 @@ export default function App() {
               </div>
 
               {/* Architecture & How It Works */}
-              <div className="p-3 rounded-xl nv-stats-strip flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <div className="w-8 h-8 rounded-xl bg-cyan-500/14 flex items-center justify-center shrink-0">
+              <div className="p-3 rounded-xl nv-stats-strip flex flex-col gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-cyan-500/14 flex items-center justify-center shrink-0 mt-0.5">
                     <FileText className="w-4 h-4 text-cyan-400" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <h3 className="text-xs font-bold text-white leading-tight">
                       {language === "en" ? "How It Works & Technologies" : "Описание работы и технологии"}
                     </h3>
-                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
                       {language === "en"
                         ? "Architecture, 8 protocols, WinpkFilter/TUN engines, Split Tunneling & security"
                         : "Архитектура, 8 протоколов, движки WinpkFilter/TUN, маршрутизация и безопасность"}
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-2 pl-10">
                   <button
                     type="button"
                     onClick={() => {
                       setArchitectureDocLang("ru");
                       setShowArchitectureDoc(true);
                     }}
-                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                    className="h-8 px-3.5 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
                   >
                     <FileText className="w-3.5 h-3.5 shrink-0" />
-                    <span>Открыть (RU)</span>
+                    <span>{language === "en" ? "Read (RU)" : "Ознакомиться (RU)"}</span>
                   </button>
                   <button
                     type="button"
@@ -17649,33 +17926,33 @@ export default function App() {
               </div>
 
               {/* Privacy Policy */}
-              <div className="p-3 rounded-xl nv-stats-strip flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  <div className="w-8 h-8 rounded-xl bg-emerald-500/14 flex items-center justify-center shrink-0">
+              <div className="p-3 rounded-xl nv-stats-strip flex flex-col gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-emerald-500/14 flex items-center justify-center shrink-0 mt-0.5">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <h3 className="text-xs font-bold text-white leading-tight">
                       {language === "en" ? "Privacy Policy" : "Политика конфиденциальности"}
                     </h3>
-                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
                       {language === "en"
                         ? "No-Logs policy, local-first storage, DPAPI encryption & system permissions"
                         : "Принцип No-Logs, локальное хранение, DPAPI-шифрование и системные разрешения"}
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-2 pl-10">
                   <button
                     type="button"
                     onClick={() => {
                       setPrivacyPolicyLang("ru");
                       setShowPrivacyPolicy(true);
                     }}
-                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-emerald-300 hover:text-emerald-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+                    className="h-8 px-3.5 rounded-xl nv-tonal-btn text-xs font-semibold text-emerald-300 hover:text-emerald-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>Открыть (RU)</span>
+                    <span>{language === "en" ? "Read (RU)" : "Ознакомиться (RU)"}</span>
                   </button>
                   <button
                     type="button"
@@ -17710,7 +17987,7 @@ export default function App() {
                   </div>
                 </div>
                 {updateInfo?.has_update ? (
-                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-amber-500/16 text-amber-300 font-semibold flex items-center gap-1.5 animate-pulse">
+                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-amber-500/16 text-amber-300 font-semibold flex items-center gap-1.5">
                     <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                     Доступно обновление v{updateInfo.latest_version}
                   </span>
@@ -17750,7 +18027,7 @@ export default function App() {
                     <button
                       type="button"
                       disabled={installingUpdate}
-                      onClick={handleInstallUpdate}
+                      onClick={() => void handleInstallUpdate()}
                       className="h-8 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-600/25 keep-white"
                     >
                       <Download className={`w-3.5 h-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
@@ -17759,6 +18036,73 @@ export default function App() {
                         : `Обновить до v${updateInfo.latest_version}`}
                     </button>
                   )}
+                </div>
+              </div>
+
+              {/* Update Preferences Toggles */}
+              <div className="grid grid-cols-1 gap-1.5">
+                <div
+                  onClick={() =>
+                    handleUpdateSystemSettings({
+                      autoCheckUpdates: !autoCheckUpdates,
+                      ...(autoCheckUpdates ? { autoInstallUpdates: false } : {}),
+                    })
+                  }
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
+                >
+                  <div className="min-w-0 pr-1">
+                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
+                      {language === "en" ? "Automatic update check" : "Автопроверка обновлений"}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "Check for updates at startup and every 3 hours (disable for manual checks only)"
+                        : "Проверять обновления при запуске и каждые 3 часа (отключите для ручной проверки)"}
+                    </div>
+                  </div>
+                  <div
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
+                      autoCheckUpdates ? "theme-toggle-on" : "nv-toggle-track"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                        autoCheckUpdates ? "translate-x-4" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div
+                  onClick={() =>
+                    handleUpdateSystemSettings({
+                      autoInstallUpdates: !autoInstallUpdates,
+                      ...(!autoInstallUpdates && !autoCheckUpdates ? { autoCheckUpdates: true } : {}),
+                    })
+                  }
+                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
+                >
+                  <div className="min-w-0 pr-1">
+                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
+                      {language === "en" ? "Auto-update" : "Автообновление"}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                      {language === "en"
+                        ? "Automatically download and install new releases when detected"
+                        : "Автоматически скачивать и устанавливать новые версии при обнаружении"}
+                    </div>
+                  </div>
+                  <div
+                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
+                      autoInstallUpdates ? "theme-toggle-on" : "nv-toggle-track"
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                        autoInstallUpdates ? "translate-x-4" : "translate-x-0"
+                      }`}
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -17788,7 +18132,7 @@ export default function App() {
                         <button
                           type="button"
                           disabled={installingUpdate}
-                          onClick={handleInstallUpdate}
+                          onClick={() => void handleInstallUpdate()}
                           className="h-7 text-[11px] px-2.5 rounded-lg nv-tonal-btn text-slate-200 flex items-center gap-1 cursor-pointer"
                           title="Скачать заново и переустановить актуальную сборку"
                         >
@@ -17909,7 +18253,9 @@ export default function App() {
                   activeTab === "profiles" ? "scale-[1.18]" : "scale-100"
                 }`}
               />
-              <span className="text-[8.5px] leading-none truncate max-w-full">Профили</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">
+                {t.navProfiles}
+              </span>
             </button>
 
             <button
@@ -17996,7 +18342,7 @@ export default function App() {
               }
               className={`relative py-1.5 px-0.5 rounded-xl flex flex-col items-center justify-center gap-0.5 transition cursor-pointer ${
                 updateInfo?.has_update
-                  ? "text-amber-400 font-bold animate-pulse"
+                  ? "text-amber-400 font-bold"
                   : activeTab === "about"
                   ? "font-bold"
                   : "text-slate-400"
@@ -18353,7 +18699,12 @@ export default function App() {
         language={language}
         isMobilePlatform={isMobilePlatform}
         isLightTheme={isLightTheme}
-        onSelectTab={(tab) => setActiveTab(tab)}
+        onSelectTab={(tab) => {
+          if (tab === "settings") {
+            setSettingsCategory("all");
+          }
+          setActiveTab(tab);
+        }}
         onClose={(completed) => {
           setShowOnboardingTour(false);
           setActiveTab(completed ? "dashboard" : tourReturnTab);

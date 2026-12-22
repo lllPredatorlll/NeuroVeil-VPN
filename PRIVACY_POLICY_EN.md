@@ -96,6 +96,5 @@ The developer may update this Privacy Policy from time to time to reflect new fe
 If you have any questions about privacy, data handling, or deletion requests, please contact the developer:
 
 - **Developer:** MoDiE Software
-- **Telegram Support:** https://t.me/neuroveil_support
 - **Discord Community:** https://discord.gg/A2yFtWwXnu
 - **Project Repository:** https://github.com/lllPredatorlll/NeuroVeil-VPN

@@ -699,6 +699,120 @@ fn unprotect_secret_from_disk(stored: &str) -> String {
     }
 }
 
+fn protect_opt_secret_for_disk(opt: &mut Option<String>) {
+    if let Some(ref mut s) = opt {
+        if !s.trim().is_empty() && !s.starts_with(DPAPI_PREFIX) {
+            *s = protect_secret_for_disk(s);
+        }
+    }
+}
+
+fn unprotect_opt_secret_from_disk(opt: &mut Option<String>) {
+    if let Some(ref mut s) = opt {
+        if s.trim().starts_with(DPAPI_PREFIX) {
+            *s = unprotect_secret_from_disk(s);
+        }
+    }
+}
+
+fn protect_premium_profile_for_disk(p: &mut VpnProfile) {
+    if !p.server.trim().is_empty() {
+        p.server = protect_secret_for_disk(&p.server);
+    }
+    if !p.password.trim().is_empty() {
+        p.password = protect_secret_for_disk(&p.password);
+    }
+    if !p.uri.trim().is_empty() {
+        p.uri = protect_secret_for_disk(&p.uri);
+    }
+    protect_opt_secret_for_disk(&mut p.uuid);
+    protect_opt_secret_for_disk(&mut p.obfs_password);
+    protect_opt_secret_for_disk(&mut p.shadowtls_password);
+    protect_opt_secret_for_disk(&mut p.veil_secret);
+    protect_opt_secret_for_disk(&mut p.veil_cert_sha256);
+    protect_opt_secret_for_disk(&mut p.awg_private_key);
+    protect_opt_secret_for_disk(&mut p.awg_public_key);
+    protect_opt_secret_for_disk(&mut p.awg_preshared_key);
+    protect_opt_secret_for_disk(&mut p.awg_header_protection_key);
+    protect_opt_secret_for_disk(&mut p.reality_public_key);
+    protect_opt_secret_for_disk(&mut p.reality_short_id);
+    protect_opt_secret_for_disk(&mut p.enigma_keybook);
+    protect_opt_secret_for_disk(&mut p.hydra_relay_url);
+    protect_opt_secret_for_disk(&mut p.obscure_relay_url);
+}
+
+fn unprotect_premium_profile_from_disk(p: &mut VpnProfile) {
+    if p.server.trim().starts_with(DPAPI_PREFIX) {
+        p.server = unprotect_secret_from_disk(&p.server);
+    }
+    if p.password.trim().starts_with(DPAPI_PREFIX) {
+        p.password = unprotect_secret_from_disk(&p.password);
+    }
+    if p.uri.trim().starts_with(DPAPI_PREFIX) {
+        p.uri = unprotect_secret_from_disk(&p.uri);
+    }
+    unprotect_opt_secret_from_disk(&mut p.uuid);
+    unprotect_opt_secret_from_disk(&mut p.obfs_password);
+    unprotect_opt_secret_from_disk(&mut p.shadowtls_password);
+    unprotect_opt_secret_from_disk(&mut p.veil_secret);
+    unprotect_opt_secret_from_disk(&mut p.veil_cert_sha256);
+    unprotect_opt_secret_from_disk(&mut p.awg_private_key);
+    unprotect_opt_secret_from_disk(&mut p.awg_public_key);
+    unprotect_opt_secret_from_disk(&mut p.awg_preshared_key);
+    unprotect_opt_secret_from_disk(&mut p.awg_header_protection_key);
+    unprotect_opt_secret_from_disk(&mut p.reality_public_key);
+    unprotect_opt_secret_from_disk(&mut p.reality_short_id);
+    unprotect_opt_secret_from_disk(&mut p.enigma_keybook);
+    unprotect_opt_secret_from_disk(&mut p.hydra_relay_url);
+    unprotect_opt_secret_from_disk(&mut p.obscure_relay_url);
+}
+
+fn protect_premium_state_for_disk(prem: &mut PremiumSubscriptionState) {
+    if !prem.subscription_key.trim().is_empty() {
+        prem.subscription_key = protect_secret_for_disk(&prem.subscription_key);
+    }
+    for p in &mut prem.profiles {
+        protect_premium_profile_for_disk(p);
+    }
+    for s in &mut prem.servers {
+        protect_opt_secret_for_disk(&mut s.ping_host);
+    }
+    for entry in &mut prem.subscriptions {
+        if !entry.subscription_key.trim().is_empty() {
+            entry.subscription_key = protect_secret_for_disk(&entry.subscription_key);
+        }
+        for p in &mut entry.profiles {
+            protect_premium_profile_for_disk(p);
+        }
+        for s in &mut entry.servers {
+            protect_opt_secret_for_disk(&mut s.ping_host);
+        }
+    }
+}
+
+fn unprotect_premium_state_from_disk(prem: &mut PremiumSubscriptionState) {
+    if prem.subscription_key.trim().starts_with(DPAPI_PREFIX) {
+        prem.subscription_key = unprotect_secret_from_disk(&prem.subscription_key);
+    }
+    for p in &mut prem.profiles {
+        unprotect_premium_profile_from_disk(p);
+    }
+    for s in &mut prem.servers {
+        unprotect_opt_secret_from_disk(&mut s.ping_host);
+    }
+    for entry in &mut prem.subscriptions {
+        if entry.subscription_key.trim().starts_with(DPAPI_PREFIX) {
+            entry.subscription_key = unprotect_secret_from_disk(&entry.subscription_key);
+        }
+        for p in &mut entry.profiles {
+            unprotect_premium_profile_from_disk(p);
+        }
+        for s in &mut entry.servers {
+            unprotect_opt_secret_from_disk(&mut s.ping_host);
+        }
+    }
+}
+
 fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
     // Очищаем от возможных нулей (\0), которые NTFS записывает при внезапном сбросе питания
     let clean: String = raw.chars().filter(|c| *c != '\0').collect();
@@ -712,6 +826,7 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
                 saved_vps.ssh_private_key = unprotect_secret_from_disk(&saved_vps.ssh_private_key);
             }
         }
+        unprotect_premium_state_from_disk(&mut state.premium);
         for p in &mut state.profiles {
             p.uri = build_profile_uri(p);
         }
@@ -804,20 +919,15 @@ fn save_persistent_state(state: &AppPersistentState) {
     let tmp_path = dir.join(format!("state.json.{}.tmp", uuid::Uuid::new_v4()));
     let bak_path = dir.join("state.json.bak");
 
-    let disk_state_owned: Option<AppPersistentState> = state
-        .saved_vps
-        .as_ref()
-        .filter(|v| !v.ssh_private_key.trim().is_empty() && !v.ssh_private_key.starts_with(DPAPI_PREFIX))
-        .map(|_| {
-            let mut cloned = state.clone();
-            if let Some(ref mut sv) = cloned.saved_vps {
-                sv.ssh_private_key = protect_secret_for_disk(&sv.ssh_private_key);
-            }
-            cloned
-        });
-    let state_ref = disk_state_owned.as_ref().unwrap_or(state);
+    let mut disk_state = state.clone();
+    if let Some(ref mut sv) = disk_state.saved_vps {
+        if !sv.ssh_private_key.trim().is_empty() && !sv.ssh_private_key.starts_with(DPAPI_PREFIX) {
+            sv.ssh_private_key = protect_secret_for_disk(&sv.ssh_private_key);
+        }
+    }
+    protect_premium_state_for_disk(&mut disk_state.premium);
 
-    let json = match serde_json::to_string_pretty(state_ref) {
+    let json = match serde_json::to_string_pretty(&disk_state) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -9522,11 +9632,19 @@ static MAIN_SIDEBAR_ANIM_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+static MAIN_WINDOW_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static MAIN_WINDOW_POS_SAVE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAIN_BASE_WIDTH_COLLAPSED: f64 = 460.0;
 // Keep expanded width strictly below Tailwind's `sm:` breakpoint (640px)
 // so buttons, grids and forms inside `<main>` never change layout when expanding the sidebar.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-const MAIN_BASE_WIDTH_EXPANDED: f64 = 608.0;
+const MAIN_BASE_WIDTH_EXPANDED: f64 = 580.0;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAIN_BASE_HEIGHT: f64 = 748.0;
 
@@ -9718,6 +9836,86 @@ fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64)
     apply_acrylic_backdrop(window, acrylic);
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn capture_main_window_position(window: &tauri::WebviewWindow, rt: &mut RuntimeState) {
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if let Ok(pos) = window.outer_position() {
+        // Ignore Windows minimized sentinel coordinates (-32000, -32000)
+        if pos.x > -30000 && pos.y > -30000 {
+            rt.persistent.window_x = Some(pos.x);
+            rt.persistent.window_y = Some(pos.y);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn restore_main_window_state(
+    window: &tauri::WebviewWindow,
+    saved_window_scale: f64,
+    saved_sidebar_expanded: bool,
+    saved_x: Option<i32>,
+    saved_y: Option<i32>,
+) {
+    MAIN_SIDEBAR_EXPANDED.store(saved_sidebar_expanded, std::sync::atomic::Ordering::SeqCst);
+
+    if let (Some(sx), Some(sy)) = (saved_x, saved_y) {
+        if sx > -30000 && sy > -30000 {
+            let matched_monitor = window.available_monitors().ok().and_then(|monitors| {
+                monitors.into_iter().find(|mon| {
+                    let mp = mon.position();
+                    let ms = mon.size();
+                    let mon_left = mp.x;
+                    let mon_top = mp.y;
+                    let mon_right = mp.x + ms.width as i32;
+                    let mon_bottom = mp.y + ms.height as i32;
+                    // At least part of the window header must fall inside a connected monitor
+                    sx >= mon_left - 400
+                        && sx <= mon_right - 80
+                        && sy >= mon_top - 40
+                        && sy <= mon_bottom - 60
+                })
+            });
+
+            if let Some(mon) = matched_monitor {
+                // Move to target monitor first so DPI/scale computation uses the right display
+                let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+                    x: sx,
+                    y: sy,
+                }));
+                apply_scaled_main_window_size(window, saved_window_scale);
+
+                // Clamp final position cleanly within monitor bounds so window never clips off-screen
+                let mp = mon.position();
+                let ms = mon.size();
+                let mon_left = mp.x;
+                let mon_top = mp.y;
+                let mon_right = mp.x + ms.width as i32;
+                let mon_bottom = mp.y + ms.height as i32;
+                let (ow, oh) = window
+                    .outer_size()
+                    .map(|s| (s.width as i32, s.height as i32))
+                    .unwrap_or((460, 748));
+                let clamped_x = sx.clamp(mon_left, (mon_right - ow).max(mon_left));
+                let clamped_y = sy.clamp(mon_top, (mon_bottom - oh).max(mon_top));
+                if clamped_x != sx || clamped_y != sy {
+                    let _ = window.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition {
+                            x: clamped_x,
+                            y: clamped_y,
+                        },
+                    ));
+                }
+                return;
+            }
+        }
+    }
+
+    apply_scaled_main_window_size(window, saved_window_scale);
+    let _ = window.center();
+}
+
 #[tauri::command]
 fn set_window_bg_color(
     app: tauri::AppHandle,
@@ -9757,10 +9955,13 @@ async fn set_sidebar_expanded(
     {
         MAIN_SIDEBAR_EXPANDED.store(expanded, std::sync::atomic::Ordering::SeqCst);
         let my_gen = MAIN_SIDEBAR_ANIM_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let user_scale = state
-            .lock()
-            .map(|rt| rt.persistent.window_scale)
-            .unwrap_or(1.0);
+        let user_scale = if let Ok(mut rt) = state.lock() {
+            rt.persistent.sidebar_expanded = expanded;
+            save_persistent_state(&rt.persistent);
+            rt.persistent.window_scale
+        } else {
+            1.0
+        };
 
         let Some(window) = app.get_webview_window("main") else {
             return Ok(expanded);
@@ -9850,6 +10051,11 @@ async fn set_sidebar_expanded(
         let _ = window.set_min_size(Some(final_size));
         let _ = window.set_max_size(Some(final_size));
         let _ = window.set_zoom(k);
+        if let Ok(mut rt) = state.lock() {
+            capture_main_window_position(&window, &mut rt);
+            rt.persistent.sidebar_expanded = expanded;
+            save_persistent_state(&rt.persistent);
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -9919,7 +10125,10 @@ fn app_close(window: tauri::WebviewWindow, app: tauri::AppHandle, state: State<'
             return;
         }
         let should_hide = {
-            if let Ok(rt) = state.lock() {
+            if let Ok(mut rt) = state.lock() {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    capture_main_window_position(&main_win, &mut rt);
+                }
                 save_persistent_state(&rt.persistent);
                 rt.persistent.close_to_tray
             } else {
@@ -11435,6 +11644,8 @@ fn save_system_settings(
     close_to_tray: bool,
     auto_connect: bool,
     kill_external_vpn_on_connect: Option<bool>,
+    auto_check_updates: Option<bool>,
+    auto_install_updates: Option<bool>,
     language: String,
     state: State<'_, SharedState>,
 ) -> Result<AppPersistentState, String> {
@@ -11446,6 +11657,12 @@ fn save_system_settings(
         rt.persistent.auto_connect = auto_connect;
         if let Some(kill_ext) = kill_external_vpn_on_connect {
             rt.persistent.kill_external_vpn_on_connect = kill_ext;
+        }
+        if let Some(auto_check) = auto_check_updates {
+            rt.persistent.auto_check_updates = auto_check;
+        }
+        if let Some(auto_install) = auto_install_updates {
+            rt.persistent.auto_install_updates = auto_install;
         }
         rt.persistent.language = language;
         save_persistent_state(&rt.persistent);
@@ -11654,6 +11871,8 @@ async fn factory_reset_app(
         let stop_app = stop_singbox_in_memory(&mut rt);
         rt.logs.clear();
         rt.persistent = default_state.clone();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        MAIN_SIDEBAR_EXPANDED.store(false, std::sync::atomic::Ordering::SeqCst);
 
         // Close open singbox.log handle so Windows allows deleting it cleanly
         if let Ok(mut w) = log_file_mutex().lock() {
@@ -14311,6 +14530,10 @@ pub fn run() {
                         }
                         "quit" => {
                             let mut rt = tray_cleanup.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(w) = app.get_webview_window("main") {
+                                capture_main_window_position(&w, &mut rt);
+                            }
+                            save_persistent_state(&rt.persistent);
                             stop_singbox_internal(&mut rt);
                             drop(rt);
                             app.exit(0);
@@ -14345,20 +14568,34 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            // Determine if window should start minimized
+            // Determine if window should start minimized & restore saved window state
             let is_minimized_arg = std::env::args().any(|a| a == "--minimized");
-            let (should_start_minimized, saved_window_scale) = if let Ok(rt) = shared_state.lock() {
+            let (
+                should_start_minimized,
+                saved_window_scale,
+                saved_sidebar_expanded,
+                saved_window_x,
+                saved_window_y,
+            ) = if let Ok(rt) = shared_state.lock() {
                 (
                     is_minimized_arg || rt.persistent.start_minimized,
                     rt.persistent.window_scale,
+                    rt.persistent.sidebar_expanded,
+                    rt.persistent.window_x,
+                    rt.persistent.window_y,
                 )
             } else {
-                (is_minimized_arg, 1.0)
+                (is_minimized_arg, 1.0, false, None, None)
             };
 
             if let Some(window) = app.get_webview_window("main") {
-                apply_scaled_main_window_size(&window, saved_window_scale);
-                let _ = window.center();
+                restore_main_window_state(
+                    &window,
+                    saved_window_scale,
+                    saved_sidebar_expanded,
+                    saved_window_x,
+                    saved_window_y,
+                );
 
                 if should_start_minimized {
                     let _ = window.hide();
@@ -14378,6 +14615,7 @@ pub fn run() {
                         env!("CARGO_PKG_VERSION")
                     );
                 }
+                MAIN_WINDOW_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
 
@@ -14532,9 +14770,51 @@ pub fn run() {
                         apply_scaled_main_window_size(&wv, user_scale);
                     }
                 }
+                tauri::WindowEvent::Moved(pos) => {
+                    if MAIN_WINDOW_READY.load(std::sync::atomic::Ordering::SeqCst)
+                        && !window.is_minimized().unwrap_or(false)
+                        && pos.x > -30000
+                        && pos.y > -30000
+                    {
+                        let changed = if let Ok(mut rt) = close_state.lock() {
+                            if rt.persistent.window_x != Some(pos.x)
+                                || rt.persistent.window_y != Some(pos.y)
+                            {
+                                rt.persistent.window_x = Some(pos.x);
+                                rt.persistent.window_y = Some(pos.y);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if changed {
+                            let gen = MAIN_WINDOW_POS_SAVE_GEN
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                + 1;
+                            let app_handle = window.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                                if MAIN_WINDOW_POS_SAVE_GEN
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    == gen
+                                {
+                                    let st = app_handle.state::<SharedState>();
+                                    if let Ok(rt) = st.lock() {
+                                        save_persistent_state(&rt.persistent);
+                                    };
+                                }
+                            });
+                        }
+                    }
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     let should_hide = {
-                        if let Ok(rt) = close_state.lock() {
+                        if let Ok(mut rt) = close_state.lock() {
+                            if let Some(wv) = window.app_handle().get_webview_window("main") {
+                                capture_main_window_position(&wv, &mut rt);
+                            }
                             save_persistent_state(&rt.persistent);
                             rt.persistent.close_to_tray
                         } else {

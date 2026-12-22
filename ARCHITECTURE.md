@@ -105,6 +105,5 @@ NeuroVeil VPN построен на гибридной архитектуре **
 - **Разработчик:** MoDiE Software
 - **Политика конфиденциальности (RU):** [PRIVACY_POLICY.md](./PRIVACY_POLICY.md)
 - **Privacy Policy (EN):** [PRIVACY_POLICY_EN.md](./PRIVACY_POLICY_EN.md)
-- **Поддержка в Telegram:** https://t.me/neuroveil_support
 - **Discord-сообщество:** https://discord.gg/A2yFtWwXnu
 - **Репозиторий:** https://github.com/lllPredatorlll/NeuroVeil-VPN

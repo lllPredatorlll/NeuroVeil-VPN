@@ -96,6 +96,5 @@ NeuroVeil VPN разработан с приоритетом приватнос�
 По любым вопросам, связанным с конфиденциальностью, обработкой или удалением данных, вы можете связаться с разработчиком:
 
 - **Разработчик:** MoDiE Software
-- **Поддержка в Telegram:** https://t.me/neuroveil_support
 - **Сообщество в Discord:** https://discord.gg/A2yFtWwXnu
 - **Репозиторий проекта:** https://github.com/lllPredatorlll/NeuroVeil-VPN

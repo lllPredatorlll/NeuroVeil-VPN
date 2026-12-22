@@ -62,7 +62,7 @@ const PRIVACY_DOCS: Record<"ru" | "en", PrivacyDocument> = {
         title: "6. Удаление данных и контакты",
         body: [
           "Локальные данные можно полностью удалить в «Настройки → Сброс данных» или удалив папку data/ (Windows) / данные приложения (Android). Удаление записи о подписке Premium можно запросить в поддержке.",
-          "Поддержка в Telegram: t.me/neuroveil_support • Сообщество Discord: discord.gg/A2yFtWwXnu",
+          "Сообщество и поддержка в Discord: discord.gg/A2yFtWwXnu",
         ],
       },
     ],
@@ -114,7 +114,7 @@ const PRIVACY_DOCS: Record<"ru" | "en", PrivacyDocument> = {
         title: "6. Data Deletion & Contact",
         body: [
           "You can delete all local data at any time via Settings → Reset Data or by removing the data/ folder (Windows) / clearing app data (Android). To request deletion of a Premium subscription record, contact support.",
-          "Telegram Support: t.me/neuroveil_support • Discord Community: discord.gg/A2yFtWwXnu",
+          "Discord Community & Support: discord.gg/A2yFtWwXnu",
         ],
       },
     ],
