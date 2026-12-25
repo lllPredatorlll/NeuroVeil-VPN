@@ -148,5 +148,6 @@ NeuroVeil-VPN/
 
 - **Подробная архитектура и принцип работы:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Политика конфиденциальности:** [Русский](./PRIVACY_POLICY.md) | [English](./PRIVACY_POLICY_EN.md)
+- **Лицензия:** [LICENSE](./LICENSE) *(Source-Available — только личное некоммерческое использование, модификация и коммерческое использование запрещены)*
 - **Discord-сообщество:** [discord.gg/A2yFtWwXnu](https://discord.gg/A2yFtWwXnu)
 - **Разработчик:** MoDiE Software

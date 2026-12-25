@@ -1,0 +1,159 @@
+NeuroVeil VPN Source-Available License
+(Non-Commercial, No Derivatives — All Rights Reserved)
+
+Copyright (c) 2026 MoDiE Software. All Rights Reserved.
+
+===============================================================================
+ENGLISH VERSION (Binding Text)
+===============================================================================
+
+1. DEFINITIONS
+   "Software" means the NeuroVeil VPN client applications (Windows, Android,
+   and any other platforms), custom protocol implementations (including
+   veil-proto and neuroveil-veil-srv), source code, binaries, documentation,
+   artwork, icons, and branding made publicly available in this repository by
+   MoDiE Software ("Licensor").
+
+2. PERMITTED USE (SOURCE-AVAILABLE, PERSONAL & NON-COMMERCIAL ONLY)
+   Subject to strict compliance with all terms of this License, Licensor grants
+   you a limited, revocable, non-exclusive, non-transferable, non-sublicensable
+   license solely to:
+   (a) Download, install, and run official unmodified builds of the Software
+       strictly for your own personal, non-commercial use; and
+   (b) View, read, and inspect the publicly available source code solely for
+       transparency, educational reference, and independent security auditing.
+
+3. PROHIBITION OF COMMERCIAL USE
+   Any commercial use of the Software, in whole or in part, is STRICTLY
+   PROHIBITED without prior express written permission from Licensor.
+   Prohibited commercial uses include, without limitation:
+   (a) Selling, reselling, licensing, renting, leasing, or charging any fee for
+       the Software or access to the Software;
+   (b) Using the Software, its source code, or its protocols to operate, offer,
+       or monetize a commercial VPN, proxy, or network service for third parties;
+   (c) Bundling, embedding, or integrating the Software or any portion of its
+       source code into any commercial product, paid service, subscription, or
+       ad-supported distribution;
+   (d) Using the Software inside a business, organization, or commercial entity
+       for commercial operations without a separate commercial license from
+       MoDiE Software.
+
+4. PROHIBITION OF MODIFICATION AND DERIVATIVE WORKS (NO DERIVATIVES)
+   Although the source code of the Software is published openly for
+   transparency and security inspection, you are STRICTLY PROHIBITED from:
+   (a) Modifying, altering, editing, patching, translating, adapting, or
+       creating any derivative works based on the Software or its source code;
+   (b) Rebuilding, repackaging, rebranding, or redistributing modified or
+       unofficial versions of the Software under the NeuroVeil VPN name or any
+       other name;
+   (c) Copying, extracting, or reusing portions of the source code (including
+       custom protocol implementations or UI components) in other projects;
+   (d) Removing, obscuring, or altering any copyright notices, trademarks,
+       logos (NeuroVeil VPN / MoDiE Software), or this License text.
+
+   Note: Standard GitHub platform features such as viewing or bookmarking the
+   repository do not grant any rights beyond those explicitly stated in
+   Section 2. Submitting unsolicited pull requests does not grant permission to
+   distribute modified copies.
+
+5. THIRD-PARTY OPEN-SOURCE COMPONENTS
+   The Software relies on certain third-party open-source libraries, tools, and
+   cores (such as sing-box, Tauri, React, Rust crates, etc.). Nothing in this
+   License restricts your rights under the respective open-source licenses of
+   those independent third-party components.
+
+6. OWNERSHIP
+   All title, copyright, trademarks, and other intellectual property rights in
+   and to the Software remain the exclusive property of MoDiE Software. All
+   rights not expressly granted herein are reserved.
+
+7. TERMINATION
+   This License and all rights granted under it terminate automatically and
+   without notice if you fail to comply with any of its terms. Upon termination,
+   you must immediately cease all use of the Software and delete all copies in
+   your possession.
+
+8. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   MODIE SOFTWARE OR ITS AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+   DEALINGS IN THE SOFTWARE.
+
+9. COMMERCIAL LICENSING & PERMISSIONS
+   For commercial licensing inquiries or written permissions, contact
+   MoDiE Software via:
+   - GitHub:  https://github.com/lllPredatorlll/NeuroVeil-VPN
+   - Discord: https://discord.gg/A2yFtWwXnu
+
+
+===============================================================================
+РУССКАЯ ВЕРСИЯ (Для удобства ознакомления)
+===============================================================================
+
+Лицензия NeuroVeil VPN с открытым исходным кодом (Source-Available)
+Запрет коммерческого использования • Запрет модификации • Все права защищены
+
+Copyright (c) 2026 MoDiE Software. Все права защищены.
+
+1. ОБЩИЕ ПОЛОЖЕНИЯ
+   «ПО» означает клиентские приложения NeuroVeil VPN (для Windows, Android и
+   других платформ), фирменные реализации протоколов (включая veil-proto и
+   neuroveil-veil-srv), исходный код, исполняемые файлы, документацию, графику,
+   иконки и фирменную символику, опубликованные в данном репозитории
+   правообладателем MoDiE Software («Правообладатель»).
+
+2. РАЗРЕШЁННОЕ ИСПОЛЬЗОВАНИЕ (ТОЛЬКО ЛИЧНОЕ НЕКОММЕРЧЕСКОЕ)
+   При условии строгого соблюдения настоящей Лицензии Правообладатель
+   предоставляет вам ограниченную, отзывную, неисключительную и непередаваемую
+   лицензию исключительно на:
+   (a) Бесплатную загрузку, установку и использование официальных неизменённых
+       сборок ПО исключительно в личных некоммерческих целях;
+   (b) Просмотр и изучение открытого исходного кода исключительно в целях
+       прозрачности, ознакомления и независимого аудита безопасности.
+
+3. ЗАПРЕТ КОММЕРЧЕСКОГО ИСПОЛЬЗОВАНИЯ
+   Любое коммерческое использование ПО (полностью или частично) СТРОГО
+   ЗАПРЕЩЕНО без предварительного письменного разрешения Правообладателя.
+   В частности, запрещается:
+   (a) Продажа, перепродажа, сдача в аренду, сублицензирование или взимание
+       любой платы за ПО либо за доступ к нему;
+   (b) Использование ПО, его исходного кода или протоколов для запуска,
+       предоставления или монетизации коммерческих VPN/прокси-сервисов для
+       третьих лиц;
+   (c) Включение ПО или фрагментов его исходного кода в коммерческие продукты,
+       платные сервисы, подписки или распространение с монетизацией/рекламой;
+   (d) Использование ПО в деятельности коммерческих организаций без отдельной
+       коммерческой лицензии от MoDiE Software.
+
+4. ЗАПРЕТ ИЗМЕНЕНИЯ И МОДИФИКАЦИИ (NO DERIVATIVES)
+   Несмотря на то что исходный код ПО опубликован в открытом доступе для
+   прозрачности и проверки безопасности, СТРОГО ЗАПРЕЩАЕТСЯ:
+   (a) Изменять, модифицировать, редактировать, патчить, адаптировать ПО или
+       его исходный код, а также создавать на его основе производные работы;
+   (b) Пересобирать, переупаковывать, проводить ребрендинг или распространять
+       изменённые либо неофициальные версии ПО под названием NeuroVeil VPN
+       или любым другим названием;
+   (c) Копировать, извлекать или использовать фрагменты исходного кода (включая
+       реализации протоколов и элементы интерфейса) в других проектах;
+   (d) Удалять, скрывать или изменять уведомления об авторских правах, логотипы
+       NeuroVeil VPN / MoDiE Software и текст настоящей Лицензии.
+
+5. СТОРОННИЕ КОМПОНЕНТЫ
+   ПО использует сторонние открытые библиотеки и компоненты (например, sing-box,
+   Tauri, React, Rust-крейты и др.), которые распространяются под их
+   собственными лицензиями. Настоящая Лицензия не ограничивает права в отношении
+   этих независимых сторонних компонентов.
+
+6. ПРЕКРАЩЕНИЕ ДЕЙСТВИЯ И ОТКАЗ ОТ ГАРАНТИЙ
+   При нарушении любого пункта настоящей Лицензии все предоставленные права
+   автоматически прекращаются, и вы обязаны немедленно прекратить использование
+   ПО и удалить все его копии. ПО предоставляется «КАК ЕСТЬ» («AS IS»), без
+   каких-либо явных или подразумеваемых гарантий.
+
+7. КОНТАКТЫ ПРАВООБЛАДАТЕЛЯ
+   По вопросам коммерческого лицензирования и получения письменных разрешений:
+   - GitHub:  https://github.com/lllPredatorlll/NeuroVeil-VPN
+   - Discord: https://discord.gg/A2yFtWwXnu
