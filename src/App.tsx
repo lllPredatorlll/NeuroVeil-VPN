@@ -209,7 +209,7 @@ export default function App() {
   };
 
   const [premiumState, setPremiumState] = useState<PremiumSubscriptionState>({
-    api_url: "",
+    api_url: "https://api.neuroveil.net",
     key_masked: "",
     device_id: "",
     status: "none",
@@ -221,8 +221,8 @@ export default function App() {
     used_devices: 0,
     devices: [],
     last_sync_at: "",
-    purchase_url: "https://t.me/neuroveil_vpn_bot",
-    support_url: "https://t.me/neuroveil_support",
+    purchase_url: "https://neuroveil.net",
+    support_url: "https://neuroveil.net",
     announcement: "",
     catalog_version: 0,
     plans: [],
@@ -298,13 +298,17 @@ export default function App() {
     });
   };
 
+  const restoreRoutingDraftToLiveRef = useRef<() => void>(() => {});
   const closePopupWindow = async () => {
-    await flushPendingRoutingTextSave();
     if (deferredMobileRoutingReloadRef.current) {
       deferredMobileRoutingReloadRef.current = false;
       await syncRoutingRef.current(buildCurrentRoutingObjectRef.current(), false);
     }
     if (isMobilePlatformRef.current) {
+      const closing = mobilePopupStackRef.current[mobilePopupStackRef.current.length - 1];
+      if (closing?.mode === "routing_rules") {
+        restoreRoutingDraftToLiveRef.current();
+      }
       const nextStack = mobilePopupStackRef.current.slice(0, -1);
       mobilePopupStackRef.current = nextStack;
       loadedQrKeyRef.current = null;
@@ -526,6 +530,17 @@ export default function App() {
       updates.autoInstallUpdates !== undefined ? updates.autoInstallUpdates : autoInstallUpdates;
     const newLang = updates.language !== undefined ? updates.language : language;
 
+    const prevSnapshot = {
+      autostart,
+      startMinimized,
+      closeToTray,
+      autoConnect,
+      killExternalVpnOnConnect,
+      autoCheckUpdates,
+      autoInstallUpdates,
+      language,
+    };
+
     if (updates.autostart !== undefined) setAutostart(newAutostart);
     if (updates.startMinimized !== undefined) setStartMinimized(newStartMin);
     if (updates.closeToTray !== undefined) setCloseToTray(newCloseTray);
@@ -557,6 +572,18 @@ export default function App() {
         newLang === "ru" ? "Настройки успешно сохранены!" : "Settings saved successfully!"
       );
     } catch (err: any) {
+      // Rollback optimistic state if backend save failed (e.g. Task Scheduler autostart permission error)
+      setAutostart(prevSnapshot.autostart);
+      setStartMinimized(prevSnapshot.startMinimized);
+      setCloseToTray(prevSnapshot.closeToTray);
+      setAutoConnect(prevSnapshot.autoConnect);
+      setKillExternalVpnOnConnect(prevSnapshot.killExternalVpnOnConnect);
+      setAutoCheckUpdates(prevSnapshot.autoCheckUpdates);
+      setAutoInstallUpdates(prevSnapshot.autoInstallUpdates);
+      if (updates.language !== undefined) {
+        setLanguage(prevSnapshot.language);
+        localStorage.setItem("neuroveil_lang", prevSnapshot.language);
+      }
       showNotice("error", String(err));
     }
   };
@@ -614,12 +641,12 @@ export default function App() {
 
   const handleMouseDownDrag = (e: React.MouseEvent) => {
     if (e.button === 0) {
-      invoke("app_start_dragging");
+      invoke("app_start_dragging").catch(() => {});
     }
   };
 
   const handleDoubleClickMaximize = () => {
-    invoke("app_toggle_maximize");
+    invoke("app_toggle_maximize").catch(() => {});
   };
 
   // Persistent & runtime state
@@ -698,10 +725,13 @@ export default function App() {
       hydra_relay_url: "",
       deploy_veil: true,
       veil_port: 2083,
-      veil_sni: "www.cloudflare.com",
+      veil_sni: "",
+      veil_domain: "",
+      veil_facade_url: "",
+      veil_quic_obfs: true,
       deploy_obscure: true,
       obscure_port: 2087,
-      obscure_sni: "www.cloudflare.com",
+      obscure_sni: "",
       obscure_mode: "h2",
       obscure_relay_url: "",
       use_ipv6: false,
@@ -1164,7 +1194,6 @@ export default function App() {
   // Routing Presets state
   const [routingPresets, setRoutingPresets] = useState<RoutingPreset[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
-  const [newPresetName, setNewPresetName] = useState("");
   const [presetDraftName, setPresetDraftName] = useState("");
   const [presetNameError, setPresetNameError] = useState(false);
   const [savingPresetDraft, setSavingPresetDraft] = useState(false);
@@ -1301,6 +1330,9 @@ export default function App() {
 
       const st = await invoke<VpnStatus>("get_vpn_status");
       applyStatusUpdate(st);
+      if (restored.premium) {
+        setPremiumState(restored.premium);
+      }
       setConfirmFactoryReset(false);
       showNotice(
         "success",
@@ -1320,6 +1352,10 @@ export default function App() {
       setProfiles([]);
       setSyncedServerProfiles([]);
       setVpsContainers([]);
+      setVpsMultiGroups([]);
+      if (defState.premium) {
+        setPremiumState(defState.premium);
+      }
       setIsVpsAdmin(false);
       setSelectedProfileId("");
       setRoutingProfileId("");
@@ -1351,9 +1387,13 @@ export default function App() {
         ...prev,
         host: "",
         password: "",
+        ssh_private_key: "",
+        ssh_key_passphrase: "",
         ssh_proxy: "",
         cdn_domain: "",
       }));
+      setGeneratedSshKey(null);
+      setSshKeyGenPassphrase("");
 
       setCurrentThemeId(THEMES[0].id);
       setWindowOpacity(100);
@@ -1361,9 +1401,11 @@ export default function App() {
       try {
         localStorage.removeItem("neuroveil_theme");
         localStorage.removeItem("aegis_theme");
+        localStorage.removeItem("neuroveil_theme_auto");
         localStorage.removeItem("neuroveil_window_opacity");
         localStorage.removeItem("aegis_window_opacity");
         localStorage.removeItem("neuroveil_lang");
+        localStorage.removeItem("aegis_lang");
         localStorage.removeItem("neuroveil_qr_profile");
         localStorage.removeItem("neuroveil_sidebar_expanded");
         await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
@@ -1503,14 +1545,11 @@ export default function App() {
         prev.singbox_version === st.singbox_version &&
         prev.active_port === st.active_port &&
         prev.active_listen_port === st.active_listen_port &&
-        prev.port_hunting_status === st.port_hunting_status &&
         prev.is_handshaking === st.is_handshaking &&
         prev.handshake_status === st.handshake_status &&
         prev.is_connecting === st.is_connecting &&
         prev.enigma_rotor_info === st.enigma_rotor_info &&
-        prev.veil_transport_info === st.veil_transport_info &&
-        prev.bridge_active === st.bridge_active &&
-        prev.bridge_entry_profile_id === st.bridge_entry_profile_id
+        prev.veil_transport_info === st.veil_transport_info
       ) {
         return prev;
       }
@@ -1593,7 +1632,15 @@ export default function App() {
               listen_port: parsed.listen_port ?? editingProfile.listen_port ?? null,
             };
           } else {
-            updatedProfile = JSON.parse(editRawJson);
+            const parsedObj = JSON.parse(editRawJson);
+            if (!parsedObj || typeof parsedObj !== "object" || Array.isArray(parsedObj)) {
+              throw new Error("Ожидается JSON-объект профиля");
+            }
+            updatedProfile = {
+              ...editingProfile,
+              ...parsedObj,
+              id: editingProfile.id,
+            } as VpnProfile;
           }
         } catch (e: any) {
           showNotice("error", "Ошибка синтаксиса текста конфига: " + e.message);
@@ -1878,7 +1925,7 @@ export default function App() {
         }
         const curParams = popupParamsRef.current;
         const initialPid =
-          ((curParams.mode === "routing_rules" || curParams.mode === "save_preset") && curParams.profileId) ||
+          (curParams.mode === "routing_rules" && curParams.profileId) ||
           appState.selected_profile_id ||
           (appState.profiles.length > 0 ? appState.profiles[0].id : "");
         if (initialPid) {
@@ -1963,15 +2010,21 @@ export default function App() {
                 ? Boolean(appState.saved_vps!.deploy_veil)
                 : true,
             veil_port: appState.saved_vps!.veil_port || 2083,
-            veil_sni: appState.saved_vps!.veil_sni || "www.cloudflare.com",
+            veil_sni: appState.saved_vps!.veil_sni ?? "",
+            veil_domain: appState.saved_vps!.veil_domain ?? "",
+            veil_facade_url: appState.saved_vps!.veil_facade_url ?? "",
+            veil_quic_obfs:
+              appState.saved_vps!.veil_quic_obfs !== undefined
+                ? Boolean(appState.saved_vps!.veil_quic_obfs)
+                : true,
             deploy_obscure:
               appState.saved_vps!.deploy_obscure !== undefined
                 ? Boolean(appState.saved_vps!.deploy_obscure)
                 : true,
             obscure_port: appState.saved_vps!.obscure_port || 2087,
-            obscure_sni: appState.saved_vps!.obscure_sni || "www.cloudflare.com",
+            obscure_sni: appState.saved_vps!.obscure_sni ?? "",
             obscure_mode: appState.saved_vps!.obscure_mode || "h2",
-            obscure_relay_url: appState.saved_vps!.obscure_relay_url || "",
+            obscure_relay_url: appState.saved_vps!.obscure_relay_url ?? "",
             enable_ufw:
               appState.saved_vps!.enable_ufw !== undefined
                 ? Boolean(appState.saved_vps!.enable_ufw)
@@ -2115,12 +2168,20 @@ export default function App() {
 
     const handlePopState = () => {
       if (!isMobilePlatformRef.current) return;
-      void flushPendingRoutingTextSaveRef.current();
       if (deferredMobileRoutingReloadRef.current) {
         deferredMobileRoutingReloadRef.current = false;
         void syncRoutingRef.current(buildCurrentRoutingObjectRef.current(), false);
       }
       if (mobilePopupStackRef.current.length > 0) {
+        const closing = mobilePopupStackRef.current[mobilePopupStackRef.current.length - 1];
+        if (closing?.mode === "routing_rules") {
+          restoreRoutingDraftToLiveRef.current();
+        }
+        if (closing?.mode === "qr") {
+          try {
+            localStorage.removeItem("neuroveil_qr_profile");
+          } catch {}
+        }
         const nextStack = mobilePopupStackRef.current.slice(0, -1);
         mobilePopupStackRef.current = nextStack;
         loadedQrKeyRef.current = null;
@@ -2206,10 +2267,6 @@ export default function App() {
       cancelled = true;
       mountedRef.current = false;
       clearInterval(interval);
-      if (routingTextSaveTimerRef.current) {
-        clearTimeout(routingTextSaveTimerRef.current);
-        routingTextSaveTimerRef.current = null;
-      }
       if (routingSavedBadgeTimerRef.current) {
         clearTimeout(routingSavedBadgeTimerRef.current);
         routingSavedBadgeTimerRef.current = null;
@@ -2251,6 +2308,7 @@ export default function App() {
   }, [status.is_connecting, status.is_handshaking]);
 
   // Periodically check for running third-party VPN clients on desktop main window
+  // Delay initial probe so Windows boot / startup core version check / auto-connect settle first.
   useEffect(() => {
     if (isMobilePlatform || popupParams.mode) return;
     let cancelled = false;
@@ -2266,13 +2324,31 @@ export default function App() {
         busy = false;
       }
     };
-    void checkExternal();
+    const initialTimer = setTimeout(() => void checkExternal(), 4500);
     const timer = setInterval(() => void checkExternal(), 20000);
     return () => {
       cancelled = true;
+      clearTimeout(initialTimer);
       clearInterval(timer);
     };
   }, [isMobilePlatform, popupParams.mode]);
+
+  // Refresh external VPN conflict banner immediately after connecting (e.g. after auto-kill on connect)
+  useEffect(() => {
+    if (isMobilePlatform || popupParams.mode || !status.connected) return;
+    let cancelled = false;
+    const t = setTimeout(() => {
+      invoke<ExternalVpnReport>("detect_external_vpn")
+        .then((rep) => {
+          if (!cancelled) setExternalVpn(rep);
+        })
+        .catch(() => {});
+    }, 600);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [isMobilePlatform, popupParams.mode, status.connected]);
 
   useEffect(() => {
     vpsLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -2288,25 +2364,28 @@ export default function App() {
     if (popupParams.mode !== "qr") return;
     const key = popupParams.profileId || "__first__";
     if (loadedQrKeyRef.current === key) return;
-    let target = profiles.find((p) => p.id === popupParams.profileId);
-    if (!target) {
-      try {
-        const raw = localStorage.getItem("neuroveil_qr_profile");
-        if (raw) {
-          const parsed = JSON.parse(raw) as VpnProfile;
-          if (!popupParams.profileId || parsed.id === popupParams.profileId) {
-            target = parsed;
+    let cancelled = false;
+    (async () => {
+      let target: VpnProfile | undefined = profiles.find((p) => p.id === popupParams.profileId);
+      if (!target) {
+        try {
+          const pending = await invoke<VpnProfile | null>("take_pending_qr_profile");
+          if (pending && (!popupParams.profileId || pending.id === popupParams.profileId)) {
+            target = pending;
           }
-        }
-      } catch {}
-    }
-    if (!target && profiles.length > 0 && !popupParams.profileId) {
-      target = profiles[0];
-    }
-    if (target) {
-      loadedQrKeyRef.current = key;
-      void loadQrForProfile(target);
-    }
+        } catch {}
+      }
+      if (!target && profiles.length > 0 && !popupParams.profileId) {
+        target = profiles[0];
+      }
+      if (!cancelled && target) {
+        loadedQrKeyRef.current = key;
+        void loadQrForProfile(target);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [popupParams.mode, popupParams.profileId, profiles]);
 
   useEffect(() => {
@@ -2442,6 +2521,9 @@ export default function App() {
   };
 
   const handleStopSpeedTest = async () => {
+    speedTestGenRef.current += 1;
+    speedTestRunningRef.current = false;
+    setSpeedTestRunning(false);
     try {
       await invoke("cancel_connection_speed_test");
     } catch {}
@@ -2512,7 +2594,7 @@ export default function App() {
   }, [popupParams.mode, speedTestSubTab]);
 
   useEffect(() => {
-    if (popupParams.mode !== "routing_rules" && popupParams.mode !== "save_preset") return;
+    if (popupParams.mode !== "routing_rules") return;
     if (!popupParams.profileId || profiles.length === 0) return;
     if (routingLoadedForPidRef.current === popupParams.profileId) return;
     const prof = profiles.find((p) => p.id === popupParams.profileId);
@@ -2521,6 +2603,15 @@ export default function App() {
       setRoutingProfileId(prof.id);
     }
   }, [popupParams.mode, popupParams.profileId, profiles]);
+
+  restoreRoutingDraftToLiveRef.current = () => {
+    setProxyProcessesList(routing.proxy_processes || []);
+    setDirectProcessesList(routing.direct_processes || []);
+    setProxyDomainsText((routing.proxy_domains || []).join("\n"));
+    setDirectDomainsText((routing.direct_domains || []).join("\n"));
+    setProxyIpsText((routing.proxy_ips || []).join("\n"));
+    setDirectIpsText((routing.direct_ips || []).join("\n"));
+  };
 
   // Initialize preset draft state when opening the routing_rules preset editor modal
   useEffect(() => {
@@ -2734,12 +2825,22 @@ export default function App() {
       }
       setConnecting(true);
       try {
-        const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId,
-          mode: routing.mode,
-          splitTunneling: routing.split_tunneling,
-          preserveListenPort: true,
-        });
+        const isPremTarget = Boolean(
+          target?.is_premium ||
+            (premiumState.safe_profiles || []).some((p) => p.id === profileId)
+        );
+        const st = isPremTarget
+          ? await invoke<VpnStatus>("premium_connect", {
+              profileId,
+              mode: routing.mode,
+              splitTunneling: routing.split_tunneling,
+            })
+          : await invoke<VpnStatus>("connect_vpn", {
+              profileId,
+              mode: routing.mode,
+              splitTunneling: routing.split_tunneling,
+              preserveListenPort: true,
+            });
         applyStatusUpdate(st);
         if (!st.connected) {
           if (st.is_connecting) {
@@ -2770,13 +2871,19 @@ export default function App() {
 
   useEffect(() => {
     if (isMobilePlatform) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     listen<WinpkFilterDownloadProgress>("winpkfilter-download-progress", (ev) => {
-      setWinpkProgress(ev.payload);
+      if (!cancelled) setWinpkProgress(ev.payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, [isMobilePlatform]);
@@ -2867,12 +2974,19 @@ export default function App() {
       if (status.connected && !connecting && reconnectPid) {
         setConnecting(true);
         try {
-          const st = await invoke<VpnStatus>("connect_vpn", {
-            profileId: reconnectPid,
-            mode: newMode,
-            splitTunneling: routing.split_tunneling,
-            preserveListenPort: true,
-          });
+          const isPremRec = (premiumState.safe_profiles || []).some((p) => p.id === reconnectPid);
+          const st = isPremRec
+            ? await invoke<VpnStatus>("premium_connect", {
+                profileId: reconnectPid,
+                mode: newMode,
+                splitTunneling: routing.split_tunneling,
+              })
+            : await invoke<VpnStatus>("connect_vpn", {
+                profileId: reconnectPid,
+                mode: newMode,
+                splitTunneling: routing.split_tunneling,
+                preserveListenPort: true,
+              });
           applyStatusUpdate(st);
           showNotice("info", `Режим переключен: ${modeLabel}`);
         } catch (err: any) {
@@ -2889,6 +3003,9 @@ export default function App() {
   };
 
   const handleToggleSplitForProfile = async () => {
+    if (toggleBusyRef.current) return;
+    toggleBusyRef.current = true;
+    const prevRouting = routing;
     const nextSplit = !routing.split_tunneling;
     const targetPid = routingProfileId || selectedProfileId || profiles[0]?.id;
     const nextRouting: RoutingConfig = {
@@ -2909,12 +3026,23 @@ export default function App() {
       });
       setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
       if (status.connected && selectedProfile) {
-        const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId: status.active_profile_id || selectedProfile.id,
-          mode: saved.mode,
-          splitTunneling: saved.split_tunneling,
-          preserveListenPort: true,
-        });
+        const activePid = status.active_profile_id || selectedProfile.id;
+        const isPremActive = Boolean(
+          selectedProfile.is_premium ||
+            (premiumState.safe_profiles || []).some((p) => p.id === activePid)
+        );
+        const st = isPremActive
+          ? await invoke<VpnStatus>("premium_connect", {
+              profileId: activePid,
+              mode: saved.mode,
+              splitTunneling: saved.split_tunneling,
+            })
+          : await invoke<VpnStatus>("connect_vpn", {
+              profileId: activePid,
+              mode: saved.mode,
+              splitTunneling: saved.split_tunneling,
+              preserveListenPort: true,
+            });
         applyStatusUpdate(st);
         showNotice(
           "info",
@@ -2931,7 +3059,10 @@ export default function App() {
         );
       }
     } catch (err: any) {
+      setRouting(prevRouting);
       showNotice("error", String(err));
+    } finally {
+      toggleBusyRef.current = false;
     }
   };
 
@@ -3002,12 +3133,22 @@ export default function App() {
           }
         } catch {}
       }
-      const st = await invoke<VpnStatus>("connect_vpn", {
-        profileId: selectedProfile.id,
-        mode: routing.mode,
-        splitTunneling: routing.split_tunneling,
-        preserveListenPort: true,
-      });
+      const isPremSelected = Boolean(
+        selectedProfile.is_premium ||
+          (premiumState.safe_profiles || []).some((p) => p.id === selectedProfile.id)
+      );
+      const st = isPremSelected
+        ? await invoke<VpnStatus>("premium_connect", {
+            profileId: selectedProfile.id,
+            mode: routing.mode,
+            splitTunneling: routing.split_tunneling,
+          })
+        : await invoke<VpnStatus>("connect_vpn", {
+            profileId: selectedProfile.id,
+            mode: routing.mode,
+            splitTunneling: routing.split_tunneling,
+            preserveListenPort: true,
+          });
       if (connectAttemptGenRef.current !== myGen) return;
       applyStatusUpdate(st);
       if (!isMobilePlatformRef.current && killExternalVpnOnConnect) {
@@ -3050,11 +3191,18 @@ export default function App() {
     setConnecting(false);
     setReconnectingBusy(true);
     try {
-      const st = await invoke<VpnStatus>("reconnect_vpn", {
-        profileId: targetId,
-        mode: routing.mode,
-        splitTunneling: routing.split_tunneling,
-      });
+      const isPremTarget = (premiumState.safe_profiles || []).some((p) => p.id === targetId);
+      const st = isPremTarget
+        ? await invoke<VpnStatus>("premium_connect", {
+            profileId: targetId,
+            mode: routing.mode,
+            splitTunneling: routing.split_tunneling,
+          })
+        : await invoke<VpnStatus>("reconnect_vpn", {
+            profileId: targetId,
+            mode: routing.mode,
+            splitTunneling: routing.split_tunneling,
+          });
       if (connectAttemptGenRef.current !== myGen) return;
       applyStatusUpdate(st);
       const portNote = st.active_listen_port
@@ -3194,9 +3342,17 @@ export default function App() {
     const autoHydraPort =
       vpsCreds.hydra_port && vpsCreds.hydra_port > 0 ? vpsCreds.hydra_port : 2053;
     const autoVeilPort =
-      vpsCreds.veil_port && vpsCreds.veil_port > 0 ? vpsCreds.veil_port : 2083;
+      vpsCreds.veil_port && vpsCreds.veil_port > 0
+        ? vpsCreds.veil_port
+        : (vpsCreds.veil_domain || "").trim()
+        ? 443
+        : 2083;
     const autoObscurePort =
-      vpsCreds.obscure_port && vpsCreds.obscure_port > 0 ? vpsCreds.obscure_port : 2087;
+      vpsCreds.obscure_port && vpsCreds.obscure_port > 0
+        ? vpsCreds.obscure_port
+        : (vpsCreds.veil_domain || "").trim() || (vpsCreds.obscure_relay_url || "").trim()
+        ? 443
+        : 2087;
 
     const deployedCreds: VpsCredentials = {
       ...vpsCreds,
@@ -3220,6 +3376,9 @@ export default function App() {
       hydra_relay_url: (vpsCreds.hydra_relay_url || "").trim(),
       veil_port: autoVeilPort,
       veil_sni: (vpsCreds.veil_sni || "www.cloudflare.com").trim(),
+      veil_domain: (vpsCreds.veil_domain || "").trim(),
+      veil_facade_url: (vpsCreds.veil_facade_url || "").trim(),
+      veil_quic_obfs: Boolean(vpsCreds.veil_quic_obfs),
       obscure_port: autoObscurePort,
       obscure_sni: (vpsCreds.obscure_sni || "www.cloudflare.com").trim(),
       obscure_mode: vpsCreds.obscure_mode === "split" ? "split" : "h2",
@@ -3736,11 +3895,15 @@ export default function App() {
     }
   };
 
-  const handleCopyUri = (profile: VpnProfile) => {
-    navigator.clipboard.writeText(profile.uri);
-    setCopiedId(profile.id);
-    setTimeout(() => setCopiedId(null), 2000);
-    showNotice("info", "Ссылка профиля скопирована в буфер обмена");
+  const handleCopyUri = async (profile: VpnProfile) => {
+    try {
+      await navigator.clipboard.writeText(profile.uri);
+      setCopiedId(profile.id);
+      setTimeout(() => setCopiedId(null), 2000);
+      showNotice("info", "Ссылка профиля скопирована в буфер обмена");
+    } catch {
+      showNotice("error", "Не удалось скопировать ссылку в буфер обмена");
+    }
   };
 
   const loadQrForProfile = async (profile: VpnProfile) => {
@@ -3774,9 +3937,7 @@ export default function App() {
 
   const handleOpenQrModal = async (profile: VpnProfile) => {
     try {
-      try {
-        localStorage.setItem("neuroveil_qr_profile", JSON.stringify(profile));
-      } catch {}
+      await invoke("set_pending_qr_profile", { profile });
       await openPopupWindow("qr", profile.id, null);
     } catch (err: any) {
       showNotice("error", String(err));
@@ -4361,7 +4522,14 @@ export default function App() {
     setVpsAdminView("containers");
     setConfirmDeleteContainerId(null);
     setLastCreatedKeys(null);
-    setVpsCreds((prev) => ({ ...prev, password: "", ssh_key_passphrase: "" }));
+    setVpsCreds((prev) => ({
+      ...prev,
+      password: "",
+      ssh_private_key: "",
+      ssh_key_passphrase: "",
+    }));
+    setGeneratedSshKey(null);
+    setSshKeyGenPassphrase("");
     if (shouldTransitionWindow) {
       await new Promise<void>((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
@@ -5040,9 +5208,7 @@ export default function App() {
   });
 
   const [routingAutoSaveState, setRoutingAutoSaveState] = useState<"idle" | "saving" | "saved">("idle");
-  const routingTextSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const routingSavedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingRoutingSaveRef = useRef<RoutingConfig | null>(null);
 
   const syncAndApplyRoutingImmediately = async (
     nextRouting: RoutingConfig,
@@ -5090,20 +5256,6 @@ export default function App() {
   const buildCurrentRoutingObjectRef = useRef(buildCurrentRoutingObject);
   buildCurrentRoutingObjectRef.current = buildCurrentRoutingObject;
 
-  const flushPendingRoutingTextSave = async () => {
-    if (routingTextSaveTimerRef.current) {
-      clearTimeout(routingTextSaveTimerRef.current);
-      routingTextSaveTimerRef.current = null;
-    }
-    const toSave = pendingRoutingSaveRef.current;
-    pendingRoutingSaveRef.current = null;
-    if (toSave) {
-      await syncRoutingRef.current(toSave);
-    }
-  };
-  const flushPendingRoutingTextSaveRef = useRef(flushPendingRoutingTextSave);
-  flushPendingRoutingTextSaveRef.current = flushPendingRoutingTextSave;
-
   const addProcessItem = (
     target: "proxy" | "direct",
     value: string,
@@ -5126,10 +5278,16 @@ export default function App() {
 
     setProxyProcessesList(nextProxy);
     setDirectProcessesList(nextDirect);
-    // Inside preset editor popup (or mobile processes picker opened from it), keep changes as draft until Save
+    // Inside preset editor popup (or mobile processes picker opened FROM routing_rules), keep changes as draft until Save
+    const parentMobileMode =
+      mobilePopupStackRef.current.length >= 2
+        ? mobilePopupStackRef.current[mobilePopupStackRef.current.length - 2]?.mode
+        : null;
     if (
       popupParamsRef.current.mode === "routing_rules" ||
-      (isMobilePlatformRef.current && popupParamsRef.current.mode === "processes")
+      (isMobilePlatformRef.current &&
+        popupParamsRef.current.mode === "processes" &&
+        parentMobileMode === "routing_rules")
     ) {
       return;
     }
@@ -5137,7 +5295,9 @@ export default function App() {
       proxy_processes: nextProxy,
       direct_processes: nextDirect,
     });
-    void syncAndApplyRoutingImmediately(nextRouting, deferVpnReload);
+    const shouldDeferReload =
+      deferVpnReload || (isMobilePlatformRef.current && popupParamsRef.current.mode === "processes");
+    void syncAndApplyRoutingImmediately(nextRouting, shouldDeferReload);
   };
 
   const addProcessItemRef = useRef(addProcessItem);
@@ -5159,9 +5319,15 @@ export default function App() {
 
     setProxyProcessesList(nextProxy);
     setDirectProcessesList(nextDirect);
+    const parentMobileMode =
+      mobilePopupStackRef.current.length >= 2
+        ? mobilePopupStackRef.current[mobilePopupStackRef.current.length - 2]?.mode
+        : null;
     if (
       popupParamsRef.current.mode === "routing_rules" ||
-      (isMobilePlatformRef.current && popupParamsRef.current.mode === "processes")
+      (isMobilePlatformRef.current &&
+        popupParamsRef.current.mode === "processes" &&
+        parentMobileMode === "routing_rules")
     ) {
       return;
     }
@@ -5169,7 +5335,9 @@ export default function App() {
       proxy_processes: nextProxy,
       direct_processes: nextDirect,
     });
-    void syncAndApplyRoutingImmediately(nextRouting, deferVpnReload);
+    const shouldDeferReload =
+      deferVpnReload || (isMobilePlatformRef.current && popupParamsRef.current.mode === "processes");
+    void syncAndApplyRoutingImmediately(nextRouting, shouldDeferReload);
   };
 
   const handleAddInstalledRuApps = async () => {
@@ -5257,6 +5425,16 @@ export default function App() {
 
   const handleSelectPreset = async (preset: RoutingPreset) => {
     if (isApplyingPreset) return;
+    const prevSnapshot = {
+      activePresetId,
+      routing,
+      proxyProcessesList,
+      directProcessesList,
+      proxyDomainsText,
+      directDomainsText,
+      proxyIpsText,
+      directIpsText,
+    };
     setActivePresetId(preset.id);
     setProxyProcessesList(preset.proxy_processes);
     setDirectProcessesList(preset.direct_processes);
@@ -5298,7 +5476,7 @@ export default function App() {
           presetId: preset.id,
           profileId: targetPid || null,
         });
-        setStatus(newStatus);
+        applyStatusUpdate(newStatus);
         showNotice("success", `⚡ Предустановка «${preset.name}» мгновенно применена на лету!`);
       } else {
         const saved = await invoke<RoutingConfig>("save_routing_config", {
@@ -5313,83 +5491,17 @@ export default function App() {
         showNotice("info", `Предустановка «${preset.name}» выбрана`);
       }
     } catch (err: any) {
+      setActivePresetId(prevSnapshot.activePresetId);
+      setRouting(prevSnapshot.routing);
+      setProxyProcessesList(prevSnapshot.proxyProcessesList);
+      setDirectProcessesList(prevSnapshot.directProcessesList);
+      setProxyDomainsText(prevSnapshot.proxyDomainsText);
+      setDirectDomainsText(prevSnapshot.directDomainsText);
+      setProxyIpsText(prevSnapshot.proxyIpsText);
+      setDirectIpsText(prevSnapshot.directIpsText);
       showNotice("error", `Ошибка применения предустановки: ${String(err)}`);
     } finally {
       setIsApplyingPreset(false);
-    }
-  };
-
-  const handleSaveAsNewPreset = async () => {
-    const trimmed = newPresetName.trim();
-    if (!trimmed) {
-      showNotice("error", "Введите название новой предустановки");
-      return;
-    }
-
-    const effectiveOutbound: "direct" | "proxy" =
-      popupParamsRef.current.submode === "proxy"
-        ? "proxy"
-        : popupParamsRef.current.submode === "direct"
-        ? "direct"
-        : routing.default_outbound === "proxy"
-        ? "proxy"
-        : "direct";
-
-    const curProxyDomains = parseRoutingListText(proxyDomainsText);
-    const curDirectDomains = parseRoutingListText(directDomainsText);
-    const curProxyIps = parseRoutingListText(proxyIpsText);
-    const curDirectIps = parseRoutingListText(directIpsText);
-
-    const newPreset: RoutingPreset = {
-      id: `custom-preset-${Date.now()}`,
-      name: trimmed,
-      description: `Пользовательский набор (${proxyProcessesList.length} прог. VPN, ${directProcessesList.length} прог. мимо, ${curProxyDomains.length + curDirectDomains.length} доменов, ${curProxyIps.length + curDirectIps.length} IP)`,
-      default_outbound: effectiveOutbound,
-      proxy_processes: [...proxyProcessesList],
-      direct_processes: [...directProcessesList],
-      proxy_domains: curProxyDomains,
-      direct_domains: curDirectDomains,
-      proxy_ips: curProxyIps,
-      direct_ips: curDirectIps,
-      is_builtin: false,
-    };
-
-    try {
-      const updatedList = await invoke<RoutingPreset[]>("save_routing_preset", {
-        preset: newPreset,
-      });
-      setRoutingPresets(updatedList);
-      setActivePresetId(newPreset.id);
-      setNewPresetName("");
-
-      const targetPid = routingProfileId || selectedProfileId || profiles[0]?.id;
-      const updatedRouting = buildCurrentRoutingObject({
-        default_outbound: newPreset.default_outbound,
-        proxy_processes: newPreset.proxy_processes,
-        direct_processes: newPreset.direct_processes,
-      });
-      setRouting(updatedRouting);
-      setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
-
-      if (status.connected || status.is_connecting) {
-        const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
-          presetId: newPreset.id,
-          profileId: targetPid || null,
-        });
-        setStatus(newStatus);
-        showNotice("success", `⚡ Предустановка «${newPreset.name}» сохранена и применена на лету!`);
-      } else {
-        await invoke<RoutingConfig>("save_routing_config", {
-          routing: updatedRouting,
-          profileId: targetPid || null,
-        });
-        showNotice("success", `Предустановка «${newPreset.name}» успешно создана`);
-      }
-      if (popupParamsRef.current.mode === "save_preset") {
-        await closePopupWindow();
-      }
-    } catch (err: any) {
-      showNotice("error", `Ошибка сохранения предустановки: ${String(err)}`);
     }
   };
 
@@ -5497,7 +5609,6 @@ export default function App() {
   );
 
   const allPopupModes = [
-    "file",
     "key",
     "vps",
     "vps_admin",
@@ -5506,7 +5617,6 @@ export default function App() {
     "edit",
     "routing_rules",
     "processes",
-    "save_preset",
     "confirm_clean",
     "speedtest",
     "premium_buy",
@@ -5526,19 +5636,9 @@ export default function App() {
       rawPopupRulesTarget === "direct" ? "direct" : "proxy";
     const popupEditPresetId = rawPopupEditPresetId?.trim() || null;
     const popupProcTarget = popupParams.submode === "direct" ? "direct" : "proxy";
-    const popupPresetOutbound: "proxy" | "direct" =
-      popupParams.submode === "proxy"
-        ? "proxy"
-        : popupParams.submode === "direct"
-        ? "direct"
-        : routing.default_outbound === "proxy"
-        ? "proxy"
-        : "direct";
 
     const popupHeaderTitle =
-      popupMode === "file"
-        ? "Добавить из файла"
-        : popupMode === "key"
+      popupMode === "key"
         ? "Вставить ключ или создать туннель"
         : popupMode === "vps"
         ? "Добавить VPS — Автодеплой по SSH"
@@ -5562,8 +5662,6 @@ export default function App() {
         ? isMobilePlatform
           ? "Выбор приложения Android"
           : "Выбор из запущенных процессов"
-        : popupMode === "save_preset"
-        ? "Новая предустановка маршрутов"
         : popupMode === "speedtest"
         ? "Тест соединения — Скорость, Пинг и Диагностика"
         : popupMode === "premium_buy"
@@ -5800,63 +5898,6 @@ export default function App() {
             </div>
           )}
 
-        {/* POPUP 1: ДОБАВИТЬ ИЗ ФАЙЛА */}
-        {popupMode === "file" && (
-          <div className="flex-1 flex flex-col justify-between p-5 overflow-y-auto">
-            <div className="space-y-4">
-              <div className="flex items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center text-cyan-400 shrink-0 shadow-lg shadow-cyan-500/10">
-                  <FolderOpen className="w-6 h-6" />
-                </div>
-                <div>
-                  <h2 className="text-base font-bold text-white">Импорт конфигурации из файла</h2>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Поддерживаются файлы <b>.conf</b> (AmneziaWG / WireGuard), <b>.json</b> (sing-box) и <b>.txt</b> с ключами.
-                  </p>
-                </div>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-[#111827] border border-slate-800 space-y-3">
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  {isMobilePlatform
-                    ? "Нажмите кнопку ниже, чтобы выбрать файл конфигурации на вашем устройстве. После импорта туннель автоматически появится в главном окне приложения."
-                    : "Нажмите кнопку ниже, чтобы выбрать файл конфигурации на вашем компьютере. После импорта туннель автоматически появится в главном окне приложения."}
-                </p>
-
-                <button
-                  type="button"
-                  onClick={handlePickConfigFile}
-                  className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-bold text-white shadow-lg shadow-cyan-500/20 flex items-center justify-center gap-2 transition cursor-pointer keep-white"
-                >
-                  <FolderOpen className="w-4 h-4" />
-                  <span>Выбрать файл (.conf / .json / .txt)</span>
-                </button>
-              </div>
-
-              {totalVisibleTunnelCount > 0 && (
-                <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/30 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span className="text-xs text-emerald-200 truncate">
-                      Добавлено туннелей в приложении: <b>{totalVisibleTunnelCount}</b>
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end pt-3 border-t border-slate-800/80">
-              <button
-                type="button"
-                onClick={() => void closePopupWindow()}
-                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
-              >
-                Закрыть окно
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* POPUP 2: ВСТАВИТЬ КЛЮЧ */}
         {popupMode === "key" && (
           <div className="flex-1 flex flex-col justify-between p-5 overflow-y-auto space-y-4">
@@ -5985,7 +6026,7 @@ export default function App() {
                                 ? "text-emerald-300"
                                 : keyVerifyResult.any_reachable
                                 ? "text-amber-300"
-                                : "text-amber-300"
+                                : "text-rose-300"
                             }`}
                           >
                             {keyVerifyResult.all_credentials_ok && keyVerifyResult.all_reachable ? (
@@ -6823,12 +6864,12 @@ export default function App() {
                         </label>
                         <input
                           type="number"
-                          value={vpsCreds.veil_port ?? 2083}
-                          placeholder="2083"
+                          value={vpsCreds.veil_port ? vpsCreds.veil_port : ""}
+                          placeholder="443"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
-                              veil_port: e.target.value ? Number(e.target.value) || 2083 : 2083,
+                              veil_port: e.target.value ? Number(e.target.value) || 0 : 0,
                             })
                           }
                           className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-emerald-500 focus:outline-none"
@@ -6840,8 +6881,8 @@ export default function App() {
                         </label>
                         <input
                           type="text"
-                          value={vpsCreds.veil_sni ?? "www.cloudflare.com"}
-                          placeholder="www.cloudflare.com"
+                          value={vpsCreds.veil_sni ?? ""}
+                          placeholder="www.cloudflare.com (опц.)"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
@@ -6851,6 +6892,56 @@ export default function App() {
                           className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-emerald-500 focus:outline-none"
                         />
                       </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Домен узла (Let's Encrypt, опц.)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.veil_domain ?? ""}
+                          placeholder="vpn.example.com"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              veil_domain: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-400 mb-0.5">
+                          Живой фасад (анти-пробинг, опц.)
+                        </label>
+                        <input
+                          type="text"
+                          value={vpsCreds.veil_facade_url ?? ""}
+                          placeholder="https://example.com"
+                          onChange={(e) =>
+                            setVpsCreds({
+                              ...vpsCreds,
+                              veil_facade_url: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                    <label className="flex items-center gap-2 text-[11px] text-emerald-200 cursor-pointer pt-0.5">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(vpsCreds.veil_quic_obfs)}
+                        onChange={(e) =>
+                          setVpsCreds({
+                            ...vpsCreds,
+                            veil_quic_obfs: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>Обфускация QUIC Initial (Salamander — скрывает HTTP/3 и размер Initial от DPI)</span>
+                    </label>
+                    <div className="text-[10px] text-slate-500 leading-snug">
+                      Если указан домен (A-запись → IP VPS, облако Cloudflare серое), на VPS будет выпущен сертификат Let's Encrypt с автопродлением, а клиент проверит его по WebPKI — продление не ломает ключи. Без домена используется самоподписанный сертификат с SHA-256 пиннингом. Фасад общий для Veil и Obscure.
                     </div>
                   </div>
                 )}
@@ -6871,12 +6962,12 @@ export default function App() {
                         </label>
                         <input
                           type="number"
-                          value={vpsCreds.obscure_port ?? 2087}
-                          placeholder="2087"
+                          value={vpsCreds.obscure_port ? vpsCreds.obscure_port : ""}
+                          placeholder="443"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
-                              obscure_port: e.target.value ? Number(e.target.value) || 2087 : 2087,
+                              obscure_port: e.target.value ? Number(e.target.value) || 0 : 0,
                             })
                           }
                           className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
@@ -6906,8 +6997,8 @@ export default function App() {
                         </label>
                         <input
                           type="text"
-                          value={vpsCreds.obscure_sni ?? "www.cloudflare.com"}
-                          placeholder="www.cloudflare.com"
+                          value={vpsCreds.obscure_sni ?? ""}
+                          placeholder="www.cloudflare.com (опц.)"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
@@ -7116,7 +7207,9 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => invoke("clear_core_logs")}
+                  onClick={() => {
+                    invoke("clear_core_logs").catch(() => {});
+                  }}
                   className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 hover:text-white transition cursor-pointer"
                 >
                   Очистить
@@ -9045,17 +9138,37 @@ export default function App() {
                               />
                               <span>Anti-TLS-in-TLS Smart Padding</span>
                             </label>
+                            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editForm.tls_fragment ?? true}
+                                onChange={(e) => setEditForm({ ...editForm, tls_fragment: e.target.checked })}
+                              />
+                              <span>TCP ClientHello Fragment (обход SNI-DPI)</span>
+                            </label>
                             {editingProfile.protocol === "veil" && (
-                              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={editForm.veil_auto_fallback ?? true}
-                                  onChange={(e) =>
-                                    setEditForm({ ...editForm, veil_auto_fallback: e.target.checked })
-                                  }
-                                />
-                                <span>Авто-фоллбэк в TLS/H2 при блоке UDP</span>
-                              </label>
+                              <>
+                                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(editForm.veil_quic_obfs)}
+                                    onChange={(e) =>
+                                      setEditForm({ ...editForm, veil_quic_obfs: e.target.checked })
+                                    }
+                                  />
+                                  <span>Обфускация QUIC Initial (Salamander)</span>
+                                </label>
+                                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={editForm.veil_auto_fallback ?? true}
+                                    onChange={(e) =>
+                                      setEditForm({ ...editForm, veil_auto_fallback: e.target.checked })
+                                    }
+                                  />
+                                  <span>Happy Eyeballs + фоллбэк TLS/H2 и возврат на QUIC</span>
+                                </label>
+                              </>
                             )}
                           </div>
                         </div>
@@ -10125,7 +10238,15 @@ export default function App() {
               <button
                 type="button"
                 onClick={async () => {
-                  if (isMobilePlatform && (status.connected || status.is_connecting)) {
+                  const parentPopup =
+                    mobilePopupStackRef.current.length >= 2
+                      ? mobilePopupStackRef.current[mobilePopupStackRef.current.length - 2]
+                      : null;
+                  if (
+                    isMobilePlatform &&
+                    parentPopup?.mode !== "routing_rules" &&
+                    (status.connected || status.is_connecting)
+                  ) {
                     await syncAndApplyRoutingImmediately(buildCurrentRoutingObject(), false);
                   }
                   await closePopupWindow();
@@ -10133,91 +10254,6 @@ export default function App() {
                 className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
               >
                 {isMobilePlatform ? "Готово" : "Закрыть окно"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* POPUP 9: НОВАЯ ПРЕДУСТАНОВКА МАРШРУТОВ */}
-        {popupMode === "save_preset" && (
-          <div className="flex-1 flex flex-col justify-between p-5 overflow-y-auto space-y-4">
-            <div className="space-y-3.5">
-              <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/40 flex items-center justify-center text-cyan-400 shrink-0">
-                  <Bookmark className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-white">Новая предустановка маршрутов</h3>
-                  <p className="text-[11px] text-slate-400">
-                    Сохранение текущих списков в отдельный пресет
-                  </p>
-                </div>
-              </div>
-
-              <p className="text-xs text-slate-300 leading-relaxed">
-                Текущие списки программ будут сохранены в отдельную предустановку, которую можно будет переключать в один клик прямо во время работы VPN.
-              </p>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-200">Название предустановки:</label>
-                <input
-                  type="text"
-                  placeholder="например: Для работы, Стриминг, Игры + Discord"
-                  value={newPresetName}
-                  onChange={(e) => setNewPresetName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") handleSaveAsNewPreset();
-                  }}
-                  autoFocus
-                  className="w-full px-3.5 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 select-text"
-                />
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
-                <div className="text-xs font-semibold text-slate-300">Сохраняемые списки:</div>
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span className="text-cyan-300">Через VPN:</span>
-                  <span className="font-mono text-white font-bold">{proxyProcessesList.length} программ / папок</span>
-                </div>
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span className="text-emerald-300">Мимо VPN:</span>
-                  <span className="font-mono text-white font-bold">{directProcessesList.length} программ / папок</span>
-                </div>
-                <div className="flex items-center justify-between text-xs text-slate-400 pt-1 border-t border-slate-800">
-                  <span>Режим маршрутизации:</span>
-                  <span className="text-white font-semibold">
-                    {popupPresetOutbound === "direct"
-                      ? "Только выбранные через VPN"
-                      : isMobilePlatform
-                      ? "Весь трафик через VPN"
-                      : "Весь трафик ПК через VPN"}
-                  </span>
-                </div>
-              </div>
-
-              {status.connected && (
-                <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300 flex items-center gap-2">
-                  <Zap className="w-4 h-4 shrink-0" />
-                  <span>Будет мгновенно применено на лету к активному VPN без разрыва связи!</span>
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => void closePopupWindow()}
-                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 transition cursor-pointer"
-              >
-                Отмена
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveAsNewPreset}
-                disabled={!newPresetName.trim()}
-                className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-bold text-white shadow-lg shadow-cyan-600/20 disabled:opacity-50 transition cursor-pointer keep-white"
-              >
-                Сохранить пресет
               </button>
             </div>
           </div>
@@ -12016,6 +12052,15 @@ export default function App() {
                                       <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                                         <span>{entry.profiles[0]?.server}</span>
                                         <span>• Порты: {uniquePorts.join(", ")}</span>
+                                        {(() => {
+                                          const grpDate =
+                                            entry.profiles.find((sub) => sub.created_at)?.created_at ||
+                                            vpsMultiGroups.find((g) => g.id === entry.keyId)?.created_at ||
+                                            activeContainer?.created_at;
+                                          return grpDate ? (
+                                            <span className="text-slate-300">• Создан: {grpDate}</span>
+                                          ) : null;
+                                        })()}
                                         <span className={groupFlowing ? "text-emerald-300" : ""}>
                                           • ↑ {formatBytes(totalUp)} / ↓ {formatBytes(totalDown)}
                                         </span>
@@ -12172,6 +12217,11 @@ export default function App() {
                                                 {sub.awg_local_address && (
                                                   <span>• {sub.awg_local_address}</span>
                                                 )}
+                                                {(sub.created_at || activeContainer?.created_at) && (
+                                                  <span className="text-slate-300">
+                                                    • Создан: {sub.created_at || activeContainer?.created_at}
+                                                  </span>
+                                                )}
                                                 <span className={subAct.dataFlowing ? "text-emerald-300" : ""}>
                                                   • ↑ {formatBytes(sub.total_up_bytes || 0)} / ↓{" "}
                                                   {formatBytes(sub.total_down_bytes || 0)}
@@ -12312,6 +12362,11 @@ export default function App() {
                                     </span>
                                     {p.awg_local_address && (
                                       <span>• {p.awg_local_address}</span>
+                                    )}
+                                    {(p.created_at || activeContainer?.created_at) && (
+                                      <span className="text-slate-300">
+                                        • Создан: {p.created_at || activeContainer?.created_at}
+                                      </span>
                                     )}
                                     <span className={keyAct.dataFlowing ? "text-emerald-300" : ""}>
                                       • ↑ {formatBytes(p.total_up_bytes || 0)} / ↓{" "}
@@ -15076,10 +15131,10 @@ export default function App() {
             onPremiumUpdated={(next) => {
               setPremiumState(next);
               if (next.status === "active" && (next.safe_profiles || []).length > 0) {
-                const alreadyPremSelected = next.safe_profiles.some(
-                  (sp) => sp.id === selectedProfileId
-                );
-                if (!alreadyPremSelected) {
+                const alreadyValidSelection =
+                  next.safe_profiles.some((sp) => sp.id === selectedProfileId) ||
+                  profiles.some((p) => p.id === selectedProfileId);
+                if (!alreadyValidSelection) {
                   const firstId = next.safe_profiles[0].id;
                   setSelectedProfileId(firstId);
                   setRoutingProfileId(firstId);
@@ -15092,7 +15147,7 @@ export default function App() {
                 }
               }
             }}
-            onStatusUpdated={(next) => setStatus(next)}
+            onStatusUpdated={(next) => applyStatusUpdate(next)}
             onDisconnect={async () => {
               await handleToggleConnect();
             }}
@@ -18699,6 +18754,7 @@ export default function App() {
         language={language}
         isMobilePlatform={isMobilePlatform}
         isLightTheme={isLightTheme}
+        hasDashboardProfiles={hasTunnelsOrVps}
         onSelectTab={(tab) => {
           if (tab === "settings") {
             setSettingsCategory("all");

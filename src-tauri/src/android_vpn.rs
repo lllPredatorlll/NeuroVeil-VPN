@@ -454,3 +454,19 @@ pub fn scan_qr_code<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, St
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct DeviceAndroidIdResp {
+    #[serde(default)]
+    android_id: String,
+}
+
+pub fn get_device_android_id<R: Runtime>(app: &AppHandle<R>) -> Result<String, String> {
+    let state = vpn_handle(app)?;
+    let res: DeviceAndroidIdResp = state
+        .0
+        .run_mobile_plugin("getDeviceAndroidId", serde_json::json!({}))
+        .map_err(|e| format!("Android ID read error: {}", e))?;
+    Ok(res.android_id.trim().to_string())
+}
+

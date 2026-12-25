@@ -72,6 +72,10 @@ struct AndroidVeilStartPayload {
     cert_sha256: Option<String>,
     #[serde(default = "default_true")]
     padding: bool,
+    #[serde(default)]
+    quic_obfs: bool,
+    #[serde(default = "default_true")]
+    tls_fragment: bool,
     #[serde(default = "default_true")]
     auto_fallback: bool,
     #[serde(default)]
@@ -139,6 +143,7 @@ fn start_veil_impl(config_json: &str) -> Result<u16, String> {
                 mode,
                 relay_url,
                 padding: payload.padding,
+                tls_fragment: payload.tls_fragment,
                 pool_size: payload.pool_size.unwrap_or(3).clamp(1, 8),
                 split_chunk_kb: payload.chunk_kb.unwrap_or(10).clamp(4, 15),
             };
@@ -155,6 +160,8 @@ fn start_veil_impl(config_json: &str) -> Result<u16, String> {
                 secret: payload.secret.trim().to_string(),
                 cert_sha256,
                 padding: payload.padding,
+                quic_obfs: payload.quic_obfs,
+                tls_fragment: payload.tls_fragment,
                 auto_fallback: payload.auto_fallback,
                 quic_timeout_ms: 1800,
                 fallback_recovery_secs: 45,

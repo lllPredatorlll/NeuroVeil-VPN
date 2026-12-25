@@ -126,6 +126,8 @@ pub struct VpnProfile {
     #[serde(default)]
     pub container_id: Option<String>,
     #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
     pub multi_group_id: Option<String>,
     #[serde(default)]
     pub multi_group_name: Option<String>,
@@ -149,6 +151,8 @@ pub struct VpnProfile {
     pub veil_cert_sha256: Option<String>,
     #[serde(default)]
     pub veil_padding: Option<bool>,
+    #[serde(default)]
+    pub veil_quic_obfs: Option<bool>,
     #[serde(default)]
     pub veil_auto_fallback: Option<bool>,
     #[serde(default)]
@@ -252,6 +256,7 @@ impl Default for VpnProfile {
             total_up_bytes: 0,
             total_down_bytes: 0,
             container_id: None,
+            created_at: None,
             multi_group_id: None,
             multi_group_name: None,
             enigma_keybook: None,
@@ -264,6 +269,7 @@ impl Default for VpnProfile {
             veil_secret: None,
             veil_cert_sha256: None,
             veil_padding: None,
+            veil_quic_obfs: None,
             veil_auto_fallback: None,
             obscure_mode: None,
             obscure_relay_url: None,
@@ -961,6 +967,12 @@ pub struct VpsCredentials {
     pub veil_port: u16,
     #[serde(default = "default_veil_sni")]
     pub veil_sni: String,
+    #[serde(default)]
+    pub veil_domain: Option<String>,
+    #[serde(default)]
+    pub veil_facade_url: Option<String>,
+    #[serde(default)]
+    pub veil_quic_obfs: bool,
     #[serde(default)]
     pub deploy_obscure: bool,
     #[serde(default = "default_obscure_port")]
@@ -1706,8 +1718,15 @@ pub struct PremiumProfileSafeView {
     pub city: String,
 }
 
+/// Official central NeuroVeil Premium API hosted on Cloudflare Workers + D1.
+pub const DEFAULT_PREMIUM_API_URL: &str = "https://api.neuroveil.net";
+
+/// Ordered list of official Premium API endpoints (primary + optional future mirrors).
+/// Used transparently by the client without requiring users to enter any API URL.
+pub const PREMIUM_API_FALLBACK_URLS: &[&str] = &[DEFAULT_PREMIUM_API_URL];
+
 /// Unique built-in client sync token shared between the official NeuroVeil VPN client
-/// and the Premium API deployed by NeuroVeil Admin (`NV_CLIENT_TOKEN` / `X-Client-Token`).
+/// and the Premium API deployed on api.neuroveil.net (`CLIENT_TOKEN` / `X-Client-Token`).
 pub const PREMIUM_CLIENT_APP_TOKEN: &str =
     "nv_cli_9d38109c164137dc90f8b9dde799daa7a56646b726411e47a85e7527459d2d8b";
 
@@ -1739,6 +1758,10 @@ pub struct PremiumSubscriptionEntry {
     pub devices: Vec<PremiumDeviceInfo>,
     #[serde(default)]
     pub last_sync_at: String,
+    #[serde(default)]
+    pub is_trial: bool,
+    #[serde(default)]
+    pub remaining_sec: u64,
     #[serde(default)]
     pub servers: Vec<PremiumServerPublic>,
     #[serde(default)]
@@ -1786,6 +1809,10 @@ pub struct PremiumSubscriptionState {
     #[serde(default = "default_premium_plans")]
     pub plans: Vec<PremiumPlan>,
     #[serde(default)]
+    pub is_trial: bool,
+    #[serde(default)]
+    pub remaining_sec: u64,
+    #[serde(default)]
     pub servers: Vec<PremiumServerPublic>,
     /// Internal full VPN profiles used strictly inside Rust backend for connecting.
     /// Cleared before sending to frontend UI so secrets/URIs cannot be extracted.
@@ -1794,9 +1821,23 @@ pub struct PremiumSubscriptionState {
     /// Safe metadata-only list exposed to the UI.
     #[serde(default)]
     pub safe_profiles: Vec<PremiumProfileSafeView>,
+    #[serde(default)]
+    pub trial_used: bool,
+    #[serde(default = "default_trial_enabled")]
+    pub trial_enabled: bool,
+    #[serde(default = "default_trial_duration_minutes")]
+    pub trial_duration_minutes: u32,
     /// All activated subscriptions on this device (multi-subscription support).
     #[serde(default)]
     pub subscriptions: Vec<PremiumSubscriptionEntry>,
+}
+
+fn default_trial_enabled() -> bool {
+    true
+}
+
+fn default_trial_duration_minutes() -> u32 {
+    120
 }
 
 fn default_premium_status() -> String {
@@ -1804,17 +1845,17 @@ fn default_premium_status() -> String {
 }
 
 fn default_purchase_url() -> String {
-    "https://t.me/neuroveil_vpn_bot".to_string()
+    "https://neuroveil.net".to_string()
 }
 
 fn default_support_url() -> String {
-    "https://t.me/neuroveil_support".to_string()
+    "https://neuroveil.net".to_string()
 }
 
 impl Default for PremiumSubscriptionState {
     fn default() -> Self {
         Self {
-            api_url: String::new(),
+            api_url: DEFAULT_PREMIUM_API_URL.to_string(),
             subscription_key: String::new(),
             key_masked: String::new(),
             device_id: String::new(),
@@ -1835,6 +1876,11 @@ impl Default for PremiumSubscriptionState {
             servers: vec![],
             profiles: vec![],
             safe_profiles: vec![],
+            is_trial: false,
+            remaining_sec: 0,
+            trial_used: false,
+            trial_enabled: default_trial_enabled(),
+            trial_duration_minutes: default_trial_duration_minutes(),
             subscriptions: vec![],
         }
     }
@@ -1844,10 +1890,15 @@ fn mask_sub_key_str(raw: &str) -> String {
     let k = raw.trim();
     if k.is_empty() {
         String::new()
-    } else if k.len() > 8 {
-        format!("{}-••••-{}", &k[..7], &k[k.len() - 4..])
     } else {
-        "****".to_string()
+        let chars: Vec<char> = k.chars().collect();
+        if chars.len() > 8 {
+            let head: String = chars[..7].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("{}-••••-{}", head, tail)
+        } else {
+            "****".to_string()
+        }
     }
 }
 
@@ -1903,6 +1954,8 @@ impl PremiumSubscriptionState {
                 used_devices: out.used_devices,
                 devices: out.devices.clone(),
                 last_sync_at: out.last_sync_at.clone(),
+                is_trial: out.is_trial,
+                remaining_sec: out.remaining_sec,
                 servers: out.servers.clone(),
                 profiles: vec![],
                 safe_profiles: out.safe_profiles.clone(),

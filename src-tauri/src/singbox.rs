@@ -301,6 +301,11 @@ pub fn download_singbox_core() -> Result<String, String> {
     }
 
     let url = download_url.ok_or_else(|| "Не найден архив windows-amd64.zip в последнем релизе".to_string())?;
+    if !url.starts_with("https://github.com/Leadaxe/sing-box-lx/releases/download/")
+        && !url.starts_with("https://objects.githubusercontent.com/")
+    {
+        return Err("Небезопасный URL архива sing-box отклонён.".to_string());
+    }
 
     let resp = agent
         .get(&url)
@@ -308,10 +313,15 @@ pub fn download_singbox_core() -> Result<String, String> {
         .call()
         .map_err(|e| format!("Ошибка скачивания архива sing-box: {}", e))?;
 
+    const MAX_ARCHIVE_BYTES: u64 = 150 * 1024 * 1024;
     let mut bytes = Vec::new();
     resp.into_reader()
+        .take(MAX_ARCHIVE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Ошибка чтения потока архива: {}", e))?;
+    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err("Архив sing-box превышает допустимый размер (150 МБ).".to_string());
+    }
 
     let reader = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(reader)
@@ -338,8 +348,12 @@ pub fn download_singbox_core() -> Result<String, String> {
     let write_stage = |tmp: &std::path::Path, src: &mut dyn std::io::Read, label: &str| -> Result<(), String> {
         let mut out_file = fs::File::create(tmp)
             .map_err(|e| format!("Не удалось создать временный {}: {}", label, e))?;
-        std::io::copy(src, &mut out_file)
+        let mut limited = src.take(MAX_ARCHIVE_BYTES + 1);
+        let written = std::io::copy(&mut limited, &mut out_file)
             .map_err(|e| format!("Ошибка записи {}: {}", label, e))?;
+        if written > MAX_ARCHIVE_BYTES {
+            return Err(format!("Файл {} в архиве превышает допустимый размер (150 МБ)", label));
+        }
         let _ = out_file.sync_all();
         Ok(())
     };
@@ -1474,8 +1488,29 @@ pub fn desktop_routing_needs_sniff(routing: &RoutingConfig) -> bool {
     }
     // Both "direct" (only selected via VPN + direct exceptions) and "proxy" (all via VPN + exceptions/overrides)
     // as well as WinpkFilter mode can use both direct_domains and proxy_domains simultaneously.
+    // Also enable sniff when proxy_processes includes Telegram/Discord (which auto-inject domain rules).
+    let has_auto_app_domains = routing.proxy_processes.iter().any(|p| {
+        let l = p.trim().to_ascii_lowercase();
+        l.contains("telegram") || l.contains("discord")
+    });
     routing.direct_domains.iter().any(|d| !d.trim().is_empty())
         || routing.proxy_domains.iter().any(|d| !d.trim().is_empty())
+        || has_auto_app_domains
+}
+
+/// Injects a per-session random secret into `experimental.clash_api.secret` so local unprivileged
+/// processes or browser DNS-rebinding cannot control `default-outbound` or read `/connections`.
+pub fn inject_clash_api_secret(cfg: &mut Value, secret: &str) {
+    if secret.trim().is_empty() {
+        return;
+    }
+    if let Some(clash) = cfg
+        .get_mut("experimental")
+        .and_then(|e| e.get_mut("clash_api"))
+        .and_then(|c| c.as_object_mut())
+    {
+        clash.insert("secret".to_string(), json!(secret));
+    }
 }
 
 pub fn generate_singbox_config_internal(
@@ -1618,38 +1653,6 @@ pub fn build_bridge_exit_nodes(
         }
     }
     (endpoints, outbounds)
-}
-
-/// Generates a standalone, router-friendly 2-Hop sing-box JSON config (OpenWrt / HomeProxy / Keenetic XKeen / Hiddify / Nekobox)
-/// without needing SSH access to Entry VPS.
-pub fn generate_router_2hop_singbox_json(
-    entry_profile: &VpnProfile,
-    exit_profile: &VpnProfile,
-    routing: &RoutingConfig,
-) -> Value {
-    let mut router_routing = routing.clone();
-    router_routing.mode = "tun".to_string();
-    router_routing.proxy_processes.clear();
-    router_routing.direct_processes.clear();
-    let mut cfg = generate_singbox_config_with_bridge(
-        exit_profile,
-        Some(entry_profile),
-        &router_routing,
-        None,
-        None,
-        true,
-    );
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.remove("experimental");
-        if let Some(inbounds) = obj.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
-            for ib in inbounds.iter_mut() {
-                if ib.get("type").and_then(|v| v.as_str()) == Some("mixed") {
-                    ib["listen"] = json!("0.0.0.0");
-                }
-            }
-        }
-    }
-    cfg
 }
 
 fn normalize_route_exclude_cidr(raw: &str, allow_ipv6: bool) -> Option<String> {
@@ -1842,7 +1845,9 @@ pub fn generate_singbox_config_with_bridge(
         } else {
             format!("{}s", udp_secs)
         };
-        let tun_addrs = if !tun_has_ipv6 {
+        // Keep IPv6 address on TUN whenever `block_ipv6` is enabled so `auto_route` installs IPv6
+        // default routes into TUN and the `ip_version: 6 -> block` rule actually drops IPv6 instead of leaking it.
+        let tun_addrs = if !tun_has_ipv6 && !routing.block_ipv6 {
             json!(["172.19.0.1/30"])
         } else {
             json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
@@ -2538,10 +2543,20 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             }
         }
 
+        let android_pure_include_pkg = routing.split_tunneling
+            && routing.default_outbound != "proxy"
+            && !proxy_pkgs.is_empty()
+            && routing.proxy_domains.is_empty()
+            && routing.proxy_ips.is_empty()
+            && routing.direct_domains.is_empty()
+            && routing.direct_ips.is_empty();
+        // Whenever Android whitelist mode has proxy_pkgs AND cannot use pure TUN `include_package`
+        // (e.g. because proxy_domains/proxy_ips OR direct_domains/direct_ips are present),
+        // we MUST emit explicit `package_name -> proxy` and `dns-remote` rules!
         let android_whitelist_hybrid = routing.split_tunneling
             && routing.default_outbound == "direct"
             && !proxy_pkgs.is_empty()
-            && (!routing.proxy_domains.is_empty() || !routing.proxy_ips.is_empty());
+            && !android_pure_include_pkg;
 
         if routing.split_tunneling {
             if let Some(dns_rules) = obj
@@ -2618,7 +2633,8 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             let outer_profile = entry_profile.unwrap_or(profile);
             let outer_is_v6 = is_ipv6_host(&outer_profile.server);
             let tun_has_v6 = !(routing.block_ipv6 && !outer_is_v6);
-            let tun_addrs = if !tun_has_v6 {
+            // Keep IPv6 address on Android TUN when block_ipv6 is true so IPv6 is captured and blocked
+            let tun_addrs = if !tun_has_v6 && !routing.block_ipv6 {
                 json!(["172.19.0.1/28"])
             } else {
                 json!(["172.19.0.1/28", "fdfe:dcba:9876::1/126"])
@@ -2785,6 +2801,8 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                         "secret": secret,
                         "cert_sha256": v_prof.veil_cert_sha256.as_deref().unwrap_or(""),
                         "padding": v_prof.veil_padding.unwrap_or(true),
+                        "quic_obfs": v_prof.veil_quic_obfs.unwrap_or(false),
+                        "tls_fragment": v_prof.tls_fragment.unwrap_or(true),
                         "auto_fallback": v_prof.veil_auto_fallback.unwrap_or(true),
                         "obscure_mode": v_prof.obscure_mode.as_deref().unwrap_or("h2"),
                         "relay_url": v_prof.obscure_relay_url.as_deref().unwrap_or(""),
@@ -3542,6 +3560,12 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
             "pad={}",
             if profile.veil_padding.unwrap_or(true) { "1" } else { "0" }
         ));
+        if profile.veil_quic_obfs.unwrap_or(false) {
+            params.push("obfs=1".to_string());
+        }
+        if profile.tls_fragment == Some(false) {
+            params.push("frag=0".to_string());
+        }
         params.push(format!(
             "fb={}",
             if profile.veil_auto_fallback.unwrap_or(true) { "1" } else { "0" }
@@ -3574,6 +3598,9 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
             "pad={}",
             if profile.veil_padding.unwrap_or(true) { "1" } else { "0" }
         ));
+        if profile.tls_fragment == Some(false) {
+            params.push("frag=0".to_string());
+        }
         params.push(format!("chunk={}", profile.obscure_chunk_kb.unwrap_or(10)));
         params.push(format!("pool={}", profile.obscure_pool_size.unwrap_or(3)));
         if let Some(ref relay) = profile.obscure_relay_url {
@@ -4400,7 +4427,7 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
 
     let mut sni = "www.bing.com".to_string();
     let mut sni_explicit = false;
-    let mut insecure = true;
+    let mut insecure = false;
     let mut insecure_explicit = false;
     let mut obfs_password = None;
     let mut hop_ports = None;
@@ -4644,6 +4671,16 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             .or_else(|| qmap.get("padding"))
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let quic_obfs = qmap
+            .get("obfs")
+            .or_else(|| qmap.get("quic_obfs"))
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let tls_frag = qmap
+            .get("frag")
+            .or_else(|| qmap.get("tls_fragment"))
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let auto_fallback = qmap
             .get("fb")
             .or_else(|| qmap.get("fallback"))
@@ -4673,7 +4710,15 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             .cloned()
             .filter(|s| !s.trim().is_empty());
         let effective_sni = if !sni_explicit || sni.trim().is_empty() {
-            "www.cloudflare.com".to_string()
+            let clean_srv = server
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if !clean_srv.is_empty() && clean_srv.parse::<std::net::IpAddr>().is_err() {
+                clean_srv.to_string()
+            } else {
+                "www.cloudflare.com".to_string()
+            }
         } else {
             sni
         };
@@ -4689,6 +4734,8 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
             veil_secret: Some(secret),
             veil_cert_sha256: cert_fp,
             veil_padding: Some(padding),
+            veil_quic_obfs: Some(quic_obfs),
+            tls_fragment: Some(tls_frag),
             veil_auto_fallback: Some(auto_fallback),
             obscure_mode: obs_mode,
             obscure_relay_url: obs_relay,
@@ -4775,9 +4822,10 @@ fn parse_host_port(hp: &str, default_port: u16) -> Result<(String, u16), String>
 
 fn parse_shadowsocks_uri(uri_str: &str) -> Result<VpnProfile, String> {
     let trimmed = uri_str.trim();
-    let prefix = if trimmed.to_lowercase().starts_with("shadowsocks://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let prefix = if lower.starts_with("shadowsocks://") {
         "shadowsocks://"
-    } else if trimmed.to_lowercase().starts_with("ss://") {
+    } else if lower.starts_with("ss://") {
         "ss://"
     } else {
         return Err("Неверная схема Shadowsocks ссылки".to_string());
@@ -6038,8 +6086,21 @@ pub fn parse_multi_zip_bytes(bytes: &[u8]) -> Result<Vec<VpnProfile>, String> {
     let mut conf_entries: Vec<(String, String)> = Vec::new();
     let mut nvkey_entries: Vec<(String, Vec<u8>)> = Vec::new();
 
+    const MAX_ZIP_ENTRIES: usize = 64;
+    const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per entry
+    const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB total decompressed
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP-архив содержит слишком много файлов ({}, максимум {}).",
+            archive.len(),
+            MAX_ZIP_ENTRIES
+        ));
+    }
+
+    let mut total_read: u64 = 0;
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| format!("Ошибка чтения элемента архива: {}", e))?;
         if file.is_dir() {
@@ -6047,17 +6108,32 @@ pub fn parse_multi_zip_bytes(bytes: &[u8]) -> Result<Vec<VpnProfile>, String> {
         }
         let name = file.name().to_string();
         let lower = name.to_lowercase();
+        let remaining_budget = MAX_TOTAL_BYTES.saturating_sub(total_read);
+        let limit = MAX_ENTRY_BYTES.min(remaining_budget);
+        if limit == 0 {
+            return Err("Превышен лимит распакованного размера ZIP-архива (16 МБ).".to_string());
+        }
         if lower.ends_with(".nvkey") {
             let mut raw = Vec::new();
-            if file.read_to_end(&mut raw).is_ok() {
+            let mut limited = file.take(limit + 1);
+            if limited.read_to_end(&mut raw).is_ok() {
+                if raw.len() as u64 > limit {
+                    return Err(format!("Файл '{}' в архиве превышает допустимый размер.", name));
+                }
+                total_read = total_read.saturating_add(raw.len() as u64);
                 nvkey_entries.push((name, raw));
             }
             continue;
         }
         let mut content = String::new();
-        if file.read_to_string(&mut content).is_err() {
+        let mut limited = file.take(limit + 1);
+        if limited.read_to_string(&mut content).is_err() {
             continue;
         }
+        if content.len() as u64 > limit {
+            return Err(format!("Файл '{}' в архиве превышает допустимый размер.", name));
+        }
+        total_read = total_read.saturating_add(content.len() as u64);
         if lower.ends_with(".json") {
             json_entries.push((name, content));
         } else if lower.ends_with(".txt") {

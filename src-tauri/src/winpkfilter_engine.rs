@@ -29,11 +29,11 @@ const NAT_PORT_END: u16 = 65000;
 /// RFC 1071 Internet checksum over a byte slice.
 pub fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &[a, b] in chunks {
+        sum += u16::from_be_bytes([a, b]) as u32;
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = remainder.first() {
         sum += (rem as u32) << 8;
     }
     while (sum >> 16) != 0 {
@@ -55,11 +55,11 @@ pub fn transport_checksum_v4(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, segmen
     sum += proto as u32;
     sum += segment.len() as u32;
 
-    let mut chunks = segment.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    let (chunks, remainder) = segment.as_chunks::<2>();
+    for &[a, b] in chunks {
+        sum += u16::from_be_bytes([a, b]) as u32;
     }
-    if let Some(&rem) = chunks.remainder().first() {
+    if let Some(&rem) = remainder.first() {
         sum += (rem as u32) << 8;
     }
     while (sum >> 16) != 0 {
@@ -94,6 +94,7 @@ pub fn is_lan_or_special_v4(ip: Ipv4Addr, bypass_lan: bool) -> bool {
 
 #[derive(Clone, Debug)]
 struct TcpNatEntry {
+    conn_id: u64,
     app_ip: Ipv4Addr,
     app_port: u16,
     orig_dst_ip: Ipv4Addr,
@@ -103,6 +104,7 @@ struct TcpNatEntry {
 
 struct NatTable {
     next_port: u16,
+    next_conn_id: u64,
     by_app: HashMap<(Ipv4Addr, u16, Ipv4Addr, u16), u16>,
     by_nat: HashMap<u16, TcpNatEntry>,
     last_gc: Instant,
@@ -112,6 +114,7 @@ impl NatTable {
     fn new() -> Self {
         Self {
             next_port: NAT_PORT_START,
+            next_conn_id: 1,
             by_app: HashMap::new(),
             by_nat: HashMap::new(),
             last_gc: Instant::now(),
@@ -162,10 +165,13 @@ impl NatTable {
                 self.next_port + 1
             };
             if !self.by_nat.contains_key(&candidate) {
+                let conn_id = self.next_conn_id;
+                self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
                 self.by_app.insert(key, candidate);
                 self.by_nat.insert(
                     candidate,
                     TcpNatEntry {
+                        conn_id,
                         app_ip,
                         app_port,
                         orig_dst_ip,
@@ -199,6 +205,97 @@ impl NatTable {
         e.last_seen = Instant::now();
         Some(e.clone())
     }
+
+    fn remove_by_nat(&mut self, nat_port: u16) {
+        if let Some(e) = self.by_nat.remove(&nat_port) {
+            self.by_app
+                .remove(&(e.app_ip, e.app_port, e.orig_dst_ip, e.orig_dst_port));
+        }
+    }
+
+    fn remove_by_nat_if_conn(&mut self, nat_port: u16, conn_id: u64) {
+        if self.by_nat.get(&nat_port).is_some_and(|e| e.conn_id == conn_id) {
+            self.remove_by_nat(nat_port);
+        }
+    }
+}
+
+/// Resolves IPv4 A records for `domain` via TCP DNS (1.1.1.1:53) tunneled through local SOCKS5,
+/// preventing ISP DNS leaks and ISP sinkhole poisoning for `proxy_domains`.
+#[cfg(target_os = "windows")]
+async fn resolve_ipv4_via_socks5(socks_port: u16, domain: &str) -> Vec<Ipv4Addr> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut query = Vec::with_capacity(64);
+    query.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Vec::new();
+        }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+
+    let socks_addr = std::net::SocketAddr::from(([127, 0, 0, 1], socks_port));
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(socks_addr),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let _ = stream.set_nodelay(true);
+    let res = tokio::time::timeout(Duration::from_secs(4), async {
+        stream.write_all(&[0x05, 0x01, 0x00]).await.ok()?;
+        let mut g = [0u8; 2];
+        stream.read_exact(&mut g).await.ok()?;
+        if g != [0x05, 0x00] {
+            return None;
+        }
+        // CONNECT 1.1.1.1:53
+        stream
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x00, 53])
+            .await
+            .ok()?;
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).await.ok()?;
+        if hdr[0] != 0x05 || hdr[1] != 0x00 {
+            return None;
+        }
+        match hdr[3] {
+            0x01 => {
+                let mut skip = [0u8; 6];
+                stream.read_exact(&mut skip).await.ok()?;
+            }
+            0x03 => {
+                let mut l = [0u8; 1];
+                stream.read_exact(&mut l).await.ok()?;
+                let mut skip = vec![0u8; l[0] as usize + 2];
+                stream.read_exact(&mut skip).await.ok()?;
+            }
+            0x04 => {
+                let mut skip = [0u8; 18];
+                stream.read_exact(&mut skip).await.ok()?;
+            }
+            _ => return None,
+        }
+        let len_be = (query.len() as u16).to_be_bytes();
+        stream.write_all(&len_be).await.ok()?;
+        stream.write_all(&query).await.ok()?;
+        let mut rlen = [0u8; 2];
+        stream.read_exact(&mut rlen).await.ok()?;
+        let resp_len = u16::from_be_bytes(rlen) as usize;
+        if !(12..=4096).contains(&resp_len) {
+            return None;
+        }
+        let mut resp = vec![0u8; resp_len];
+        stream.read_exact(&mut resp).await.ok()?;
+        parse_dns_a_records(&resp).map(|(_, ips)| ips)
+    })
+    .await;
+    res.ok().flatten().unwrap_or_default()
 }
 
 /// Swap Ethernet MACs, rewrite IPv4 src/dst & TCP/UDP src/dst, and recompute FULL IPv4 + TCP checksums.
@@ -250,6 +347,7 @@ pub fn rewrite_tcp_hairpin(
 }
 
 /// Build a complete Ethernet + IPv4 + UDP reply frame (used to inject UDP replies via `send_to_mstcp`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_udp_reply_frame(
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
@@ -747,48 +845,59 @@ pub fn start_native_engine(
     let targets_for_thread = proxy_targets.clone();
     let direct_targets_for_thread = direct_targets.clone();
     let targets_for_udp = proxy_targets.clone();
+    let direct_targets_for_udp = direct_targets.clone();
     let targets_for_dns = proxy_targets.clone();
     let direct_targets_for_dns = direct_targets.clone();
-    let event_ptrs_usize: Vec<(usize, usize)> = event_handles
-        .into_iter()
-        .map(|(h, ev)| (h, ev as usize))
-        .collect();
+    let event_ptrs_usize: Vec<(usize, usize)> = event_handles;
 
     let worker = std::thread::Builder::new()
         .name("nv-winpkfilter".to_string())
         .spawn(move || {
-            // Seed & refresh IPv4 cache for `proxy_domains` (and `direct_domains` in strict mode) asynchronously
+            // Seed & refresh IPv4 cache: proxy_domains resolve via VPN SOCKS5 TCP DNS (zero ISP DNS leak/poisoning),
+            // direct_domains resolve locally.
             let dns_task = if targets_for_dns.has_domains() || direct_targets_for_dns.has_domains() {
                 let tset = targets_for_dns.clone();
                 let dset = direct_targets_for_dns.clone();
                 let sflag = stop_for_dns.clone();
                 Some(rt.spawn(async move {
                     loop {
-                        for set_ref in [&tset, &dset] {
-                            let domains = set_ref.domain_suffixes.clone();
-                            for d in domains {
-                                if sflag.load(Ordering::Relaxed) {
-                                    return;
+                        // 1. Resolve proxy_domains strictly through VPN SOCKS5
+                        for d in tset.domain_suffixes.clone() {
+                            if sflag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if !d.contains('.') {
+                                continue;
+                            }
+                            for candidate in [d.clone(), format!("www.{}", d)] {
+                                let v4s = resolve_ipv4_via_socks5(socks_port, &candidate).await;
+                                if !v4s.is_empty() {
+                                    tset.record_dns_ips(&v4s, bypass_lan);
                                 }
-                                // Skip bare TLD suffixes (e.g. "ru", "su") from proactive DNS seeding
-                                if !d.contains('.') {
-                                    continue;
-                                }
-                                for candidate in [d.clone(), format!("www.{}", d)] {
-                                    if let Ok(Ok(addrs)) = tokio::time::timeout(
-                                        Duration::from_secs(3),
-                                        tokio::net::lookup_host((candidate.as_str(), 443)),
-                                    )
-                                    .await
-                                    {
-                                        let v4s: Vec<Ipv4Addr> = addrs
-                                            .filter_map(|sa| match sa.ip() {
-                                                std::net::IpAddr::V4(ip) => Some(ip),
-                                                _ => None,
-                                            })
-                                            .collect();
-                                        set_ref.record_dns_ips(&v4s, bypass_lan);
-                                    }
+                            }
+                        }
+                        // 2. Resolve direct_domains locally
+                        for d in dset.domain_suffixes.clone() {
+                            if sflag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if !d.contains('.') {
+                                continue;
+                            }
+                            for candidate in [d.clone(), format!("www.{}", d)] {
+                                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    tokio::net::lookup_host((candidate.as_str(), 443)),
+                                )
+                                .await
+                                {
+                                    let v4s: Vec<Ipv4Addr> = addrs
+                                        .filter_map(|sa| match sa.ip() {
+                                            std::net::IpAddr::V4(ip) => Some(ip),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    dset.record_dns_ips(&v4s, bypass_lan);
                                 }
                             }
                         }
@@ -821,8 +930,36 @@ pub fn start_native_engine(
                             let Some(entry) = entry else {
                                 continue;
                             };
+                            // Verify both endpoints match the hairpinned NAT tuple so external LAN hosts
+                            // cannot hijack or probe the 0.0.0.0 relay socket.
+                            let local_ip = client.local_addr().ok().map(|a| a.ip());
+                            if peer_addr.ip() != std::net::IpAddr::V4(entry.orig_dst_ip)
+                                || local_ip != Some(std::net::IpAddr::V4(entry.app_ip))
+                            {
+                                continue;
+                            }
                             let _ = client.set_nodelay(true);
+                            let nat_cleanup = nat_for_tcp.clone();
+                            let entry_conn_id = entry.conn_id;
                             tokio::spawn(async move {
+                                struct NatEvictGuard {
+                                    nat: Arc<Mutex<NatTable>>,
+                                    nat_port: u16,
+                                    conn_id: u64,
+                                }
+                                impl Drop for NatEvictGuard {
+                                    fn drop(&mut self) {
+                                        if let Ok(mut t) = self.nat.lock() {
+                                            t.remove_by_nat_if_conn(self.nat_port, self.conn_id);
+                                        }
+                                    }
+                                }
+                                let _evict = NatEvictGuard {
+                                    nat: nat_cleanup,
+                                    nat_port,
+                                    conn_id: entry_conn_id,
+                                };
+
                                 let socks_addr: SocketAddr =
                                     SocketAddr::from(([127, 0, 0, 1], socks_port));
                                 let Ok(Ok(mut upstream)) = tokio::time::timeout(
@@ -835,51 +972,53 @@ pub fn start_native_engine(
                                 };
                                 let _ = upstream.set_nodelay(true);
 
-                                // SOCKS5 NO-AUTH greeting
-                                if upstream.write_all(&[0x05, 0x01, 0x00]).await.is_err() {
-                                    return;
-                                }
-                                let mut greet_resp = [0u8; 2];
-                                if upstream.read_exact(&mut greet_resp).await.is_err()
-                                    || greet_resp[0] != 0x05
-                                    || greet_resp[1] != 0x00
-                                {
-                                    return;
-                                }
-
-                                // SOCKS5 CONNECT IPv4
-                                let mut req = [0u8; 10];
-                                req[0] = 0x05;
-                                req[1] = 0x01; // CONNECT
-                                req[2] = 0x00;
-                                req[3] = 0x01; // IPv4
-                                req[4..8].copy_from_slice(&entry.orig_dst_ip.octets());
-                                req[8..10].copy_from_slice(&entry.orig_dst_port.to_be_bytes());
-                                if upstream.write_all(&req).await.is_err() {
-                                    return;
-                                }
-                                let mut hdr = [0u8; 4];
-                                if upstream.read_exact(&mut hdr).await.is_err()
-                                    || hdr[0] != 0x05
-                                    || hdr[1] != 0x00
-                                {
-                                    return;
-                                }
-                                // Consume BND.ADDR + BND.PORT
-                                let skip_len = match hdr[3] {
-                                    0x01 => 4 + 2,
-                                    0x04 => 16 + 2,
-                                    0x03 => {
-                                        let mut l = [0u8; 1];
-                                        if upstream.read_exact(&mut l).await.is_err() {
-                                            return;
-                                        }
-                                        l[0] as usize + 2
+                                // Bounded SOCKS5 CONNECT handshake (prevents stalled relay tasks)
+                                let hs_ok = tokio::time::timeout(Duration::from_secs(10), async {
+                                    if upstream.write_all(&[0x05, 0x01, 0x00]).await.is_err() {
+                                        return false;
                                     }
-                                    _ => return,
-                                };
-                                let mut skip = vec![0u8; skip_len];
-                                if upstream.read_exact(&mut skip).await.is_err() {
+                                    let mut greet_resp = [0u8; 2];
+                                    if upstream.read_exact(&mut greet_resp).await.is_err()
+                                        || greet_resp[0] != 0x05
+                                        || greet_resp[1] != 0x00
+                                    {
+                                        return false;
+                                    }
+                                    let mut req = [0u8; 10];
+                                    req[0] = 0x05;
+                                    req[1] = 0x01; // CONNECT
+                                    req[2] = 0x00;
+                                    req[3] = 0x01; // IPv4
+                                    req[4..8].copy_from_slice(&entry.orig_dst_ip.octets());
+                                    req[8..10].copy_from_slice(&entry.orig_dst_port.to_be_bytes());
+                                    if upstream.write_all(&req).await.is_err() {
+                                        return false;
+                                    }
+                                    let mut hdr = [0u8; 4];
+                                    if upstream.read_exact(&mut hdr).await.is_err()
+                                        || hdr[0] != 0x05
+                                        || hdr[1] != 0x00
+                                    {
+                                        return false;
+                                    }
+                                    let skip_len = match hdr[3] {
+                                        0x01 => 4 + 2,
+                                        0x04 => 16 + 2,
+                                        0x03 => {
+                                            let mut l = [0u8; 1];
+                                            if upstream.read_exact(&mut l).await.is_err() {
+                                                return false;
+                                            }
+                                            l[0] as usize + 2
+                                        }
+                                        _ => return false,
+                                    };
+                                    let mut skip = vec![0u8; skip_len];
+                                    upstream.read_exact(&mut skip).await.is_ok()
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if !hs_ok {
                                     return;
                                 }
 
@@ -931,6 +1070,20 @@ pub fn start_native_engine(
                                 (msg.dst_ip, msg.dst_port, msg.payload)
                             };
 
+                            const MAX_UDP_SESSIONS: usize = 512;
+                            if sessions.len() >= MAX_UDP_SESSIONS {
+                                sessions.retain(|_, s| s.last_seen.elapsed() < Duration::from_secs(60));
+                                if sessions.len() >= MAX_UDP_SESSIONS {
+                                    if let Some(oldest_key) = sessions
+                                        .iter()
+                                        .min_by_key(|(_, s)| s.last_seen)
+                                        .map(|(k, _)| *k)
+                                    {
+                                        sessions.remove(&oldest_key);
+                                    }
+                                }
+                            }
+
                             let (s_tx, mut s_rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(512);
                             let _ = s_tx.try_send(pending);
                             let ad_handle = msg.adapter_handle;
@@ -941,6 +1094,7 @@ pub fn start_native_engine(
                             let stop_inner = stop_for_udp.clone();
                             let tx_h = tx_handle.clone();
                             let targets_inner = targets_for_udp.clone();
+                            let direct_targets_inner = direct_targets_for_udp.clone();
 
                             tokio::spawn(async move {
                                 let socks_addr = SocketAddr::from(([127, 0, 0, 1], socks_port));
@@ -953,38 +1107,45 @@ pub fn start_native_engine(
                                     return;
                                 };
                                 let _ = ctrl.set_nodelay(true);
-                                if ctrl.write_all(&[0x05, 0x01, 0x00]).await.is_err() {
-                                    return;
-                                }
-                                let mut g = [0u8; 2];
-                                if ctrl.read_exact(&mut g).await.is_err() || g[0] != 0x05 || g[1] != 0x00 {
-                                    return;
-                                }
-                                // SOCKS5 UDP ASSOCIATE 0.0.0.0:0
-                                let req = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-                                if ctrl.write_all(&req).await.is_err() {
-                                    return;
-                                }
-                                let mut hdr = [0u8; 4];
-                                if ctrl.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 || hdr[1] != 0x00 {
-                                    return;
-                                }
-                                let relay_target: SocketAddr = match hdr[3] {
-                                    0x01 => {
-                                        let mut b = [0u8; 6];
-                                        if ctrl.read_exact(&mut b).await.is_err() {
-                                            return;
-                                        }
-                                        let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-                                        let ip = if ip.is_unspecified() {
-                                            Ipv4Addr::LOCALHOST
-                                        } else {
-                                            ip
-                                        };
-                                        let port = u16::from_be_bytes([b[4], b[5]]);
-                                        SocketAddr::from((ip, port))
+                                let Some(relay_target) = tokio::time::timeout(Duration::from_secs(10), async {
+                                    if ctrl.write_all(&[0x05, 0x01, 0x00]).await.is_err() {
+                                        return None;
                                     }
-                                    _ => return,
+                                    let mut g = [0u8; 2];
+                                    if ctrl.read_exact(&mut g).await.is_err() || g[0] != 0x05 || g[1] != 0x00 {
+                                        return None;
+                                    }
+                                    // SOCKS5 UDP ASSOCIATE 0.0.0.0:0
+                                    let req = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+                                    if ctrl.write_all(&req).await.is_err() {
+                                        return None;
+                                    }
+                                    let mut hdr = [0u8; 4];
+                                    if ctrl.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 || hdr[1] != 0x00 {
+                                        return None;
+                                    }
+                                    match hdr[3] {
+                                        0x01 => {
+                                            let mut b = [0u8; 6];
+                                            if ctrl.read_exact(&mut b).await.is_err() {
+                                                return None;
+                                            }
+                                            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                                            let ip = if ip.is_unspecified() {
+                                                Ipv4Addr::LOCALHOST
+                                            } else {
+                                                ip
+                                            };
+                                            let port = u16::from_be_bytes([b[4], b[5]]);
+                                            Some(SocketAddr::from((ip, port)))
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                                .await
+                                .ok()
+                                .flatten() else {
+                                    return;
                                 };
                                 let Ok(udp_sock) = UdpSocket::bind("127.0.0.1:0").await else {
                                     return;
@@ -1018,11 +1179,18 @@ pub fn start_native_engine(
                                             let src_ip = Ipv4Addr::new(recv_buf[4], recv_buf[5], recv_buf[6], recv_buf[7]);
                                             let src_port = u16::from_be_bytes([recv_buf[8], recv_buf[9]]);
                                             let payload = &recv_buf[10..n];
-                                            // Capture IPv4 A records for matching proxy_domains BEFORE handing reply to the app
-                                            if src_port == 53 && targets_inner.has_domains() {
+                                            // Capture IPv4 A records for matching proxy_domains and direct_domains BEFORE handing reply to the app
+                                            if src_port == 53 && (targets_inner.has_domains() || direct_targets_inner.has_domains()) {
                                                 if let Some((qname, ips)) = parse_dns_a_records(payload) {
-                                                    if domain_matches_list(&qname, &targets_inner.domain_suffixes) {
+                                                    if targets_inner.has_domains()
+                                                        && domain_matches_list(&qname, &targets_inner.domain_suffixes)
+                                                    {
                                                         targets_inner.record_dns_ips(&ips, bypass_lan);
+                                                    }
+                                                    if direct_targets_inner.has_domains()
+                                                        && domain_matches_list(&qname, &direct_targets_inner.domain_suffixes)
+                                                    {
+                                                        direct_targets_inner.record_dns_ips(&ips, bypass_lan);
                                                     }
                                                 }
                                             }
@@ -1036,8 +1204,10 @@ pub fn start_native_engine(
                                                 payload,
                                                 &mut frame_buf,
                                             ) {
-                                                let mut ibuf = IntermediateBuffer::default();
-                                                ibuf.length = frame_len as u32;
+                                                let mut ibuf = IntermediateBuffer {
+                                                    length: frame_len as u32,
+                                                    ..Default::default()
+                                                };
                                                 ibuf.ibuffer[..frame_len].copy_from_slice(&frame_buf[..frame_len]);
                                                 let _ = tx_h.send_to_mstcp(ad_handle, &mut ibuf);
                                             }
@@ -1075,9 +1245,9 @@ pub fn start_native_engine(
             let mut proc_mapper = ProcessSocketMapper::new(&proxy_procs_owned, true);
             let mut direct_proc_mapper = ProcessSocketMapper::new(&direct_procs_owned, true);
             let mut buf = IntermediateBuffer::default();
-            let raw_events: Vec<*mut std::ffi::c_void> = event_ptrs_usize
+            let raw_events: Vec<usize> = event_ptrs_usize
                 .iter()
-                .map(|&(_, ev)| ev as *mut std::ffi::c_void)
+                .map(|&(_, ev)| ev)
                 .collect();
 
             while !stop_for_thread.load(Ordering::Relaxed) {
@@ -1086,12 +1256,11 @@ pub fn start_native_engine(
                     break;
                 }
                 for &(ad_handle, ev_usize) in &event_ptrs_usize {
-                    NdisDriver::reset_event(ev_usize as *mut std::ffi::c_void);
+                    NdisDriver::reset_event(ev_usize);
                     while driver.read_packet(ad_handle, &mut buf) {
                         let pkt_len = buf.length as usize;
                         if buf.device_flags != PACKET_FLAG_ON_SEND
-                            || pkt_len < ETH_HEADER_LEN + 20
-                            || pkt_len > MAX_ETHER_FRAME
+                            || !(ETH_HEADER_LEN + 20..=MAX_ETHER_FRAME).contains(&pkt_len)
                         {
                             driver.send_to_adapter(ad_handle, &mut buf);
                             continue;
@@ -1145,13 +1314,21 @@ pub fn start_native_engine(
                                     .ok()
                                     .and_then(|mut t| t.lookup_by_nat(dst_port));
                                 if let Some(entry) = nat_entry {
-                                    if rewrite_tcp_hairpin(
-                                        &mut buf.ibuffer[..pkt_len],
-                                        entry.orig_dst_ip,
-                                        entry.orig_dst_port,
-                                        entry.app_ip,
-                                        entry.app_port,
-                                    ) {
+                                    if entry.app_ip == src_ip
+                                        && entry.orig_dst_ip == dst_ip
+                                        && rewrite_tcp_hairpin(
+                                            &mut buf.ibuffer[..pkt_len],
+                                            entry.orig_dst_ip,
+                                            entry.orig_dst_port,
+                                            entry.app_ip,
+                                            entry.app_port,
+                                        )
+                                    {
+                                        if (tcp_flags & 0x04) != 0 {
+                                            if let Ok(mut t) = nat_table.lock() {
+                                                t.remove_by_nat(dst_port);
+                                            }
+                                        }
                                         driver.send_to_mstcp(ad_handle, &mut buf);
                                         continue;
                                     }
@@ -1226,9 +1403,14 @@ pub fn start_native_engine(
                             continue;
                         }
 
-                        if proto == IP_PROTO_UDP && !tcp_only {
+                        if proto == IP_PROTO_UDP {
                             let src_port = u16::from_be_bytes([buf.ibuffer[l4], buf.ibuffer[l4 + 1]]);
                             let dst_port = u16::from_be_bytes([buf.ibuffer[l4 + 2], buf.ibuffer[l4 + 3]]);
+                            // In tcp_only mode, still intercept DNS (port 53) to prevent host DNS leaks from proxied apps
+                            if tcp_only && dst_port != 53 {
+                                driver.send_to_adapter(ad_handle, &mut buf);
+                                continue;
+                            }
                             let udp_len = u16::from_be_bytes([buf.ibuffer[l4 + 4], buf.ibuffer[l4 + 5]]) as usize;
                             // Never intercept DHCP (67/68)
                             if matches!(src_port, 67 | 68) || matches!(dst_port, 67 | 68) {

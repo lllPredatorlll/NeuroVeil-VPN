@@ -4,9 +4,12 @@ use ring::digest::{digest, SHA256};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, ServerConfig, SignatureScheme};
-use std::collections::{HashMap, VecDeque};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, ServerConfig, SignatureScheme};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -34,7 +37,6 @@ pub const STATUS_ERR: u8 = 0x01;
 pub const STATUS_BLOCKED: u8 = 0x02;
 
 pub const FRAME_DATA: u8 = 0x01;
-pub const FRAME_PADDING: u8 = 0x02;
 pub const FRAME_UDP: u8 = 0x03;
 pub const FRAME_KEEPALIVE: u8 = 0x04;
 pub const FRAME_CLOSE: u8 = 0x05;
@@ -244,22 +246,289 @@ pub fn build_auth_header_value(secret: &[u8; 32], mode: u8) -> Result<String, St
     Ok(URL_SAFE_NO_PAD.encode(token))
 }
 
-pub struct ReplayCache {
-    seen: Mutex<HashMap<[u8; 16], Instant>>,
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
-impl ReplayCache {
-    pub fn new() -> Self {
+// ---------------------------------------------------------------------------
+// Per-Client PSK Store (Hot-Reloadable from veil.json / obscure.json)
+// ---------------------------------------------------------------------------
+
+/// Extracts per-client `"psk"` / `"token"` secrets from a JSON file (e.g. `veil.json` or
+/// `obscure.json`) without requiring `serde_json`, or from a plain one-secret-per-line file.
+pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    let mut push_val = |val: &str| {
+        let v = val.trim();
+        if v.is_empty() {
+            return;
+        }
+        if let Ok(sec) = decode_veil_secret(v) {
+            if !out.iter().any(|existing| existing == &sec) {
+                out.push(sec);
+            }
+        }
+    };
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let bytes = trimmed.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            if bytes[i] != b'"' {
+                i += 1;
+                continue;
+            }
+            // Parse JSON string literal starting at i
+            let start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < len {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let key = &trimmed[start..i];
+            i += 1; // skip closing '"'
+
+            if key != "psk" && key != "token" {
+                continue;
+            }
+            // Skip whitespace and expect ':'
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len || bytes[j] != b':' {
+                continue;
+            }
+            j += 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= len || bytes[j] != b'"' {
+                continue;
+            }
+            j += 1;
+            let val_start = j;
+            let mut val_esc = false;
+            while j < len {
+                let b = bytes[j];
+                if val_esc {
+                    val_esc = false;
+                } else if b == b'\\' {
+                    val_esc = true;
+                } else if b == b'"' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < len {
+                let val_str = &trimmed[val_start..j];
+                push_val(val_str);
+                i = j + 1;
+            }
+        }
+    } else {
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            push_val(l);
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+struct SecretStoreCache {
+    extras: Vec<[u8; 32]>,
+    mtimes: Vec<Option<(SystemTime, u64)>>,
+    last_checked: Instant,
+}
+
+/// Holds the server master secret plus optional hot-reloadable per-client PSKs loaded from
+/// `veil.json` / `obscure.json` files. Removing a client's `"psk"` entry revokes that client
+/// cryptographically within `REFRESH_INTERVAL` without restarting the server.
+#[derive(Debug)]
+pub struct ClientSecretStore {
+    primary: [u8; 32],
+    clients_files: Vec<String>,
+    cache: std::sync::RwLock<SecretStoreCache>,
+}
+
+impl ClientSecretStore {
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+    pub fn new(primary: [u8; 32], clients_files: Vec<String>) -> Self {
+        let cleaned: Vec<String> = clients_files
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mtimes = Self::stat_files(&cleaned);
+        let extras = Self::load_files(&cleaned, &primary);
         Self {
-            seen: Mutex::new(HashMap::new()),
+            primary,
+            clients_files: cleaned,
+            cache: std::sync::RwLock::new(SecretStoreCache {
+                extras,
+                mtimes,
+                last_checked: Instant::now(),
+            }),
         }
     }
 
-    /// Verifies a raw 48-byte token for the expected mode (or any allowed mode).
+    pub fn primary(&self) -> [u8; 32] {
+        self.primary
+    }
+
+    fn stat_files(paths: &[String]) -> Vec<Option<(SystemTime, u64)>> {
+        paths
+            .iter()
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                let modified = meta.modified().ok()?;
+                Some((modified, meta.len()))
+            })
+            .collect()
+    }
+
+    fn load_files(paths: &[String], primary: &[u8; 32]) -> Vec<[u8; 32]> {
+        let mut extras: Vec<[u8; 32]> = Vec::new();
+        for p in paths {
+            let Ok(raw) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            for sec in extract_client_psks_from_text(&raw) {
+                if &sec != primary && !extras.iter().any(|e| e == &sec) {
+                    extras.push(sec);
+                }
+            }
+        }
+        extras
+    }
+
+    /// Forces an immediate reload of all configured `--clients-file` paths.
+    pub fn force_reload(&self) {
+        if self.clients_files.is_empty() {
+            return;
+        }
+        let mtimes = Self::stat_files(&self.clients_files);
+        let extras = Self::load_files(&self.clients_files, &self.primary);
+        if let Ok(mut guard) = self.cache.write() {
+            guard.mtimes = mtimes;
+            guard.extras = extras;
+            guard.last_checked = Instant::now();
+        }
+    }
+
+    fn refresh_if_needed(&self) {
+        if self.clients_files.is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.cache.read() {
+            if guard.last_checked.elapsed() < Self::REFRESH_INTERVAL {
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.cache.write() {
+            if guard.last_checked.elapsed() < Self::REFRESH_INTERVAL {
+                return;
+            }
+            guard.last_checked = Instant::now();
+            let cur_mtimes = Self::stat_files(&self.clients_files);
+            if cur_mtimes != guard.mtimes {
+                guard.extras = Self::load_files(&self.clients_files, &self.primary);
+                guard.mtimes = cur_mtimes;
+            }
+        }
+    }
+
+    /// Returns `[primary, client_psk_1, client_psk_2, ...]`.
+    pub fn all_secrets(&self) -> Vec<[u8; 32]> {
+        if self.clients_files.is_empty() {
+            return vec![self.primary];
+        }
+        self.refresh_if_needed();
+        if let Ok(guard) = self.cache.read() {
+            let mut all = Vec::with_capacity(1 + guard.extras.len());
+            all.push(self.primary);
+            all.extend_from_slice(&guard.extras);
+            return all;
+        }
+        vec![self.primary]
+    }
+
+    /// Checks whether `candidate` is currently valid (either master secret or an active client PSK).
+    pub fn is_valid_secret(&self, candidate: &[u8; 32]) -> bool {
+        if constant_time_eq(&self.primary, candidate) {
+            return true;
+        }
+        if self.clients_files.is_empty() {
+            return false;
+        }
+        self.refresh_if_needed();
+        if let Ok(guard) = self.cache.read() {
+            return guard.extras.iter().any(|s| constant_time_eq(s, candidate));
+        }
+        false
+    }
+}
+
+pub struct ReplayCache {
+    // Time-bucketed by 30s auth slot for O(1) expiration without O(N) Mutex scans
+    buckets: Mutex<BTreeMap<u64, HashSet<[u8; 16]>>>,
+    total_entries: AtomicU64,
+}
+
+impl ReplayCache {
+    const MAX_TOTAL_ENTRIES: u64 = 250_000;
+
+    pub fn new() -> Self {
+        Self {
+            buckets: Mutex::new(BTreeMap::new()),
+            total_entries: AtomicU64::new(0),
+        }
+    }
+
+    /// Verifies a raw 48-byte token against a single secret for any allowed mode.
     /// Returns Ok(matched_mode) or Err on bad MAC, expired slot, or replay.
     pub fn verify_token(
         &self,
         secret: &[u8; 32],
+        allowed_modes: &[u8],
+        token: &[u8],
+    ) -> Result<u8, &'static str> {
+        self.verify_token_multi(&[*secret], allowed_modes, token)
+    }
+
+    /// Verifies a raw 48-byte token against a slice of active secrets (master + per-client PSKs).
+    /// Returns Ok(matched_mode) or Err on bad MAC, expired slot, or replay.
+    pub fn verify_token_multi(
+        &self,
+        secrets: &[[u8; 32]],
         allowed_modes: &[u8],
         token: &[u8],
     ) -> Result<u8, &'static str> {
@@ -276,34 +545,46 @@ impl ReplayCache {
         let recv_mac = &token[24..48];
 
         let mut matched_mode = None;
-        for &m in allowed_modes {
-            let expected = compute_auth_mac(secret, m, slot, &nonce);
-            let diff = expected
-                .iter()
-                .zip(recv_mac.iter())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-            if diff == 0 && matched_mode.is_none() {
-                matched_mode = Some(m);
+        for secret in secrets {
+            for &m in allowed_modes {
+                let expected = compute_auth_mac(secret, m, slot, &nonce);
+                if constant_time_eq(&expected, recv_mac) && matched_mode.is_none() {
+                    matched_mode = Some(m);
+                }
+            }
+            if matched_mode.is_some() {
+                break;
             }
         }
         let mode = matched_mode.ok_or("bad hmac")?;
 
-        let now = Instant::now();
-        let retention = Duration::from_secs((2 * AUTH_MAX_DRIFT_SLOTS + 2) * AUTH_SLOT_SECS);
-        let mut guard = self.seen.lock().map_err(|_| "lock poisoned")?;
-        if guard.len() > 2048 {
-            guard.retain(|_, ts| now.duration_since(*ts) < retention);
-        }
-        if guard.contains_key(&nonce) {
-            return Err("replayed nonce");
-        }
-        if guard.len() >= 50_000 {
-            guard.retain(|_, ts| now.duration_since(*ts) < retention);
-            if guard.len() >= 50_000 {
-                return Err("replay cache saturated");
+        let min_valid_slot = now_slot.saturating_sub(AUTH_MAX_DRIFT_SLOTS + 1);
+        let mut guard = self.buckets.lock().map_err(|_| "lock poisoned")?;
+        // Drop expired 30s slot buckets in O(expired_slots)
+        let expired_keys: Vec<u64> = guard
+            .range(..min_valid_slot)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in expired_keys {
+            if let Some(set) = guard.remove(&k) {
+                self.total_entries
+                    .fetch_sub(set.len() as u64, Ordering::Relaxed);
             }
         }
-        guard.insert(nonce, now);
+
+        if let Some(bucket) = guard.get(&slot) {
+            if bucket.contains(&nonce) {
+                return Err("replayed nonce");
+            }
+        }
+        if self.total_entries.load(Ordering::Relaxed) >= Self::MAX_TOTAL_ENTRIES {
+            return Err("replay cache saturated");
+        }
+        let inserted = guard.entry(slot).or_default().insert(nonce);
+        if !inserted {
+            return Err("replayed nonce");
+        }
+        self.total_entries.fetch_add(1, Ordering::Relaxed);
         Ok(mode)
     }
 
@@ -313,10 +594,19 @@ impl ReplayCache {
         allowed_modes: &[u8],
         header_val: &str,
     ) -> Result<u8, &'static str> {
+        self.verify_header_value_multi(&[*secret], allowed_modes, header_val)
+    }
+
+    pub fn verify_header_value_multi(
+        &self,
+        secrets: &[[u8; 32]],
+        allowed_modes: &[u8],
+        header_val: &str,
+    ) -> Result<u8, &'static str> {
         let decoded = URL_SAFE_NO_PAD
             .decode(header_val.trim())
             .map_err(|_| "invalid base64")?;
-        self.verify_token(secret, allowed_modes, &decoded)
+        self.verify_token_multi(secrets, allowed_modes, &decoded)
     }
 }
 
@@ -338,24 +628,11 @@ pub enum TargetAddr {
 }
 
 impl TargetAddr {
-    pub fn port(&self) -> u16 {
-        match self {
-            TargetAddr::Ipv4(_, p) | TargetAddr::Ipv6(_, p) | TargetAddr::Domain(_, p) => *p,
-        }
-    }
-
     pub fn to_host_port(&self) -> String {
         match self {
             TargetAddr::Ipv4(ip, p) => format!("{}:{}", ip, p),
             TargetAddr::Ipv6(ip, p) => format!("[{}]:{}", ip, p),
             TargetAddr::Domain(d, p) => format!("{}:{}", d, p),
-        }
-    }
-
-    pub fn is_ru_domain(&self) -> bool {
-        match self {
-            TargetAddr::Domain(host, _) => Self::is_ru_host_str(host),
-            _ => false,
         }
     }
 
@@ -446,11 +723,17 @@ impl TargetAddr {
                     return Err("truncated domain length".to_string());
                 }
                 let len = buf[1] as usize;
+                if len == 0 {
+                    return Err("empty domain name".to_string());
+                }
                 if buf.len() < 2 + len + 2 {
                     return Err("truncated domain address".to_string());
                 }
                 let domain = String::from_utf8(buf[2..2 + len].to_vec())
                     .map_err(|_| "invalid UTF-8 domain".to_string())?;
+                if domain.trim().is_empty() {
+                    return Err("empty domain name".to_string());
+                }
                 let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
                 Ok((TargetAddr::Domain(domain, port), 2 + len + 2))
             }
@@ -490,12 +773,18 @@ impl TargetAddr {
                     .await
                     .map_err(|e| format!("failed reading domain len: {}", e))?;
                 let len = l[0] as usize;
+                if len == 0 {
+                    return Err("empty domain name".to_string());
+                }
                 let mut b = vec![0u8; len + 2];
                 r.read_exact(&mut b)
                     .await
                     .map_err(|e| format!("failed reading domain: {}", e))?;
                 let domain = String::from_utf8(b[..len].to_vec())
                     .map_err(|_| "invalid UTF-8 domain".to_string())?;
+                if domain.trim().is_empty() {
+                    return Err("empty domain name".to_string());
+                }
                 let port = u16::from_be_bytes([b[len], b[len + 1]]);
                 Ok(TargetAddr::Domain(domain, port))
             }
@@ -536,6 +825,7 @@ impl TargetAddr {
 pub fn is_blocked_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -543,18 +833,79 @@ pub fn is_blocked_private_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || o[0] == 0 // 0.0.0.0/8 ("this network")
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking 198.18.0.0/15
+                || o[0] >= 240 // Reserved 240.0.0.0/4
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_private_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
+            let s = v6.segments();
+            // Deprecated IPv4-compatible IPv6 ::/96 (excluding :: and ::1 caught below)
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                let embedded = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                if is_blocked_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // SIIT IPv4-translated ::ffff:0:0:0/96
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+                let embedded = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                if is_blocked_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+                let embedded = Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                if is_blocked_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // RFC 8215 local-use NAT64 64:ff9b:1::/48
+            if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 2002::/16 -> inspect embedded IPv4 in segments 1..2
+            if s[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    (s[1] & 0xff) as u8,
+                    (s[2] >> 8) as u8,
+                    (s[2] & 0xff) as u8,
+                );
+                if is_blocked_private_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // Documentation 2001:db8::/32
+            if s[0] == 0x2001 && s[1] == 0x0db8 {
+                return true;
+            }
+            let seg0 = s[0];
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
         }
     }
 }
@@ -714,10 +1065,6 @@ impl FrameDecoder {
         self.buf.extend_from_slice(data);
     }
 
-    pub fn buffered_len(&self) -> usize {
-        self.buf.len()
-    }
-
     /// Pops the next complete frame `(flags, payload)` if available.
     pub fn next_frame(&mut self) -> Result<Option<(u8, Bytes)>, String> {
         if self.buf.len() > MAX_FRAME_DECODER_BUF {
@@ -848,7 +1195,7 @@ pub fn cert_sha256_hex(cert: &CertificateDer<'_>) -> String {
 
 #[derive(Debug)]
 struct VeilCertVerifier {
-    pinned_sha256: Option<String>,
+    pinned_sha256: String,
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
@@ -861,14 +1208,12 @@ impl ServerCertVerifier for VeilCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        if let Some(ref expected) = self.pinned_sha256 {
-            let actual = cert_sha256_hex(end_entity);
-            if !actual.eq_ignore_ascii_case(expected.trim()) {
-                return Err(TlsError::General(format!(
-                    "Veil cert SHA-256 mismatch: expected {}, got {}",
-                    expected, actual
-                )));
-            }
+        let actual = cert_sha256_hex(end_entity);
+        if !actual.eq_ignore_ascii_case(self.pinned_sha256.trim()) {
+            return Err(TlsError::General(format!(
+                "Veil cert SHA-256 mismatch: expected {}, got {}",
+                self.pinned_sha256, actual
+            )));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -911,24 +1256,148 @@ pub fn build_client_tls_config_with_sni(
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let algs = provider.signature_verification_algorithms;
-    let pinned = cert_sha256
+    let pinned_opt = cert_sha256
         .map(|s| s.trim().replace(':', "").to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+    let has_pin = pinned_opt.is_some();
 
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol version error: {}", e))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(VeilCertVerifier {
-            pinned_sha256: pinned,
-            algs,
-        }))
-        .with_no_client_auth();
+    let mut cfg = if let Some(pinned) = pinned_opt {
+        if pinned.len() != 64 || !pinned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "Invalid TLS certificate SHA-256 pin format (expected 64 hex chars)".to_string(),
+            );
+        }
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol version error: {}", e))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(VeilCertVerifier {
+                pinned_sha256: pinned,
+                algs,
+            }))
+            .with_no_client_auth()
+    } else {
+        // WebPKI root validation (Let's Encrypt, Cloudflare Universal SSL, public CAs).
+        // Fail-closed: verifies certificate chain, expiry, and hostname against Mozilla WebPKI roots.
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol version error: {}", e))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth()
+    };
 
-    cfg.enable_sni = enable_sni;
+    // WebPKI verification requires SNI to match server hostname/vhost (e.g. Cloudflare / Let's Encrypt).
+    cfg.enable_sni = if !has_pin {
+        true
+    } else {
+        enable_sni
+    };
     cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     cfg.enable_early_data = false;
     Ok(cfg)
+}
+
+pub fn build_webpki_client_tls_config(alpn: &[&[u8]]) -> Result<ClientConfig, String> {
+    build_client_tls_config_with_sni(alpn, None, true)
+}
+
+#[derive(Debug)]
+struct ReloadableCertResolver {
+    cert_path: String,
+    key_path: String,
+    state: std::sync::RwLock<(Arc<CertifiedKey>, Option<(SystemTime, SystemTime)>, Instant)>,
+}
+
+impl ReloadableCertResolver {
+    fn load_certified_key(cert_path: &str, key_path: &str) -> Result<(Arc<CertifiedKey>, String), String> {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+            .map_err(|e| format!("Failed reading cert PEM '{}': {}", cert_path, e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Invalid cert PEM '{}': {}", cert_path, e))?;
+        if certs.is_empty() {
+            return Err(format!("No certificates found in '{}'", cert_path));
+        }
+        let fp = cert_sha256_hex(&certs[0]);
+        let key = PrivateKeyDer::from_pem_file(key_path)
+            .map_err(|e| format!("Failed reading key PEM '{}': {}", key_path, e))?;
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key)
+            .map_err(|e| format!("Failed parsing TLS private key '{}': {}", key_path, e))?;
+        let ck = CertifiedKey::new(certs, signing_key);
+        ck.keys_match()
+            .map_err(|e| format!("TLS cert/key mismatch for '{}': {:?}", cert_path, e))?;
+        Ok((Arc::new(ck), fp))
+    }
+
+    fn current_mtime(cert_path: &str, key_path: &str) -> Option<(SystemTime, SystemTime)> {
+        let c_m = std::fs::metadata(cert_path).ok()?.modified().ok()?;
+        let k_m = std::fs::metadata(key_path).ok()?.modified().ok()?;
+        Some((c_m, k_m))
+    }
+
+    fn new(cert_path: &str, key_path: &str) -> Result<(Self, String), String> {
+        let (ck, fp) = Self::load_certified_key(cert_path, key_path)?;
+        let mtime = Self::current_mtime(cert_path, key_path);
+        Ok((
+            Self {
+                cert_path: cert_path.to_string(),
+                key_path: key_path.to_string(),
+                state: std::sync::RwLock::new((ck, mtime, Instant::now())),
+            },
+            fp,
+        ))
+    }
+}
+
+impl ResolvesServerCert for ReloadableCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // Fast path: return cached cert if checked within last 60s
+        if let Ok(guard) = self.state.read() {
+            if guard.2.elapsed() < Duration::from_secs(60) {
+                return Some(guard.0.clone());
+            }
+        }
+        // Slow path: check mtime and reload PEM pair if renewed (e.g. Certbot Let's Encrypt)
+        if let Ok(mut guard) = self.state.write() {
+            if guard.2.elapsed() >= Duration::from_secs(60) {
+                guard.2 = Instant::now();
+                let new_mtime = Self::current_mtime(&self.cert_path, &self.key_path);
+                if new_mtime.is_some() && new_mtime != guard.1 {
+                    if let Ok((new_ck, _)) =
+                        Self::load_certified_key(&self.cert_path, &self.key_path)
+                    {
+                        guard.0 = new_ck;
+                        guard.1 = new_mtime;
+                    }
+                }
+            }
+            return Some(guard.0.clone());
+        }
+        None
+    }
+}
+
+pub fn build_reloadable_server_tls_config(
+    cert_path: &str,
+    key_path: &str,
+    alpn: &[&[u8]],
+) -> Result<(ServerConfig, String), String> {
+    let (resolver, fp) = ReloadableCertResolver::new(cert_path, key_path)?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS server protocol versions error: {}", e))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(resolver));
+    cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    cfg.max_early_data_size = 0;
+    Ok((cfg, fp))
 }
 
 pub fn generate_self_signed_tls_material(
@@ -983,9 +1452,15 @@ pub fn parse_server_name(sni: &str, fallback_host: &str) -> Result<ServerName<'s
     } else {
         fallback_host.trim()
     };
-    ServerName::try_from(candidate.to_string())
-        .or_else(|_| ServerName::try_from("www.cloudflare.com".to_string()))
-        .map_err(|e| format!("invalid SNI '{}': {}", candidate, e))
+    let clean = candidate.trim_start_matches('[').trim_end_matches(']');
+    if clean.is_empty() {
+        return Err("empty SNI/host".to_string());
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(clean.to_string())
+        .map_err(|e| format!("invalid SNI '{}': {}", clean, e))
 }
 
 pub fn parse_no_sni_server_name(connect_host: &str) -> Result<ServerName<'static>, String> {
@@ -993,11 +1468,13 @@ pub fn parse_no_sni_server_name(connect_host: &str) -> Result<ServerName<'static
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']');
+    if clean.is_empty() {
+        return Err("empty connect host".to_string());
+    }
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return Ok(ServerName::IpAddress(ip.into()));
     }
     ServerName::try_from(clean.to_string())
-        .or_else(|_| ServerName::try_from("localhost".to_string()))
         .map_err(|e| format!("invalid host '{}': {}", clean, e))
 }
 
@@ -1299,5 +1776,556 @@ async fn handle_socks5_client(
                 .await;
             Err(format!("unsupported SOCKS5 cmd: 0x{:02x}", other))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QUIC Initial / UDP Salamander-Style Obfuscation + Auto-MTU & GSO/GRO Helpers
+// ---------------------------------------------------------------------------
+
+const QUIC_OBFS_SALT_LEN: usize = 8;
+const QUIC_OBFS_TAG_LEN: usize = 4;
+const QUIC_OBFS_HDR_LEN: usize = QUIC_OBFS_SALT_LEN + QUIC_OBFS_TAG_LEN; // 12 bytes
+
+fn derive_quic_obfs_tag(secret: &[u8; 32], salt: &[u8; 8], body_len: u16) -> [u8; 4] {
+    let mut ctx = ring::digest::Context::new(&SHA256);
+    ctx.update(b"NV_QOBFS_TAG_V1");
+    ctx.update(secret);
+    ctx.update(salt);
+    ctx.update(&body_len.to_be_bytes());
+    let d = ctx.finish();
+    let mut out = [0u8; 4];
+    out.copy_from_slice(&d.as_ref()[..4]);
+    out
+}
+
+fn xor_quic_obfs_keystream(secret: &[u8; 32], salt: &[u8; 8], buf: &mut [u8]) {
+    let mut offset = 0usize;
+    let mut blk_idx = 0u32;
+    while offset < buf.len() {
+        let mut ctx = ring::digest::Context::new(&SHA256);
+        ctx.update(b"NV_QOBFS_KS_V1");
+        ctx.update(secret);
+        ctx.update(salt);
+        ctx.update(&blk_idx.to_be_bytes());
+        let d = ctx.finish();
+        let ks = d.as_ref();
+        let take = (buf.len() - offset).min(32);
+        for i in 0..take {
+            buf[offset + i] ^= ks[i];
+        }
+        offset += take;
+        blk_idx = blk_idx.wrapping_add(1);
+    }
+}
+
+/// Obfuscates a QUIC UDP datagram using a per-packet random salt, a 4-byte keyed tag,
+/// randomized padding on Initial/small packets (<= 1250 B), and a SHA-256 XOR keystream.
+/// Indistinguishable from uniform random bytes to DPI without the shared secret.
+pub fn obfuscate_udp_datagram(
+    secret: &[u8; 32],
+    payload: &[u8],
+    salt: [u8; 8],
+    pad_seed: u64,
+) -> Vec<u8> {
+    let pad_len: usize = if payload.len() <= 1250 {
+        (pad_seed as usize) % 48 // randomizes 1200B QUIC Initial size to 1213..1260B
+    } else {
+        0 // preserve DPLPMTUD MTU probes & full-size data packets
+    };
+    let body_len = 1 + payload.len() + pad_len;
+    let mut out = Vec::with_capacity(QUIC_OBFS_HDR_LEN + body_len);
+    out.extend_from_slice(&salt);
+    let tag = derive_quic_obfs_tag(secret, &salt, body_len as u16);
+    out.extend_from_slice(&tag);
+    out.push(pad_len as u8);
+    out.extend_from_slice(payload);
+    if pad_len > 0 {
+        let start = out.len();
+        out.resize(start + pad_len, 0);
+        let mut x = pad_seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut i = 0;
+        while i < pad_len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            let take = (pad_len - i).min(8);
+            out[start + i..start + i + take].copy_from_slice(&bytes[..take]);
+            i += take;
+        }
+    }
+    xor_quic_obfs_keystream(secret, &salt, &mut out[QUIC_OBFS_HDR_LEN..]);
+    out
+}
+
+/// Attempts to de-obfuscate a UDP datagram. Returns `None` if the keyed 4-byte tag does not match
+/// (meaning the packet is standard un-obfuscated QUIC or unrelated traffic).
+pub fn try_deobfuscate_udp_datagram(secret: &[u8; 32], pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.len() < QUIC_OBFS_HDR_LEN + 1 || pkt.len() > 65535 {
+        return None;
+    }
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&pkt[0..8]);
+    let recv_tag = &pkt[8..12];
+    let body = &pkt[12..];
+    let expected = derive_quic_obfs_tag(secret, &salt, body.len() as u16);
+    if !constant_time_eq(&expected, recv_tag) {
+        return None;
+    }
+    let mut plain = body.to_vec();
+    xor_quic_obfs_keystream(secret, &salt, &mut plain);
+    let pad_len = plain[0] as usize;
+    if 1 + pad_len > plain.len() {
+        return None;
+    }
+    let payload_end = plain.len() - pad_len;
+    Some(plain[1..payload_end].to_vec())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuicObfsSocketMode {
+    /// Raw OS UDP socket with full native GSO/GRO (zero wrapper overhead).
+    Plain,
+    /// Client always obfuscates outgoing QUIC datagrams and de-obfuscates incoming ones.
+    ClientObfs,
+    /// Server auto-detects per-peer obfuscated vs plain QUIC on the exact same UDP port.
+    ServerAuto,
+}
+
+#[derive(Debug)]
+struct SalamanderUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    secrets: Arc<ClientSecretStore>,
+    mode: QuicObfsSocketMode,
+    salt_seq: AtomicU64,
+    salt_seed: u64,
+    obfs_peers: std::sync::RwLock<(HashMap<SocketAddr, (Instant, [u8; 32])>, Instant)>,
+    spillover: Mutex<VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
+}
+
+impl SalamanderUdpSocket {
+    const MAX_OBFS_PEERS: usize = 8192;
+
+    fn new(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        secrets: Arc<ClientSecretStore>,
+        mode: QuicObfsSocketMode,
+    ) -> Self {
+        let mut seed_bytes = [0u8; 8];
+        let _ = SystemRandom::new().fill(&mut seed_bytes);
+        let salt_seed = u64::from_le_bytes(seed_bytes) ^ 0xA076_1D64_78BD_642F;
+        Self {
+            inner,
+            secrets,
+            mode,
+            salt_seq: AtomicU64::new(1),
+            salt_seed,
+            obfs_peers: std::sync::RwLock::new((HashMap::new(), Instant::now())),
+            spillover: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn next_salt_and_seed(&self) -> ([u8; 8], u64) {
+        let seq = self.salt_seq.fetch_add(1, Ordering::Relaxed);
+        let mut x = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.salt_seed;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        let pad_seed = x.rotate_left(17) ^ seq;
+        (x.to_le_bytes(), pad_seed)
+    }
+
+    fn peer_obfs_secret(&self, addr: &SocketAddr) -> Option<[u8; 32]> {
+        match self.mode {
+            QuicObfsSocketMode::Plain => None,
+            QuicObfsSocketMode::ClientObfs => Some(self.secrets.primary()),
+            QuicObfsSocketMode::ServerAuto => {
+                let (ts, sec) = self
+                    .obfs_peers
+                    .read()
+                    .ok()
+                    .and_then(|g| g.0.get(addr).copied())?;
+                if ts.elapsed() < Duration::from_secs(180) && self.secrets.is_valid_secret(&sec) {
+                    Some(sec)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn try_deobfuscate_any(&self, pkt: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+        match self.mode {
+            QuicObfsSocketMode::Plain => None,
+            QuicObfsSocketMode::ClientObfs => {
+                let sec = self.secrets.primary();
+                try_deobfuscate_udp_datagram(&sec, pkt).map(|p| (p, sec))
+            }
+            QuicObfsSocketMode::ServerAuto => {
+                for sec in self.secrets.all_secrets() {
+                    if let Some(plain) = try_deobfuscate_udp_datagram(&sec, pkt) {
+                        return Some((plain, sec));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Marks a peer as using Salamander obfuscation with the matched secret.
+    /// Deliberately does NOT evict an active obfuscated peer on a single non-matching packet
+    /// (prevents single-packet spoofed plaintext QUIC downgrade; relies on 180s idle expiry).
+    fn mark_peer_obfs(&self, addr: SocketAddr, secret: [u8; 32]) {
+        if self.mode != QuicObfsSocketMode::ServerAuto {
+            return;
+        }
+        // Fast path: if already tracked recently (< 30s) with the same secret, skip write lock
+        if let Ok(g) = self.obfs_peers.read() {
+            if let Some((ts, prev_sec)) = g.0.get(&addr) {
+                if ts.elapsed() < Duration::from_secs(30) && *prev_sec == secret {
+                    return;
+                }
+            }
+        }
+        if let Ok(mut g) = self.obfs_peers.write() {
+            let now = Instant::now();
+            if g.0.len() >= 1024 && now.duration_since(g.1) >= Duration::from_secs(15) {
+                g.0.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(180));
+                g.1 = now;
+            }
+            if g.0.len() >= Self::MAX_OBFS_PEERS && !g.0.contains_key(&addr) {
+                return;
+            }
+            g.0.insert(addr, (now, secret));
+        }
+    }
+}
+
+impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let Some(peer_secret) = self.peer_obfs_secret(&transmit.destination) else {
+            return self.inner.try_send(transmit);
+        };
+        let seg_size = transmit.segment_size.unwrap_or(transmit.contents.len()).max(1);
+        let mut sent_any = false;
+        for chunk in transmit.contents.chunks(seg_size) {
+            let (salt, pad_seed) = self.next_salt_and_seed();
+            let obfs = obfuscate_udp_datagram(&peer_secret, chunk, salt, pad_seed);
+            let single = quinn::udp::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &obfs,
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            match self.inner.try_send(&single) {
+                Ok(()) => sent_any = true,
+                Err(e) if sent_any && e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Partial GSO batch already sent; treat remaining tail as UDP drop for QUIC loss recovery
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        // Drain any spillover datagrams from previous GRO-coalesced obfuscated batch first
+        if let Ok(mut sp) = self.spillover.lock() {
+            if !sp.is_empty() {
+                let mut count = 0usize;
+                let max_slots = bufs.len().min(meta.len());
+                while count < max_slots {
+                    let Some((pkt, m)) = sp.pop_front() else {
+                        break;
+                    };
+                    let copy_len = pkt.len().min(bufs[count].len());
+                    bufs[count][..copy_len].copy_from_slice(&pkt[..copy_len]);
+                    let mut out_meta = m;
+                    out_meta.len = copy_len;
+                    out_meta.stride = copy_len;
+                    meta[count] = out_meta;
+                    count += 1;
+                }
+                if count > 0 {
+                    return std::task::Poll::Ready(Ok(count));
+                }
+            }
+        }
+
+        let n = match self.inner.poll_recv(cx, bufs, meta) {
+            std::task::Poll::Ready(Ok(n)) => n,
+            other => return other,
+        };
+
+        let mut extra_packets: Vec<(Vec<u8>, quinn::udp::RecvMeta)> = Vec::new();
+        for i in 0..n {
+            let m = meta[i];
+            let total_len = m.len.min(bufs[i].len());
+            if total_len == 0 {
+                continue;
+            }
+            let stride = m.stride.max(1);
+            if total_len <= stride {
+                // Single datagram in buffer
+                if let Some((plain, matched_sec)) = self.try_deobfuscate_any(&bufs[i][..total_len]) {
+                    self.mark_peer_obfs(m.addr, matched_sec);
+                    let copy_len = plain.len().min(bufs[i].len());
+                    bufs[i][..copy_len].copy_from_slice(&plain[..copy_len]);
+                    meta[i].len = copy_len;
+                    meta[i].stride = copy_len;
+                } else if self.mode == QuicObfsSocketMode::ClientObfs {
+                    // Drop unauthenticated/non-obfuscated packets on ClientObfs sockets
+                    meta[i].len = 0;
+                    meta[i].stride = 0;
+                }
+            } else {
+                // GRO coalesced multiple datagrams into bufs[i][..total_len]
+                let first_end = stride.min(total_len);
+                if let Some((first_plain, matched_sec)) =
+                    self.try_deobfuscate_any(&bufs[i][..first_end])
+                {
+                    self.mark_peer_obfs(m.addr, matched_sec);
+                    let mut offset = first_end;
+                    while offset < total_len {
+                        let end = (offset + stride).min(total_len);
+                        let seg = &bufs[i][offset..end];
+                        let decoded_opt = try_deobfuscate_udp_datagram(&matched_sec, seg)
+                            .or_else(|| self.try_deobfuscate_any(seg).map(|(p, _)| p));
+                        if let Some(decoded) = decoded_opt {
+                            let mut seg_meta = m;
+                            seg_meta.len = decoded.len();
+                            seg_meta.stride = decoded.len();
+                            extra_packets.push((decoded, seg_meta));
+                        } else if self.mode != QuicObfsSocketMode::ClientObfs {
+                            let mut seg_meta = m;
+                            seg_meta.len = seg.len();
+                            seg_meta.stride = seg.len();
+                            extra_packets.push((seg.to_vec(), seg_meta));
+                        }
+                        offset = end;
+                    }
+                    let copy_len = first_plain.len().min(bufs[i].len());
+                    bufs[i][..copy_len].copy_from_slice(&first_plain[..copy_len]);
+                    meta[i].len = copy_len;
+                    meta[i].stride = copy_len;
+                } else if self.mode == QuicObfsSocketMode::ClientObfs {
+                    meta[i].len = 0;
+                    meta[i].stride = 0;
+                }
+            }
+        }
+
+        if !extra_packets.is_empty() {
+            if let Ok(mut sp) = self.spillover.lock() {
+                for item in extra_packets {
+                    if sp.len() < 128 {
+                        sp.push_back(item);
+                    }
+                }
+            }
+        }
+
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        match self.mode {
+            QuicObfsSocketMode::ClientObfs => 1,
+            QuicObfsSocketMode::Plain | QuicObfsSocketMode::ServerAuto => {
+                self.inner.max_transmit_segments()
+            }
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// Builds a high-throughput QUIC TransportConfig with BBR congestion control,
+/// RFC 8899 Auto-MTU Discovery (DPLPMTUD), GSO/GRO offload, and large datagram/stream windows.
+pub fn build_tuned_quic_transport_config(
+    obfs_enabled: bool,
+    idle_timeout_secs: u64,
+) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.initial_mtu(1200);
+
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    // Safe upper bound that fits inside PPPoE (1492), CGNAT, and mobile links without black-holing
+    // large TLS handshakes (e.g. BattlEye / game anti-cheat updates).
+    mtud.upper_bound(if obfs_enabled { 1350 } else { 1380 });
+    mtud.interval(Duration::from_secs(600));
+    mtud.black_hole_cooldown(Duration::from_secs(10));
+    transport.mtu_discovery_config(Some(mtud));
+
+    // Native GSO segmentation offload accelerates bulk throughput on Linux;
+    // disabled on Windows (avoids NIC/WinTUN UDP_SEND_MSG_SIZE stalls) and client-obfs.
+    transport.enable_segmentation_offload(cfg!(target_os = "linux") && !obfs_enabled);
+
+    transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    transport.stream_receive_window((4 * 1024 * 1024u32).into());
+    transport.receive_window((16 * 1024 * 1024u32).into());
+    transport.send_window(8 * 1024 * 1024);
+    transport.keep_alive_interval(Some(Duration::from_secs(8)));
+    transport.max_concurrent_bidi_streams(256u32.into());
+    transport.max_concurrent_uni_streams(64u32.into());
+    if let Ok(idle) = Duration::from_secs(idle_timeout_secs).try_into() {
+        transport.max_idle_timeout(Some(idle));
+    }
+    transport
+}
+
+pub type BoundQuicSocket = (Arc<dyn quinn::AsyncUdpSocket>, Arc<dyn quinn::Runtime>);
+
+/// Binds a QUIC UDP socket with native GSO/GRO/DF support and optional Salamander obfuscation
+/// backed by a hot-reloadable `ClientSecretStore`.
+pub fn bind_quic_udp_socket_with_store(
+    bind_addr: SocketAddr,
+    secrets: Arc<ClientSecretStore>,
+    mode: QuicObfsSocketMode,
+) -> Result<BoundQuicSocket, String> {
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| "No compatible async runtime found for QUIC".to_string())?;
+    let std_sock = std::net::UdpSocket::bind(bind_addr)
+        .map_err(|e| format!("QUIC UDP bind {} failed: {}", bind_addr, e))?;
+    let inner = runtime
+        .wrap_udp_socket(std_sock)
+        .map_err(|e| format!("QUIC UDP wrap failed: {}", e))?;
+    let sock: Arc<dyn quinn::AsyncUdpSocket> = match mode {
+        QuicObfsSocketMode::Plain => inner,
+        QuicObfsSocketMode::ClientObfs | QuicObfsSocketMode::ServerAuto => {
+            Arc::new(SalamanderUdpSocket::new(inner, secrets, mode))
+        }
+    };
+    Ok((sock, runtime))
+}
+
+/// Binds a QUIC UDP socket with native GSO/GRO/DF support and optional Salamander obfuscation.
+pub fn bind_quic_udp_socket(
+    bind_addr: SocketAddr,
+    secret: [u8; 32],
+    mode: QuicObfsSocketMode,
+) -> Result<BoundQuicSocket, String> {
+    bind_quic_udp_socket_with_store(
+        bind_addr,
+        Arc::new(ClientSecretStore::new(secret, Vec::new())),
+        mode,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// TCP ClientHello Fragmentation Wrapper (DPI SNI-Bypass for TLS 1.3 H2/Split)
+// ---------------------------------------------------------------------------
+
+/// Transparent `TcpStream` wrapper that splits the very first TLS ClientHello write
+/// into small TCP segments (5B record header + 32B chunks with 1ms pacing), then passes
+/// all subsequent reads/writes directly through with zero overhead.
+pub struct FragmentingTcpStream {
+    inner: TcpStream,
+    enabled: bool,
+    chunks_sent: u8,
+    delay: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl FragmentingTcpStream {
+    pub fn new(inner: TcpStream, enabled: bool) -> Self {
+        let _ = inner.set_nodelay(true);
+        Self {
+            inner,
+            enabled,
+            chunks_sent: 0,
+            delay: None,
+        }
+    }
+}
+
+impl AsyncRead for FragmentingTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FragmentingTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if !self.enabled || self.chunks_sent >= 5 {
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+
+        if let Some(sleep) = self.delay.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(()) => self.delay = None,
+            }
+        }
+
+        // Only fragment TLS Handshake records (0x16) on initial ClientHello
+        if self.chunks_sent == 0 && (buf.len() < 40 || buf[0] != 0x16) {
+            self.enabled = false;
+            return Pin::new(&mut self.inner).poll_write(cx, buf);
+        }
+
+        let max_slice = if self.chunks_sent == 0 {
+            5usize
+        } else {
+            36usize
+        };
+        let slice_len = buf.len().min(max_slice);
+        match Pin::new(&mut self.inner).poll_write(cx, &buf[..slice_len]) {
+            std::task::Poll::Ready(Ok(n)) => {
+                self.chunks_sent = self.chunks_sent.saturating_add(1);
+                if self.chunks_sent < 5 && n > 0 {
+                    self.delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(1))));
+                }
+                std::task::Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

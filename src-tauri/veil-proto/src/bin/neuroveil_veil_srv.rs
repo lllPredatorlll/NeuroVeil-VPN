@@ -8,6 +8,23 @@ fn parse_arg(args: &[String], flag: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
+fn parse_args_all(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            let v = args[i + 1].trim().to_string();
+            if !v.is_empty() && !out.contains(&v) {
+                out.push(v);
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
@@ -37,10 +54,12 @@ async fn main() {
              Options:\n\
                --listen <IP:PORT>      Bind address for TCP + UDP (default: 0.0.0.0:443)\n\
                --secret <SECRET>       32-byte base64url master secret (or env VEIL_SECRET)\n\
+               --clients-file <PATH>   Hot-reloaded JSON/text file with per-client PSKs (repeatable; or env VEIL_CLIENTS_FILES)\n\
                --mode <dual|veil|obscure>  Protocol mode (default: dual)\n\
                --sni <HOSTNAME>        Certificate CN / SNI (default: edge.neuroveil.local)\n\
                --cert <PATH>           TLS certificate PEM file (optional; auto self-signed if omitted)\n\
                --key <PATH>            TLS private key PEM file (optional)\n\
+               --facade <URL>          Live reverse-proxy facade URL for anti-probing (e.g. https://neuroveil.net)\n\
                --no-quic               Disable UDP QUIC listener (TCP Stealth/Obscure only)\n\
                --block-ru              Block .ru / .su / .рф destinations server-side\n\
                --allow-private         Allow connecting to private/loopback target IPs (disabled by default)\n\
@@ -79,6 +98,10 @@ async fn main() {
         .unwrap_or_else(|| "edge.neuroveil.local".to_string());
     let cert_pem_path = parse_arg(&args, "--cert").or_else(|| std::env::var("VEIL_CERT").ok());
     let key_pem_path = parse_arg(&args, "--key").or_else(|| std::env::var("VEIL_KEY").ok());
+    let facade_upstream = parse_arg(&args, "--facade")
+        .or_else(|| std::env::var("VEIL_FACADE").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let enable_udp_quic = !has_flag(&args, "--no-quic") && mode != VeilServerMode::ObscureOnly;
     let block_ru = has_flag(&args, "--block-ru")
         || std::env::var("VEIL_BLOCK_RU")
@@ -87,12 +110,24 @@ async fn main() {
     let allow_private_targets = has_flag(&args, "--allow-private");
     let padding = !has_flag(&args, "--no-padding");
 
+    let mut clients_files = parse_args_all(&args, "--clients-file");
+    if let Ok(env_files) = std::env::var("VEIL_CLIENTS_FILES") {
+        for part in env_files.split(|c| c == ',' || c == ';') {
+            let p = part.trim().to_string();
+            if !p.is_empty() && !clients_files.contains(&p) {
+                clients_files.push(p);
+            }
+        }
+    }
+
     let cfg = VeilServerConfig {
         listen_addr,
         secret,
+        clients_files: clients_files.clone(),
         sni: sni.clone(),
         cert_pem_path,
         key_pem_path,
+        facade_upstream: facade_upstream.clone(),
         mode,
         enable_udp_quic,
         block_ru,
@@ -103,8 +138,8 @@ async fn main() {
     match start_veil_server(cfg).await {
         Ok(running) => {
             println!(
-                "[neuroveil-veil-srv] Listening TCP={} UDP={:?} mode={:?} sni={} block_ru={} padding={}",
-                running.tcp_addr, running.udp_addr, mode, sni, block_ru, padding
+                "[neuroveil-veil-srv] Listening TCP={} UDP={:?} mode={:?} sni={} facade={:?} clients_files={:?} block_ru={} padding={}",
+                running.tcp_addr, running.udp_addr, mode, sni, facade_upstream, clients_files, block_ru, padding
             );
             println!("[neuroveil-veil-srv] CERT_SHA256={}", running.cert_sha256);
             wait_for_shutdown_signal().await;

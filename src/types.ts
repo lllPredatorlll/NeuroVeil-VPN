@@ -67,6 +67,7 @@ export interface VpnProfile {
   total_up_bytes?: number;
   total_down_bytes?: number;
   container_id?: string | null;
+  created_at?: string | null;
   multi_group_id?: string | null;
   multi_group_name?: string | null;
   enigma_keybook?: string | null;
@@ -78,6 +79,7 @@ export interface VpnProfile {
   veil_secret?: string | null;
   veil_cert_sha256?: string | null;
   veil_padding?: boolean | null;
+  veil_quic_obfs?: boolean | null;
   veil_auto_fallback?: boolean | null;
   obscure_mode?: "h2" | "split" | string | null;
   obscure_relay_url?: string | null;
@@ -111,9 +113,6 @@ export interface WinpkFilterStatus {
   driver_path: string;
   driver_version?: string;
   engine_mode?: string;
-  proxifyre_found: boolean;
-  proxifyre_path: string;
-  staging_dir: string;
   ready: boolean;
   message: string;
 }
@@ -239,6 +238,9 @@ export interface VpsCredentials {
   deploy_veil?: boolean;
   veil_port?: number;
   veil_sni?: string;
+  veil_domain?: string;
+  veil_facade_url?: string;
+  veil_quic_obfs?: boolean;
   deploy_obscure?: boolean;
   obscure_port?: number;
   obscure_sni?: string;
@@ -258,94 +260,6 @@ export interface VpsCredentials {
   disable_ssh_password_auth?: boolean;
   disable_qemu_agent?: boolean;
   ssh_proxy: string;
-}
-
-export interface BridgePairPreset {
-  id: string;
-  name: string;
-  entry_profile_id: string;
-  exit_profile_id: string;
-}
-
-export interface BridgeClientConfig {
-  id: string;
-  name: string;
-  protocol: string;
-  entry_host: string;
-  entry_ssh_port: number;
-  entry_username: string;
-  listen_port: number;
-  exit_profile_id: string;
-  exit_profile_name: string;
-  exit_server: string;
-  exit_protocol: string;
-  config_format: string;
-  config_text: string;
-  uri: string;
-  service_name: string;
-  runtime: string;
-  created_at: string;
-}
-
-export interface CreateBridgeClientRequest {
-  name: string;
-  protocol: string;
-  entry_host: string;
-  entry_ssh_port: number;
-  entry_username: string;
-  entry_password: string;
-  exit_profile_id: string;
-  custom_port: number;
-  reality_sni: string;
-}
-
-export interface DeleteBridgeClientRequest {
-  config_id: string;
-  remove_from_server: boolean;
-  entry_password: string;
-}
-
-export interface BridgeConfig {
-  enabled: boolean;
-  entry_profile_id?: string | null;
-  exit_profile_id?: string | null;
-  saved_pairs: BridgePairPreset[];
-  client_configs?: BridgeClientConfig[];
-  last_entry_host?: string | null;
-  last_entry_ssh_port?: number | null;
-  last_entry_username?: string | null;
-  last_entry_protocol?: string | null;
-  last_exit_host?: string | null;
-  last_exit_ssh_port?: number | null;
-  last_exit_username?: string | null;
-  last_exit_protocol?: string | null;
-}
-
-export interface BridgePairDeployRequest {
-  pair_name: string;
-  entry_host: string;
-  entry_ssh_port: number;
-  entry_username: string;
-  entry_password: string;
-  entry_protocol: string;
-  exit_host: string;
-  exit_ssh_port: number;
-  exit_username: string;
-  exit_password: string;
-  exit_protocol: string;
-  save_pair_preset: boolean;
-  auto_connect_after_deploy: boolean;
-}
-
-export interface BridgePairDeployResult {
-  success: boolean;
-  message: string;
-  entry_profile: VpnProfile;
-  exit_profile: VpnProfile;
-  saved_pair?: BridgePairPreset | null;
-  entry_new_ssh_port?: number | null;
-  exit_new_ssh_port?: number | null;
-  auto_connected: boolean;
 }
 
 export interface AppPersistentState {
@@ -372,7 +286,6 @@ export interface AppPersistentState {
   sidebar_expanded?: boolean;
   window_scale?: number;
   passive_telemetry_enabled?: boolean;
-  bridge?: BridgeConfig;
   premium?: PremiumSubscriptionState;
 }
 
@@ -393,18 +306,11 @@ export interface VpnStatus {
   logs: string[];
   active_port?: number | null;
   active_listen_port?: number | null;
-  port_hunting_status?: string | null;
   is_handshaking?: boolean;
   handshake_status?: string | null;
   is_connecting?: boolean;
   enigma_rotor_info?: string | null;
   veil_transport_info?: string | null;
-  bridge_active?: boolean;
-  bridge_entry_profile_id?: string | null;
-  bridge_entry_name?: string | null;
-  bridge_exit_name?: string | null;
-  bridge_entry_protocol?: string | null;
-  bridge_exit_protocol?: string | null;
 }
 
 export interface PortProbeResult {
@@ -810,6 +716,8 @@ export interface PremiumSubscriptionEntry {
   used_devices: number;
   devices: PremiumDeviceInfo[];
   last_sync_at: string;
+  is_trial?: boolean;
+  remaining_sec?: number;
   servers: PremiumServerPublic[];
   safe_profiles: PremiumProfileSafeView[];
 }
@@ -834,6 +742,11 @@ export interface PremiumSubscriptionState {
   plans: PremiumPlan[];
   servers: PremiumServerPublic[];
   safe_profiles: PremiumProfileSafeView[];
+  is_trial?: boolean;
+  remaining_sec?: number;
+  trial_used?: boolean;
+  trial_enabled?: boolean;
+  trial_duration_minutes?: number;
   subscriptions?: PremiumSubscriptionEntry[];
 }
 

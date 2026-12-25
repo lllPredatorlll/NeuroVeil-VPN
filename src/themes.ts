@@ -18,17 +18,7 @@ export interface ThemeVars {
 }
 
 export interface ThemeStyles {
-  appBg: string;
-  sidebarBg: string;
-  topbarBg: string;
-  cardBg: string;
-  cardBorder: string;
-  cardAltBg: string;
   accentText: string;
-  accentGlow: string;
-  buttonPrimary: string;
-  activeNavGradient: string;
-  brandGlow: string;
 }
 
 export interface Theme {
@@ -48,22 +38,9 @@ export interface Theme {
   styles: ThemeStyles;
 }
 
-function buildStyles(vars: ThemeVars, isLight?: boolean): ThemeStyles {
+function buildStyles(isLight: boolean): ThemeStyles {
   return {
-    appBg: vars.bgApp,
-    sidebarBg: vars.bgSidebar,
-    topbarBg: vars.bgSidebar,
-    cardBg: vars.bgCard,
-    cardBorder: vars.borderCard,
-    cardAltBg: vars.bgCardAlt,
-    accentText: "text-cyan-400",
-    accentGlow: "shadow-cyan-500/25",
-    buttonPrimary: isLight
-      ? "bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 !text-white font-semibold shadow-md"
-      : "bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white shadow-lg",
-    activeNavGradient:
-      "bg-gradient-to-r from-cyan-500/20 to-indigo-500/10 text-cyan-300 border border-cyan-500/30 shadow-sm",
-    brandGlow: "shadow-cyan-500/20 border-cyan-500/40",
+    accentText: isLight ? "text-sky-600" : "text-cyan-400",
   };
 }
 
@@ -86,7 +63,7 @@ function createTheme(
     isAcrylic,
     preview,
     vars,
-    styles: buildStyles(vars, isLight),
+    styles: buildStyles(isLight),
   };
 }
 

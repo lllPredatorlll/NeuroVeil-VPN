@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "neuroveil-vpn-v2"
-version = "2.4.4"
+version = "2.4.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2718,7 +2718,6 @@ dependencies = [
  "ring",
  "russh",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "tauri",
@@ -5404,10 +5403,10 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
- "rustls-pki-types",
  "tokio",
  "tokio-rustls",
  "url",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]

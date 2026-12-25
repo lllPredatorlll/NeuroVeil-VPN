@@ -4,14 +4,14 @@
 //! `WinpkFilter` kernel driver (`ndisrd.sys`).
 
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::process::Command;
 
 use crate::models::RoutingConfig;
-use crate::singbox::get_app_data_dir;
 use crate::winpkfilter_engine::{start_native_engine, NativeEngineHandle};
 
 #[cfg(target_os = "windows")]
@@ -43,9 +43,6 @@ pub struct WinpkFilterStatus {
     pub driver_path: String,
     pub driver_version: String,
     pub engine_mode: String,
-    pub proxifyre_found: bool,
-    pub proxifyre_path: String,
-    pub staging_dir: String,
     pub ready: bool,
     pub message: String,
 }
@@ -73,10 +70,6 @@ impl WinpkFilterHandle {
             e.stop();
         }
     }
-}
-
-pub fn get_proxifyre_staging_dir() -> PathBuf {
-    get_app_data_dir().join("bin").join("winpkfilter")
 }
 
 fn check_ndisrd_driver() -> (bool, bool, String, String) {
@@ -107,11 +100,9 @@ fn check_ndisrd_driver() -> (bool, bool, String, String) {
             .output()
         {
             if output.status.success() {
+                scm_installed = true;
                 let text = String::from_utf8_lossy(&output.stdout).to_ascii_uppercase();
-                if text.contains("SERVICE_NAME") || text.contains("STATE") {
-                    scm_installed = true;
-                }
-                if text.contains("RUNNING") {
+                if text.contains("RUNNING") || text.contains(": 4 ") {
                     scm_running = true;
                 }
             }
@@ -134,18 +125,16 @@ fn check_ndisrd_driver() -> (bool, bool, String, String) {
 }
 
 pub fn check_winpkfilter_status() -> WinpkFilterStatus {
-    let staging_dir = get_proxifyre_staging_dir();
-    let staging_str = staging_dir.to_string_lossy().to_string();
     let (driver_installed, driver_running, driver_path, driver_version) = check_ndisrd_driver();
 
     let ready = driver_installed;
     let message = match (driver_installed, driver_running, !driver_version.is_empty()) {
         (true, true, true) => format!(
-            "Драйвер WinpkFilter (ndisrd.sys) активен (версия {}), встроенный движок Rust готов к работе (без ProxiFyre).",
+            "Драйвер WinpkFilter (ndisrd.sys) активен (версия {}), встроенный движок Rust готов к работе.",
             driver_version
         ),
         (true, true, false) => {
-            "Драйвер WinpkFilter (ndisrd.sys) активен. Встроенный движок Rust готов к перехвату выбранных приложений (без ProxiFyre).".to_string()
+            "Драйвер WinpkFilter (ndisrd.sys) активен. Встроенный движок Rust готов к перехвату выбранных приложений.".to_string()
         }
         (true, false, _) => {
             "Драйвер WinpkFilter (ndisrd.sys) установлен. При подключении NeuroVeil запустит встроенный движок Rust (нужны права администратора).".to_string()
@@ -161,10 +150,6 @@ pub fn check_winpkfilter_status() -> WinpkFilterStatus {
         driver_path,
         driver_version,
         engine_mode: "builtin-rust".to_string(),
-        // Kept for backward compatibility with existing UI fields (no longer required)
-        proxifyre_found: true,
-        proxifyre_path: "Встроенный движок NeuroVeil (Rust)".to_string(),
-        staging_dir: staging_str,
         ready,
         message,
     }
@@ -356,8 +341,9 @@ where
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("Windows.Packet.Filter.x64.msi");
-        let dest_path = std::env::temp_dir().join(safe_name);
-        let tmp_path = dest_path.with_extension("msi.part");
+        let unique_id = uuid::Uuid::new_v4().simple().to_string();
+        let dest_path = std::env::temp_dir().join(format!("nv_wpf_{}_{}", &unique_id[..12], safe_name));
+        let tmp_path = std::env::temp_dir().join(format!("nv_wpf_{}.part", unique_id));
 
         on_progress(WinpkFilterDownloadProgress {
             phase: "downloading".to_string(),
@@ -411,11 +397,11 @@ where
             hasher.update(&buf[..n]);
             downloaded += n as u64;
 
-            let pct = if total > 0 {
-                ((downloaded.saturating_mul(100)) / total).min(100) as u8
-            } else {
-                0
-            };
+            let pct = downloaded
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100) as u8;
             if pct >= last_pct.saturating_add(5) || (total > 0 && downloaded >= total) {
                 last_pct = pct;
                 on_progress(WinpkFilterDownloadProgress {
@@ -460,6 +446,25 @@ where
                 ));
             }
             sha256_verified = true;
+        } else {
+            // Fallback integrity check: verify valid Windows Authenticode signature AND NT Kernel publisher
+            let sig_out = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$s = Get-AuthenticodeSignature -LiteralPath $env:NV_WPF_MSI; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'NT Kernel') { 'OK' }",
+                ])
+                .env("NV_WPF_MSI", &tmp_path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let sig_valid = sig_out
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "OK")
+                .unwrap_or(false);
+            if !sig_valid {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err("Не удалось подтвердить целостность установщика WinpkFilter (отсутствует SHA-256 и цифровая подпись Authenticode не прошла проверку).".to_string());
+            }
         }
 
         if dest_path.exists() {

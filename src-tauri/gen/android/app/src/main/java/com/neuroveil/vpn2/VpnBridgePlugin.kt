@@ -662,5 +662,17 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
             put("content", text)
         })
     }
+
+    @Command
+    fun getDeviceAndroidId(invoke: Invoke) {
+        val androidId = runCatching {
+            Settings.Secure.getString(activity.contentResolver, Settings.Secure.ANDROID_ID)
+                ?.trim()
+                .orEmpty()
+        }.getOrDefault("")
+        invoke.resolve(JSObject().apply {
+            put("androidId", androidId)
+        })
+    }
 }
 

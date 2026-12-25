@@ -383,17 +383,22 @@ pub fn resolve_dual_stack_addr(host: &str, port: u16) -> Result<SocketAddr, Stri
         .ok_or_else(|| format!("Не найден IPv4/IPv6-адрес для {}", clean))
 }
 
-fn build_tls_connector(enable_sni: bool) -> TlsConnector {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let algs = provider.signature_verification_algorithms;
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("rustls protocol versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier { algs }))
-        .with_no_client_auth();
-    cfg.enable_sni = enable_sni;
+fn build_tls_connector(enable_sni: bool, use_webpki: bool) -> TlsConnector {
+    let mut cfg = if use_webpki {
+        veil_proto::veil_core::build_webpki_client_tls_config(&[b"http/1.1"])
+            .expect("rustls WebPKI config")
+    } else {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algs = provider.signature_verification_algorithms;
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("rustls protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier { algs }))
+            .with_no_client_auth()
+    };
+    cfg.enable_sni = enable_sni || use_webpki;
     cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     TlsConnector::from(Arc::new(cfg))
@@ -414,8 +419,9 @@ struct HydraTlsDialer {
 impl HydraTlsDialer {
     fn new(force_sni: bool) -> Self {
         Self {
-            conn_sni: build_tls_connector(true),
-            conn_no_sni: build_tls_connector(false),
+            // Domain HTTPS relays (force_sni == true) verify against Mozilla WebPKI roots
+            conn_sni: build_tls_connector(true, force_sni),
+            conn_no_sni: build_tls_connector(false, false),
             mode: Arc::new(std::sync::atomic::AtomicU8::new(if force_sni {
                 TLS_MODE_WITH_SNI
             } else {

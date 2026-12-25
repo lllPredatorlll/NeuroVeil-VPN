@@ -2,6 +2,104 @@
   const STORAGE_KEY = "neuroveil_site_lang";
   const GITHUB_LATEST_API = "https://api.github.com/repos/lllPredatorlll/NeuroVeil-VPN/releases/latest";
 
+  let currentLang = "ru";
+  let activePreviewKey = "gaming";
+
+  const previewPresets = {
+    gaming: {
+      ru: {
+        name: "Игры и Discord",
+        transport: "Discord и браузер через VPN • игры идут напрямую",
+        ping: "+0 мс",
+        pingLabel: "к пингу игр",
+        mode: "По программам",
+        shield: "Включена",
+        facade: "Напрямую"
+      },
+      en: {
+        name: "Gaming & Discord",
+        transport: "Discord & browser via VPN • games stay direct",
+        ping: "+0 ms",
+        pingLabel: "game ping",
+        mode: "Per-App",
+        shield: "Active",
+        facade: "Direct"
+      },
+      border: "rgba(16, 185, 129, 0.30)",
+      glow: "radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.16), rgba(14, 165, 233, 0.04) 65%, transparent)",
+      accent: "#34d399"
+    },
+    streaming: {
+      ru: {
+        name: "Видео и браузер",
+        transport: "Высокая скорость для 4K-видео и сайтов",
+        ping: "28 мс",
+        pingLabel: "отклик",
+        mode: "Умный выбор",
+        shield: "Маскировка",
+        facade: "Авто"
+      },
+      en: {
+        name: "Video & Browsing",
+        transport: "High speed for 4K streaming and everyday web",
+        ping: "28 ms",
+        pingLabel: "latency",
+        mode: "Smart Auto",
+        shield: "Stealth",
+        facade: "Auto"
+      },
+      border: "rgba(14, 165, 233, 0.30)",
+      glow: "radial-gradient(circle at 50% 0%, rgba(14, 165, 233, 0.17), rgba(139, 92, 246, 0.04) 65%, transparent)",
+      accent: "#38bdf8"
+    },
+    strict: {
+      ru: {
+        name: "Сложные сети и Wi-Fi",
+        transport: "Усиленная маскировка там, где обычный VPN не работает",
+        ping: "34 мс",
+        pingLabel: "отклик",
+        mode: "Невидимый",
+        shield: "Усиленный",
+        facade: "HTTPS"
+      },
+      en: {
+        name: "Restricted Networks",
+        transport: "Enhanced stealth where standard VPNs get blocked",
+        ping: "34 ms",
+        pingLabel: "latency",
+        mode: "Stealth",
+        shield: "Enhanced",
+        facade: "HTTPS"
+      },
+      border: "rgba(139, 92, 246, 0.32)",
+      glow: "radial-gradient(circle at 50% 0%, rgba(139, 92, 246, 0.17), rgba(14, 165, 233, 0.04) 65%, transparent)",
+      accent: "#c4b5fd"
+    },
+    full: {
+      ru: {
+        name: "Защита всего устройства",
+        transport: "Весь трафик зашифрован • местные сервисы работают без сбоев",
+        ping: "31 мс",
+        pingLabel: "отклик",
+        mode: "Вся система",
+        shield: "Kill Switch",
+        facade: "Без утечек"
+      },
+      en: {
+        name: "Full Device Shield",
+        transport: "All traffic encrypted • local services stay accessible",
+        ping: "31 ms",
+        pingLabel: "latency",
+        mode: "System-Wide",
+        shield: "Kill Switch",
+        facade: "No Leaks"
+      },
+      border: "rgba(245, 158, 11, 0.30)",
+      glow: "radial-gradient(circle at 50% 0%, rgba(245, 158, 11, 0.15), rgba(16, 185, 129, 0.04) 65%, transparent)",
+      accent: "#fbbf24"
+    }
+  };
+
   function detectInitialLang() {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -11,7 +109,39 @@
     return browser.startsWith("ru") || browser.startsWith("uk") || browser.startsWith("be") ? "ru" : "en";
   }
 
+  function renderPreview(key) {
+    const preset = previewPresets[key];
+    if (!preset) return;
+    activePreviewKey = key;
+
+    const copy = preset[currentLang] || preset.ru;
+    const box = document.getElementById("previewBox");
+    const elName = document.getElementById("previewProtoName");
+    const elTransport = document.getElementById("previewProtoTransport");
+    const elPing = document.getElementById("previewPing");
+    const elPingLabel = document.getElementById("previewPingLabel");
+    const elMode = document.getElementById("previewMode");
+    const elShield = document.getElementById("previewShield");
+    const elFacade = document.getElementById("previewFacade");
+
+    if (elName) elName.textContent = copy.name;
+    if (elTransport) elTransport.textContent = copy.transport;
+    if (elPing) {
+      elPing.textContent = copy.ping;
+      elPing.style.color = preset.accent;
+    }
+    if (elPingLabel) elPingLabel.textContent = copy.pingLabel;
+    if (elMode) elMode.textContent = copy.mode;
+    if (elShield) elShield.textContent = copy.shield;
+    if (elFacade) elFacade.textContent = copy.facade;
+    if (box) {
+      box.style.borderColor = preset.border;
+      box.style.background = preset.glow;
+    }
+  }
+
   function applyLang(lang) {
+    currentLang = lang;
     document.documentElement.lang = lang;
     try {
       localStorage.setItem(STORAGE_KEY, lang);
@@ -22,19 +152,36 @@
     });
 
     const page = document.body.getAttribute("data-page") || "home";
-    if (page === "privacy") {
-      document.title = lang === "en"
-        ? "Privacy Policy — NeuroVeil VPN"
-        : "Политика конфиденциальности — NeuroVeil VPN";
-    } else if (page === "architecture") {
-      document.title = lang === "en"
-        ? "Architecture & Technology — NeuroVeil VPN"
-        : "Архитектура и технологии — NeuroVeil VPN";
-    } else {
-      document.title = lang === "en"
-        ? "NeuroVeil VPN — Next-Gen Cross-Platform VPN Client"
-        : "NeuroVeil VPN — Кроссплатформенный VPN-клиент нового поколения";
-    }
+    const titles = {
+      home: {
+        ru: "NeuroVeil VPN — Быстрый и простой VPN для Windows и Android",
+        en: "NeuroVeil VPN — Fast & Simple VPN for Windows and Android"
+      },
+      protocols: {
+        ru: "Протоколы связи и обхода DPI — NeuroVeil VPN",
+        en: "VPN & DPI-Bypass Protocols — NeuroVeil VPN"
+      },
+      modes: {
+        ru: "Режимы работы и раздельное туннелирование — NeuroVeil VPN",
+        en: "Capture Modes & Split Tunneling — NeuroVeil VPN"
+      },
+      vps: {
+        ru: "Собственный VPS-сервер в 1 клик — NeuroVeil VPN",
+        en: "1-Click Self-Hosted VPS — NeuroVeil VPN"
+      },
+      architecture: {
+        ru: "Архитектура и технологии — NeuroVeil VPN",
+        en: "Architecture & Technology — NeuroVeil VPN"
+      },
+      privacy: {
+        ru: "Политика конфиденциальности — NeuroVeil VPN",
+        en: "Privacy Policy — NeuroVeil VPN"
+      }
+    };
+    const titlePair = titles[page] || titles.home;
+    document.title = titlePair[lang] || titlePair.ru;
+
+    renderPreview(activePreviewKey);
   }
 
   function initLangSwitch() {
@@ -69,85 +216,18 @@
     const tabs = document.querySelectorAll("[data-preview]");
     if (!tabs.length) return;
 
-    const presets = {
-      veil: {
-        name: "Veil Hybrid",
-        transport: "QUIC/H3 BBR + TLS 1.3 H2 Fallback",
-        ping: "28 ms",
-        mode: "Per-App",
-        shield: "HMAC + Pad",
-        facade: "HTTPS 443",
-        border: "rgba(16, 185, 129, 0.28)",
-        glow: "radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.16), rgba(14, 165, 233, 0.04) 65%, transparent)",
-        accent: "#34d399"
-      },
-      obscure: {
-        name: "Obscure Stealth",
-        transport: "TLS 1.3 Split-HTTP (<10 KB) • CDN",
-        ping: "34 ms",
-        mode: "CDN Relay",
-        shield: "DPI Split",
-        facade: "Cloudflare",
-        border: "rgba(14, 165, 233, 0.30)",
-        glow: "radial-gradient(circle at 50% 0%, rgba(14, 165, 233, 0.17), rgba(139, 92, 246, 0.04) 65%, transparent)",
-        accent: "#38bdf8"
-      },
-      hydra: {
-        name: "Enigma v2 Hydra",
-        transport: "Multi-Port TLS 1.3 / HTTP2 Pool",
-        ping: "31 ms",
-        mode: "6 Ports",
-        shield: "Rotation",
-        facade: "HTTP Relay",
-        border: "rgba(139, 92, 246, 0.32)",
-        glow: "radial-gradient(circle at 50% 0%, rgba(139, 92, 246, 0.17), rgba(14, 165, 233, 0.04) 65%, transparent)",
-        accent: "#c4b5fd"
-      },
-      awg: {
-        name: "AWG + VLESS Reality",
-        transport: "AmneziaWG Detour → TLS 1.3 Vision",
-        ping: "37 ms",
-        mode: "2-Layer",
-        shield: "uTLS + HPK",
-        facade: "Chrome TLS",
-        border: "rgba(245, 158, 11, 0.30)",
-        glow: "radial-gradient(circle at 50% 0%, rgba(245, 158, 11, 0.15), rgba(16, 185, 129, 0.04) 65%, transparent)",
-        accent: "#fbbf24"
-      }
-    };
-
-    const box = document.getElementById("previewBox");
-    const elName = document.getElementById("previewProtoName");
-    const elTransport = document.getElementById("previewProtoTransport");
-    const elPing = document.getElementById("previewPing");
-    const elMode = document.getElementById("previewMode");
-    const elShield = document.getElementById("previewShield");
-    const elFacade = document.getElementById("previewFacade");
-
     tabs.forEach((tab) => {
       tab.addEventListener("click", () => {
         const key = tab.getAttribute("data-preview");
-        const data = presets[key];
-        if (!data) return;
+        if (!previewPresets[key]) return;
 
         tabs.forEach((t) => t.classList.remove("active"));
         tab.classList.add("active");
-
-        if (elName) elName.textContent = data.name;
-        if (elTransport) elTransport.textContent = data.transport;
-        if (elPing) {
-          elPing.textContent = data.ping;
-          elPing.style.color = data.accent;
-        }
-        if (elMode) elMode.textContent = data.mode;
-        if (elShield) elShield.textContent = data.shield;
-        if (elFacade) elFacade.textContent = data.facade;
-        if (box) {
-          box.style.borderColor = data.border;
-          box.style.background = data.glow;
-        }
+        renderPreview(key);
       });
     });
+
+    renderPreview(activePreviewKey);
   }
 
   function formatBytes(bytes) {
@@ -178,26 +258,33 @@
 
       const dateEl = document.getElementById("releaseDateText");
       if (dateEl && release.published_at) {
-        const dateStr = new Date(release.published_at).toISOString().slice(0, 10);
-        dateEl.textContent = `GitHub Releases • ${dateStr} • Windows x64 & Android ARM64`;
+        const parsedDate = new Date(release.published_at);
+        if (!Number.isNaN(parsedDate.getTime())) {
+          const dateStr = parsedDate.toISOString().slice(0, 10);
+          dateEl.textContent = `GitHub Releases • ${dateStr} • Windows & Android`;
+        }
       }
+
+      const isSafeGithubDownloadUrl = (u) =>
+        typeof u === "string" &&
+        u.startsWith("https://github.com/lllPredatorlll/NeuroVeil-VPN/releases/download/");
 
       const assets = Array.isArray(release.assets) ? release.assets : [];
       const winSetup = assets.find((a) => /setup\.exe$/i.test(a.name || ""));
       const winPortable = assets.find((a) => /^neuroveil\.exe$/i.test(a.name || "") || /portable.*\.(zip|exe)$/i.test(a.name || ""));
       const androidApk = assets.find((a) => /\.apk$/i.test(a.name || ""));
 
-      if (winSetup && dlWinSetup) {
+      if (winSetup && dlWinSetup && isSafeGithubDownloadUrl(winSetup.browser_download_url)) {
         dlWinSetup.href = winSetup.browser_download_url;
         const meta = document.getElementById("dlWinSetupMeta");
         if (meta) meta.textContent = `${winSetup.name} (${formatBytes(winSetup.size)})`;
       }
-      if (winPortable && dlWinPortable) {
+      if (winPortable && dlWinPortable && isSafeGithubDownloadUrl(winPortable.browser_download_url)) {
         dlWinPortable.href = winPortable.browser_download_url;
         const meta = document.getElementById("dlWinPortableMeta");
         if (meta) meta.textContent = `${winPortable.name} (${formatBytes(winPortable.size)})`;
       }
-      if (androidApk && dlAndroid) {
+      if (androidApk && dlAndroid && isSafeGithubDownloadUrl(androidApk.browser_download_url)) {
         dlAndroid.href = androidApk.browser_download_url;
         const meta = document.getElementById("dlAndroidMeta");
         if (meta) meta.textContent = `${androidApk.name} (${formatBytes(androidApk.size)})`;

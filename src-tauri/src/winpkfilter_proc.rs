@@ -114,11 +114,11 @@ impl MatchRule {
             }
             let lower = cleaned.to_ascii_lowercase().replace('/', "\\");
             if lower.contains('\\') {
-                paths_lower.insert(lower.clone());
+                // Full path rule matches strictly by full path (avoid over-matching unrelated binaries with the same basename)
                 if let Some(base) = Path::new(cleaned).file_name().and_then(|s| s.to_str()) {
                     let b = base.to_ascii_lowercase();
                     if !is_never_match_exe(&b) {
-                        names_lower.insert(b);
+                        paths_lower.insert(lower);
                     }
                 }
             } else {
@@ -201,11 +201,15 @@ pub struct ProcessSocketMapper {
     last_tcp_refresh: Instant,
     last_udp_refresh: Instant,
     last_pid_refresh: Instant,
+    last_core_pid_refresh: Instant,
 }
 
 impl ProcessSocketMapper {
     pub fn new(raw_entries: &[String], include_children: bool) -> Self {
-        let past = Instant::now() - Duration::from_secs(10);
+        // Use checked_sub so autostart within <10s of Windows boot never panics with Instant underflow
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
         Self {
             rule: MatchRule::from_entries(raw_entries),
             include_children,
@@ -220,6 +224,7 @@ impl ProcessSocketMapper {
             last_tcp_refresh: past,
             last_udp_refresh: past,
             last_pid_refresh: past,
+            last_core_pid_refresh: past,
         }
     }
 
@@ -340,8 +345,9 @@ impl ProcessSocketMapper {
         if pid == self.self_pid {
             return true;
         }
-        if self.last_pid_refresh.elapsed() >= Duration::from_secs(5) {
+        if self.last_core_pid_refresh.elapsed() >= Duration::from_secs(5) {
             self.pid_core_cache.clear();
+            self.last_core_pid_refresh = Instant::now();
         }
         if let Some(&cached) = self.pid_core_cache.get(&pid) {
             return cached;
@@ -363,7 +369,6 @@ impl ProcessSocketMapper {
 
     #[cfg(target_os = "windows")]
     fn pid_query_exe_name(pid: u32) -> Option<String> {
-        use std::ffi::c_void;
         let h = unsafe { win32::OpenProcess(win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
             return None;
@@ -371,7 +376,7 @@ impl ProcessSocketMapper {
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
         let ok = unsafe {
-            win32::QueryFullProcessImageNameW(h as *mut c_void, 0, buf.as_mut_ptr(), &mut len)
+            win32::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len)
         };
         unsafe {
             win32::CloseHandle(h);
@@ -436,14 +441,13 @@ impl ProcessSocketMapper {
 
     #[cfg(target_os = "windows")]
     fn pid_direct_match(rule: &MatchRule, pid: u32) -> bool {
-        use std::ffi::c_void;
         let h = unsafe { win32::OpenProcess(win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
             return false;
         }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let ok = unsafe { win32::QueryFullProcessImageNameW(h as *mut c_void, 0, buf.as_mut_ptr(), &mut len) };
+        let ok = unsafe { win32::QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
         unsafe {
             win32::CloseHandle(h);
         }
@@ -493,6 +497,7 @@ impl ProcessSocketMapper {
 
     #[cfg(target_os = "windows")]
     fn refresh_tcp_table(&mut self) {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
         self.last_tcp_refresh = Instant::now();
         let mut size: u32 = 0;
         let _ = unsafe {
@@ -508,19 +513,30 @@ impl ProcessSocketMapper {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u8; size as usize + 4096];
-        size = buf.len() as u32;
-        let res = unsafe {
-            win32::GetExtendedTcpTable(
-                buf.as_mut_ptr(),
-                &mut size,
-                0,
-                win32::AF_INET,
-                win32::TCP_TABLE_OWNER_PID_ALL as i32,
-                0,
-            )
-        };
-        if res != 0 {
+        let mut buf = Vec::new();
+        let mut ok = false;
+        for _ in 0..3 {
+            buf.resize((size as usize).saturating_add(4096), 0);
+            size = buf.len() as u32;
+            let res = unsafe {
+                win32::GetExtendedTcpTable(
+                    buf.as_mut_ptr(),
+                    &mut size,
+                    0,
+                    win32::AF_INET,
+                    win32::TCP_TABLE_OWNER_PID_ALL as i32,
+                    0,
+                )
+            };
+            if res == 0 {
+                ok = true;
+                break;
+            }
+            if res != ERROR_INSUFFICIENT_BUFFER {
+                return;
+            }
+        }
+        if !ok {
             return;
         }
 
@@ -534,7 +550,7 @@ impl ProcessSocketMapper {
         let rows_ptr = buf.as_ptr().wrapping_add(4) as *const win32::MibTcpRowOwnerPid;
         let max_rows = (buf.len().saturating_sub(4)) / row_size;
         for i in 0..count.min(max_rows) {
-            let row = unsafe { *rows_ptr.add(i) };
+            let row = unsafe { std::ptr::read_unaligned(rows_ptr.add(i)) };
             // Port is stored in network byte order in the low 16 bits
             let port = u16::from_be((row.local_port & 0xFFFF) as u16);
             self.tcp_by_ip_port
@@ -551,6 +567,7 @@ impl ProcessSocketMapper {
     #[cfg(target_os = "windows")]
     fn refresh_udp_table(&mut self) {
         use std::ffi::c_void;
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
         self.last_udp_refresh = Instant::now();
         let mut size: u32 = 0;
         let _ = unsafe {
@@ -566,19 +583,30 @@ impl ProcessSocketMapper {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u8; size as usize + 4096];
-        size = buf.len() as u32;
-        let res = unsafe {
-            win32::GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut c_void,
-                &mut size,
-                0,
-                win32::AF_INET,
-                win32::UDP_TABLE_OWNER_PID,
-                0,
-            )
-        };
-        if res != 0 {
+        let mut buf = Vec::new();
+        let mut ok = false;
+        for _ in 0..3 {
+            buf.resize((size as usize).saturating_add(4096), 0);
+            size = buf.len() as u32;
+            let res = unsafe {
+                win32::GetExtendedUdpTable(
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut size,
+                    0,
+                    win32::AF_INET,
+                    win32::UDP_TABLE_OWNER_PID,
+                    0,
+                )
+            };
+            if res == 0 {
+                ok = true;
+                break;
+            }
+            if res != ERROR_INSUFFICIENT_BUFFER {
+                return;
+            }
+        }
+        if !ok {
             return;
         }
 
@@ -592,7 +620,7 @@ impl ProcessSocketMapper {
         let rows_ptr = buf.as_ptr().wrapping_add(4) as *const win32::MibUdpRowOwnerPid;
         let max_rows = (buf.len().saturating_sub(4)) / row_size;
         for i in 0..count.min(max_rows) {
-            let row = unsafe { *rows_ptr.add(i) };
+            let row = unsafe { std::ptr::read_unaligned(rows_ptr.add(i)) };
             let port = u16::from_be((row.local_port & 0xFFFF) as u16);
             self.udp_by_ip_port
                 .insert((row.local_addr, port), row.owning_pid);

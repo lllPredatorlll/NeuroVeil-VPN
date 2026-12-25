@@ -1,12 +1,12 @@
 use crate::models::{
     format_host_port, is_hydra_protocol, is_obscure_protocol, is_veil_family_protocol,
-    is_veil_protocol, strip_ip_brackets, BridgeClientConfig, CreateBridgeClientRequest,
+    is_veil_protocol, strip_ip_brackets,
     DeployResult, GeneratedSshKeyPair, VpnProfile, VpsAdminState, VpsConsoleExecResult,
     VpsContainerInfo, VpsCredentials, VpsLiveProfileStat, VpsLiveProfileTarget,
     VpsMultiProtocolGroup, VpsSshKeyInfo, VpsSshLoginEntry, VpsTrafficFilterCheckResult,
     VpsTrafficFilterConfig, VpsTrafficFilterStatus,
 };
-use crate::singbox::{build_awg_conf, build_bridge_exit_nodes, build_profile_uri, urlencoding};
+use crate::singbox::build_profile_uri;
 use base64::Engine as _;
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{self as russh_keys, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
@@ -214,7 +214,7 @@ const VEIL_PROTO_BIN_RS: &str = include_str!("../veil-proto/src/bin/neuroveil_ve
 
 fn build_veil_server_quick_install_cmd() -> &'static str {
     r#"set -e
-if [ -x /usr/local/bin/neuroveil-veil-srv ] && /usr/local/bin/neuroveil-veil-srv --help >/dev/null 2>&1; then
+if [ -x /usr/local/bin/neuroveil-veil-srv ] && /usr/local/bin/neuroveil-veil-srv --help 2>&1 | grep -q -- '--facade'; then
     echo "VEIL_SRV_READY"
     exit 0
 fi
@@ -230,7 +230,7 @@ if [ -n "$BIN_NAME" ]; then
     DL_URL="https://github.com/lllPredatorlll/NeuroVeil-VPN/releases/latest/download/$BIN_NAME"
     if curl -fsSL --connect-timeout 10 --max-time 60 "$DL_URL" -o /usr/local/bin/neuroveil-veil-srv.tmp 2>/dev/null; then
         chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
-        if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
+        if /usr/local/bin/neuroveil-veil-srv.tmp --help 2>&1 | grep -q -- '--facade'; then
             mv -f /usr/local/bin/neuroveil-veil-srv.tmp /usr/local/bin/neuroveil-veil-srv
             echo "VEIL_SRV_READY"
             exit 0
@@ -356,13 +356,182 @@ fn sanitize_safe_sni(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn sanitize_systemd_label(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() && *c != '"' && *c != '\'' && *c != '`')
-        .take(128)
-        .collect::<String>()
-        .trim()
-        .to_string()
+fn sanitize_safe_domain_opt(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let stripped = raw
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+        .take(253)
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '-').to_ascii_lowercase();
+    if trimmed.is_empty() || !trimmed.contains('.') || trimmed.parse::<std::net::IpAddr>().is_ok() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn sanitize_safe_facade_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.contains(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != ':') {
+        return None;
+    }
+    let s = parsed.as_str().trim_end_matches('/').to_string();
+    if s.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '\\')) {
+        return None;
+    }
+    Some(s)
+}
+
+fn extract_relay_domain(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    sanitize_safe_domain_opt(parsed.host_str())
+}
+
+fn build_letsencrypt_cert_cmd(primary_domain: &str, extra_domains: &[String]) -> String {
+    let mut d_flags = format!("-d {}", primary_domain);
+    for d in extra_domains {
+        if d != primary_domain {
+            d_flags.push_str(&format!(" -d {}", d));
+        }
+    }
+    format!(
+        r#"set -e
+if ! command -v certbot >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot >/dev/null 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q certbot >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q certbot >/dev/null 2>&1
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache certbot >/dev/null 2>&1
+    fi
+fi
+if ! command -v certbot >/dev/null 2>&1; then
+    echo "LE_ERR: certbot not installed"
+    exit 1
+fi
+if command -v ufw >/dev/null 2>&1; then
+    ufw allow 80/tcp >/dev/null 2>&1 || true
+fi
+iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 80 -j ACCEPT >/dev/null 2>&1 || true
+if ss -tlpnH 2>/dev/null | awk '{{print $4}}' | grep -qE '(:|\.)80$'; then
+    echo "LE_ERR: port 80 is already in use"
+    exit 1
+fi
+certbot certonly --standalone --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring --cert-name {primary} {d_flags}
+mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+cat << 'EOF_NV_LE_HOOK' > /etc/letsencrypt/renewal-hooks/deploy/neuroveil-veil-reload.sh
+#!/bin/sh
+if command -v systemctl >/dev/null 2>&1; then
+    for u in $(systemctl list-units --type=service --state=running --no-legend 'neuroveil-veil-*' 'neuroveil-obscure-*' 2>/dev/null | awk '{{print $1}}'); do
+        systemctl restart "$u" >/dev/null 2>&1 || true
+    done
+fi
+EOF_NV_LE_HOOK
+chmod +x /etc/letsencrypt/renewal-hooks/deploy/neuroveil-veil-reload.sh
+if [ -f "/etc/letsencrypt/live/{primary}/fullchain.pem" ] && [ -f "/etc/letsencrypt/live/{primary}/privkey.pem" ]; then
+    echo "LE_CERT_OK CERT=/etc/letsencrypt/live/{primary}/fullchain.pem KEY=/etc/letsencrypt/live/{primary}/privkey.pem"
+else
+    echo "LE_ERR: certificate files missing after certbot"
+    exit 1
+fi
+"#,
+        primary = primary_domain,
+        d_flags = d_flags,
+    )
+}
+
+async fn provision_veil_letsencrypt_cert(
+    app: &AppHandle,
+    sess: &Handle<SshClientHandler>,
+    primary_domain: &str,
+    extra_domains: &[String],
+) -> Option<(String, String)> {
+    let domains_desc = if extra_domains.is_empty() {
+        primary_domain.to_string()
+    } else {
+        format!("{}, {}", primary_domain, extra_domains.join(", "))
+    };
+    emit_log(
+        app,
+        &format!(
+            "Выпуск сертификата Let's Encrypt для {} (порт 80 HTTP-01)...",
+            domains_desc
+        ),
+    );
+    let cmd = build_letsencrypt_cert_cmd(primary_domain, extra_domains);
+    match run_remote_cmd(sess, &cmd).await {
+        Ok((0, out)) if out.contains("LE_CERT_OK") => {
+            let cert = out
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("CERT="))
+                .map(str::to_string);
+            let key = out
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("KEY="))
+                .map(str::to_string);
+            if let (Some(c), Some(k)) = (cert, key) {
+                emit_log(
+                    app,
+                    &format!("Сертификат Let's Encrypt успешно получен для {} (WebPKI + автопродление).", domains_desc),
+                );
+                return Some((c, k));
+            }
+            None
+        }
+        Ok((_, out)) => {
+            let last_line = out
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("unknown error");
+            emit_log(
+                app,
+                &format!(
+                    "Предупреждение: Let's Encrypt для {} не получен ({}) — используется локальный TLS-сертификат с SHA-256 пиннингом.",
+                    domains_desc, last_line
+                ),
+            );
+            None
+        }
+        Err(e) => {
+            emit_log(
+                app,
+                &format!(
+                    "Предупреждение: ошибка запуска Certbot ({}) — используется локальный TLS-сертификат.",
+                    e
+                ),
+            );
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,37 +544,63 @@ fn build_veil_service_start_cmd(
     sni: &str,
     mode: &str, // "veil" or "obscure"
     block_ru: bool,
+    cert_override: Option<(&str, &str)>,
+    facade_url: Option<&str>,
 ) -> String {
     let safe_sni = sanitize_safe_sni(sni, "www.cloudflare.com");
     let safe_secret: String = secret
         .trim()
         .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '$' && *c != '`')
+        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '"' && *c != '\'' && *c != '$' && *c != '`' && *c != '\\')
         .collect();
     let ru_flag = if block_ru { " --block-ru" } else { "" };
     let quic_flag = if mode == "obscure" { " --no-quic" } else { "" };
+    let clients_flag = match mode {
+        "dual" => format!(" --clients-file {cdir}/veil.json --clients-file {cdir}/obscure.json"),
+        "obscure" => format!(" --clients-file {cdir}/obscure.json"),
+        _ => format!(" --clients-file {cdir}/veil.json"),
+    };
+    let facade_flag = facade_url
+        .and_then(|u| sanitize_safe_facade_url(Some(u)))
+        .map(|u| format!(" --facade {}", u))
+        .unwrap_or_default();
     let svc_name = format!("neuroveil-{}-{}", unit_prefix, cid);
-    let cert_file = format!("{}/{}-cert.pem", cdir, unit_prefix);
-    let key_file = format!("{}/{}-key.pem", cdir, unit_prefix);
+    let (cert_file, key_file, self_signed_block) = if let Some((le_cert, le_key)) = cert_override {
+        (le_cert.to_string(), le_key.to_string(), String::new())
+    } else {
+        let cf = format!("{}/{}-cert.pem", cdir, unit_prefix);
+        let kf = format!("{}/{}-key.pem", cdir, unit_prefix);
+        let gen = format!(
+            r#"if [ ! -f "{cf}" ] || [ ! -f "{kf}" ]; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "{kf}" >/dev/null 2>&1 || openssl genrsa -out "{kf}" 2048 >/dev/null 2>&1
+    openssl req -new -x509 -key "{kf}" -out "{cf}" -days 3650 -subj "/CN={sni}" -addext "subjectAltName=DNS:{sni}" >/dev/null 2>&1 || \
+    openssl req -new -x509 -key "{kf}" -out "{cf}" -days 3650 -subj "/CN={sni}" >/dev/null 2>&1
+    chmod 600 "{kf}"
+fi"#,
+            cf = cf,
+            kf = kf,
+            sni = safe_sni
+        );
+        (cf, kf, gen)
+    };
     let env_file = format!("{}/{}.env", cdir, unit_prefix);
 
     format!(
         r#"set -e
 mkdir -p "{cdir}"
-if [ ! -f "{cert_file}" ] || [ ! -f "{key_file}" ]; then
-    openssl ecparam -name prime256v1 -genkey -noout -out "{key_file}" >/dev/null 2>&1 || openssl genrsa -out "{key_file}" 2048 >/dev/null 2>&1
-    openssl req -new -x509 -key "{key_file}" -out "{cert_file}" -days 3650 -subj "/CN={sni}" -addext "subjectAltName=DNS:{sni},DNS:localhost" >/dev/null 2>&1 || \
-    openssl req -new -x509 -key "{key_file}" -out "{cert_file}" -days 3650 -subj "/CN={sni}" >/dev/null 2>&1
-    chmod 600 "{key_file}"
-fi
+{self_signed_block}
 CERT_FP="$(openssl x509 -in "{cert_file}" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//;s/://g' | tr 'A-F' 'a-f')"
 cat << 'EOF_V_ENV' > "{env_file}"
 VEIL_SECRET={secret}
 EOF_V_ENV
 chmod 600 "{env_file}"
+CLIENTS_ARGS=""
+if /usr/local/bin/neuroveil-veil-srv --help 2>&1 | grep -q -- '--clients-file'; then
+    CLIENTS_ARGS="{clients_flag}"
+fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    cat << 'EOF_V_SVC' > "/etc/systemd/system/{svc_name}.service"
+    cat << EOF_V_SVC > "/etc/systemd/system/{svc_name}.service"
 [Unit]
 Description=NeuroVeil {unit_prefix} Protocol Server ({cid})
 After=network.target
@@ -413,7 +608,7 @@ After=network.target
 [Service]
 Type=simple
 EnvironmentFile={env_file}
-ExecStart=/usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert {cert_file} --key {key_file}{quic_flag}{ru_flag}
+ExecStart=/usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert {cert_file} --key {key_file}{quic_flag}{ru_flag}{facade_flag}${{CLIENTS_ARGS}}
 Restart=always
 RestartSec=2
 OOMScoreAdjust=-900
@@ -436,7 +631,7 @@ else
     if [ -f "{cdir}/{unit_prefix}.pid" ]; then
         kill "$(cat "{cdir}/{unit_prefix}.pid")" >/dev/null 2>&1 || true
     fi
-    VEIL_SECRET="{secret}" nohup /usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert "{cert_file}" --key "{key_file}"{quic_flag}{ru_flag} >/var/log/{svc_name}.log 2>&1 &
+    VEIL_SECRET="{secret}" nohup /usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert "{cert_file}" --key "{key_file}"{quic_flag}{ru_flag}{facade_flag}${{CLIENTS_ARGS}} >/var/log/{svc_name}.log 2>&1 &
     echo $! > "{cdir}/{unit_prefix}.pid"
     sleep 1
     if kill -0 "$(cat "{cdir}/{unit_prefix}.pid")" 2>/dev/null; then
@@ -448,6 +643,7 @@ else
 fi
 "#,
         cdir = cdir,
+        self_signed_block = self_signed_block,
         cert_file = cert_file,
         key_file = key_file,
         env_file = env_file,
@@ -460,6 +656,8 @@ fi
         mode = mode,
         quic_flag = quic_flag,
         ru_flag = ru_flag,
+        facade_flag = facade_flag,
+        clients_flag = clients_flag,
     )
 }
 
@@ -581,10 +779,16 @@ fn allocate_free_subnet_octet(used: &mut HashSet<u8>) -> u8 {
 
 fn generate_random_base64_32() -> String {
     use base64::Engine;
-    let u1 = Uuid::new_v4();
-    let u2 = Uuid::new_v4();
-    let bytes = [u1.as_bytes().as_slice(), u2.as_bytes().as_slice()].concat();
-    base64::engine::general_purpose::STANDARD.encode(&bytes)
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut bytes).is_err() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        bytes[..16].copy_from_slice(u1.as_bytes());
+        bytes[16..].copy_from_slice(u2.as_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn random_u32_in_range(min: u32, max: u32) -> u32 {
@@ -609,12 +813,22 @@ fn normalize_host_key_id(host: &str, port: u16) -> String {
     format!("{}:{}", clean, p)
 }
 
-fn load_known_hosts() -> std::collections::BTreeMap<String, String> {
+fn load_known_hosts_checked() -> Result<std::collections::BTreeMap<String, String>, String> {
     let path = known_hosts_path();
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return std::collections::BTreeMap::new();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
+    if !path.exists() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать ssh_known_hosts.json: {}", e))?;
+    if raw.trim().is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("Файл ssh_known_hosts.json повреждён ({}). Сбросьте отпечаток вручную или восстановите файл.", e))
+}
+
+fn load_known_hosts() -> std::collections::BTreeMap<String, String> {
+    load_known_hosts_checked().unwrap_or_default()
 }
 
 fn save_known_hosts(map: &std::collections::BTreeMap<String, String>) {
@@ -623,7 +837,12 @@ fn save_known_hosts(map: &std::collections::BTreeMap<String, String>) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(map) {
-        let _ = std::fs::write(path, json);
+        let tmp_path = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
+        if std::fs::write(&tmp_path, json).is_ok()
+            && crate::singbox::replace_file_atomic(&tmp_path, &path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
 }
 
@@ -662,7 +881,17 @@ impl client::Handler for SshClientHandler {
         };
         let lock = SSH_KNOWN_HOSTS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = load_known_hosts();
+        let mut map = match load_known_hosts_checked() {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = format!("SSH_HOST_KEY_CHANGED: {}", err);
+                emit_log(&self.app, &msg);
+                if let Ok(mut slot) = self.mismatch_err.lock() {
+                    *slot = Some(msg);
+                }
+                return Ok(false);
+            }
+        };
         if let Some(saved_fp) = map.get(&self.host_key_id) {
             if saved_fp == &fp {
                 return Ok(true);
@@ -920,6 +1149,7 @@ fn is_ssh_auth_failure(err: &str) -> bool {
         || err.contains("Некорректный формат приватного SSH-ключа")
         || err.contains("Приватный SSH-ключ")
         || err.contains("Неверная кодовая фраза")
+        || err.contains("SSH_HOST_KEY_CHANGED")
 }
 
 async fn connect_ssh_endpoint_single_with_auth(
@@ -1212,25 +1442,6 @@ async fn connect_ssh_endpoint_with_auth(
     }
 }
 
-async fn connect_ssh_endpoint(
-    app: &AppHandle,
-    host: &str,
-    port: u16,
-    username: &str,
-    password: &str,
-    proxy_raw: &str,
-) -> Result<Handle<SshClientHandler>, String> {
-    connect_ssh_endpoint_with_auth(
-        app,
-        host,
-        port,
-        username,
-        SshAuthMethod::Password(password),
-        proxy_raw,
-    )
-    .await
-}
-
 async fn connect_ssh(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -1415,53 +1626,6 @@ fn resolve_connect_host(creds: &VpsCredentials, detected_v6: Option<&str>) -> St
     strip_ip_brackets(&creds.host)
 }
 
-pub async fn test_single_endpoint(
-    app: &AppHandle,
-    host: &str,
-    port: u16,
-    username: &str,
-    password: &str,
-    proxy_raw: &str,
-) -> Result<String, String> {
-    let clean_host = host.trim();
-    if clean_host.is_empty() {
-        return Err("Укажите IP-адрес или домен сервера".to_string());
-    }
-    if password.is_empty() {
-        return Err("Укажите пароль root / SSH".to_string());
-    }
-
-    emit_log(
-        app,
-        &format!(
-            "Проверка доступности {}:{} (пользователь: {})...",
-            clean_host, port, username.trim()
-        ),
-    );
-
-    let t0 = std::time::Instant::now();
-    let sess = connect_ssh_endpoint(app, clean_host, port, username, password, proxy_raw).await?;
-    let ping_ms = t0.elapsed().as_millis();
-
-    let (_, info) = run_remote_cmd(
-        &sess,
-        "uname -srm && (grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"' || true)",
-    )
-    .await?;
-
-    let _ = sess
-        .disconnect(russh::Disconnect::ByApplication, "test completed", "en")
-        .await;
-
-    let summary = info.lines().collect::<Vec<_>>().join(" • ");
-    let result = format!("{} мс • {}", ping_ms, summary);
-    emit_log(
-        app,
-        &format!("Сервер {}:{} доступен! ({})", clean_host, port, result),
-    );
-    Ok(result)
-}
-
 pub async fn test_ssh_connection(app: &AppHandle, creds: &VpsCredentials) -> Result<String, String> {
     emit_log(
         app,
@@ -1607,14 +1771,9 @@ pub async fn deploy_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<Deplo
         app,
         "Шаг 1/6: Проверка зависимостей (curl, openssl, tar, iproute2, iptables)...",
     );
-    let prep_cmd = format!(
-        r#"
+    let prep_cmd = r#"
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /etc/ssh/sshd_config.d /opt/neuroveil/containers
-echo "Port 22" > /etc/ssh/sshd_config.d/99-neuroveil-ports.conf
-if [ "{port}" != "22" ] && [ -n "{port}" ]; then
-    echo "Port {port}" >> /etc/ssh/sshd_config.d/99-neuroveil-ports.conf
-fi
 cat << 'SSHEOF' > /etc/ssh/sshd_config.d/99-neuroveil-performance.conf
 UseDNS no
 MaxStartups 100:30:300
@@ -1622,8 +1781,6 @@ ClientAliveInterval 30
 ClientAliveCountMax 5
 LoginGraceTime 30
 SSHEOF
-rm -f /etc/systemd/system/ssh.socket.d/neuroveil-ports.conf
-systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
 
 if command -v apt-get >/dev/null 2>&1; then
@@ -1635,10 +1792,8 @@ elif command -v yum >/dev/null 2>&1; then
     yum install -y curl openssl tar ca-certificates iptables iproute >/dev/null 2>&1 || true
 fi
 uname -m
-"#,
-        port = ssh_port
-    );
-    let (_, arch_out) = run_remote_cmd(&sess, &prep_cmd).await?;
+"#;
+    let (_, arch_out) = run_remote_cmd(&sess, prep_cmd).await?;
     let arch_line = arch_out.lines().last().unwrap_or("x86_64").trim();
     let sb_arch = if arch_line.contains("aarch64") || arch_line.contains("arm64") {
         "arm64"
@@ -1858,11 +2013,25 @@ ls -1d /opt/neuroveil/containers/*/meta.json /etc/sing-box/config.json 2>/dev/nu
     }
 
     let is_additional_container = existing_container_count > 0;
+    let veil_wants_443 = (creds.deploy_veil && creds.veil_port == 443)
+        || (creds.deploy_obscure && creds.obscure_port == 443);
     if need_vless_server {
         let orig = creds.vless_port;
-        creds.vless_port = allocate_free_port(orig, &mut used_ports, false);
-        if creds.vless_port != orig {
-            emit_log(app, &format!("Порт {} занят другим контейнером -> для нового контейнера назначен порт VLESS {}", orig, creds.vless_port));
+        if orig == 443 && veil_wants_443 {
+            // Keep port 443 free for Veil/Obscure (Let's Encrypt / Cloudflare CDN HTTPS)
+            creds.vless_port = allocate_free_port(2096, &mut used_ports, false);
+            emit_log(
+                app,
+                &format!(
+                    "Порт 443 зарезервирован для Veil/Obscure -> VLESS Reality назначен порт {}",
+                    creds.vless_port
+                ),
+            );
+        } else {
+            creds.vless_port = allocate_free_port(orig, &mut used_ports, false);
+            if creds.vless_port != orig {
+                emit_log(app, &format!("Порт {} занят другим контейнером -> для нового контейнера назначен порт VLESS {}", orig, creds.vless_port));
+            }
         }
     }
     if creds.deploy_hy2 {
@@ -3474,16 +3643,16 @@ mkdir -p "{cdir}"
 cat << 'EOF_CFG' > "{cdir}/config.json"
 {config_str}
 EOF_CFG
+chmod 600 "{cdir}/config.json"
 cat << 'EOF_META' > "{cdir}/meta.json"
 {meta_str}
 EOF_META
+chmod 600 "{cdir}/meta.json"
 
 if command -v ufw >/dev/null 2>&1; then
-    ufw allow 22/tcp >/dev/null 2>&1 || true
-    if [ "{port}" != "22" ] && [ -n "{port}" ]; then ufw allow {port}/tcp >/dev/null 2>&1 || true; fi
+    if [ -n "{port}" ]; then ufw allow {port}/tcp >/dev/null 2>&1 || true; fi
 fi
-iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 22 -j ACCEPT >/dev/null 2>&1 || true
-if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {port} -j ACCEPT >/dev/null 2>&1 || true; fi
+if [ -n "{port}" ]; then iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport {port} -j ACCEPT >/dev/null 2>&1 || true; fi
 
 {fw_rules}
 
@@ -3586,8 +3755,16 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
 
     let mut deployed_veil_secret = String::new();
     let mut deployed_veil_fp: Option<String> = None;
+    let mut deployed_veil_domain: Option<String> = None;
+    let mut deployed_veil_use_webpki = false;
     let mut deployed_obscure_secret = String::new();
     let mut deployed_obscure_fp: Option<String> = None;
+    let mut deployed_obscure_domain: Option<String> = None;
+    let mut deployed_obscure_use_webpki = false;
+
+    let veil_domain_clean = sanitize_safe_domain_opt(creds.veil_domain.as_deref());
+    let veil_facade_clean = sanitize_safe_facade_url(creds.veil_facade_url.as_deref());
+    let mut le_cert_pair: Option<(String, String)> = None;
 
     if creds.deploy_veil || creds.deploy_obscure {
         emit_log(
@@ -3618,15 +3795,36 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
                 last_out
             ));
         }
+
+        if let Some(ref primary_dom) = veil_domain_clean {
+            let mut extra_san = Vec::new();
+            if creds.deploy_obscure {
+                if let Some(cdn_dom) = extract_relay_domain(creds.obscure_relay_url.as_deref()) {
+                    if cdn_dom != *primary_dom {
+                        extra_san.push(cdn_dom);
+                    }
+                }
+            }
+            le_cert_pair =
+                provision_veil_letsencrypt_cert(app, &sess, primary_dom, &extra_san).await;
+        }
     }
 
+    let le_cert_ref = le_cert_pair
+        .as_ref()
+        .map(|(c, k)| (c.as_str(), k.as_str()));
+
     if veil_obscure_shared_port {
-        let veil_sni_eff = if creds.veil_sni.trim().is_empty() {
+        let veil_sni_eff = if let Some(ref dom) = veil_domain_clean {
+            dom.clone()
+        } else if creds.veil_sni.trim().is_empty() {
             "www.cloudflare.com".to_string()
         } else {
             creds.veil_sni.trim().to_string()
         };
-        let obscure_sni_eff = if creds.obscure_sni.trim().is_empty() {
+        let obscure_sni_eff = if let Some(ref dom) = veil_domain_clean {
+            dom.clone()
+        } else if creds.obscure_sni.trim().is_empty() {
             veil_sni_eff.clone()
         } else {
             creds.obscure_sni.trim().to_string()
@@ -3642,8 +3840,13 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         emit_log(
             app,
             &format!(
-                "Запуск единого сервера Veil + Obscure (Dual QUIC/H3 + TLS/H2/Split) на UDP+TCP {} (SNI: {})...",
-                creds.veil_port, veil_sni_eff
+                "Запуск единого сервера Veil + Obscure (Dual QUIC/H3 + TLS/H2/Split) на UDP+TCP {} (SNI: {}{})...",
+                creds.veil_port,
+                veil_sni_eff,
+                veil_facade_clean
+                    .as_deref()
+                    .map(|f| format!(", фасад: {}", f))
+                    .unwrap_or_default()
             ),
         );
         let d_cmd = build_veil_service_start_cmd(
@@ -3655,6 +3858,8 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             &veil_sni_eff,
             "dual",
             creds.block_ru_on_vps,
+            le_cert_ref,
+            veil_facade_clean.as_deref(),
         );
         let (d_code, d_out) = run_remote_cmd(&sess, &d_cmd).await?;
         if d_code != 0 || !d_out.contains("VEIL_SVC_ACTIVE") {
@@ -3672,15 +3877,24 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             .find_map(|tok| tok.strip_prefix("FP="))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        deployed_veil_fp = shared_fp.clone();
-        deployed_obscure_fp = shared_fp.clone();
+        let using_webpki = le_cert_pair.is_some() && veil_domain_clean.is_some();
+        deployed_veil_use_webpki = using_webpki;
+        deployed_obscure_use_webpki = using_webpki;
+        deployed_veil_domain = if using_webpki { veil_domain_clean.clone() } else { None };
+        deployed_obscure_domain = if using_webpki { veil_domain_clean.clone() } else { None };
+        deployed_veil_fp = if using_webpki { None } else { shared_fp.clone() };
+        deployed_obscure_fp = if using_webpki { None } else { shared_fp.clone() };
 
         let veil_meta = json!({
             "port": creds.veil_port,
             "secret": deployed_veil_secret,
             "sni": veil_sni_eff,
+            "domain": deployed_veil_domain,
+            "use_webpki": deployed_veil_use_webpki,
+            "facade_url": veil_facade_clean,
             "cert_sha256": deployed_veil_fp,
             "padding": true,
+            "quic_obfs": creds.veil_quic_obfs,
             "auto_fallback": true,
             "shared_dual": true
         });
@@ -3688,6 +3902,9 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             "port": creds.obscure_port,
             "secret": deployed_obscure_secret,
             "sni": obscure_sni_eff,
+            "domain": deployed_obscure_domain,
+            "use_webpki": deployed_obscure_use_webpki,
+            "facade_url": veil_facade_clean,
             "cert_sha256": deployed_obscure_fp,
             "mode": obscure_mode_eff,
             "relay_url": creds.obscure_relay_url.clone().filter(|s| !s.trim().is_empty()),
@@ -3711,7 +3928,9 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         .await;
     } else {
         if creds.deploy_veil {
-            let veil_sni_eff = if creds.veil_sni.trim().is_empty() {
+            let veil_sni_eff = if let Some(ref dom) = veil_domain_clean {
+                dom.clone()
+            } else if creds.veil_sni.trim().is_empty() {
                 "www.cloudflare.com".to_string()
             } else {
                 creds.veil_sni.trim().to_string()
@@ -3720,8 +3939,13 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             emit_log(
                 app,
                 &format!(
-                    "Запуск сервера Veil (QUIC/H3 BBR + Stealth Fallback) на UDP+TCP {} (SNI: {})...",
-                    creds.veil_port, veil_sni_eff
+                    "Запуск сервера Veil (QUIC/H3 BBR + Stealth Fallback) на UDP+TCP {} (SNI: {}{})...",
+                    creds.veil_port,
+                    veil_sni_eff,
+                    veil_facade_clean
+                        .as_deref()
+                        .map(|f| format!(", фасад: {}", f))
+                        .unwrap_or_default()
                 ),
             );
             let v_cmd = build_veil_service_start_cmd(
@@ -3733,6 +3957,8 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
                 &veil_sni_eff,
                 "veil",
                 creds.block_ru_on_vps,
+                le_cert_ref,
+                veil_facade_clean.as_deref(),
             );
             let (v_code, v_out) = run_remote_cmd(&sess, &v_cmd).await?;
             if v_code != 0 || !v_out.contains("VEIL_SVC_ACTIVE") {
@@ -3745,17 +3971,25 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
                     container_id, v_out
                 ));
             }
-            deployed_veil_fp = v_out
+            let raw_fp = v_out
                 .split_whitespace()
                 .find_map(|tok| tok.strip_prefix("FP="))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let using_webpki = le_cert_pair.is_some() && veil_domain_clean.is_some();
+            deployed_veil_use_webpki = using_webpki;
+            deployed_veil_domain = if using_webpki { veil_domain_clean.clone() } else { None };
+            deployed_veil_fp = if using_webpki { None } else { raw_fp };
             let veil_meta = json!({
                 "port": creds.veil_port,
                 "secret": deployed_veil_secret,
                 "sni": veil_sni_eff,
+                "domain": deployed_veil_domain,
+                "use_webpki": deployed_veil_use_webpki,
+                "facade_url": veil_facade_clean,
                 "cert_sha256": deployed_veil_fp,
                 "padding": true,
+                "quic_obfs": creds.veil_quic_obfs,
                 "auto_fallback": true
             });
             let veil_meta_str = serde_json::to_string_pretty(&veil_meta).unwrap_or_default();
@@ -3771,7 +4005,9 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         }
 
         if creds.deploy_obscure {
-            let obscure_sni_eff = if creds.obscure_sni.trim().is_empty() {
+            let obscure_sni_eff = if let Some(ref dom) = veil_domain_clean {
+                dom.clone()
+            } else if creds.obscure_sni.trim().is_empty() {
                 "www.cloudflare.com".to_string()
             } else {
                 creds.obscure_sni.trim().to_string()
@@ -3785,8 +4021,13 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             emit_log(
                 app,
                 &format!(
-                    "Запуск сервера Obscure (Stealth TLS 1.3 H2 + Split-HTTP) на TCP {} (SNI: {})...",
-                    creds.obscure_port, obscure_sni_eff
+                    "Запуск сервера Obscure (Stealth TLS 1.3 H2 + Split-HTTP) на TCP {} (SNI: {}{})...",
+                    creds.obscure_port,
+                    obscure_sni_eff,
+                    veil_facade_clean
+                        .as_deref()
+                        .map(|f| format!(", фасад: {}", f))
+                        .unwrap_or_default()
                 ),
             );
             let o_cmd = build_veil_service_start_cmd(
@@ -3798,6 +4039,8 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
                 &obscure_sni_eff,
                 "obscure",
                 creds.block_ru_on_vps,
+                le_cert_ref,
+                veil_facade_clean.as_deref(),
             );
             let (o_code, o_out) = run_remote_cmd(&sess, &o_cmd).await?;
             if o_code != 0 || !o_out.contains("VEIL_SVC_ACTIVE") {
@@ -3810,15 +4053,22 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
                     container_id, o_out
                 ));
             }
-            deployed_obscure_fp = o_out
+            let raw_fp = o_out
                 .split_whitespace()
                 .find_map(|tok| tok.strip_prefix("FP="))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let using_webpki = le_cert_pair.is_some() && veil_domain_clean.is_some();
+            deployed_obscure_use_webpki = using_webpki;
+            deployed_obscure_domain = if using_webpki { veil_domain_clean.clone() } else { None };
+            deployed_obscure_fp = if using_webpki { None } else { raw_fp };
             let obscure_meta = json!({
                 "port": creds.obscure_port,
                 "secret": deployed_obscure_secret,
                 "sni": obscure_sni_eff,
+                "domain": deployed_obscure_domain,
+                "use_webpki": deployed_obscure_use_webpki,
+                "facade_url": veil_facade_clean,
                 "cert_sha256": deployed_obscure_fp,
                 "mode": obscure_mode_eff,
                 "relay_url": creds.obscure_relay_url.clone().filter(|s| !s.trim().is_empty()),
@@ -4295,7 +4545,12 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
     }
 
     if creds.deploy_veil {
-        let veil_sni_eff = if creds.veil_sni.trim().is_empty() {
+        let veil_server_eff = deployed_veil_domain
+            .clone()
+            .unwrap_or_else(|| connect_host.clone());
+        let veil_sni_eff = if let Some(ref dom) = deployed_veil_domain {
+            dom.clone()
+        } else if creds.veil_sni.trim().is_empty() {
             "www.cloudflare.com".to_string()
         } else {
             creds.veil_sni.trim().to_string()
@@ -4304,13 +4559,18 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             id: Uuid::new_v4().to_string(),
             name: format_prof_name("Veil QUIC", creds.veil_port),
             protocol: "veil".to_string(),
-            server: connect_host.clone(),
+            server: veil_server_eff,
             port: creds.veil_port,
             sni: veil_sni_eff,
             password: deployed_veil_secret.clone(),
             veil_secret: Some(deployed_veil_secret),
-            veil_cert_sha256: deployed_veil_fp,
+            veil_cert_sha256: if deployed_veil_use_webpki {
+                None
+            } else {
+                deployed_veil_fp
+            },
             veil_padding: Some(true),
+            veil_quic_obfs: Some(creds.veil_quic_obfs),
             veil_auto_fallback: Some(true),
             up_mbps: 100,
             down_mbps: 100,
@@ -4323,7 +4583,12 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
     }
 
     if creds.deploy_obscure {
-        let obscure_sni_eff = if creds.obscure_sni.trim().is_empty() {
+        let obscure_server_eff = deployed_obscure_domain
+            .clone()
+            .unwrap_or_else(|| connect_host.clone());
+        let obscure_sni_eff = if let Some(ref dom) = deployed_obscure_domain {
+            dom.clone()
+        } else if creds.obscure_sni.trim().is_empty() {
             "www.cloudflare.com".to_string()
         } else {
             creds.obscure_sni.trim().to_string()
@@ -4342,12 +4607,16 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
             id: Uuid::new_v4().to_string(),
             name: format_prof_name(obs_label, creds.obscure_port),
             protocol: "obscure".to_string(),
-            server: connect_host.clone(),
+            server: obscure_server_eff,
             port: creds.obscure_port,
             sni: obscure_sni_eff,
             password: deployed_obscure_secret.clone(),
             veil_secret: Some(deployed_obscure_secret),
-            veil_cert_sha256: deployed_obscure_fp,
+            veil_cert_sha256: if deployed_obscure_use_webpki {
+                None
+            } else {
+                deployed_obscure_fp
+            },
             veil_padding: Some(true),
             obscure_mode: Some(obs_mode),
             obscure_relay_url: creds
@@ -4364,6 +4633,28 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         };
         obscure_profile.uri = build_profile_uri(&obscure_profile);
         created_profiles.push(obscure_profile);
+    }
+
+    let now_created_display = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+    let mut initial_key_dates: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for p in &mut created_profiles {
+        p.created_at = Some(now_created_display.clone());
+        initial_key_dates.insert(profile_date_key(p), now_created_display.clone());
+        initial_key_dates.insert(profile_name_date_key(p), now_created_display.clone());
+    }
+    if !initial_key_dates.is_empty() {
+        if let Ok(kd_json) = serde_json::to_string_pretty(&initial_key_dates) {
+            let _ = run_remote_cmd(
+                &sess,
+                &format!(
+                    "cat << 'EOF_KD' > \"{cdir}/key_dates.json\"\n{body}\nEOF_KD\nchmod 600 \"{cdir}/key_dates.json\"",
+                    cdir = container_dir,
+                    body = kd_json
+                ),
+            )
+            .await;
+        }
     }
 
     emit_log(
@@ -4384,6 +4675,36 @@ if [ "{port}" != "22" ] && [ -n "{port}" ]; then iptables -C INPUT -p tcp --dpor
         new_ssh_port: None,
         container_id: Some(container_id),
     })
+}
+
+fn profile_date_key(p: &VpnProfile) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        p.protocol,
+        p.port,
+        profile_credential(p),
+        p.awg_local_address.as_deref().unwrap_or("")
+    )
+}
+
+fn profile_name_date_key(p: &VpnProfile) -> String {
+    format!("name|{}|{}", p.protocol, p.name.trim())
+}
+
+fn format_display_created_at(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with("Системный") {
+        return None;
+    }
+    // Convert "YYYY-MM-DD HH:MM" or ISO-8601 to compact "DD.MM.YYYY HH:MM"
+    if t.len() >= 16 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(7) == Some(&b'-') {
+        let yyyy = &t[0..4];
+        let mm = &t[5..7];
+        let dd = &t[8..10];
+        let hm = &t[11..16];
+        return Some(format!("{}.{}.{} {}", dd, mm, yyyy, hm));
+    }
+    Some(t.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -4412,11 +4733,13 @@ async fn resolve_container_target(
         let unit_name = if runtime == "docker" {
             meta.as_ref()
                 .and_then(|m| m["docker_name"].as_str())
+                .filter(|s| validate_safe_id(s, "docker_name").is_ok())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("neuroveil-{}", cid))
         } else {
             meta.as_ref()
                 .and_then(|m| m["service_name"].as_str())
+                .filter(|s| validate_safe_id(s, "service_name").is_ok())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("neuroveil-{}", cid))
         };
@@ -4470,7 +4793,7 @@ async fn resolve_container_target(
     let cids: Vec<String> = list_out
         .lines()
         .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && validate_safe_id(l, "container_id").is_ok())
         .collect();
 
     if let Some(target_port) = port_hint.filter(|&p| p > 0) {
@@ -5031,6 +5354,7 @@ async fn ensure_container_tls_certs_remote(
     certs_ready: &mut bool,
 ) -> Result<(String, String), String> {
     if !*certs_ready {
+        let safe_sni = sanitize_safe_sni(sni, "www.bing.com");
         let cert_cmd = format!(
             r#"
 if [ ! -s "{cdir}/cert.pem" ] || [ ! -s "{cdir}/key.pem" ]; then
@@ -5040,7 +5364,7 @@ if [ ! -s "{cdir}/cert.pem" ] || [ ! -s "{cdir}/key.pem" ]; then
 fi
 "#,
             cdir = target.cdir,
-            sni = sni
+            sni = safe_sni
         );
         let (code, out) = run_remote_cmd(sess, &cert_cmd).await?;
         if code != 0 {
@@ -6569,6 +6893,22 @@ rm -rf /tmp/sb-install
                 let block_ru_eff = creds.block_ru_on_vps || bru_out.trim() == "1";
 
                 let svc_prefix = if is_obscure { "obscure" } else { "veil" };
+                let dom_clean = sanitize_safe_domain_opt(creds.veil_domain.as_deref());
+                let facade_clean = sanitize_safe_facade_url(creds.veil_facade_url.as_deref());
+                let le_pair = if let Some(ref dom) = dom_clean {
+                    let mut extra = Vec::new();
+                    if is_obscure {
+                        if let Some(cdn_dom) = extract_relay_domain(creds.obscure_relay_url.as_deref()) {
+                            if cdn_dom != *dom {
+                                extra.push(cdn_dom);
+                            }
+                        }
+                    }
+                    provision_veil_letsencrypt_cert(app, &sess, dom, &extra).await
+                } else {
+                    None
+                };
+                let sni_final = dom_clean.clone().unwrap_or(sni_eff);
                 emit_log(
                     app,
                     &format!(
@@ -6584,9 +6924,11 @@ rm -rf /tmp/sb-install
                     &target.cdir,
                     chosen_port,
                     &new_secret,
-                    &sni_eff,
+                    &sni_final,
                     svc_prefix,
                     block_ru_eff,
+                    le_pair.as_ref().map(|(c, k)| (c.as_str(), k.as_str())),
+                    facade_clean.as_deref(),
                 );
                 let (sc, so) = run_remote_cmd(&sess, &start_cmd).await?;
                 if sc != 0 || !so.contains("VEIL_SVC_ACTIVE") {
@@ -6596,11 +6938,16 @@ rm -rf /tmp/sb-install
                     ));
                     continue;
                 }
-                let cert_fp = so
-                    .split_whitespace()
-                    .find_map(|tok| tok.strip_prefix("FP="))
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let use_webpki = le_pair.is_some() && dom_clean.is_some();
+                let cert_fp = if use_webpki {
+                    None
+                } else {
+                    so.split_whitespace()
+                        .find_map(|tok| tok.strip_prefix("FP="))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+                let saved_dom = if use_webpki { dom_clean } else { None };
 
                 if is_obscure {
                     extra_fw_rules.push_str(&format!(
@@ -6618,7 +6965,10 @@ rm -rf /tmp/sb-install
                     *json_slot = Some(json!({
                         "port": chosen_port,
                         "secret": new_secret,
-                        "sni": sni_eff,
+                        "sni": sni_final,
+                        "domain": saved_dom,
+                        "use_webpki": use_webpki,
+                        "facade_url": facade_clean,
                         "cert_sha256": cert_fp,
                         "mode": obs_mode,
                         "relay_url": creds.obscure_relay_url.clone().filter(|s| !s.trim().is_empty()),
@@ -6641,9 +6991,13 @@ rm -rf /tmp/sb-install
                     *json_slot = Some(json!({
                         "port": chosen_port,
                         "secret": new_secret,
-                        "sni": sni_eff,
+                        "sni": sni_final,
+                        "domain": saved_dom,
+                        "use_webpki": use_webpki,
+                        "facade_url": facade_clean,
                         "cert_sha256": cert_fp,
                         "padding": true,
+                        "quic_obfs": creds.veil_quic_obfs,
                         "auto_fallback": true,
                         "clients": []
                     }));
@@ -6666,31 +7020,75 @@ rm -rf /tmp/sb-install
             }
             let client_id = Uuid::new_v4().to_string();
             let now_str = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+            let shared_dual = vo_json
+                .get("shared_dual")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let check_unit = if is_obscure && !shared_dual {
+                format!("neuroveil-obscure-{}", target.id)
+            } else {
+                format!("neuroveil-veil-{}", target.id)
+            };
+            let supports_per_client_psk = run_remote_cmd(
+                &sess,
+                &format!(
+                    "if grep -q -- '--clients-file' \"/etc/systemd/system/{u}.service\" 2>/dev/null || \
+                     ps aux 2>/dev/null | grep -F \"neuroveil-veil-srv\" | grep -q -- '--clients-file'; then echo YES; else echo NO; fi",
+                    u = check_unit
+                ),
+            )
+            .await
+            .map(|(_, out)| out.trim() == "YES")
+            .unwrap_or(false);
+
+            let port = vo_json["port"].as_u64().unwrap_or(if is_obscure { 2087 } else { 2083 }) as u16;
+            let master_secret = vo_json["secret"].as_str().unwrap_or("").trim().to_string();
+            let client_psk_opt = if supports_per_client_psk {
+                veil_proto::veil_core::generate_veil_secret().ok()
+            } else {
+                None
+            };
+            let secret = client_psk_opt.clone().unwrap_or_else(|| master_secret.clone());
             if let Some(clients) = vo_json["clients"].as_array_mut() {
-                clients.push(json!({
+                let mut entry = json!({
                     "id": client_id,
                     "name": clean_name,
                     "created_at": now_str
-                }));
+                });
+                if let Some(ref psk) = client_psk_opt {
+                    entry["psk"] = json!(psk);
+                }
+                clients.push(entry);
             }
             if is_obscure {
                 obscure_dirty = true;
             } else {
                 veil_dirty = true;
             }
-
-            let port = vo_json["port"].as_u64().unwrap_or(if is_obscure { 2087 } else { 2083 }) as u16;
-            let secret = vo_json["secret"].as_str().unwrap_or("").trim().to_string();
+            let vo_domain = vo_json
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let vo_use_webpki = vo_json
+                .get("use_webpki")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let vo_server = vo_domain.clone().unwrap_or_else(|| connect_host.clone());
             let sni = vo_json["sni"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("www.cloudflare.com")
                 .trim()
                 .to_string();
-            let fp = vo_json["cert_sha256"]
-                .as_str()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let fp = if vo_use_webpki {
+                None
+            } else {
+                vo_json["cert_sha256"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
             let padding = vo_json.get("padding").and_then(|v| v.as_bool()).unwrap_or(true);
 
             let mut prof = if is_obscure {
@@ -6703,7 +7101,7 @@ rm -rf /tmp/sb-install
                     id: Uuid::new_v4().to_string(),
                     name: format!("{} (Obscure Stealth)", clean_name),
                     protocol: "obscure".to_string(),
-                    server: connect_host.clone(),
+                    server: vo_server,
                     port,
                     sni,
                     password: secret.clone(),
@@ -6725,13 +7123,14 @@ rm -rf /tmp/sb-install
                     id: Uuid::new_v4().to_string(),
                     name: format!("{} (Veil Hybrid)", clean_name),
                     protocol: "veil".to_string(),
-                    server: connect_host.clone(),
+                    server: vo_server,
                     port,
                     sni,
                     password: secret.clone(),
                     veil_secret: Some(secret),
                     veil_cert_sha256: fp,
                     veil_padding: Some(padding),
+                    veil_quic_obfs: Some(vo_json.get("quic_obfs").and_then(|v| v.as_bool()).unwrap_or(false)),
                     veil_auto_fallback: Some(vo_json.get("auto_fallback").and_then(|v| v.as_bool()).unwrap_or(true)),
                     up_mbps: 100,
                     down_mbps: 100,
@@ -7882,6 +8281,21 @@ rm -rf /tmp/sb-install
         return Err(skipped_reasons.join(" "));
     }
 
+    let now_created_display = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
+    let key_dates_file = format!("{}/key_dates.json", target.cdir);
+    let (_, existing_kd_raw) = run_remote_cmd(&sess, &format!("cat \"{}\" 2>/dev/null || true", key_dates_file))
+        .await
+        .unwrap_or((1, String::new()));
+    let mut key_dates_map: std::collections::HashMap<String, String> =
+        serde_json::from_str(&existing_kd_raw).unwrap_or_default();
+    for p in &mut created_profiles {
+        p.created_at = Some(now_created_display.clone());
+        key_dates_map.insert(profile_date_key(p), now_created_display.clone());
+        key_dates_map.insert(profile_name_date_key(p), now_created_display.clone());
+    }
+    let key_dates_json_str = serde_json::to_string_pretty(&key_dates_map).unwrap_or_default();
+    let key_dates_dirty = !key_dates_json_str.is_empty();
+
     let mut multi_dirty = false;
     let mut multi_json_str = String::new();
     if created_profiles.len() >= 2 {
@@ -7908,19 +8322,25 @@ rm -rf /tmp/sb-install
         stored_groups.push(StoredMultiGroup {
             id: group_id,
             name: group_name,
-            created_at: chrono::Local::now().format("%d.%m.%Y %H:%M").to_string(),
+            created_at: now_created_display.clone(),
             items,
         });
         multi_json_str = serde_json::to_string_pretty(&stored_groups).map_err(|e| e.to_string())?;
         multi_dirty = true;
     }
 
-    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || enigma_need_daemon || hydra_dirty || hydra_need_daemon || veil_dirty || obscure_dirty || reality_dirty || multi_dirty || !extra_fw_rules.is_empty() {
+    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || enigma_need_daemon || hydra_dirty || hydra_need_daemon || veil_dirty || obscure_dirty || reality_dirty || multi_dirty || key_dates_dirty || !extra_fw_rules.is_empty() {
         let mut cmd_parts = Vec::new();
+        if key_dates_dirty {
+            cmd_parts.push(format!(
+                "cat << 'EOF_KD' > \"{}\"\n{}\nEOF_KD\nchmod 600 \"{}\"",
+                key_dates_file, key_dates_json_str, key_dates_file
+            ));
+        }
         if cfg_dirty {
             let new_cfg_str = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
             cmd_parts.push(format!(
-                "cat << 'EOF_CFG' > \"{}/config.json\"\n{}\nEOF_CFG",
+                "cat << 'EOF_CFG' > \"{0}/config.json\"\n{1}\nEOF_CFG\nchmod 600 \"{0}/config.json\"",
                 target.cdir, new_cfg_str
             ));
         }
@@ -9136,8 +9556,14 @@ fn sanitize_filter_domain_entry(raw: &str) -> Option<String> {
     if let Some((host_part, _)) = s.split_once(':') {
         s = host_part.to_string();
     }
-    let clean = s.trim().trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.').to_string();
-    if clean.is_empty() || clean.len() > 253 {
+    let clean = s
+        .trim()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .trim_start_matches('-')
+        .trim_end_matches('.')
+        .to_string();
+    if clean.is_empty() || clean.len() > 253 || clean.starts_with('-') {
         return None;
     }
     if !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
@@ -9438,7 +9864,7 @@ async fn apply_vps_ufw_on_session(
     let mut has_hopping = false;
     let mut has_dns_hop = false;
 
-    // Detect live sshd & hydra_srv listening ports + NAT port-hopping redirects
+    // Detect live sshd, hydra_srv, Premium API & reverse-proxy listening ports + NAT port-hopping redirects
     let (_, probe_out) = run_remote_cmd(
         sess,
         r#"
@@ -9446,6 +9872,12 @@ echo "===SSHD==="
 ss -tlpnH 2>/dev/null | grep -iE 'sshd|dropbear' | awk '{print $4}' | rev | cut -d: -f1 | rev | grep -E '^[0-9]+$' | sort -un || true
 echo "===HYDRA==="
 ss -tlpnH 2>/dev/null | grep -i 'hydra' | awk '{print $4}' | rev | cut -d: -f1 | rev | grep -E '^[0-9]+$' | sort -un || true
+echo "===API==="
+if [ -f /etc/neuroveil-premium/api.env ]; then
+    grep -E '^NV_API_PORT=' /etc/neuroveil-premium/api.env | cut -d= -f2 | tr -d '"\r ' | grep -E '^[0-9]+$' || true
+fi
+ss -tlpnH 2>/dev/null | grep -iE 'caddy|nginx' | awk '{print $4}' | rev | cut -d: -f1 | rev | grep -E '^(80|443)$' | sort -un || true
+[ -d /etc/letsencrypt/live ] && echo 80 || true
 echo "===NAT==="
 iptables -t nat -S PREROUTING 2>/dev/null || true
 echo "===DIRS==="
@@ -9460,7 +9892,7 @@ for d in /opt/neuroveil/containers/*; do [ -f "$d/config.json" ] && echo "$d"; d
     let mut cfg_dirs: Vec<String> = Vec::new();
     for line in probe_out.lines() {
         let t = line.trim();
-        if t == "===SSHD===" || t == "===HYDRA===" || t == "===NAT===" || t == "===DIRS===" {
+        if t == "===SSHD===" || t == "===HYDRA===" || t == "===API===" || t == "===NAT===" || t == "===DIRS===" {
             section = t;
             continue;
         }
@@ -9475,7 +9907,7 @@ for d in /opt/neuroveil/containers/*; do [ -f "$d/config.json" ] && echo "$d"; d
                     }
                 }
             }
-            "===HYDRA===" => {
+            "===HYDRA===" | "===API===" => {
                 if let Ok(p) = t.parse::<u16>() {
                     if p > 0 {
                         tcp_ports.insert(p);
@@ -9861,10 +10293,57 @@ build_allow_sets() {
     rm -f "$ALLOW_V4_LIST" "$ALLOW_V6_LIST"
 }
 
+refresh_block_sets() {
+    V4_MERGED="$ZONE_DIR/.block_v4.merged"
+    : > "$V4_MERGED"
+    [ -f "$ZONE_V4" ] && cat "$ZONE_V4" >> "$V4_MERGED"
+    if [ -f "$CUSTOM_BLOCK_IPS" ]; then
+        grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$' "$CUSTOM_BLOCK_IPS" >> "$V4_MERGED" 2>/dev/null || true
+    fi
+    resolve_domains_v4 "$CUSTOM_BLOCK_DOMAINS" >> "$V4_MERGED" || true
+    sort -u "$V4_MERGED" -o "$V4_MERGED" 2>/dev/null || true
+    V4_CNT="$(wc -l < "$V4_MERGED" 2>/dev/null | tr -d ' ')"
+    if [ "${V4_CNT:-0}" -ge 1 ]; then
+        ipset create "$SET_V4" hash:net family inet hashsize 4096 maxelem 65536 -exist 2>/dev/null || true
+        ipset destroy "$SET_V4_TMP" 2>/dev/null || true
+        {
+            echo "create $SET_V4_TMP hash:net family inet hashsize 4096 maxelem 65536"
+            sed "s/^/add $SET_V4_TMP /" "$V4_MERGED"
+        } | ipset restore -! 2>/dev/null || true
+        ipset swap "$SET_V4_TMP" "$SET_V4" 2>/dev/null || true
+        ipset destroy "$SET_V4_TMP" 2>/dev/null || true
+    fi
+    rm -f "$V4_MERGED"
+
+    V6_CNT=0
+    if command -v ip6tables >/dev/null 2>&1 && ipset list -n "$SET_V6" >/dev/null 2>&1; then
+        V6_MERGED="$ZONE_DIR/.block_v6.merged"
+        : > "$V6_MERGED"
+        [ -f "$ZONE_V6" ] && cat "$ZONE_V6" >> "$V6_MERGED"
+        if [ -f "$CUSTOM_BLOCK_IPS" ]; then
+            grep -E '^[0-9a-fA-F:]+(/[0-9]{1,3})?$' "$CUSTOM_BLOCK_IPS" | grep ':' >> "$V6_MERGED" 2>/dev/null || true
+        fi
+        resolve_domains_v6 "$CUSTOM_BLOCK_DOMAINS" >> "$V6_MERGED" || true
+        sort -u "$V6_MERGED" -o "$V6_MERGED" 2>/dev/null || true
+        V6_CNT="$(wc -l < "$V6_MERGED" 2>/dev/null | tr -d ' ')"
+        if [ "${V6_CNT:-0}" -ge 1 ]; then
+            ipset destroy "$SET_V6_TMP" 2>/dev/null || true
+            {
+                echo "create $SET_V6_TMP hash:net family inet6 hashsize 2048 maxelem 65536"
+                sed "s/^/add $SET_V6_TMP /" "$V6_MERGED"
+            } | ipset restore -! 2>/dev/null || true
+            ipset swap "$SET_V6_TMP" "$SET_V6" 2>/dev/null || true
+            ipset destroy "$SET_V6_TMP" 2>/dev/null || true
+        fi
+        rm -f "$V6_MERGED"
+    fi
+}
+
 if [ "$ACTION" = "refresh-exceptions" ]; then
     if ipset list -n "$SET_V4" >/dev/null 2>&1; then
+        refresh_block_sets
         build_allow_sets
-        echo "KERNEL_ALLOW_OK v4=${ALLOW_V4_CNT:-0} v6=${ALLOW_V6_CNT:-0}"
+        echo "KERNEL_ALLOW_OK v4=${ALLOW_V4_CNT:-0} v6=${ALLOW_V6_CNT:-0} block_v4=${V4_CNT:-0} block_v6=${V6_CNT:-0}"
     fi
     exit 0
 fi
@@ -10599,27 +11078,6 @@ async fn apply_vps_block_ru_on_session(
     Ok(st.config.enabled)
 }
 
-pub async fn set_vps_block_ru(
-    app: &AppHandle,
-    creds: &VpsCredentials,
-    enable: bool,
-) -> Result<bool, String> {
-    emit_log(
-        app,
-        if enable {
-            "Включение фильтра исходящего трафика на VPS..."
-        } else {
-            "Отключение фильтра исходящего трафика на VPS..."
-        },
-    );
-    let sess = connect_ssh(app, creds).await?;
-    let res = apply_vps_block_ru_on_session(app, &sess, enable).await;
-    let _ = sess
-        .disconnect(russh::Disconnect::ByApplication, "done", "en")
-        .await;
-    res
-}
-
 pub async fn fetch_vps_traffic_filter_status(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -10692,8 +11150,8 @@ fi
         format!(
             r#"
 DOM="{dom}"
-IPS_V4=$(getent ahostsv4 "$DOM" 2>/dev/null | awk '{{print $1}}' | sort -u | head -n 6 || true)
-IPS_V6=$(getent ahostsv6 "$DOM" 2>/dev/null | awk '{{print $1}}' | sort -u | head -n 4 || true)
+IPS_V4=$(getent ahostsv4 -- "$DOM" 2>/dev/null | awk '{{print $1}}' | sort -u | head -n 6 || true)
+IPS_V6=$(getent ahostsv6 -- "$DOM" 2>/dev/null | awk '{{print $1}}' | sort -u | head -n 4 || true)
 for IP in $IPS_V4; do
     echo "RES_IP=$IP"
     ipset test neuroveil_allow "$IP" >/dev/null 2>&1 && echo "IPSET_ALLOW=1"
@@ -11420,20 +11878,18 @@ pub async fn remove_vps_ssh_key(
     creds: &VpsCredentials,
     public_key: &str,
 ) -> Result<String, String> {
-    let parts: Vec<&str> = public_key.split_whitespace().collect();
-    let key_blob = parts
-        .iter()
-        .position(|p| {
-            p.starts_with("ssh-")
-                || p.starts_with("ecdsa-sha2-")
-                || p.starts_with("sk-ssh-")
-                || p.starts_with("sk-ecdsa-")
-        })
-        .and_then(|idx| parts.get(idx + 1).copied())
+    let normalized = validate_and_normalize_public_key(public_key)?;
+    let key_blob = normalized
+        .split_whitespace()
+        .nth(1)
         .unwrap_or("")
         .to_string();
-    if key_blob.is_empty() {
-        return Err("Не удалось определить ключ для удаления.".to_string());
+    if key_blob.is_empty()
+        || !key_blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return Err("Не удалось определить корректный ключ для удаления.".to_string());
     }
 
     let sess = connect_ssh(app, creds).await?;
@@ -11449,6 +11905,7 @@ pub async fn remove_vps_ssh_key(
     }
 
     let blob_b64 = base64::engine::general_purpose::STANDARD.encode(key_blob.as_bytes());
+    let require_nonempty = if pass_enabled { "0" } else { "1" };
     let script = format!(
         r#"
 set -e
@@ -11457,12 +11914,29 @@ if [ ! -f "$HOME/.ssh/authorized_keys" ]; then
     exit 0
 fi
 BLOB="$(printf '%s' '{blob_b64}' | base64 -d)"
-grep -Fv -- "$BLOB" "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp" || true
+awk -v target="$BLOB" '
+{{
+    matched = 0
+    for (i = 1; i <= NF; i++) {{
+        if ($i == target) {{
+            matched = 1
+            break
+        }}
+    }}
+    if (!matched) print
+}}
+' "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.tmp"
+if [ "{require_nonempty}" = "1" ] && ! grep -qE '(^|[[:space:]])(ssh-|ecdsa-sha2-|sk-ssh-|sk-ecdsa-)' "$HOME/.ssh/authorized_keys.tmp" 2>/dev/null; then
+    rm -f "$HOME/.ssh/authorized_keys.tmp"
+    echo "NV_SSH_KEY_LAST_GUARD"
+    exit 2
+fi
 mv -f "$HOME/.ssh/authorized_keys.tmp" "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 echo "NV_SSH_KEY_REMOVED"
 "#,
-        blob_b64 = blob_b64
+        blob_b64 = blob_b64,
+        require_nonempty = require_nonempty
     );
 
     let (code, out) = run_remote_cmd(&sess, &script).await?;
@@ -11630,6 +12104,11 @@ pub async fn fetch_vps_admin_state(
         let (_, multi_raw) = run_remote_cmd(&sess, &format!("cat \"{}/multi_protocols.json\" 2>/dev/null || true", cdir))
             .await
             .unwrap_or((1, String::new()));
+        let (_, key_dates_raw) = run_remote_cmd(&sess, &format!("cat \"{}/key_dates.json\" 2>/dev/null || true", cdir))
+            .await
+            .unwrap_or((1, String::new()));
+        let key_dates_map: std::collections::HashMap<String, String> =
+            serde_json::from_str(&key_dates_raw).unwrap_or_default();
 
         let meta = serde_json::from_str::<serde_json::Value>(&meta_raw).ok();
         let runtime = meta
@@ -11735,9 +12214,17 @@ pub async fn fetch_vps_admin_state(
         if let Ok(vj) = serde_json::from_str::<serde_json::Value>(&veil_raw) {
             let v_port = vj.get("port").and_then(|v| v.as_u64()).unwrap_or(2083) as u16;
             let v_secret = vj.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let v_domain = vj.get("domain").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let v_webpki = vj.get("use_webpki").and_then(|v| v.as_bool()).unwrap_or(false);
+            let v_server = v_domain.clone().unwrap_or_else(|| connect_host.clone());
             let v_sni = vj.get("sni").and_then(|v| v.as_str()).unwrap_or("www.cloudflare.com").trim().to_string();
-            let v_fp = vj.get("cert_sha256").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let v_fp = if v_webpki {
+                None
+            } else {
+                vj.get("cert_sha256").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            };
             let v_padding = vj.get("padding").and_then(|v| v.as_bool()).unwrap_or(true);
+            let v_quic_obfs = vj.get("quic_obfs").and_then(|v| v.as_bool()).unwrap_or(false);
             let v_fallback = vj.get("auto_fallback").and_then(|v| v.as_bool()).unwrap_or(true);
             if !v_secret.is_empty() && v_port > 0 {
                 let clients_arr = vj.get("clients").and_then(|v| v.as_array());
@@ -11745,27 +12232,40 @@ pub async fn fetch_vps_admin_state(
                     for cl in clients {
                         let cl_id = cl.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let cl_name = cl.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let cl_created = cl
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .and_then(format_display_created_at);
                         let display_name = if cl_id == "default" || cl_name.is_empty() {
-                            format!("Veil QUIC ({}){}", format_host_port(&connect_host, v_port), cid_suffix)
+                            format!("Veil QUIC ({}){}", format_host_port(&v_server, v_port), cid_suffix)
                         } else {
                             format!("{} (Veil Hybrid){}", cl_name, cid_suffix)
                         };
+                        let cl_secret = cl
+                            .get("psk")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| v_secret.clone());
                         let mut vp = VpnProfile {
                             id: Uuid::new_v4().to_string(),
                             name: display_name,
                             protocol: "veil".to_string(),
-                            server: connect_host.clone(),
+                            server: v_server.clone(),
                             port: v_port,
                             sni: v_sni.clone(),
-                            password: v_secret.clone(),
-                            veil_secret: Some(v_secret.clone()),
+                            password: cl_secret.clone(),
+                            veil_secret: Some(cl_secret),
                             veil_cert_sha256: v_fp.clone(),
                             veil_padding: Some(v_padding),
+                            veil_quic_obfs: Some(v_quic_obfs),
                             veil_auto_fallback: Some(v_fallback),
                             up_mbps: 100,
                             down_mbps: 100,
                             pinned_on_pc: Some(cl_id == "default"),
                             container_id: Some(cid.clone()),
+                            created_at: cl_created,
                             ..Default::default()
                         };
                         vp.uri = build_profile_uri(&vp);
@@ -11774,15 +12274,16 @@ pub async fn fetch_vps_admin_state(
                 } else {
                     let mut vp = VpnProfile {
                         id: Uuid::new_v4().to_string(),
-                        name: format!("Veil QUIC ({}){}", format_host_port(&connect_host, v_port), cid_suffix),
+                        name: format!("Veil QUIC ({}){}", format_host_port(&v_server, v_port), cid_suffix),
                         protocol: "veil".to_string(),
-                        server: connect_host.clone(),
+                        server: v_server,
                         port: v_port,
                         sni: v_sni,
                         password: v_secret.clone(),
                         veil_secret: Some(v_secret),
                         veil_cert_sha256: v_fp,
                         veil_padding: Some(v_padding),
+                        veil_quic_obfs: Some(v_quic_obfs),
                         veil_auto_fallback: Some(v_fallback),
                         up_mbps: 100,
                         down_mbps: 100,
@@ -11805,8 +12306,15 @@ pub async fn fetch_vps_admin_state(
         if let Ok(oj) = serde_json::from_str::<serde_json::Value>(&obscure_raw) {
             let o_port = oj.get("port").and_then(|v| v.as_u64()).unwrap_or(2087) as u16;
             let o_secret = oj.get("secret").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            let o_domain = oj.get("domain").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let o_webpki = oj.get("use_webpki").and_then(|v| v.as_bool()).unwrap_or(false);
+            let o_server = o_domain.clone().unwrap_or_else(|| connect_host.clone());
             let o_sni = oj.get("sni").and_then(|v| v.as_str()).unwrap_or("www.cloudflare.com").trim().to_string();
-            let o_fp = oj.get("cert_sha256").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let o_fp = if o_webpki {
+                None
+            } else {
+                oj.get("cert_sha256").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            };
             let o_mode = oj.get("mode").and_then(|v| v.as_str()).unwrap_or("h2").trim().to_string();
             let o_relay = oj.get("relay_url").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let o_padding = oj.get("padding").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -11823,20 +12331,31 @@ pub async fn fetch_vps_admin_state(
                     for cl in clients {
                         let cl_id = cl.get("id").and_then(|v| v.as_str()).unwrap_or("");
                         let cl_name = cl.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let cl_created = cl
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .and_then(format_display_created_at);
                         let display_name = if cl_id == "default" || cl_name.is_empty() {
-                            format!("{} ({}){}", o_label, format_host_port(&connect_host, o_port), cid_suffix)
+                            format!("{} ({}){}", o_label, format_host_port(&o_server, o_port), cid_suffix)
                         } else {
                             format!("{} (Obscure Stealth){}", cl_name, cid_suffix)
                         };
+                        let cl_secret = cl
+                            .get("psk")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| o_secret.clone());
                         let mut op = VpnProfile {
                             id: Uuid::new_v4().to_string(),
                             name: display_name,
                             protocol: "obscure".to_string(),
-                            server: connect_host.clone(),
+                            server: o_server.clone(),
                             port: o_port,
                             sni: o_sni.clone(),
-                            password: o_secret.clone(),
-                            veil_secret: Some(o_secret.clone()),
+                            password: cl_secret.clone(),
+                            veil_secret: Some(cl_secret),
                             veil_cert_sha256: o_fp.clone(),
                             veil_padding: Some(o_padding),
                             obscure_mode: Some(o_mode.clone()),
@@ -11847,6 +12366,7 @@ pub async fn fetch_vps_admin_state(
                             down_mbps: 100,
                             pinned_on_pc: Some(cl_id == "default"),
                             container_id: Some(cid.clone()),
+                            created_at: cl_created,
                             ..Default::default()
                         };
                         op.uri = build_profile_uri(&op);
@@ -11855,9 +12375,9 @@ pub async fn fetch_vps_admin_state(
                 } else {
                     let mut op = VpnProfile {
                         id: Uuid::new_v4().to_string(),
-                        name: format!("{} ({}){}", o_label, format_host_port(&connect_host, o_port), cid_suffix),
+                        name: format!("{} ({}){}", o_label, format_host_port(&o_server, o_port), cid_suffix),
                         protocol: "obscure".to_string(),
-                        server: connect_host.clone(),
+                        server: o_server,
                         port: o_port,
                         sni: o_sni,
                         password: o_secret.clone(),
@@ -11887,6 +12407,42 @@ pub async fn fetch_vps_admin_state(
         }
 
         let m_groups = apply_multi_groups(&mut profs, cid, &multi_raw);
+        let group_created_map: std::collections::HashMap<String, String> = m_groups
+            .iter()
+            .filter_map(|g| {
+                format_display_created_at(&g.created_at).map(|d| (g.id.clone(), d))
+            })
+            .collect();
+        let container_created_fallback = format_display_created_at(&created_at).or_else(|| {
+            container_fallback_ts.get(cid).and_then(|&ts| {
+                chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0)
+                    .map(|dt| dt.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string())
+            })
+        });
+        for p in &mut profs {
+            if p.created_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                p.created_at = key_dates_map
+                    .get(&profile_date_key(p))
+                    .and_then(|s| format_display_created_at(s))
+                    .or_else(|| {
+                        key_dates_map
+                            .get(&profile_name_date_key(p))
+                            .and_then(|s| format_display_created_at(s))
+                    })
+                    .or_else(|| {
+                        p.multi_group_id
+                            .as_deref()
+                            .and_then(|gid| group_created_map.get(gid))
+                            .cloned()
+                    })
+                    .or_else(|| container_created_fallback.clone());
+            }
+        }
         let client_count = profs.len();
         all_profiles.extend(profs);
         all_multi_groups.extend(m_groups);
@@ -12159,11 +12715,9 @@ pub async fn fetch_vps_admin_state(
         if let Some(ref peer_ip_cidr) = p.awg_local_address {
             let ip_only = peer_ip_cidr.split('/').next().unwrap_or("").trim();
             if ip_only.parse::<std::net::Ipv4Addr>().is_ok() {
-                acct_setup.push_str(&format!(
-                    "iptables -C FORWARD -s {ip}/32 -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {ip}/32 -j ACCEPT 2>/dev/null || true\n\
-                     iptables -C FORWARD -d {ip}/32 -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {ip}/32 -j ACCEPT 2>/dev/null || true\n",
-                    ip = ip_only
-                ));
+                // NOTE: Never insert `iptables -I FORWARD ... -j ACCEPT` here — position-1 ACCEPT
+                // rules would jump ahead of `neuroveil_ru` REJECT and bypass kernel RU-blocking!
+                // WireGuard/AWG/Hydra per-peer stats are read from `wg show` and existing counters.
                 let peer_up_1 = parse_ip_bytes(&ipt_fwd_1, ip_only, true);
                 let peer_dn_1 = parse_ip_bytes(&ipt_fwd_1, ip_only, false);
                 let peer_up_2 = parse_ip_bytes(&ipt_fwd_raw, ip_only, true);
@@ -13085,14 +13639,6 @@ pub async fn poll_vps_live_traffic(
     Ok(stats)
 }
 
-pub async fn fetch_vps_profiles(
-    app: &AppHandle,
-    creds: &VpsCredentials,
-) -> Result<Vec<VpnProfile>, String> {
-    let admin_state = fetch_vps_admin_state(app, creds).await?;
-    Ok(admin_state.profiles)
-}
-
 pub async fn manage_vps_container(
     app: &AppHandle,
     creds: &VpsCredentials,
@@ -13270,6 +13816,12 @@ fn remove_profile_in_memory(
                 || prof_base.starts_with("Obscure Split-HTTP (");
             let remaining_clients = if let Some(clients) = vo_json["clients"].as_array_mut() {
                 let before = clients.len();
+                let prof_psk = profile
+                    .veil_secret
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&profile.password)
+                    .trim();
                 let mut removed_one = false;
                 clients.retain(|cl| {
                     if removed_one {
@@ -13277,7 +13829,9 @@ fn remove_profile_in_memory(
                     }
                     let cl_id = cl.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let cl_name = cl.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let matched = (is_default_name && cl_id == "default")
+                    let cl_psk = cl.get("psk").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let matched = (!prof_psk.is_empty() && !cl_psk.is_empty() && cl_psk == prof_psk)
+                        || (is_default_name && cl_id == "default")
                         || (!cl_name.is_empty() && cl_name == prof_base);
                     if matched {
                         removed_one = true;
@@ -13981,6 +14535,7 @@ pub async fn delete_vps_device(
 cat << 'EOF_CFG' > "{cdir}/config.json"
 {new_cfg_str}
 EOF_CFG
+chmod 600 "{cdir}/config.json"
 {awg_update_script}
 {service_action}
 "#,
@@ -14344,6 +14899,7 @@ pub async fn delete_vps_multi_group(
 cat << 'EOF_CFG' > "{cdir}/config.json"
 {new_cfg_str}
 EOF_CFG
+chmod 600 "{cdir}/config.json"
 {extra_script}
 {service_action}
 "#,
@@ -14372,969 +14928,6 @@ EOF_CFG
         ),
     );
     Ok(())
-}
-
-fn rand_u32_from_uuid() -> u32 {
-    let b = *Uuid::new_v4().as_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-fn is_exit_wg_family(protocol: &str) -> bool {
-    matches!(
-        protocol.trim().to_lowercase().as_str(),
-        "amneziawg" | "awg" | "awg2" | "wireguard" | "wg" | "awg_vless"
-    )
-}
-
-/// Deploys an isolated sing-box Bridge Gateway on Server 1 (Entry VPS) that accepts a standard
-/// single-protocol client connection (WireGuard / AmneziaWG 1.0 / AmneziaWG 3.1 / VLESS Reality /
-/// Shadowsocks / Hysteria 2) from a Router, Phone, TV, or PC and transparently routes 100% of
-/// its traffic into `exit_profile` (Server 2 — Exit VPS).
-pub async fn deploy_bridge_client_gateway(
-    app: &AppHandle,
-    req: &CreateBridgeClientRequest,
-    exit_profile: &VpnProfile,
-) -> Result<BridgeClientConfig, String> {
-    let emit_gw = |msg: &str| {
-        let _ = app.emit("bridge-gateway-log", msg.to_string());
-    };
-
-    let entry_host = strip_ip_brackets(&req.entry_host);
-    let entry_port = if req.entry_ssh_port == 0 {
-        22
-    } else {
-        req.entry_ssh_port
-    };
-    let entry_user = if req.entry_username.trim().is_empty() {
-        "root".to_string()
-    } else {
-        req.entry_username.trim().to_string()
-    };
-    let proto = req.protocol.trim().to_lowercase();
-
-    if entry_host.is_empty() || req.entry_password.trim().is_empty() {
-        return Err("Укажите IP-адрес и SSH-пароль Входного моста (Сервер 1).".to_string());
-    }
-    if exit_profile.protocol == "enigma"
-        || is_hydra_protocol(&exit_profile.protocol)
-        || is_veil_family_protocol(&exit_profile.protocol)
-    {
-        return Err("Протокол Enigma / Hydra / Veil / Obscure не может быть Выходным сервером для шлюза моста.".to_string());
-    }
-    if !matches!(
-        proto.as_str(),
-        "wireguard" | "amneziawg_router" | "amneziawg" | "vless" | "shadowsocks" | "hysteria2"
-    ) {
-        return Err(format!("Неподдерживаемый протокол шлюза моста: {}", proto));
-    }
-
-    let device_name = if req.name.trim().is_empty() {
-        match proto.as_str() {
-            "wireguard" => "Роутер (WireGuard)".to_string(),
-            "amneziawg_router" => "Роутер (AmneziaWG 1.0)".to_string(),
-            "amneziawg" => "Устройство (AmneziaWG 3.1)".to_string(),
-            "vless" => "Устройство (VLESS Reality)".to_string(),
-            "shadowsocks" => "Роутер (Shadowsocks)".to_string(),
-            "hysteria2" => "Устройство (Hysteria 2)".to_string(),
-            _ => "Устройство через мост".to_string(),
-        }
-    } else {
-        req.name.trim().to_string()
-    };
-
-    emit_gw(&format!(
-        "1/5 Подключение по SSH к Входному мосту {}...",
-        format_host_port(&entry_host, entry_port)
-    ));
-    let sess = connect_ssh_endpoint(
-        app,
-        &entry_host,
-        entry_port,
-        &entry_user,
-        &req.entry_password,
-        "",
-    )
-    .await?;
-
-    let gw_short = Uuid::new_v4().simple().to_string()[..8].to_string();
-    let gw_id = format!("bgw-{}", gw_short);
-    let service_name = format!("neuroveil-{}", gw_id);
-    let gw_dir = format!("/opt/neuroveil/bridge-gateways/{}", gw_id);
-
-    // Ensure sing-box is installed & detect Docker/systemd + architecture
-    emit_gw("2/5 Проверка ядра sing-box и свободных портов на Входном мосте...");
-    let (_, arch_raw) = run_remote_cmd(&sess, "uname -m").await?;
-    let sb_arch = match arch_raw.trim() {
-        "aarch64" | "arm64" => "arm64",
-        "armv7l" => "armv7",
-        _ => "amd64",
-    };
-
-    let prep_cmd = format!(
-        r#"
-set -e
-mkdir -p "{gdir}"
-if [ ! -x /usr/local/bin/sing-box ]; then
-    SB_TAG=$(curl -fsSL https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest 2>/dev/null | grep '"tag_name"' | head -n 1 | cut -d '"' -f 4 || true)
-    if [ -n "$SB_TAG" ]; then
-        SB_VER="${{SB_TAG#v}}"
-        URL="https://github.com/Leadaxe/sing-box-lx/releases/download/${{SB_TAG}}/sing-box-${{SB_VER}}-linux-{arch}.tar.gz"
-    else
-        SB_VER_UP=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep '"tag_name"' | head -n 1 | cut -d '"' -f 4 | sed 's/^v//')
-        URL="https://github.com/SagerNet/sing-box/releases/download/v${{SB_VER_UP}}/sing-box-${{SB_VER_UP}}-linux-{arch}.tar.gz"
-    fi
-    rm -rf /tmp/sb-bgw-install && mkdir -p /tmp/sb-bgw-install
-    curl -fsSL "$URL" -o /tmp/sb-bgw-install/sb.tar.gz
-    tar -xzf /tmp/sb-bgw-install/sb.tar.gz -C /tmp/sb-bgw-install
-    mv -f /tmp/sb-bgw-install/sing-box-*/sing-box /usr/local/bin/sing-box.tmp
-    chmod +x /usr/local/bin/sing-box.tmp
-    mv -f /usr/local/bin/sing-box.tmp /usr/local/bin/sing-box
-    rm -rf /tmp/sb-bgw-install
-fi
-DOCKER_OK=0
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    if docker image inspect debian:bookworm-slim >/dev/null 2>&1; then
-        DOCKER_OK=1
-    fi
-fi
-echo "DOCKER_OK=$DOCKER_OK"
-echo "===PORTS==="
-ss -tulnH 2>/dev/null | awk '{{print $5}}' | rev | cut -d: -f1 | rev | sort -un || true
-grep -hoE '"(listen_port|external_port|wg_port)"\s*:\s*[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/null | grep -oE '[0-9]+' || true
-echo "===SUBNETS99==="
-grep -hoE '10\.99\.[0-9]+' /opt/neuroveil/bridge-gateways/*/config.json 2>/dev/null | sort -u || true
-"#,
-        gdir = gw_dir,
-        arch = sb_arch
-    );
-
-    let (prep_code, prep_out) = run_remote_cmd(&sess, &prep_cmd).await?;
-    if prep_code != 0 {
-        let _ = sess
-            .disconnect(russh::Disconnect::ByApplication, "prep failed", "en")
-            .await;
-        return Err(format!(
-            "Ошибка подготовки Входного моста ({}): {}",
-            entry_host, prep_out
-        ));
-    }
-
-    let use_docker = prep_out.lines().any(|l| l.trim() == "DOCKER_OK=1");
-    let mut used_ports: HashSet<u16> = HashSet::new();
-    let mut used_octets: HashSet<u8> = HashSet::new();
-    let mut sec = "";
-    for line in prep_out.lines() {
-        let t = line.trim();
-        if t == "===PORTS===" {
-            sec = "ports";
-            continue;
-        }
-        if t == "===SUBNETS99===" {
-            sec = "subnets";
-            continue;
-        }
-        if sec == "ports" {
-            if let Ok(p) = t.parse::<u16>() {
-                if p > 0 {
-                    used_ports.insert(p);
-                }
-            }
-        } else if sec == "subnets" {
-            if let Some(oct) = t.strip_prefix("10.99.").and_then(|s| s.parse::<u8>().ok()) {
-                used_octets.insert(oct);
-            }
-        }
-    }
-
-    // Choose listen port
-    let listen_port: u16 = if req.custom_port > 0 {
-        if used_ports.contains(&req.custom_port) {
-            let _ = sess
-                .disconnect(russh::Disconnect::ByApplication, "port busy", "en")
-                .await;
-            return Err(format!(
-                "Порт {} уже занят на Входном мосте {}. Укажите другой порт или оставьте 0 для автоподбора.",
-                req.custom_port, entry_host
-            ));
-        }
-        req.custom_port
-    } else {
-        let candidates: Vec<u16> = match proto.as_str() {
-            "wireguard" => (51830..=52999).collect(),
-            "amneziawg_router" => (52100..=53999).collect(),
-            "amneziawg" => (53100..=54999).collect(),
-            "vless" => {
-                let mut v = vec![8443, 9443, 2053, 2083, 2087, 2096];
-                v.extend(10443..=19999);
-                v
-            }
-            "shadowsocks" => {
-                let mut v = vec![8388, 9388, 10388];
-                v.extend(18388..=28388);
-                v
-            }
-            "hysteria2" => {
-                let mut v = vec![18443, 19443, 24443];
-                v.extend(25000..=35000);
-                v
-            }
-            _ => (20000..=30000).collect(),
-        };
-        candidates
-            .into_iter()
-            .find(|p| !used_ports.contains(p))
-            .ok_or_else(|| "Не удалось найти свободный порт на Входном мосте.".to_string())?
-    };
-
-    let subnet_octet: u8 = (1u8..=250u8)
-        .find(|o| !used_octets.contains(o))
-        .unwrap_or(1);
-
-    let is_wg_client = matches!(proto.as_str(), "wireguard" | "amneziawg_router" | "amneziawg");
-    let exit_is_wg = is_exit_wg_family(&exit_profile.protocol);
-    let wg_mtu: u16 = if exit_is_wg { 1220 } else { 1280 };
-    let nested_exit_mtu: Option<u16> = if is_wg_client && exit_is_wg {
-        Some(1220)
-    } else if exit_is_wg {
-        Some(1280)
-    } else {
-        None
-    };
-
-    // Build Exit outbound/endpoint ("bridge-exit") pointing from Server 1 -> Server 2
-    let (mut endpoints, mut outbounds) = build_bridge_exit_nodes(exit_profile, nested_exit_mtu);
-    outbounds.push(json!({
-        "type": "direct",
-        "tag": "direct"
-    }));
-
-    let mut inbounds: Vec<serde_json::Value> = Vec::new();
-    let mut route_rules: Vec<serde_json::Value> = Vec::new();
-    let mut fw_rules = String::new();
-    let mut extra_pre_cmd = String::new();
-
-    let cfg_cert_path = if use_docker {
-        "/etc/sing-box/cert.pem".to_string()
-    } else {
-        format!("{}/cert.pem", gw_dir)
-    };
-    let cfg_key_path = if use_docker {
-        "/etc/sing-box/key.pem".to_string()
-    } else {
-        format!("{}/key.pem", gw_dir)
-    };
-
-    emit_gw(&format!(
-        "3/5 Генерация ключей для {} на порту {} (выход: {} → {})...",
-        proto.to_uppercase(),
-        listen_port,
-        exit_profile.name,
-        exit_profile.server
-    ));
-
-    let config_format: String;
-    let config_text: String;
-    let uri: String;
-
-    match proto.as_str() {
-        "wireguard" => {
-            let (s_priv, s_pub) = generate_wg_keypair_remote(&sess).await?;
-            let (c_priv, c_pub) = generate_wg_keypair_remote(&sess).await?;
-            let (_, psk_raw) = run_remote_cmd(&sess, "openssl rand -base64 32").await?;
-            let psk = psk_raw.trim().lines().last().unwrap_or("").trim().to_string();
-
-            let srv_ip = format!("10.99.{}.1/24", subnet_octet);
-            let cli_ip = format!("10.99.{}.2/32", subnet_octet);
-            let cidr = format!("10.99.{}.0/24", subnet_octet);
-
-            let mut peer = json!({
-                "public_key": c_pub,
-                "allowed_ips": [cli_ip]
-            });
-            if !psk.is_empty() {
-                peer["pre_shared_key"] = json!(psk);
-            }
-
-            endpoints.push(json!({
-                "type": "wireguard",
-                "tag": "gw-in",
-                "listen_port": listen_port,
-                "address": [srv_ip],
-                "private_key": s_priv,
-                "mtu": wg_mtu,
-                "peers": [peer]
-            }));
-
-            route_rules.push(json!({
-                "inbound": ["gw-in"],
-                "outbound": "bridge-exit"
-            }));
-            route_rules.push(json!({
-                "source_ip_cidr": [cidr],
-                "outbound": "bridge-exit"
-            }));
-
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/udp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; fi\n\
-                 iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
-                p = listen_port
-            ));
-
-            let mut conf = String::new();
-            conf.push_str("[Interface]\n");
-            conf.push_str(&format!("PrivateKey = {}\n", c_priv));
-            conf.push_str(&format!("Address = {}\n", cli_ip));
-            conf.push_str("DNS = 1.1.1.1, 1.0.0.1\n");
-            conf.push_str(&format!("MTU = {}\n", wg_mtu));
-            conf.push_str("\n[Peer]\n");
-            conf.push_str(&format!("PublicKey = {}\n", s_pub));
-            if !psk.is_empty() {
-                conf.push_str(&format!("PresharedKey = {}\n", psk));
-            }
-            conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-            conf.push_str(&format!("Endpoint = {}\n", format_host_port(&entry_host, listen_port)));
-            conf.push_str("PersistentKeepalive = 25\n");
-
-            config_format = "conf".to_string();
-            config_text = conf.clone();
-            uri = conf;
-        }
-        "amneziawg_router" => {
-            let (s_priv, s_pub) = generate_wg_keypair_remote(&sess).await?;
-            let (c_priv, c_pub) = generate_wg_keypair_remote(&sess).await?;
-            let (_, psk_raw) = run_remote_cmd(&sess, "openssl rand -base64 32").await?;
-            let psk = psk_raw.trim().lines().last().unwrap_or("").trim().to_string();
-
-            let srv_ip = format!("10.99.{}.1/24", subnet_octet);
-            let cli_ip = format!("10.99.{}.2/32", subnet_octet);
-            let cidr = format!("10.99.{}.0/24", subnet_octet);
-
-            let jc = 4 + (rand_u32_from_uuid() % 3);
-            let jmin = 40u32;
-            let jmax = 70u32;
-            let s1 = 15 + (rand_u32_from_uuid() % 65);
-            let mut s2 = 15 + (rand_u32_from_uuid() % 65);
-            if s1 + 56 == s2 {
-                s2 = (s2 + 7) % 100 + 15;
-            }
-            let h1 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000);
-            let h2 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x1111;
-            let h3 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x2222;
-            let h4 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x3333;
-
-            let mut peer = json!({
-                "public_key": c_pub,
-                "allowed_ips": [cli_ip]
-            });
-            if !psk.is_empty() {
-                peer["pre_shared_key"] = json!(psk);
-            }
-
-            endpoints.push(json!({
-                "type": "wireguard",
-                "tag": "gw-in",
-                "listen_port": listen_port,
-                "address": [srv_ip],
-                "private_key": s_priv,
-                "mtu": wg_mtu,
-                "jc": jc,
-                "jmin": jmin,
-                "jmax": jmax,
-                "s1": s1,
-                "s2": s2,
-                "h1": h1,
-                "h2": h2,
-                "h3": h3,
-                "h4": h4,
-                "peers": [peer]
-            }));
-
-            route_rules.push(json!({
-                "inbound": ["gw-in"],
-                "outbound": "bridge-exit"
-            }));
-            route_rules.push(json!({
-                "source_ip_cidr": [cidr],
-                "outbound": "bridge-exit"
-            }));
-
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/udp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; fi\n\
-                 iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
-                p = listen_port
-            ));
-
-            let mut conf = String::new();
-            conf.push_str("[Interface]\n");
-            conf.push_str(&format!("PrivateKey = {}\n", c_priv));
-            conf.push_str(&format!("Address = {}\n", cli_ip));
-            conf.push_str("DNS = 1.1.1.1, 1.0.0.1\n");
-            conf.push_str(&format!("MTU = {}\n", wg_mtu));
-            conf.push_str(&format!("Jc = {}\n", jc));
-            conf.push_str(&format!("Jmin = {}\n", jmin));
-            conf.push_str(&format!("Jmax = {}\n", jmax));
-            conf.push_str(&format!("S1 = {}\n", s1));
-            conf.push_str(&format!("S2 = {}\n", s2));
-            conf.push_str(&format!("H1 = {}\n", h1));
-            conf.push_str(&format!("H2 = {}\n", h2));
-            conf.push_str(&format!("H3 = {}\n", h3));
-            conf.push_str(&format!("H4 = {}\n", h4));
-            conf.push_str("\n[Peer]\n");
-            conf.push_str(&format!("PublicKey = {}\n", s_pub));
-            if !psk.is_empty() {
-                conf.push_str(&format!("PresharedKey = {}\n", psk));
-            }
-            conf.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-            conf.push_str(&format!("Endpoint = {}\n", format_host_port(&entry_host, listen_port)));
-            conf.push_str("PersistentKeepalive = 25\n");
-
-            config_format = "conf".to_string();
-            config_text = conf.clone();
-            uri = conf;
-        }
-        "amneziawg" => {
-            let (s_priv, s_pub) = generate_wg_keypair_remote(&sess).await?;
-            let (c_priv, c_pub) = generate_wg_keypair_remote(&sess).await?;
-            let (_, psk_raw) = run_remote_cmd(&sess, "openssl rand -base64 32").await?;
-            let psk = psk_raw.trim().lines().last().unwrap_or("").trim().to_string();
-            let (_, hpk_raw) = run_remote_cmd(&sess, "openssl rand -base64 32").await?;
-            let hpk = hpk_raw.trim().lines().last().unwrap_or("").trim().to_string();
-
-            let srv_ip = format!("10.99.{}.1/24", subnet_octet);
-            let cli_ip = format!("10.99.{}.2/32", subnet_octet);
-            let cidr = format!("10.99.{}.0/24", subnet_octet);
-
-            let jc = 4 + (rand_u32_from_uuid() % 3);
-            let jmin = 40u32;
-            let jmax = 70u32;
-            let s1 = 15 + (rand_u32_from_uuid() % 65);
-            let mut s2 = 15 + (rand_u32_from_uuid() % 65);
-            if s1 + 56 == s2 {
-                s2 = (s2 + 7) % 100 + 15;
-            }
-            let s3 = 12 + (rand_u32_from_uuid() % 30);
-            let s4 = 12 + (rand_u32_from_uuid() % 30);
-            let h1 = 100_000 + (rand_u32_from_uuid() % 1_900_000_000);
-            let h2 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x1111;
-            let h3 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x2222;
-            let h4 = (100_000 + (rand_u32_from_uuid() % 1_900_000_000)) ^ 0x3333;
-
-            let mut peer = json!({
-                "public_key": c_pub,
-                "allowed_ips": [cli_ip]
-            });
-            if !psk.is_empty() {
-                peer["pre_shared_key"] = json!(psk);
-            }
-
-            endpoints.push(json!({
-                "type": "wireguard",
-                "tag": "gw-in",
-                "listen_port": listen_port,
-                "address": [srv_ip],
-                "private_key": s_priv,
-                "mtu": wg_mtu,
-                "header_protection_key": hpk,
-                "random_trailers": true,
-                "disable_cookies": true,
-                "rekey_after_time": "100-120",
-                "rekey_timeout": "3-7",
-                "reject_after_time": "150-180",
-                "keepalive_timeout": "5-15",
-                "max_handshake_attempts": "15-20",
-                "jc": jc,
-                "jmin": jmin,
-                "jmax": jmax,
-                "s1": s1,
-                "s2": s2,
-                "s3": s3,
-                "s4": s4,
-                "h1": h1,
-                "h2": h2,
-                "h3": h3,
-                "h4": h4,
-                "peers": [peer]
-            }));
-
-            route_rules.push(json!({
-                "inbound": ["gw-in"],
-                "outbound": "bridge-exit"
-            }));
-            route_rules.push(json!({
-                "source_ip_cidr": [cidr],
-                "outbound": "bridge-exit"
-            }));
-
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/udp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; fi\n\
-                 iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
-                p = listen_port
-            ));
-
-            let temp_prof = VpnProfile {
-                id: gw_id.clone(),
-                name: device_name.clone(),
-                protocol: "amneziawg".to_string(),
-                server: entry_host.clone(),
-                port: listen_port,
-                awg_version: Some("3.1".to_string()),
-                awg_private_key: Some(c_priv),
-                awg_public_key: Some(s_pub),
-                awg_preshared_key: if psk.is_empty() { None } else { Some(psk) },
-                awg_local_address: Some(cli_ip),
-                awg_jc: Some(jc as u16),
-                awg_jmin: Some(jmin as u16),
-                awg_jmax: Some(jmax as u16),
-                awg_s1: Some(s1 as u16),
-                awg_s2: Some(s2 as u16),
-                awg_s3: Some(s3 as u16),
-                awg_s4: Some(s4 as u16),
-                awg_h1: Some(h1.to_string()),
-                awg_h2: Some(h2.to_string()),
-                awg_h3: Some(h3.to_string()),
-                awg_h4: Some(h4.to_string()),
-                awg_header_protection_key: Some(hpk),
-                awg_random_trailers: Some(true),
-                awg_disable_cookies: Some(true),
-                awg_persistent_keepalive: Some("25".to_string()),
-                ..Default::default()
-            };
-
-            let conf = build_awg_conf(&temp_prof);
-            let awg_uri = build_profile_uri(&temp_prof);
-            config_format = "conf".to_string();
-            config_text = conf;
-            uri = awg_uri;
-        }
-        "vless" => {
-            let (r_priv, r_pub, r_sid) = generate_reality_keypair_remote(&sess).await?;
-            let client_uuid = Uuid::new_v4().to_string();
-            let sni = if req.reality_sni.trim().is_empty() {
-                "www.microsoft.com".to_string()
-            } else {
-                req.reality_sni.trim().to_string()
-            };
-
-            inbounds.push(json!({
-                "type": "vless",
-                "tag": "gw-in",
-                "listen": "::",
-                "listen_port": listen_port,
-                "users": [
-                    {
-                        "name": device_name,
-                        "uuid": client_uuid,
-                        "flow": "xtls-rprx-vision"
-                    }
-                ],
-                "tls": {
-                    "enabled": true,
-                    "server_name": sni,
-                    "reality": {
-                        "enabled": true,
-                        "handshake": {
-                            "server": sni,
-                            "server_port": 443
-                        },
-                        "private_key": r_priv,
-                        "short_id": [r_sid]
-                    }
-                }
-            }));
-
-            route_rules.push(json!({
-                "inbound": ["gw-in"],
-                "outbound": "bridge-exit"
-            }));
-
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/tcp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true; fi\n\
-                 iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p tcp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p tcp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
-                p = listen_port
-            ));
-
-            let built_uri = format!(
-                "vless://{}@{}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=tcp#{}",
-                urlencoding::encode(&client_uuid),
-                format_host_port(&entry_host, listen_port),
-                urlencoding::encode(&sni),
-                urlencoding::encode(&r_pub),
-                urlencoding::encode(&r_sid),
-                urlencoding::encode(&device_name),
-            );
-            config_format = "uri".to_string();
-            config_text = built_uri.clone();
-            uri = built_uri;
-        }
-        "shadowsocks" => {
-            use base64::Engine;
-            let ss_method = "aes-256-gcm";
-            let ss_pass = Uuid::new_v4().simple().to_string()[..24].to_string();
-
-            inbounds.push(json!({
-                "type": "shadowsocks",
-                "tag": "gw-in",
-                "listen": "::",
-                "listen_port": listen_port,
-                "method": ss_method,
-                "password": ss_pass
-            }));
-
-            route_rules.push(json!({
-                "inbound": ["gw-in"],
-                "outbound": "bridge-exit"
-            }));
-
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/tcp >/dev/null 2>&1 || true; ufw allow {p}/udp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/tcp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; fi\n\
-                 iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p tcp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p tcp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p tcp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
-                p = listen_port
-            ));
-
-            let userinfo = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(format!("{}:{}", ss_method, ss_pass));
-            let built_uri = format!(
-                "ss://{}@{}#{}",
-                userinfo,
-                format_host_port(&entry_host, listen_port),
-                urlencoding::encode(&device_name),
-            );
-            config_format = "uri".to_string();
-            config_text = built_uri.clone();
-            uri = built_uri;
-        }
-        "hysteria2" => {
-            let hy2_pass = Uuid::new_v4().simple().to_string()[..24].to_string();
-            let sni = if req.reality_sni.trim().is_empty() {
-                "www.bing.com".to_string()
-            } else {
-                req.reality_sni.trim().to_string()
-            };
-
-            extra_pre_cmd.push_str(&format!(
-                r#"
-openssl ecparam -genkey -name prime256v1 -out "{gdir}/key.pem" >/dev/null 2>&1
-openssl req -new -x509 -key "{gdir}/key.pem" -out "{gdir}/cert.pem" -subj "/CN={sni}" -days 3650 >/dev/null 2>&1
-chmod 600 "{gdir}/key.pem"
-"#,
-                gdir = gw_dir,
-                sni = sni
-            ));
-
-            inbounds.push(json!({
-                "type": "hysteria2",
-                "tag": "gw-in",
-                "listen": "::",
-                "listen_port": listen_port,
-                "users": [
-                    {
-                        "name": device_name,
-                        "password": hy2_pass
-                    }
-                ],
-                "masquerade": format!("https://{}", sni),
-                "tls": {
-                    "enabled": true,
-                    "server_name": sni,
-                    "alpn": ["h3"],
-                    "certificate_path": cfg_cert_path,
-                    "key_path": cfg_key_path
-                }
-            }));
-
-            route_rules.push(json!({
-                "inbound": ["gw-in"],
-                "outbound": "bridge-exit"
-            }));
-
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow {p}/udp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={p}/udp >/dev/null 2>&1 || true; fi\n\
-                 iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n\
-                 iptables -C INPUT -p udp --dport {p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {p} -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -C OUTPUT -p udp --sport {p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {p} -j ACCEPT >/dev/null 2>&1 || true\n",
-                p = listen_port
-            ));
-
-            let built_uri = format!(
-                "hysteria2://{}@{}/?sni={}&insecure=1#{}",
-                urlencoding::encode(&hy2_pass),
-                format_host_port(&entry_host, listen_port),
-                urlencoding::encode(&sni),
-                urlencoding::encode(&device_name),
-            );
-            config_format = "uri".to_string();
-            config_text = built_uri.clone();
-            uri = built_uri;
-        }
-        _ => unreachable!(),
-    }
-
-    let mut gw_config = json!({
-        "log": {
-            "level": "info",
-            "timestamp": true
-        },
-        "dns": {
-            "servers": [
-                {
-                    "type": "udp",
-                    "tag": "dns-direct",
-                    "server": "1.1.1.1"
-                }
-            ],
-            "final": "dns-direct",
-            "strategy": "ipv4_only"
-        },
-        "inbounds": inbounds,
-        "outbounds": outbounds,
-        "route": {
-            "rules": route_rules,
-            "final": "bridge-exit",
-            "default_domain_resolver": "dns-direct"
-        }
-    });
-    if !endpoints.is_empty() {
-        gw_config["endpoints"] = json!(endpoints);
-    }
-
-    let gw_config_str = serde_json::to_string_pretty(&gw_config).map_err(|e| e.to_string())?;
-    let runtime_name = if use_docker { "docker" } else { "systemd" };
-    let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-
-    let meta_json = json!({
-        "id": gw_id,
-        "name": device_name,
-        "protocol": proto,
-        "listen_port": listen_port,
-        "exit_server": exit_profile.server,
-        "exit_protocol": exit_profile.protocol,
-        "runtime": runtime_name,
-        "service_name": service_name,
-        "created_at": created_at
-    });
-    let meta_str = serde_json::to_string_pretty(&meta_json).unwrap_or_default();
-
-    let start_cmd = if use_docker {
-        format!(
-            r#"
-docker rm -f "{svc}" >/dev/null 2>&1 || true
-TUN_FLAG=""
-if [ -e /dev/net/tun ]; then TUN_FLAG="--device=/dev/net/tun"; fi
-docker run -d \
-  --name "{svc}" \
-  --restart=always \
-  --network=host \
-  --cap-add=NET_ADMIN \
-  $TUN_FLAG \
-  -e ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true \
-  -v /usr/local/bin/sing-box:/usr/local/bin/sing-box:ro \
-  -v "{gdir}":/etc/sing-box \
-  debian:bookworm-slim \
-  /usr/local/bin/sing-box run -c /etc/sing-box/config.json
-sleep 1
-STATE=$(docker inspect -f '{{{{.State.Running}}}}' "{svc}" 2>/dev/null || echo false)
-if [ "$STATE" != "true" ]; then
-    echo "ERR_START_FAILED"
-    docker logs --tail 25 "{svc}" 2>&1 || true
-    exit 1
-fi
-"#,
-            svc = service_name,
-            gdir = gw_dir
-        )
-    } else {
-        format!(
-            r#"
-cat << 'EOF_BGW_SVC' > "/etc/systemd/system/{svc}.service"
-[Unit]
-Description=NeuroVeil Bridge Gateway {gid} ({dname})
-After=network.target nss-lookup.target
-
-[Service]
-Type=simple
-Environment=ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true
-ExecStart=/usr/local/bin/sing-box run -c {gdir}/config.json
-Restart=on-failure
-RestartSec=3
-OOMScoreAdjust=-800
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF_BGW_SVC
-systemctl daemon-reload >/dev/null 2>&1 || true
-systemctl enable "{svc}" >/dev/null 2>&1 || true
-systemctl restart "{svc}"
-sleep 1
-if ! systemctl is-active --quiet "{svc}"; then
-    echo "ERR_START_FAILED"
-    journalctl -u "{svc}" -n 25 --no-pager 2>&1 || true
-    exit 1
-fi
-"#,
-            svc = service_name,
-            gid = gw_id,
-            dname = sanitize_systemd_label(&device_name),
-            gdir = gw_dir
-        )
-    };
-
-    // For config check: if use_docker, test with host paths or inside docker run --rm check
-    let check_cmd = if use_docker {
-        format!(
-            r#"docker run --rm -e ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true -v /usr/local/bin/sing-box:/usr/local/bin/sing-box:ro -v "{gdir}":/etc/sing-box debian:bookworm-slim /usr/local/bin/sing-box check -c /etc/sing-box/config.json"#,
-            gdir = gw_dir
-        )
-    } else {
-        format!(
-            r#"ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS=true /usr/local/bin/sing-box check -c "{gdir}/config.json""#,
-            gdir = gw_dir
-        )
-    };
-
-    emit_gw("4/5 Загрузка конфигурации шлюза моста и проверка sing-box check...");
-    let deploy_script = format!(
-        r#"
-set -e
-mkdir -p "{gdir}"
-{extra_pre}
-cat << 'EOF_BGW_CFG' > "{gdir}/config.json"
-{cfg_str}
-EOF_BGW_CFG
-cat << 'EOF_BGW_META' > "{gdir}/meta.json"
-{meta_str}
-EOF_BGW_META
-{check_cmd}
-{fw_rules}
-{start_cmd}
-echo "BGW_OK"
-"#,
-        gdir = gw_dir,
-        extra_pre = extra_pre_cmd,
-        cfg_str = gw_config_str,
-        meta_str = meta_str,
-        check_cmd = check_cmd,
-        fw_rules = fw_rules,
-        start_cmd = start_cmd
-    );
-
-    let (dep_code, dep_out) = run_remote_cmd(&sess, &deploy_script).await?;
-    let _ = sess
-        .disconnect(russh::Disconnect::ByApplication, "done", "en")
-        .await;
-
-    if dep_code != 0 || !dep_out.contains("BGW_OK") {
-        return Err(format!(
-            "Ошибка запуска шлюза моста на {}: {}",
-            entry_host, dep_out
-        ));
-    }
-
-    emit_gw(&format!(
-        "5/5 Готово! Шлюз «{}» запущен на {}:{} → {} ({})",
-        device_name,
-        entry_host,
-        listen_port,
-        exit_profile.server,
-        exit_profile.protocol.to_uppercase()
-    ));
-
-    Ok(BridgeClientConfig {
-        id: gw_id,
-        name: device_name,
-        protocol: proto,
-        entry_host,
-        entry_ssh_port: entry_port,
-        entry_username: entry_user,
-        listen_port,
-        exit_profile_id: exit_profile.id.clone(),
-        exit_profile_name: exit_profile.name.clone(),
-        exit_server: exit_profile.server.clone(),
-        exit_protocol: exit_profile.protocol.clone(),
-        config_format,
-        config_text,
-        uri,
-        service_name,
-        runtime: runtime_name.to_string(),
-        created_at,
-    })
-}
-
-/// Stops and removes a Bridge Gateway container/service from Entry VPS via SSH.
-pub async fn remove_bridge_client_gateway(
-    app: &AppHandle,
-    cfg: &BridgeClientConfig,
-    password: &str,
-) -> Result<String, String> {
-    let sess = connect_ssh_endpoint(
-        app,
-        &cfg.entry_host,
-        if cfg.entry_ssh_port == 0 {
-            22
-        } else {
-            cfg.entry_ssh_port
-        },
-        if cfg.entry_username.trim().is_empty() {
-            "root"
-        } else {
-            &cfg.entry_username
-        },
-        password,
-        "",
-    )
-    .await?;
-
-    let safe_gw_id = validate_safe_id(&cfg.id, "шлюза")?;
-    let safe_svc = validate_safe_id(cfg.service_name.trim(), "сервиса шлюза")?;
-    let gw_dir = format!("/opt/neuroveil/bridge-gateways/{}", safe_gw_id);
-    let svc = safe_svc.as_str();
-    let rm_cmd = format!(
-        r#"
-if command -v docker >/dev/null 2>&1; then
-    docker rm -f "{svc}" >/dev/null 2>&1 || true
-fi
-if [ -f "/etc/systemd/system/{svc}.service" ]; then
-    systemctl disable --now "{svc}" >/dev/null 2>&1 || true
-    rm -f "/etc/systemd/system/{svc}.service"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-fi
-rm -rf "{gdir}"
-echo "BGW_REMOVED"
-"#,
-        svc = svc,
-        gdir = gw_dir
-    );
-
-    let (code, out) = run_remote_cmd(&sess, &rm_cmd).await?;
-    let _ = sess
-        .disconnect(russh::Disconnect::ByApplication, "removed", "en")
-        .await;
-
-    if code != 0 && !out.contains("BGW_REMOVED") {
-        return Err(format!("Ошибка удаления шлюза с {}: {}", cfg.entry_host, out));
-    }
-
-    Ok(format!(
-        "Шлюз «{}» остановлен и удалён с Входного моста {}",
-        cfg.name, cfg.entry_host
-    ))
 }
 
 fn shell_single_quote(s: &str) -> String {

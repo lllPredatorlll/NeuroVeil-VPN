@@ -1,14 +1,16 @@
 use crate::obscure::H2StealthClient;
 use crate::veil_core::{
-    build_auth_token, build_client_tls_config_with_sni, decode_quic_udp_datagram,
-    decode_veil_secret, encode_quic_udp_datagram, push_log, read_frame_async,
-    spawn_local_socks5_gateway, write_framed_async, SmartPadder, TargetAddr, UdpTunnelRelay,
-    VeilMetrics, VeilTelemetry, VeilTransport, CMD_TCP_CONNECT, FRAME_CLOSE, FRAME_DATA,
-    FRAME_KEEPALIVE, MODE_VEIL_QUIC, MODE_VEIL_STEALTH_H2, STATUS_OK, VEIL_PROTO_VERSION,
+    bind_quic_udp_socket, build_auth_token, build_client_tls_config_with_sni,
+    build_tuned_quic_transport_config, decode_quic_udp_datagram, decode_udp_frame_payload,
+    decode_veil_secret, encode_quic_udp_datagram, encode_udp_frame_payload, push_log,
+    read_frame_async, spawn_local_socks5_gateway, write_framed_async, QuicObfsSocketMode,
+    SmartPadder, TargetAddr, UdpTunnelRelay, VeilMetrics, VeilTelemetry, VeilTransport,
+    CMD_TCP_CONNECT, CMD_UDP_RELAY, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE, FRAME_UDP,
+    MODE_VEIL_QUIC, MODE_VEIL_STEALTH_H2, STATUS_OK, VEIL_PROTO_VERSION,
 };
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig as QuinnClientConfig, Connection, Endpoint, TransportConfig};
+use quinn::{ClientConfig as QuinnClientConfig, Connection, Endpoint, EndpointConfig};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -33,6 +35,8 @@ pub struct VeilConfig {
     pub secret: String,
     pub cert_sha256: Option<String>,
     pub padding: bool,
+    pub quic_obfs: bool,
+    pub tls_fragment: bool,
     pub auto_fallback: bool,
     pub quic_timeout_ms: u64,
     pub fallback_recovery_secs: u64,
@@ -47,6 +51,8 @@ impl Default for VeilConfig {
             secret: String::new(),
             cert_sha256: None,
             padding: true,
+            quic_obfs: false,
+            tls_fragment: true,
             auto_fallback: true,
             quic_timeout_ms: 1800,
             fallback_recovery_secs: 45,
@@ -64,10 +70,6 @@ pub struct VeilTunnelHandle {
 impl VeilTunnelHandle {
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.stop_flag.load(Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> VeilTelemetry {
@@ -99,6 +101,7 @@ struct VeilHybridTransport {
     secret: [u8; 32],
     cert_sha256: Option<String>,
     padding: bool,
+    quic_obfs: bool,
     auto_fallback: bool,
     quic_timeout: Duration,
     recovery_interval: Duration,
@@ -108,6 +111,7 @@ struct VeilHybridTransport {
     quic_sni_mode: AtomicU8,
     in_fallback: AtomicBool,
     last_fallback_at_ms: AtomicU64,
+    recovery_backoff_mult: AtomicU32,
     next_udp_flow_id: AtomicU32,
     h2_fallback: Arc<H2StealthClient>,
     metrics: VeilMetrics,
@@ -156,20 +160,7 @@ impl VeilHybridTransport {
         let quic_crypto = QuicClientConfig::try_from(tls)
             .map_err(|e| format!("QUIC TLS config error: {}", e))?;
 
-        let mut transport = TransportConfig::default();
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-        transport.datagram_send_buffer_size(2 * 1024 * 1024);
-        transport.stream_receive_window((4 * 1024 * 1024u32).into());
-        transport.receive_window((16 * 1024 * 1024u32).into());
-        transport.send_window(8 * 1024 * 1024);
-        transport.keep_alive_interval(Some(Duration::from_secs(12)));
-        transport.max_concurrent_bidi_streams(256u32.into());
-        transport.max_concurrent_uni_streams(64u32.into());
-        if let Ok(idle) = Duration::from_secs(45).try_into() {
-            transport.max_idle_timeout(Some(idle));
-        }
-
+        let transport = build_tuned_quic_transport_config(self.quic_obfs, 30);
         let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_crypto));
         client_cfg.transport_config(Arc::new(transport));
         Ok(client_cfg)
@@ -182,14 +173,27 @@ impl VeilHybridTransport {
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
 
-        let mut endpoint = Endpoint::client(bind_addr)
-            .map_err(|e| format!("QUIC client bind error: {}", e))?;
+        let obfs_mode = if self.quic_obfs {
+            QuicObfsSocketMode::ClientObfs
+        } else {
+            QuicObfsSocketMode::Plain
+        };
+        let (udp_sock, runtime) = bind_quic_udp_socket(bind_addr, self.secret, obfs_mode)?;
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            udp_sock,
+            runtime,
+        )
+        .map_err(|e| format!("QUIC client endpoint init error: {}", e))?;
         endpoint.set_default_client_config(self.build_quinn_client_config(enable_sni)?);
 
         let sni_host = if !enable_sni {
             "localhost"
         } else if !self.sni.trim().is_empty() {
             self.sni.trim()
+        } else if !self.server_host.trim().is_empty() {
+            self.server_host.trim()
         } else {
             "localhost"
         };
@@ -235,9 +239,14 @@ impl VeilHybridTransport {
             return Err(format!("QUIC server rejected auth (status={})", ack[0]));
         }
 
+        let label = if self.quic_obfs {
+            "Veil QUIC/H3 (BBR + Obfs)"
+        } else {
+            "Veil QUIC/H3 (BBR)"
+        };
         let rtt = t0.elapsed().as_millis().max(1) as u64;
         self.metrics.rtt_ms.store(rtt, Ordering::Relaxed);
-        self.metrics.set_transport("Veil QUIC/H3 (BBR)");
+        self.metrics.set_transport(label);
         self.metrics
             .set_status(format!("QUIC/H3 connected ({} ms)", rtt));
 
@@ -285,7 +294,11 @@ impl VeilHybridTransport {
 
     async fn dial_quic(&self) -> Result<Arc<ActiveQuicSession>, String> {
         let remote = self.resolve_server_socket().await?;
-        let cur = self.quic_sni_mode.load(Ordering::Relaxed);
+        let cur = if self.cert_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            QUIC_SNI_ENABLED
+        } else {
+            self.quic_sni_mode.load(Ordering::Relaxed)
+        };
         if cur == QUIC_SNI_AUTO {
             let fut_no_sni = self.dial_quic_single(remote, false);
             let fut_with_sni = self.dial_quic_single(remote, true);
@@ -331,10 +344,19 @@ impl VeilHybridTransport {
         match self.dial_quic_single(remote, enable_sni).await {
             Ok(s) => Ok(s),
             Err(e) => {
-                self.quic_sni_mode.store(QUIC_SNI_AUTO, Ordering::SeqCst);
+                if self.cert_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+                    self.quic_sni_mode.store(QUIC_SNI_AUTO, Ordering::SeqCst);
+                }
                 Err(e)
             }
         }
+    }
+
+    fn current_recovery_interval_ms(&self) -> u64 {
+        let mult = self.recovery_backoff_mult.load(Ordering::Relaxed).clamp(1, 4) as u64;
+        (self.recovery_interval.as_millis() as u64)
+            .saturating_mul(mult)
+            .min(180_000)
     }
 
     fn is_in_fallback_cooldown(&self) -> bool {
@@ -342,11 +364,93 @@ impl VeilHybridTransport {
             let elapsed_ms = self
                 .elapsed_ms()
                 .saturating_sub(self.last_fallback_at_ms.load(Ordering::Relaxed));
-            if elapsed_ms < self.recovery_interval.as_millis() as u64 {
+            if elapsed_ms < self.current_recovery_interval_ms() {
                 return true;
             }
         }
         false
+    }
+
+    /// Non-blocking check for an already connected, healthy QUIC session.
+    fn try_get_active_quic_session(&self) -> Option<Arc<ActiveQuicSession>> {
+        if self.stop_flag.load(Ordering::Relaxed) {
+            return None;
+        }
+        let guard = self.quic_session.try_lock().ok()?;
+        let existing = guard.as_ref()?;
+        if existing.conn.close_reason().is_none() {
+            Some(existing.clone())
+        } else {
+            None
+        }
+    }
+
+    fn record_fallback_switch(&self, reason: &str) {
+        let first_switch = !self.in_fallback.swap(true, Ordering::Relaxed);
+        self.last_fallback_at_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+        if first_switch {
+            self.metrics.fallback_count.fetch_add(1, Ordering::Relaxed);
+            self.metrics.set_transport("Veil Stealth Fallback (TLS/H2)");
+            self.metrics.set_status(format!(
+                "UDP unavailable -> Stealth TLS/H2 fallback ({})",
+                reason
+            ));
+            push_log(
+                &self.logs,
+                format!(
+                    "[Veil] QUIC unavailable ({}) -> auto-switching to Stealth TLS/H2 fallback",
+                    reason
+                ),
+            );
+        }
+    }
+
+    /// Silent background QUIC probe called while in fallback mode so active H2 streams
+    /// are never blocked waiting on UDP recovery.
+    async fn try_background_quic_recovery(&self) {
+        if self.stop_flag.load(Ordering::Relaxed) || !self.auto_fallback {
+            return;
+        }
+        if !self.in_fallback.load(Ordering::Relaxed) {
+            return;
+        }
+        // Never overwrite an already-healthy active QUIC session (prevents killing live streams)
+        if self.try_get_active_quic_session().is_some() {
+            self.in_fallback.store(false, Ordering::Relaxed);
+            return;
+        }
+        if self.is_in_fallback_cooldown() {
+            return;
+        }
+        // Try dialing QUIC without holding `quic_session` lock during the network handshake
+        match self.dial_quic().await {
+            Ok(session) => {
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut guard = self.quic_session.lock().await;
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                *guard = Some(session);
+                self.recovery_backoff_mult.store(1, Ordering::Relaxed);
+                if self.in_fallback.swap(false, Ordering::Relaxed) {
+                    push_log(
+                        &self.logs,
+                        "[Veil] Фоновое восстановление UDP -> плавный возврат на QUIC/H3 (BBR)"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(_) => {
+                self.last_fallback_at_ms
+                    .store(self.elapsed_ms(), Ordering::Relaxed);
+                let prev = self.recovery_backoff_mult.load(Ordering::Relaxed);
+                let next = (prev.saturating_mul(2)).clamp(1, 4);
+                self.recovery_backoff_mult.store(next, Ordering::Relaxed);
+            }
+        }
     }
 
     async fn get_quic_session(&self) -> Result<Arc<ActiveQuicSession>, String> {
@@ -379,6 +483,7 @@ impl VeilHybridTransport {
                 if self.stop_flag.load(Ordering::Relaxed) {
                     return Err("Veil tunnel stopped".to_string());
                 }
+                self.recovery_backoff_mult.store(1, Ordering::Relaxed);
                 if self.in_fallback.swap(false, Ordering::Relaxed) {
                     push_log(
                         &self.logs,
@@ -390,26 +495,19 @@ impl VeilHybridTransport {
             }
             Err(e) => {
                 if self.auto_fallback {
-                    let first_switch = !self.in_fallback.swap(true, Ordering::Relaxed);
-                    self.last_fallback_at_ms
-                        .store(self.elapsed_ms(), Ordering::Relaxed);
-                    if first_switch {
-                        self.metrics.fallback_count.fetch_add(1, Ordering::Relaxed);
-                        self.metrics.set_transport("Veil Stealth Fallback (TLS/H2)");
-                        self.metrics.set_status(format!(
-                            "UDP unavailable -> Stealth TLS/H2 fallback ({})",
-                            e
-                        ));
-                        push_log(
-                            &self.logs,
-                            format!(
-                                "[Veil] QUIC unavailable ({}) -> auto-switching to Stealth TLS/H2 fallback",
-                                e
-                            ),
-                        );
-                    }
+                    self.record_fallback_switch(&e);
                 }
                 Err(e)
+            }
+        }
+    }
+
+    async fn invalidate_quic_session(&self, failed: &Arc<ActiveQuicSession>) {
+        failed.conn.close(0u32.into(), b"stale_transport");
+        let mut guard = self.quic_session.lock().await;
+        if let Some(cur) = guard.as_ref() {
+            if Arc::ptr_eq(cur, failed) || cur.conn.close_reason().is_some() {
+                *guard = None;
             }
         }
     }
@@ -420,7 +518,7 @@ impl VeilHybridTransport {
         target: &TargetAddr,
     ) -> Result<tokio::io::DuplexStream, QuicStreamOpenError> {
         let (mut q_send, mut q_recv) = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_millis(2500),
             session.conn.open_bi(),
         )
         .await
@@ -434,13 +532,27 @@ impl VeilHybridTransport {
         target.encode(&mut init_payload);
 
         let mut padder = SmartPadder::new(self.padding);
-        write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &init_payload)
-            .await
-            .map_err(|e| QuicStreamOpenError::Transport(format!("QUIC write target failed: {}", e)))?;
+        tokio::time::timeout(
+            Duration::from_millis(2500),
+            write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &init_payload),
+        )
+        .await
+        .map_err(|_| QuicStreamOpenError::Transport("QUIC write target timeout".to_string()))?
+        .map_err(|e| QuicStreamOpenError::Transport(format!("QUIC write target failed: {}", e)))?;
 
-        let ack_frame = tokio::time::timeout(Duration::from_secs(10), read_frame_async(&mut q_recv))
+        // Must exceed server connect_target_tcp timeout (7s) so slow targets return STATUS_ERR
+        // instead of tearing down a healthy QUIC session with active game/browser streams.
+        let ack_frame = tokio::time::timeout(Duration::from_secs(12), read_frame_async(&mut q_recv))
             .await
-            .map_err(|_| QuicStreamOpenError::Transport("QUIC stream status ACK timeout".to_string()))?
+            .map_err(|_| {
+                if session.conn.close_reason().is_none() {
+                    QuicStreamOpenError::TargetRejected(
+                        "Remote target connect timed out (QUIC session healthy)".to_string(),
+                    )
+                } else {
+                    QuicStreamOpenError::Transport("QUIC stream status ACK timeout".to_string())
+                }
+            })?
             .map_err(|e| QuicStreamOpenError::Transport(format!("QUIC stream status read failed: {}", e)))?;
 
         match ack_frame {
@@ -517,28 +629,92 @@ impl VeilHybridTransport {
         let (tx_out, rx_out) = mpsc::channel::<(TargetAddr, Bytes)>(256);
 
         if let Ok(mut g) = session.udp_flows.lock() {
-            g.insert(flow_id, tx_out);
+            g.insert(flow_id, tx_out.clone());
         }
 
         let conn = session.conn.clone();
         let flows = session.udp_flows.clone();
         let logs = self.logs.clone();
+        let padding_enabled = self.padding;
         tokio::spawn(async move {
-            let mut warned_too_large = false;
+            let mut stream_tx: Option<mpsc::Sender<(TargetAddr, Bytes)>> = None;
+            let mut stream_tasks: Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)> = None;
             while let Some((target, payload)) = rx_in.recv().await {
                 let dgram = encode_quic_udp_datagram(flow_id, &target, &payload);
                 if let Some(max_sz) = conn.max_datagram_size() {
                     if dgram.len() > max_sz {
-                        if !warned_too_large {
-                            warned_too_large = true;
-                            push_log(
-                                &logs,
-                                format!(
-                                    "[Veil] UDP datagram dropped: {}B > QUIC max_datagram_size {}B",
-                                    dgram.len(),
-                                    max_sz
-                                ),
-                            );
+                        // Oversized UDP packet (> path MTU): transparently relay over a QUIC bi-stream
+                        // on the exact same QUIC BBR connection instead of dropping game/DNSSEC/VoIP packets!
+                        if stream_tx.is_none() {
+                            if let Ok((mut qs, mut qr)) =
+                                tokio::time::timeout(Duration::from_secs(5), conn.open_bi()).await
+                                    .unwrap_or_else(|_| Err(quinn::ConnectionError::TimedOut))
+                            {
+                                let mut padder = SmartPadder::new(padding_enabled);
+                                let init = [VEIL_PROTO_VERSION, CMD_UDP_RELAY];
+                                let ok_open = write_framed_async(&mut qs, &mut padder, FRAME_DATA, &init)
+                                    .await
+                                    .is_ok()
+                                    && matches!(
+                                        tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut qr)).await,
+                                        Ok(Ok(Some((FRAME_DATA, p)))) if p.first() == Some(&STATUS_OK)
+                                    );
+                                if ok_open {
+                                    let (ov_tx, mut ov_rx) = mpsc::channel::<(TargetAddr, Bytes)>(128);
+                                    let ret_tx = tx_out.clone();
+                                    let rx_task = tokio::spawn(async move {
+                                        while let Ok(Some((flags, data))) = read_frame_async(&mut qr).await {
+                                            if flags == FRAME_UDP {
+                                                if let Ok((src, udp_data)) = decode_udp_frame_payload(&data) {
+                                                    if ret_tx.send((src, udp_data)).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            } else if flags == FRAME_CLOSE {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    let tx_task = tokio::spawn(async move {
+                                        while let Some((t, p)) = ov_rx.recv().await {
+                                            let enc = encode_udp_frame_payload(&t, &p);
+                                            if enc.len() > crate::veil_core::MAX_FRAME_PAYLOAD {
+                                                continue;
+                                            }
+                                            if write_framed_async(&mut qs, &mut padder, FRAME_UDP, &enc)
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        let _ = write_framed_async(&mut qs, &mut padder, FRAME_CLOSE, &[]).await;
+                                        let _ = qs.finish();
+                                    });
+                                    stream_tx = Some(ov_tx);
+                                    stream_tasks = Some((tx_task, rx_task));
+                                    push_log(
+                                        &logs,
+                                        format!(
+                                            "[Veil] UDP > MTU ({}B > {}B) -> авто-релей через QUIC stream",
+                                            dgram.len(),
+                                            max_sz
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(ref ov_tx) = stream_tx {
+                            if matches!(
+                                ov_tx.try_send((target, payload)),
+                                Err(mpsc::error::TrySendError::Closed(_))
+                            ) {
+                                stream_tx = None;
+                                if let Some((t, r)) = stream_tasks.take() {
+                                    t.abort();
+                                    r.abort();
+                                }
+                            }
                         }
                         continue;
                     }
@@ -548,6 +724,10 @@ impl VeilHybridTransport {
                 } else {
                     break;
                 }
+            }
+            if let Some((t, r)) = stream_tasks {
+                t.abort();
+                r.abort();
             }
             if let Ok(mut g) = flows.lock() {
                 g.remove(&flow_id);
@@ -572,22 +752,90 @@ impl VeilTransport for VeilHybridTransport {
         target: TargetAddr,
     ) -> Pin<Box<dyn Future<Output = Result<tokio::io::DuplexStream, String>> + Send + '_>> {
         Box::pin(async move {
-            match self.get_quic_session().await {
-                Ok(session) => match self.open_quic_tcp_stream(&session, &target).await {
+            // Fast path 1: existing healthy QUIC session -> zero-delay QUIC stream
+            if let Some(session) = self.try_get_active_quic_session() {
+                match self.open_quic_tcp_stream(&session, &target).await {
                     Ok(stream) => return Ok(stream),
                     Err(QuicStreamOpenError::TargetRejected(e)) => return Err(e),
                     Err(QuicStreamOpenError::Transport(e)) if self.auto_fallback => {
+                        // Immediately evict the stalled/half-open QUIC session and switch to Stealth H2
+                        // so subsequent TLS handshakes (e.g. BattlEye) never stall for 10s on the dead socket.
+                        self.invalidate_quic_session(&session).await;
+                        self.record_fallback_switch(&e);
                         push_log(
                             &self.logs,
-                            format!("[Veil] QUIC stream error ({}) -> using Stealth H2 fallback", e),
+                            format!("[Veil] QUIC stream error ({}) -> reset session & Stealth H2 fallback", e),
                         );
+                        return self.h2_fallback.open_tcp_stream(target).await;
                     }
-                    Err(QuicStreamOpenError::Transport(e)) => return Err(e),
-                },
-                Err(e) if !self.auto_fallback => return Err(e),
-                Err(_) => {}
+                    Err(QuicStreamOpenError::Transport(e)) => {
+                        self.invalidate_quic_session(&session).await;
+                        return Err(e);
+                    }
+                }
             }
-            self.h2_fallback.open_tcp_stream(target).await
+
+            // Fast path 2: currently in fallback cooldown -> zero-delay Stealth H2 stream
+            if self.is_in_fallback_cooldown() {
+                return self.h2_fallback.open_tcp_stream(target).await;
+            }
+
+            // Happy Eyeballs staggered race (RFC 8305): give QUIC a 300ms head start,
+            // then race Stealth TLS/H2 in parallel so blocked UDP switches over instantly!
+            if self.auto_fallback {
+                let quic_target = target.clone();
+                let quic_fut = async {
+                    let sess = self
+                        .get_quic_session()
+                        .await
+                        .map_err(QuicStreamOpenError::Transport)?;
+                    self.open_quic_tcp_stream(&sess, &quic_target).await
+                };
+                tokio::pin!(quic_fut);
+
+                let head_start = Duration::from_millis(300).min(self.quic_timeout / 2);
+                match tokio::time::timeout(head_start, &mut quic_fut).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(QuicStreamOpenError::TargetRejected(e))) => return Err(e),
+                    Ok(Err(QuicStreamOpenError::Transport(_))) => {
+                        return self.h2_fallback.open_tcp_stream(target).await;
+                    }
+                    Err(_) => {
+                        // QUIC hasn't connected within 300ms -> launch Stealth H2 in parallel!
+                        let h2_fut = self.h2_fallback.open_tcp_stream(target);
+                        tokio::pin!(h2_fut);
+                        return tokio::select! {
+                            q_res = &mut quic_fut => match q_res {
+                                Ok(s) => Ok(s),
+                                Err(QuicStreamOpenError::TargetRejected(e)) => Err(e),
+                                Err(QuicStreamOpenError::Transport(_)) => h2_fut.await,
+                            },
+                            h_res = &mut h2_fut => match h_res {
+                                Ok(s) => {
+                                    if self.try_get_active_quic_session().is_none() {
+                                        self.record_fallback_switch("Happy Eyeballs H2 won race");
+                                    }
+                                    Ok(s)
+                                }
+                                Err(h_err) => match quic_fut.await {
+                                    Ok(s) => Ok(s),
+                                    Err(QuicStreamOpenError::TargetRejected(e)) => Err(e),
+                                    Err(QuicStreamOpenError::Transport(_)) => Err(h_err),
+                                },
+                            },
+                        };
+                    }
+                }
+            }
+
+            match self.get_quic_session().await {
+                Ok(session) => match self.open_quic_tcp_stream(&session, &target).await {
+                    Ok(stream) => Ok(stream),
+                    Err(QuicStreamOpenError::TargetRejected(e))
+                    | Err(QuicStreamOpenError::Transport(e)) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
         })
     }
 
@@ -599,12 +847,17 @@ impl VeilTransport for VeilHybridTransport {
                 Ok(session) => match self.open_quic_udp_relay(&session).await {
                     Ok(relay) => return Ok(relay),
                     Err(e) if self.auto_fallback => {
+                        self.invalidate_quic_session(&session).await;
+                        self.record_fallback_switch(&e);
                         push_log(
                             &self.logs,
-                            format!("[Veil] QUIC UDP error ({}) -> using Stealth H2 UDP fallback", e),
+                            format!("[Veil] QUIC UDP error ({}) -> reset session & Stealth H2 UDP fallback", e),
                         );
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        self.invalidate_quic_session(&session).await;
+                        return Err(e);
+                    }
                 },
                 Err(e) if !self.auto_fallback => return Err(e),
                 Err(_) => {}
@@ -632,6 +885,7 @@ pub fn start_veil_client_tunnel(
         cfg.cert_sha256.as_deref(),
         MODE_VEIL_STEALTH_H2,
         cfg.padding,
+        cfg.tls_fragment,
         false,
         16,
         None,
@@ -640,6 +894,17 @@ pub fn start_veil_client_tunnel(
         logs.clone(),
     )?);
 
+    let initial_sni_mode = if cfg
+        .cert_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        QUIC_SNI_ENABLED
+    } else {
+        QUIC_SNI_AUTO
+    };
     let transport = Arc::new(VeilHybridTransport {
         server_host: cfg.server_host.trim().to_string(),
         server_port: cfg.server_port,
@@ -647,15 +912,17 @@ pub fn start_veil_client_tunnel(
         secret,
         cert_sha256: cfg.cert_sha256.clone(),
         padding: cfg.padding,
+        quic_obfs: cfg.quic_obfs,
         auto_fallback: cfg.auto_fallback,
         quic_timeout: Duration::from_millis(cfg.quic_timeout_ms.clamp(400, 10_000)),
         recovery_interval: Duration::from_secs(cfg.fallback_recovery_secs.max(5)),
         started_at: Instant::now(),
         stop_flag: stop_flag.clone(),
         quic_session: AsyncMutex::new(None),
-        quic_sni_mode: AtomicU8::new(QUIC_SNI_AUTO),
+        quic_sni_mode: AtomicU8::new(initial_sni_mode),
         in_fallback: AtomicBool::new(false),
         last_fallback_at_ms: AtomicU64::new(0),
+        recovery_backoff_mult: AtomicU32::new(1),
         next_udp_flow_id: AtomicU32::new(1),
         h2_fallback,
         metrics: metrics.clone(),
@@ -694,12 +961,18 @@ pub fn start_veil_client_tunnel(
         }
     });
 
-    // Shutdown watcher: closes active QUIC endpoint & aborts warm-up when stop_flag is set
+    // Silent background QUIC recovery watcher: probes UDP while in H2 fallback
+    // without blocking active user traffic, and cleans up on shutdown.
     let stop_watch = stop_flag.clone();
     let close_t = transport.clone();
     tokio::spawn(async move {
+        let mut ticks: u32 = 0;
         while !stop_watch.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(8) {
+                close_t.try_background_quic_recovery().await;
+            }
         }
         warm_handle.abort();
         let mut g = close_t.quic_session.lock().await;

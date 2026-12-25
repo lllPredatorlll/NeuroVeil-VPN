@@ -15,9 +15,14 @@ src-tauri/veil-proto/target/
 src-tauri/WixTools/
 # Автогенерируемые схемы Tauri (сам src-tauri/gen/android/ управляется локальными .gitignore)
 src-tauri/gen/schemas/
-# Админ-клиент и все его файлы разработки (никогда не выгружать на GitHub)
+# Админ-клиент, серверный Premium API Worker и внутренние файлы разработки (никогда не выгружать на GitHub)
 admin-client/
 /admin-client/
+premium-api-worker/
+/premium-api-worker/
+.wrangler/
+.dev.vars
+AGENTS.md
 NeuroVeil-Admin*.exe
 admin_config.json
 .kotlin/
@@ -45,6 +50,7 @@ data/
 /bin/
 state.json
 state.json.*
+ssh_known_hosts.json
 telemetry.json
 telemetry.json.*
 active_config.json
@@ -90,9 +96,8 @@ yarn-debug.log*
 pnpm-debug.log*
 
 # Исполняемые файлы, библиотеки, инсталляторы и архивы
-# (отслеживается только финальный NeuroVeil.exe и WebView2Loader.dll для GitHub Releases и автообновления)
+# (бинарники NeuroVeil.exe собираются автоматически в GitHub Actions для Releases)
 *.exe
-!NeuroVeil.exe
 *.dll
 !WebView2Loader.dll
 !wintun.dll

@@ -1,6 +1,5 @@
 :root {
   --bg: #05070b;
-  --bg-elev: #0b0f17;
   --bg-card: rgba(13, 18, 28, 0.78);
   --bg-card-hover: rgba(18, 25, 38, 0.92);
   --border: rgba(255, 255, 255, 0.08);
@@ -10,14 +9,9 @@
   --text-dim: #64748b;
   --emerald: #10b981;
   --emerald-soft: rgba(16, 185, 129, 0.14);
-  --cyan: #0ea5e9;
   --cyan-soft: rgba(14, 165, 233, 0.14);
-  --violet: #8b5cf6;
   --violet-soft: rgba(139, 92, 246, 0.14);
-  --amber: #f59e0b;
   --amber-soft: rgba(245, 158, 11, 0.14);
-  --rose: #f43f5e;
-  --radius-sm: 10px;
   --radius-md: 16px;
   --radius-lg: 22px;
   --shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
@@ -661,6 +655,112 @@ section.band {
   font-size: 0.91rem;
 }
 
+.card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #34d399;
+  transition: color 0.16s ease, gap 0.16s ease;
+}
+
+.card-link:hover {
+  color: #7dd3fc;
+  gap: 9px;
+}
+
+/* Simple 3-Step Guide */
+.steps-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.step-card {
+  position: relative;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 24px;
+}
+
+.step-num {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 0.95rem;
+  color: #041014;
+  background: linear-gradient(135deg, #10b981 0%, #0ea5e9 100%);
+  margin-bottom: 14px;
+}
+
+.step-card h3 {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+}
+
+.step-card p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.91rem;
+}
+
+/* Deep-Dive Hub Cards */
+.hub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.hub-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 22px 24px;
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+
+.hub-card:hover {
+  background: var(--bg-card-hover);
+  border-color: rgba(16, 185, 129, 0.4);
+  transform: translateY(-2px);
+}
+
+.hub-card h3 {
+  margin: 0 0 6px;
+  font-size: 1.06rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hub-card p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.hub-arrow {
+  color: #34d399;
+  font-size: 1.1rem;
+  transition: transform 0.16s ease;
+}
+
+.hub-card:hover .hub-arrow {
+  transform: translateX(3px);
+}
+
 /* Protocol Cards */
 .proto-card {
   display: flex;
@@ -1011,6 +1111,7 @@ html[lang="en"] [data-lang="en"] {
   }
 
   .cards-3,
+  .steps-grid,
   .download-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1042,6 +1143,8 @@ html[lang="en"] [data-lang="en"] {
   .cards-4,
   .cards-3,
   .cards-2,
+  .steps-grid,
+  .hub-grid,
   .download-grid {
     grid-template-columns: 1fr;
   }

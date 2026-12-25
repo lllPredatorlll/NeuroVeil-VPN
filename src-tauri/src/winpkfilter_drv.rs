@@ -15,19 +15,11 @@ pub const MAX_ETHER_FRAME: usize = 1514;
 
 /// Adapter mode flags (`ADAPTER_MODE.dwFlags`)
 pub const MSTCP_FLAG_SENT_TUNNEL: u32 = 0x0000_0001;
-#[allow(dead_code)]
-pub const MSTCP_FLAG_RECV_TUNNEL: u32 = 0x0000_0002;
-#[allow(dead_code)]
-pub const MSTCP_FLAG_SENT_LISTEN: u32 = 0x0000_0004;
-#[allow(dead_code)]
-pub const MSTCP_FLAG_RECV_LISTEN: u32 = 0x0000_0008;
 
 /// Packet direction flags (`INTERMEDIATE_BUFFER.dw_device_flags`)
 pub const PACKET_FLAG_ON_SEND: u32 = 0x0000_0001;
-#[allow(dead_code)]
-pub const PACKET_FLAG_ON_RECEIVE: u32 = 0x0000_0002;
 
-/// WinpkFilter IOCTL codes: `CTL_CODE(0x9300, fn, METHOD_BUFFERED, FILE_ANY_ACCESS)`
+/// WinpkFilter IOCTL codes: `CTL_CODE(0x8300, fn, METHOD_BUFFERED, FILE_ANY_ACCESS)`
 const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
     (device_type << 16) | (access << 14) | (function << 2) | method
 }
@@ -87,7 +79,7 @@ pub struct AdapterEvent {
     pub event_handle: usize,
 }
 
-/// Verified x64 layout: `m_qLink` (`LIST_ENTRY` = 16 bytes on x64) + 8 `u32` fields (32 bytes)
+/// Verified x64 layout: `m_qLink` (`LIST_ENTRY` = 16 bytes on x64) + 9 `u32` fields (36 bytes)
 /// + `m_IBuffer[1514]` = `0x34 + 1514 = 0x61E` (1566 bytes).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy)]
@@ -414,7 +406,7 @@ impl NdisDriver {
         }
     }
 
-    pub fn attach_event(&mut self, adapter_handle: usize) -> Result<*mut c_void, String> {
+    pub fn attach_event(&mut self, adapter_handle: usize) -> Result<usize, String> {
         // Manual-reset event, initially non-signaled
         let ev = unsafe { win32::CreateEventW(null_mut(), 1, 0, null()) };
         if ev.is_null() {
@@ -446,21 +438,24 @@ impl NdisDriver {
             return Err(format!("IOCTL_NDISRD_SET_PACKET_EVENT завершился ошибкой (код: {}).", err));
         }
         self.events.push(ev);
-        Ok(ev)
+        Ok(ev as usize)
     }
 
-    pub fn reset_event(ev: *mut c_void) {
-        unsafe {
-            win32::ResetEvent(ev);
+    pub fn reset_event(ev: usize) {
+        if ev != 0 {
+            unsafe {
+                win32::ResetEvent(ev as *mut c_void);
+            }
         }
     }
 
-    pub fn wait_events(events: &[*mut c_void], timeout_ms: u32) -> Option<usize> {
+    pub fn wait_events(events: &[usize], timeout_ms: u32) -> Option<usize> {
         if events.is_empty() {
             return None;
         }
+        let raw: Vec<*mut c_void> = events.iter().map(|&h| h as *mut c_void).collect();
         let res = unsafe {
-            win32::WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, timeout_ms)
+            win32::WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), 0, timeout_ms)
         };
         if res == win32::WAIT_TIMEOUT || res == win32::WAIT_FAILED {
             None
@@ -540,7 +535,7 @@ impl NdisDriver {
     /// Always restore pass-through mode (`flags = 0`) on every adapter before closing,
     /// ensuring Windows never loses connectivity when the engine stops.
     pub fn reset_all_modes(&mut self) {
-        let handles: Vec<usize> = self.active_adapters.drain(..).collect();
+        let handles: Vec<usize> = std::mem::take(&mut self.active_adapters);
         for h in handles {
             let mode = AdapterMode {
                 adapter_handle: h,
@@ -638,13 +633,12 @@ impl Drop for NdisDriver {
                 }
             }
         }
-        if let Ok(mut guard) = self.shared_handle.write() {
-            let raw = *guard;
-            *guard = 0;
-            if raw != 0 && raw as isize != win32::INVALID_HANDLE_VALUE {
-                unsafe {
-                    win32::CloseHandle(raw as *mut c_void);
-                }
+        let mut guard = self.shared_handle.write().unwrap_or_else(|e| e.into_inner());
+        let raw = *guard;
+        *guard = 0;
+        if raw != 0 && raw as isize != win32::INVALID_HANDLE_VALUE {
+            unsafe {
+                win32::CloseHandle(raw as *mut c_void);
             }
         }
         self.handle = null_mut();

@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Протоколы связи и обхода DPI — NeuroVeil VPN</title>
+  <meta name="description" content="Подробный разбор всех 8 протоколов NeuroVeil VPN: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, AWG + VLESS Reality, AmneziaWG 3.1, VLESS Reality, Hysteria 2 и WireGuard." />
+  <meta name="theme-color" content="#05070b" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <link rel="canonical" href="https://neuroveil.net/protocols.html" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-page="protocols">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <span>NeuroVeil VPN</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a class="active" href="./protocols.html"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+        <a href="./modes.html"><span data-lang="ru">Режимы</span><span data-lang="en">Modes</span></a>
+        <a href="./vps.html"><span data-lang="ru">Свой VPS</span><span data-lang="en">Own VPS</span></a>
+        <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
+          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        </div>
+        <a class="btn btn-primary btn-sm header-cta" href="./index.html#download">
+          <span data-lang="ru">Скачать</span>
+          <span data-lang="en">Download</span>
+        </a>
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav">
+      <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+      <a href="./protocols.html"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+      <a href="./modes.html"><span data-lang="ru">Режимы работы</span><span data-lang="en">Capture Modes</span></a>
+      <a href="./vps.html"><span data-lang="ru">Свой VPS-сервер</span><span data-lang="en">Own VPS Server</span></a>
+      <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+      <a href="./privacy.html"><span data-lang="ru">Политика конфиденциальности</span><span data-lang="en">Privacy Policy</span></a>
+      <a href="./index.html#download" class="btn btn-primary btn-sm"><span data-lang="ru">Скачать</span><span data-lang="en">Download</span></a>
+    </div>
+  </header>
+
+  <section class="doc-hero">
+    <div class="container">
+      <div class="section-kicker"><span data-lang="ru">Транспортный стек</span><span data-lang="en">Transport Stack</span></div>
+      <h1>
+        <span data-lang="ru">8 протоколов связи и обхода DPI</span>
+        <span data-lang="en">8 VPN &amp; DPI-Bypass Protocols</span>
+      </h1>
+      <p>
+        <span data-lang="ru">От фирменных протоколов семейства <code>veil-proto</code> на Rust (Veil Hybrid, Obscure Stealth) до классических VLESS Reality, AmneziaWG, Hysteria 2 и WireGuard. Выбирайте оптимальный транспорт под условия вашей сети.</span>
+        <span data-lang="en">From our custom Rust-powered <code>veil-proto</code> suite (Veil Hybrid, Obscure Stealth) to proven VLESS Reality, AmneziaWG, Hysteria 2, and WireGuard transports.</span>
+      </p>
+      <div class="doc-meta-row">
+        <span class="badge emerald"><span data-lang="ru">Veil Hybrid (Рекомендуется)</span><span data-lang="en">Veil Hybrid (Recommended)</span></span>
+        <span class="badge cyan">Obscure Stealth CDN</span>
+        <span class="badge violet">Enigma v2 Hydra</span>
+        <span class="badge">VLESS • AWG • Hysteria 2 • WG</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container doc-layout">
+    <aside class="doc-toc" aria-label="Table of contents">
+      <div class="doc-toc-title"><span data-lang="ru">Разделы</span><span data-lang="en">Sections</span></div>
+      <a href="#compare"><span data-lang="ru">Какой выбрать?</span><span data-lang="en">Quick Comparison</span></a>
+      <a href="#veil">1. Veil Hybrid</a>
+      <a href="#obscure">2. Obscure Stealth</a>
+      <a href="#hydra">3. Enigma v2 Hydra</a>
+      <a href="#awg-reality">4. AWG + VLESS Reality</a>
+      <a href="#awg3">5. AmneziaWG 3.1</a>
+      <a href="#vless">6. VLESS Reality</a>
+      <a href="#hysteria2">7. Hysteria 2</a>
+      <a href="#wireguard">8. WireGuard</a>
+    </aside>
+
+    <div class="doc-content">
+      <section class="doc-section" id="compare">
+        <h2><span data-lang="ru">Сравнение протоколов: какой выбрать</span><span data-lang="en">Protocol Comparison: Which One to Pick</span></h2>
+        <p>
+          <span data-lang="ru">Для большинства задач рекомендуем <strong>Veil Hybrid</strong> — он автоматически подстраивается под вашу сеть. Если ваш провайдер жёстко режет UDP или обрывает соединения после 16 КБ, переключитесь на <strong>Obscure Stealth</strong>.</span>
+          <span data-lang="en">For everyday use, start with <strong>Veil Hybrid</strong> — it adapts automatically to your network. If your ISP aggressively drops UDP or cuts off streams at 16 KB, switch to <strong>Obscure Stealth</strong>.</span>
+        </p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr>
+                <th><span data-lang="ru">Протокол</span><span data-lang="en">Protocol</span></th>
+                <th><span data-lang="ru">Транспорт</span><span data-lang="en">Transport</span></th>
+                <th><span data-lang="ru">Лучше всего подходит для</span><span data-lang="en">Best For</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Veil Hybrid</strong> <span class="badge emerald">Top</span></td>
+                <td class="mono">QUIC/H3 BBR → TLS 1.3 H2</td>
+                <td><span data-lang="ru">Универсальный основной протокол: игры, звонки, 4K-видео и авто-переключение при блокировке UDP</span><span data-lang="en">Default all-rounder: gaming, calls, 4K streaming, and automatic fallback when UDP is blocked</span></td>
+              </tr>
+              <tr>
+                <td><strong>Obscure Stealth</strong> <span class="badge cyan">CDN</span></td>
+                <td class="mono">TLS 1.3 H2 / Split-HTTP</td>
+                <td><span data-lang="ru">Жёсткий DPI, мобильные сети, 16 КБ отсечка и работа через Cloudflare CDN Relay</span><span data-lang="en">Strict DPI, mobile carriers, 16 KB cutoffs, and Cloudflare CDN Relay traversal</span></td>
+              </tr>
+              <tr>
+                <td><strong>Enigma v2 Hydra</strong></td>
+                <td class="mono">Multi-Port TLS 1.3 / H2</td>
+                <td><span data-lang="ru">Собственные VPS: пул параллельных микро-потоков с ротацией портов и HTTP Relay</span><span data-lang="en">Self-hosted VPS: parallel micro-stream pool with multi-port rotation and HTTP Relay</span></td>
+              </tr>
+              <tr>
+                <td><strong>AWG + Reality</strong></td>
+                <td class="mono">AmneziaWG → VLESS Detour</td>
+                <td><span data-lang="ru">Двухслойный туннель с сохранением L3-поведения WireGuard внутри TLS 1.3</span><span data-lang="en">Dual-layer tunnel preserving WireGuard semantics inside TLS 1.3 VLESS Reality</span></td>
+              </tr>
+              <tr>
+                <td><strong>AmneziaWG 3.1</strong></td>
+                <td class="mono">UDP ChaCha20 HPK</td>
+                <td><span data-lang="ru">Быстрый обфусцированный UDP-канал на собственном сервере без блокировок UDP</span><span data-lang="en">Fast obfuscated UDP tunnel on self-hosted servers where UDP is open</span></td>
+              </tr>
+              <tr>
+                <td><strong>VLESS Reality</strong></td>
+                <td class="mono">TCP TLS 1.3 (uTLS)</td>
+                <td><span data-lang="ru">Проверенная классика без необходимости покупать отдельный домен</span><span data-lang="en">Battle-tested TCP stealth without needing a dedicated server domain</span></td>
+              </tr>
+              <tr>
+                <td><strong>Hysteria 2</strong></td>
+                <td class="mono">QUIC Brutal + Hopping</td>
+                <td><span data-lang="ru">Каналы с высокими потерями пакетов и нестабильным Wi-Fi / LTE</span><span data-lang="en">High-loss channels and unstable Wi-Fi / LTE links</span></td>
+              </tr>
+              <tr>
+                <td><strong>WireGuard</strong></td>
+                <td class="mono">Classic UDP Noise</td>
+                <td><span data-lang="ru">Чистые сети без DPI-фильтрации, где нужна максимальная простота</span><span data-lang="en">Unrestricted networks where minimal overhead is the priority</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="doc-section" id="veil">
+        <h2>1. Veil Hybrid <span class="badge emerald">veil-proto</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">QUIC/H3 BBR + Salamander Obfuscation → TLS 1.3 Stealth H2 Fallback</p>
+        <p>
+          <span data-lang="ru">Фирменный флагманский протокол NeuroVeil на Rust. По умолчанию работает поверх скоростного QUIC/HTTP3 с контролем перегрузок BBR и нативными RFC 9221 QUIC DATAGRAM для низкого пинга в играх и голосовых звонках.</span>
+          <span data-lang="en">NeuroVeil's flagship custom Rust protocol. Runs over high-speed QUIC/HTTP3 with BBR congestion control and native RFC 9221 QUIC DATAGRAM for low-latency gaming and voice calls.</span>
+        </p>
+        <ul>
+          <li><span data-lang="ru"><strong>Обфускация QUIC Initial (Salamander):</strong> скрывает структуру QUIC-пакетов со случайным паддингом и ключом — сервер автоматически определяет замаскированный и обычный QUIC на одном порту.</span><span data-lang="en"><strong>QUIC Initial Obfuscation (Salamander):</strong> disguises QUIC datagrams with per-packet random salt and keyed XOR keystream; the server auto-detects obfuscated and plain clients on the same port.</span></li>
+          <li><span data-lang="ru"><strong>Happy Eyeballs и авто-фоллбэк:</strong> если провайдер блокирует UDP, клиент автоматически переключается на резервный Stealth TLS 1.3 HTTP/2 и в фоне возвращает QUIC, когда UDP снова доступен.</span><span data-lang="en"><strong>Happy Eyeballs &amp; Auto-Fallback:</strong> if UDP is blocked, the client seamlessly falls back to Stealth TLS 1.3 HTTP/2 and probes in the background to recover QUIC.</span></li>
+          <li><span data-lang="ru"><strong>Защита от активного зондирования:</strong> time-bound HMAC-SHA256 с защитой от повторов (anti-replay), индивидуальные per-client PSK с мгновенным отзывом без перезапуска сервера, умный паддинг Anti-TLS-in-TLS и живой HTTPS-фасад на порту 443.</span><span data-lang="en"><strong>Active Probing Defense:</strong> time-bound HMAC-SHA256 anti-replay, hot-reloadable per-client PSK revocation, Anti-TLS-in-TLS smart padding, and a live HTTPS reverse-proxy facade on port 443.</span></li>
+          <li><span data-lang="ru"><strong>Авто-MTU (DPLPMTUD) и GSO/GRO:</strong> автоматический подбор оптимального MTU для PPPoE/CGNAT/LTE и безопасный перенос крупных UDP-пакетов в QUIC-стрим без потерь.</span><span data-lang="en"><strong>Auto-MTU (DPLPMTUD) &amp; GSO/GRO:</strong> automatically adapts MTU for PPPoE/CGNAT/LTE links and relays oversized UDP packets over QUIC streams instead of dropping them.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="obscure">
+        <h2>2. Obscure Stealth <span class="badge cyan">CDN Ready</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">TLS 1.3 HTTP/2 Multiplex • Split-HTTP (&lt;10 KB POST + GET Stream) • Cloudflare CDN Relay</p>
+        <p>
+          <span data-lang="ru">Специализированный протокол для максимально строгих сетей, где UDP заблокирован, а длинные TLS-сессии или пакеты больше 16 КБ сбрасываются ТСПУ/DPI.</span>
+          <span data-lang="en">Purpose-built for hostile networks where UDP is dropped and long-lived TLS flows or 16 KB+ bursts are throttled by DPI.</span>
+        </p>
+        <ul>
+          <li><span data-lang="ru"><strong>Режим Split-HTTP:</strong> разделяет трафик на короткие POST-запросы (&lt;10 КБ) и отдельный потоковый GET-канал — внешне неотличимо от обычной загрузки веб-приложения.</span><span data-lang="en"><strong>Split-HTTP Mode:</strong> splits uplink into short &lt;10 KB POST bursts paired with a dedicated GET stream — indistinguishable from standard web app traffic.</span></li>
+          <li><span data-lang="ru"><strong>Поддержка Cloudflare CDN Relay:</strong> трафик может проходить через глобальную сеть CDN, скрывая реальный IP-адрес вашего сервера.</span><span data-lang="en"><strong>Cloudflare CDN Relay:</strong> traffic can traverse a CDN edge network, concealing the origin server IP address.</span></li>
+          <li><span data-lang="ru"><strong>Фрагментация ClientHello и Smart Padding:</strong> ломает сигнатурный анализ SNI и длины внутренних TLS-записей.</span><span data-lang="en"><strong>ClientHello Fragmentation &amp; Smart Padding:</strong> defeats SNI fingerprinting and TLS-in-TLS packet length correlation.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="hydra">
+        <h2>3. Enigma v2 «Hydra» <span class="badge violet">.nvkey</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">Multi-Port TLS 1.3 / HTTP2 Micro-Stream Pool</p>
+        <p>
+          <span data-lang="ru">Уникальный протокол для самостоятельного развёртывания на собственном VPS (упакован в удобные ключи <code>.nvkey</code>). Создаёт пул параллельных TLS 1.3 / HTTP2 микро-потоков с динамической ротацией портов (443, 8443, 2053, 2083, 2087, 2096) и поддержкой HTTP Relay с проверкой WebPKI.</span>
+          <span data-lang="en">Self-hosted VPS protocol distributed via compact <code>.nvkey</code> files. Maintains a pool of parallel TLS 1.3 / HTTP2 micro-streams with dynamic port rotation (443, 8443, 2053, 2083, 2087, 2096) and WebPKI-verified HTTP Relay support.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="awg-reality">
+        <h2>4. AWG + VLESS Reality <span class="badge amber">Dual-Layer</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">AmneziaWG / WireGuard → VLESS Reality Detour (xtls-rprx-vision + xudp)</p>
+        <p>
+          <span data-lang="ru">Двухслойная инкапсуляция: пакеты AmneziaWG/WireGuard оборачиваются внутрь защищённого TCP-туннеля VLESS Reality. Позволяет использовать стабильность и прозрачность L3 WireGuard даже в сетях с полной блокировкой UDP.</span>
+          <span data-lang="en">Dual-layer encapsulation wrapping AmneziaWG/WireGuard traffic inside a TCP VLESS Reality tunnel (<code>xtls-rprx-vision</code> + <code>xudp</code>), bringing WireGuard reliability to UDP-blocked networks.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="awg3">
+        <h2>5. AmneziaWG 3.1 / 2.0 <span class="badge">UDP HPK</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">ChaCha20 HPK • H1–H4 • S1–S4 • Jc Junk Packets • ListenPort Rotation</p>
+        <p>
+          <span data-lang="ru">Модификация WireGuard с обфускацией заголовков ChaCha20 HPK, рандомизацией сигнатур <code>H1–H4</code>, сдвигами <code>S1–S4</code>, мусорными пакетами <code>Jc</code> и автоматической ротацией порта. Рекомендуется для личных VPS в сетях, где открыт UDP.</span>
+          <span data-lang="en">WireGuard derivative featuring ChaCha20 HPK header obfuscation, randomized <code>H1–H4</code> headers, <code>S1–S4</code> shifts, junk packets <code>Jc</code>, and automatic <code>ListenPort</code> rotation. Ideal for self-hosted VPS setups where UDP is allowed.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="vless">
+        <h2>6. VLESS Reality <span class="badge">TLS 1.3</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">xtls-rprx-vision • uTLS Chrome Fingerprint</p>
+        <p>
+          <span data-lang="ru">Популярный TCP-протокол, имитирующий настоящее TLS 1.3 рукопожатие браузера Chrome (uTLS) с маскировкой под популярные внешние домены — не требует обязательной покупки собственного домена на сервере.</span>
+          <span data-lang="en">Popular TCP protocol impersonating authentic Chrome TLS 1.3 handshakes via uTLS without requiring a dedicated server domain.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="hysteria2">
+        <h2>7. Hysteria 2 <span class="badge">QUIC Brutal</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">QUIC • Salamander Obfuscation • Port Hopping</p>
+        <p>
+          <span data-lang="ru">Протокол на базе QUIC с агрессивным алгоритмом Brutal/BBR, обфускацией Salamander и прыжками по диапазону портов (Port Hopping) — отлично вытягивает скорость на каналах с большими потерями пакетов.</span>
+          <span data-lang="en">QUIC-based transport with Brutal/BBR congestion control, Salamander obfuscation, and UDP Port Hopping — excels on high-packet-loss connections.</span>
+        </p>
+      </section>
+
+      <section class="doc-section" id="wireguard">
+        <h2>8. WireGuard <span class="badge">Classic UDP</span></h2>
+        <p class="mono" style="color: #7dd3fc; font-size: 0.85rem;">Noise Protocol • ChaCha20-Poly1305</p>
+        <p>
+          <span data-lang="ru">Классический, лёгкий и сверхбыстрый UDP-туннель с современной криптографией для сетей без жёсткой фильтрации трафика.</span>
+          <span data-lang="en">Classic, lightweight, ultra-fast UDP tunnel with modern Noise cryptography for networks without aggressive DPI filtering.</span>
+        </p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong style="color: var(--text);">NeuroVeil VPN</strong> • MoDiE Software &copy; 2026</div>
+      <div class="footer-links">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./modes.html"><span data-lang="ru">Режимы</span><span data-lang="en">Modes</span></a>
+        <a href="./vps.html"><span data-lang="ru">Свой VPS</span><span data-lang="en">Own VPS</span></a>
+        <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Конфиденциальность</span><span data-lang="en">Privacy</span></a>
+        <a href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer">Discord</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

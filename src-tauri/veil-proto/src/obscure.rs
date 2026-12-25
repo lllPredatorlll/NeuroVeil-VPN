@@ -1,10 +1,10 @@
 use crate::veil_core::{
     build_auth_header_value, build_client_tls_config_with_sni, decode_udp_frame_payload,
     decode_veil_secret, encode_udp_frame_payload, parse_no_sni_server_name, parse_server_name,
-    push_log, spawn_local_socks5_gateway, FrameDecoder, SmartPadder, TargetAddr, UdpTunnelRelay,
-    VeilMetrics, VeilTelemetry, VeilTransport, AUTH_HEADER_NAME, CMD_TCP_CONNECT, CMD_UDP_RELAY,
-    DECOY_H2_PATHS, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE, FRAME_UDP, MODE_OBSCURE_H2,
-    MODE_OBSCURE_SPLIT, STATUS_OK, VEIL_PROTO_VERSION,
+    push_log, spawn_local_socks5_gateway, FragmentingTcpStream, FrameDecoder, SmartPadder,
+    TargetAddr, UdpTunnelRelay, VeilMetrics, VeilTelemetry, VeilTransport, AUTH_HEADER_NAME,
+    CMD_TCP_CONNECT, CMD_UDP_RELAY, DECOY_H2_PATHS, FRAME_CLOSE, FRAME_DATA, FRAME_KEEPALIVE,
+    FRAME_UDP, MODE_OBSCURE_H2, MODE_OBSCURE_SPLIT, STATUS_OK, VEIL_PROTO_VERSION,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::{Bytes, BytesMut};
@@ -42,13 +42,6 @@ impl ObscureMode {
         }
     }
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ObscureMode::H2Multiplex => "h2",
-            ObscureMode::SplitHttp => "split",
-        }
-    }
-
     pub fn display_label(&self) -> &'static str {
         match self {
             ObscureMode::H2Multiplex => "Obscure TLS/H2",
@@ -67,6 +60,7 @@ pub struct ObscureConfig {
     pub mode: ObscureMode,
     pub relay_url: Option<String>,
     pub padding: bool,
+    pub tls_fragment: bool,
     pub pool_size: usize,
     pub split_chunk_kb: usize,
 }
@@ -75,16 +69,18 @@ pub struct ObscureConfig {
 pub struct ObscureTunnelHandle {
     pub local_socks_port: u16,
     stop_flag: Arc<AtomicBool>,
+    warm_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub metrics: VeilMetrics,
 }
 
 impl ObscureTunnelHandle {
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.stop_flag.load(Ordering::SeqCst)
+        if let Ok(mut g) = self.warm_task.lock() {
+            if let Some(h) = g.take() {
+                h.abort();
+            }
+        }
     }
 
     pub fn snapshot(&self) -> VeilTelemetry {
@@ -205,6 +201,7 @@ pub(crate) struct H2StealthClient {
     secret: [u8; 32],
     auth_mode: u8,
     padding: bool,
+    tls_fragment: bool,
     split_mode: bool,
     split_chunk_bytes: usize,
     tls_sni: TlsConnector,
@@ -228,6 +225,7 @@ impl H2StealthClient {
         cert_sha256: Option<&str>,
         auth_mode: u8,
         padding: bool,
+        tls_fragment: bool,
         split_mode: bool,
         split_chunk_kb: usize,
         relay_url: Option<&str>,
@@ -235,9 +233,20 @@ impl H2StealthClient {
         metrics: VeilMetrics,
         logs: Arc<Mutex<VecDeque<String>>>,
     ) -> Result<Self, String> {
-        let tls_sni_cfg = build_client_tls_config_with_sni(&[b"h2"], cert_sha256, true)?;
-        let tls_no_sni_cfg = build_client_tls_config_with_sni(&[b"h2"], cert_sha256, false)?;
-        let dial = resolve_dial_target(server_host, server_port, sni, relay_url);
+        let mut dial = resolve_dial_target(server_host, server_port, sni, relay_url);
+        // When routing through a CDN/relay URL (e.g. Cloudflare Universal SSL), verify via WebPKI roots
+        // rather than a local VPS self-signed certificate pin.
+        let effective_pin = if dial.force_sni {
+            None
+        } else {
+            cert_sha256.map(str::trim).filter(|s| !s.is_empty())
+        };
+        if effective_pin.is_none() {
+            // WebPKI validation requires SNI to match the target domain certificate.
+            dial.force_sni = true;
+        }
+        let tls_sni_cfg = build_client_tls_config_with_sni(&[b"h2"], effective_pin, true)?;
+        let tls_no_sni_cfg = build_client_tls_config_with_sni(&[b"h2"], effective_pin, false)?;
         let initial_mode = if dial.force_sni {
             TLS_MODE_WITH_SNI
         } else {
@@ -253,6 +262,7 @@ impl H2StealthClient {
             secret,
             auth_mode,
             padding,
+            tls_fragment,
             split_mode,
             split_chunk_bytes: split_chunk_kb.clamp(4, 64) * 1024,
             tls_sni: TlsConnector::from(Arc::new(tls_sni_cfg)),
@@ -300,9 +310,10 @@ impl H2StealthClient {
             )
         };
 
+        let frag_tcp = FragmentingTcpStream::new(tcp, self.tls_fragment);
         let tls = tokio::time::timeout(
             Duration::from_secs(5),
-            connector.connect(server_name, tcp),
+            connector.connect(server_name, frag_tcp),
         )
         .await
         .map_err(|_| {
@@ -337,30 +348,37 @@ impl H2StealthClient {
         let ping_pong = conn.ping_pong();
         let logs_c = self.logs.clone();
         tokio::spawn(async move {
-            let ping_task = ping_pong.map(|mut pp| {
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(20)).await;
-                        match tokio::time::timeout(
-                            Duration::from_secs(10),
-                            pp.ping(h2::Ping::opaque()),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            _ => break,
+            let ping_fut = async move {
+                let Some(mut pp) = ping_pong else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        pp.ping(h2::Ping::opaque()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        _ => break,
+                    }
+                }
+            };
+            // Drop the H2 driver immediately if PING times out so half-open TCP sockets are never reused.
+            tokio::select! {
+                res = conn => {
+                    if let Err(e) = res {
+                        let s = e.to_string();
+                        if !s.contains("not a result of an error") {
+                            push_log(&logs_c, format!("[H2] connection closed: {}", s));
                         }
                     }
-                })
-            });
-            if let Err(e) = conn.await {
-                let s = e.to_string();
-                if !s.contains("not a result of an error") {
-                    push_log(&logs_c, format!("[H2] connection closed: {}", s));
                 }
-            }
-            if let Some(pt) = ping_task {
-                pt.abort();
+                _ = ping_fut => {
+                    push_log(&logs_c, "[H2] keepalive PING timeout -> closing stale connection".to_string());
+                }
             }
         });
 
@@ -451,17 +469,24 @@ impl H2StealthClient {
         let mut guard = self.slots[slot_idx].lock().await;
         if let Some(existing) = guard.as_ref() {
             let cloned = existing.clone();
-            if let Ok(ready) = cloned.ready().await {
+            if let Ok(Ok(ready)) = tokio::time::timeout(Duration::from_secs(3), cloned.ready()).await {
                 return Ok((slot_idx, ready));
             }
             *guard = None;
         }
         let fresh = self.dial_h2_connection().await?;
         *guard = Some(fresh.clone());
-        let ready = fresh
-            .ready()
-            .await
-            .map_err(|e| format!("H2 handle ready error: {}", e))?;
+        let ready = match tokio::time::timeout(Duration::from_secs(8), fresh.ready()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                *guard = None;
+                return Err(format!("H2 handle ready error: {}", e));
+            }
+            Err(_) => {
+                *guard = None;
+                return Err("H2 handle ready timeout (8s)".to_string());
+            }
+        };
         Ok((slot_idx, ready))
     }
 
@@ -516,7 +541,7 @@ impl H2StealthClient {
         auth_mode: u8,
     ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream, FrameDecoder), String> {
         let mut last_err = String::new();
-        for attempt in 0..2 {
+        'attempt: for attempt in 0..2 {
             let (slot_idx, mut handle) = self.get_ready_handle().await?;
             let path = self.next_decoy_path("");
             let req = self.build_request(Method::POST, &path, auth_mode)?;
@@ -552,7 +577,9 @@ impl H2StealthClient {
                 return Err(last_err);
             }
 
-            let resp = match tokio::time::timeout(Duration::from_secs(10), resp_fut).await {
+            // Must exceed server connect_target_tcp timeout (7s) so slow remote targets return STATUS_ERR
+            // without invalidating a healthy shared H2 connection slot.
+            let resp = match tokio::time::timeout(Duration::from_secs(12), resp_fut).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     self.invalidate_slot(slot_idx).await;
@@ -564,12 +591,18 @@ impl H2StealthClient {
                 }
                 Err(_) => {
                     self.invalidate_slot(slot_idx).await;
-                    return Err("H2 tunnel response timeout".to_string());
+                    last_err = "H2 tunnel response timeout (12s)".to_string();
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(last_err);
                 }
             };
 
             if !resp.status().is_success() {
-                self.invalidate_slot(slot_idx).await;
+                if resp.status().is_server_error() {
+                    self.invalidate_slot(slot_idx).await;
+                }
                 return Err(format!("H2 server returned HTTP {}", resp.status()));
             }
 
@@ -577,9 +610,12 @@ impl H2StealthClient {
             // Wait for 1-frame status ACK ([STATUS_OK])
             let mut dec = FrameDecoder::new();
             loop {
-                let chunk = tokio::time::timeout(Duration::from_secs(10), recv_body.data())
-                    .await
-                    .map_err(|_| "H2 tunnel status timeout".to_string())?;
+                let chunk = match tokio::time::timeout(Duration::from_secs(12), recv_body.data()).await {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Err("H2 tunnel target connect status timeout (12s)".to_string());
+                    }
+                };
                 match chunk {
                     Some(Ok(data)) => {
                         let _ = recv_body.flow_control().release_capacity(data.len());
@@ -597,7 +633,7 @@ impl H2StealthClient {
                         self.invalidate_slot(slot_idx).await;
                         last_err = format!("H2 status recv error: {}", e);
                         if attempt == 0 {
-                            break;
+                            continue 'attempt;
                         }
                         return Err(last_err);
                     }
@@ -605,7 +641,7 @@ impl H2StealthClient {
                         self.invalidate_slot(slot_idx).await;
                         last_err = "H2 tunnel closed before status ACK".to_string();
                         if attempt == 0 {
-                            break;
+                            continue 'attempt;
                         }
                         return Err(last_err);
                     }
@@ -964,7 +1000,10 @@ impl H2StealthClient {
                 }
             };
             if !resp.status().is_success() {
-                self.invalidate_slot(slot_idx).await;
+                // Only evict pooled H2 slot on 5xx server/transport errors (not 404/410 expired split sessions)
+                if resp.status().is_server_error() {
+                    self.invalidate_slot(slot_idx).await;
+                }
                 return Err(format!("Split-HTTP POST HTTP {}", resp.status()));
             }
             // Drain tiny response body (e.g. `{"ok":true}`) so h2 doesn't emit RST_STREAM(CANCEL)
@@ -980,16 +1019,164 @@ impl H2StealthClient {
         Err(last_err)
     }
 
-    /// Opens a Full-Cone UDP relay over an H2 stream (works for both Obscure and Veil Stealth Fallback).
-    pub(crate) async fn open_udp_relay(self: &Arc<Self>) -> Result<UdpTunnelRelay, String> {
-        // In Split-HTTP mode, UDP relay still uses an H2 duplex stream, so authenticate with MODE_OBSCURE_H2
-        let udp_auth_mode = if self.auth_mode == MODE_OBSCURE_SPLIT {
-            MODE_OBSCURE_H2
-        } else {
-            self.auth_mode
+    /// Opens a Full-Cone UDP relay over Split-HTTP (GET + POST) for Cloudflare CDN compatibility.
+    async fn open_split_http_udp_relay(self: &Arc<Self>) -> Result<UdpTunnelRelay, String> {
+        let rng = SystemRandom::new();
+        let mut sid_raw = [0u8; 12];
+        rng.fill(&mut sid_raw)
+            .map_err(|_| "CSPRNG failure generating Split-HTTP UDP session ID".to_string())?;
+        let sid = URL_SAFE_NO_PAD.encode(sid_raw);
+
+        let (get_slot, mut get_handle) = self.get_ready_handle().await?;
+        let get_path = format!("{}/cdn/v1/feed/{}", self.dial.path_prefix, sid);
+        let get_req = self.build_request(Method::GET, &get_path, MODE_OBSCURE_SPLIT)?;
+        let (get_resp_fut, _empty_send) = match get_handle.send_request(get_req, true) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.invalidate_slot(get_slot).await;
+                return Err(format!("Split-HTTP UDP GET failed: {}", e));
+            }
         };
+
+        let init_payload = [VEIL_PROTO_VERSION, CMD_UDP_RELAY];
+        let mut init_padder = SmartPadder::new(self.padding);
+        let mut init_framed = BytesMut::with_capacity(256);
+        init_padder.encode_data(FRAME_DATA, &init_payload, &mut init_framed);
+        self.send_split_post(&sid, 0, init_framed.freeze()).await?;
+
+        let resp = tokio::time::timeout(Duration::from_secs(10), get_resp_fut)
+            .await
+            .map_err(|_| "Split-HTTP UDP GET response timeout".to_string())?
+            .map_err(|e| format!("Split-HTTP UDP GET response error: {}", e))?;
+        if !resp.status().is_success() {
+            self.invalidate_slot(get_slot).await;
+            return Err(format!("Split-HTTP UDP GET returned HTTP {}", resp.status()));
+        }
+
+        let mut recv_body = resp.into_body();
+        let mut dec = FrameDecoder::new();
+        'ack_loop: loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(10), recv_body.data())
+                .await
+                .map_err(|_| "Split-HTTP UDP status ACK timeout".to_string())?;
+            match chunk {
+                Some(Ok(data)) => {
+                    let _ = recv_body.flow_control().release_capacity(data.len());
+                    dec.push(&data);
+                    while let Some((flags, payload)) = dec.next_frame()? {
+                        if flags == FRAME_DATA && !payload.is_empty() {
+                            if payload[0] == STATUS_OK {
+                                break 'ack_loop;
+                            }
+                            return Err(format!(
+                                "Split-HTTP UDP server rejected relay (status={})",
+                                payload[0]
+                            ));
+                        }
+                    }
+                }
+                Some(Err(e)) => return Err(format!("Split-HTTP UDP status recv error: {}", e)),
+                None => return Err("Split-HTTP UDP GET closed before status ACK".to_string()),
+            }
+        }
+
+        let (tx_in, mut rx_in) = mpsc::channel::<(TargetAddr, Bytes)>(256);
+        let (tx_out, rx_out) = mpsc::channel::<(TargetAddr, Bytes)>(256);
+        let this = self.clone();
+        let sid_up = sid.clone();
+        let padding_enabled = self.padding;
+
+        let up_task = tokio::spawn(async move {
+            let mut seq: u64 = 1;
+            let mut padder = SmartPadder::new(padding_enabled);
+            let mut out = BytesMut::with_capacity(4096);
+            while let Some((target, payload)) = rx_in.recv().await {
+                let encoded = encode_udp_frame_payload(&target, &payload);
+                if encoded.len() > crate::veil_core::MAX_FRAME_PAYLOAD {
+                    continue;
+                }
+                out.clear();
+                padder.encode_data(FRAME_UDP, &encoded, &mut out);
+                let s = seq;
+                seq = seq.saturating_add(1);
+                if this.send_split_post(&sid_up, s, out.split().freeze()).await.is_err() {
+                    break;
+                }
+            }
+            out.clear();
+            padder.encode_data(FRAME_CLOSE, &[], &mut out);
+            let _ = this.send_split_post(&sid_up, seq, out.split().freeze()).await;
+        });
+
+        tokio::spawn(async move {
+            loop {
+                match dec.next_frame() {
+                    Ok(Some((FRAME_UDP, payload))) => {
+                        if let Ok((src, udp_data)) = decode_udp_frame_payload(&payload) {
+                            if tx_out.send((src, udp_data)).await.is_err() {
+                                up_task.abort();
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Some((FRAME_CLOSE, _))) => {
+                        up_task.abort();
+                        return;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        up_task.abort();
+                        return;
+                    }
+                }
+            }
+            while let Some(chunk_res) = recv_body.data().await {
+                let data = match chunk_res {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
+                let _ = recv_body.flow_control().release_capacity(data.len());
+                dec.push(&data);
+                loop {
+                    match dec.next_frame() {
+                        Ok(Some((FRAME_UDP, payload))) => {
+                            if let Ok((src, udp_data)) = decode_udp_frame_payload(&payload) {
+                                if tx_out.send((src, udp_data)).await.is_err() {
+                                    up_task.abort();
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(Some((FRAME_CLOSE, _))) => {
+                            up_task.abort();
+                            return;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(_) => {
+                            up_task.abort();
+                            return;
+                        }
+                    }
+                }
+            }
+            up_task.abort();
+        });
+
+        Ok(UdpTunnelRelay {
+            tx: tx_in,
+            rx: rx_out,
+        })
+    }
+
+    /// Opens a Full-Cone UDP relay over Split-HTTP (when split_mode is enabled) or an H2 duplex stream.
+    pub(crate) async fn open_udp_relay(self: &Arc<Self>) -> Result<UdpTunnelRelay, String> {
+        if self.split_mode {
+            return self.open_split_http_udp_relay().await;
+        }
         let (mut send_stream, mut recv_body, mut dec) =
-            self.open_h2_duplex_stream(CMD_UDP_RELAY, None, udp_auth_mode).await?;
+            self.open_h2_duplex_stream(CMD_UDP_RELAY, None, self.auth_mode).await?;
         let (tx_in, mut rx_in) = mpsc::channel::<(TargetAddr, Bytes)>(256);
         let (tx_out, rx_out) = mpsc::channel::<(TargetAddr, Bytes)>(256);
         let padding_enabled = self.padding;
@@ -1122,6 +1309,7 @@ pub fn start_obscure_client_tunnel(
         cfg.cert_sha256.as_deref(),
         auth_mode,
         cfg.padding,
+        cfg.tls_fragment,
         cfg.mode == ObscureMode::SplitHttp,
         cfg.split_chunk_kb,
         cfg.relay_url.as_deref(),
@@ -1135,7 +1323,7 @@ pub fn start_obscure_client_tunnel(
     let warm_metrics = metrics.clone();
     let warm_logs = logs.clone();
     let mode_label = cfg.mode.display_label().to_string();
-    tokio::spawn(async move {
+    let warm_handle = tokio::spawn(async move {
         match warm.probe_connectivity().await {
             Ok(rtt) => {
                 warm_metrics.set_status(format!("{} ready ({} ms)", mode_label, rtt));
@@ -1158,6 +1346,7 @@ pub fn start_obscure_client_tunnel(
     Ok(ObscureTunnelHandle {
         local_socks_port,
         stop_flag,
+        warm_task: Arc::new(Mutex::new(Some(warm_handle))),
         metrics,
     })
 }

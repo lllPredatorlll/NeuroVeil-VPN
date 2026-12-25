@@ -13,13 +13,11 @@ export interface Translations {
   navCore: string;
   sidebarExpand: string;
   sidebarCollapse: string;
-  badgeThemes: string;
   coreInstalled: string;
   coreRequired: string;
 
   // Window Controls
   minimize: string;
-  maximize: string;
   close: string;
 
   // Settings Sections
@@ -49,17 +47,6 @@ export interface Translations {
   langRu: string;
   langEn: string;
 
-  // About Section
-  aboutTitle: string;
-  aboutSubtitle: string;
-  aboutAppDesc: string;
-  specCore: string;
-  specDriver: string;
-  specProtocols: string;
-  specSecurity: string;
-  specPlatform: string;
-  specArchitecture: string;
-
   // Core Section
   coreSectionTitle: string;
   coreSectionSubtitle: string;
@@ -67,16 +54,6 @@ export interface Translations {
   coreDriverLabel: string;
   reinstallCoreBtn: string;
   clearLogsBtn: string;
-  exportLogsBtn: string;
-  copyLogsSuccess: string;
-  splitTunnelingMasterTitle: string;
-  splitTunnelingMasterDesc: string;
-  splitTunnelingEnabledBadge: string;
-  splitTunnelingDisabledBadge: string;
-  splitTunnelingDisabledNotice: string;
-  selectProfileForRouting: string;
-  allTrafficViaVpn: string;
-  manageRoutingLink: string;
 }
 
 export const LOCALES: Record<Language, Translations> = {
@@ -92,12 +69,10 @@ export const LOCALES: Record<Language, Translations> = {
     navCore: "Ядро sing-box",
     sidebarExpand: "Развернуть меню",
     sidebarCollapse: "Свернуть меню",
-    badgeThemes: "Темы",
     coreInstalled: "Готово",
     coreRequired: "Не скачано",
 
     minimize: "Свернуть",
-    maximize: "Развернуть",
     close: "Закрыть (в трей)",
 
     settingsTitle: "Настройки приложения и внешний вид",
@@ -124,32 +99,12 @@ export const LOCALES: Record<Language, Translations> = {
     langRu: "Русский (Russian)",
     langEn: "English (Английский)",
 
-    aboutTitle: "О программе NeuroVeil VPN",
-    aboutSubtitle: "Технологический стек, архитектура безопасности и системная информация",
-    aboutAppDesc: "NeuroVeil VPN — высокоскоростной защищенный клиент нового поколения на базе ядра sing-box с поддержкой 8 современных протоколов, включая Veil Hybrid, Obscure Stealth, Enigma v2 «Hydra», Amnezia 3.1, VLESS Reality, гибрид AWG + Reality и Hysteria 2.",
-    specCore: "Ядро маршрутизации: sing-box-lx v1.14+ (Go Runtime)",
-    specDriver: "Перехват трафика: WinTun L3 (mixed), WinpkFilter (NDISRD) и System Proxy",
-    specProtocols: "Протоколы: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, Amnezia 3.1, AWG + Reality, VLESS Reality, Hysteria 2, WireGuard",
-    specSecurity: "Безопасность: ECDSA prime256v1 TLS, Zero-Logs, Root SSH Inbound Auth",
-    specPlatform: "Архитектура клиента: Tauri v2 (Rust Backend + React 18 + Vite)",
-    specArchitecture: "Окружение: Windows x86_64 & Android (Native VpnService)",
-
     coreSectionTitle: "Системные службы и компоненты ядра",
     coreSectionSubtitle: "Управление исполняемым файлом sing-box и драйвером сетевого адаптера WinTun",
     coreVersionLabel: "Версия ядра sing-box:",
     coreDriverLabel: "Драйвер виртуального адаптера:",
     reinstallCoreBtn: "Переустановить / Обновить sing-box",
     clearLogsBtn: "Очистить журнал",
-    exportLogsBtn: "Копировать журнал в файл",
-    copyLogsSuccess: "Журнал ядра успешно сохранен в файл!",
-    splitTunnelingMasterTitle: "Раздельное туннелирование для профиля",
-    splitTunnelingMasterDesc: "При выключении: весь трафик ПК направляется через VPN. При включении: активируются списки программ, сайтов и прямое подключение к RU-сервисам.",
-    splitTunnelingEnabledBadge: "Раздельное туннелирование включено",
-    splitTunnelingDisabledBadge: "Выключено (Весь трафик идет через VPN)",
-    splitTunnelingDisabledNotice: "Раздельное туннелирование отключено для этого профиля. Все соединения и программы направляются через VPN без исключений. Включите тумблер выше, чтобы активировать правила раздельного туннелирования.",
-    selectProfileForRouting: "Профиль для настройки маршрутов:",
-    allTrafficViaVpn: "Весь трафик ПК через VPN без разделения",
-    manageRoutingLink: "Настроить раздельное туннелирование →",
   },
   en: {
     navPremium: "Premium",
@@ -163,12 +118,10 @@ export const LOCALES: Record<Language, Translations> = {
     navCore: "sing-box Core",
     sidebarExpand: "Expand menu",
     sidebarCollapse: "Collapse menu",
-    badgeThemes: "Themes",
     coreInstalled: "Ready",
     coreRequired: "Not Installed",
 
     minimize: "Minimize",
-    maximize: "Maximize",
     close: "Close (to Tray)",
 
     settingsTitle: "Application Settings & Appearance",
@@ -195,31 +148,11 @@ export const LOCALES: Record<Language, Translations> = {
     langRu: "Русский (Russian)",
     langEn: "English (US)",
 
-    aboutTitle: "About NeuroVeil VPN",
-    aboutSubtitle: "Technology stack, security architecture and system specifications",
-    aboutAppDesc: "NeuroVeil VPN is a high-performance, next-generation secure VPN client built on the sing-box core, supporting 8 modern protocols including Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, Amnezia 3.1, VLESS Reality, hybrid AWG + Reality and Hysteria 2.",
-    specCore: "Routing Engine: sing-box-lx v1.14+ (Go Runtime)",
-    specDriver: "Traffic Capture: WinTun L3 (mixed), WinpkFilter (NDISRD) & System Proxy",
-    specProtocols: "Protocols: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, Amnezia 3.1, AWG + Reality, VLESS Reality, Hysteria 2, WireGuard",
-    specSecurity: "Security: ECDSA prime256v1 TLS, Zero-Logs, Root SSH Inbound Auth",
-    specPlatform: "Client Framework: Tauri v2 (Rust Backend + React 18 + Vite)",
-    specArchitecture: "Environment: Windows x86_64 & Android (Native VpnService)",
-
     coreSectionTitle: "System Services & Core Components",
     coreSectionSubtitle: "Manage sing-box executable binary and WinTun virtual network adapter",
     coreVersionLabel: "sing-box Core Version:",
     coreDriverLabel: "Virtual Adapter Driver:",
     reinstallCoreBtn: "Reinstall / Update sing-box",
     clearLogsBtn: "Clear Log History",
-    exportLogsBtn: "Export Logs to File",
-    copyLogsSuccess: "Core log successfully exported to file!",
-    splitTunnelingMasterTitle: "Split Tunneling for Profile",
-    splitTunnelingMasterDesc: "When disabled: all PC traffic is strictly routed through VPN. When enabled: custom application rules, domain rules and bypasses are active.",
-    splitTunnelingEnabledBadge: "Split Tunneling Active",
-    splitTunnelingDisabledBadge: "Disabled (All Traffic via VPN)",
-    splitTunnelingDisabledNotice: "Split tunneling is disabled for this profile. All network traffic goes directly through VPN without exceptions. Enable the toggle above to activate split routing rules.",
-    selectProfileForRouting: "Profile to configure routes:",
-    allTrafficViaVpn: "All PC traffic routed via VPN without splitting",
-    manageRoutingLink: "Configure split tunneling →",
   },
 };

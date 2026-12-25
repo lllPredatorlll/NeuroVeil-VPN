@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Собственный VPS-сервер в 1 клик — NeuroVeil VPN</title>
+  <meta name="description" content="Встроенный автодеплой собственного VPN-сервера на Linux VPS прямо из NeuroVeil VPN: протоколы, фаервол UFW, Let's Encrypt, живой HTTPS-фасад, мониторинг и ключи." />
+  <meta name="theme-color" content="#05070b" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <link rel="canonical" href="https://neuroveil.net/vps.html" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-page="vps">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <span>NeuroVeil VPN</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./protocols.html"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+        <a href="./modes.html"><span data-lang="ru">Режимы</span><span data-lang="en">Modes</span></a>
+        <a class="active" href="./vps.html"><span data-lang="ru">Свой VPS</span><span data-lang="en">Own VPS</span></a>
+        <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
+          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        </div>
+        <a class="btn btn-primary btn-sm header-cta" href="./index.html#download">
+          <span data-lang="ru">Скачать</span>
+          <span data-lang="en">Download</span>
+        </a>
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav">
+      <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+      <a href="./protocols.html"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+      <a href="./modes.html"><span data-lang="ru">Режимы работы</span><span data-lang="en">Capture Modes</span></a>
+      <a href="./vps.html"><span data-lang="ru">Свой VPS-сервер</span><span data-lang="en">Own VPS Server</span></a>
+      <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+      <a href="./privacy.html"><span data-lang="ru">Политика конфиденциальности</span><span data-lang="en">Privacy Policy</span></a>
+      <a href="./index.html#download" class="btn btn-primary btn-sm"><span data-lang="ru">Скачать</span><span data-lang="en">Download</span></a>
+    </div>
+  </header>
+
+  <section class="doc-hero">
+    <div class="container">
+      <div class="section-kicker"><span data-lang="ru">Self-Hosted VPS</span><span data-lang="en">Self-Hosted VPS</span></div>
+      <h1>
+        <span data-lang="ru">Собственный VPN-сервер в 1 клик</span>
+        <span data-lang="en">1-Click Self-Hosted VPS Deployment</span>
+      </h1>
+      <p>
+        <span data-lang="ru">Встроенный SSH-деплоер и панель управления VPS позволяют развернуть личный сервер без работы в консоли Linux: протоколы, фаервол, сертификаты и ключи для всех устройств создаются автоматически.</span>
+        <span data-lang="en">The built-in SSH deployer and VPS Admin panel turn a fresh Linux VPS into a private VPN node without touching a terminal: protocols, firewall, TLS certificates, and client keys are provisioned automatically.</span>
+      </p>
+      <div class="doc-meta-row">
+        <span class="badge emerald">Ubuntu / Debian</span>
+        <span class="badge cyan">Let's Encrypt + HTTPS Facade</span>
+        <span class="badge violet">UFW + ipset</span>
+        <span class="badge amber">DPAPI + SSH TOFU</span>
+      </div>
+    </div>
+  </section>
+
+  <main class="container doc-layout">
+    <aside class="doc-toc" aria-label="Table of contents">
+      <div class="doc-toc-title"><span data-lang="ru">Разделы</span><span data-lang="en">Sections</span></div>
+      <a href="#autodeploy"><span data-lang="ru">1. Автодеплой в 1 клик</span><span data-lang="en">1. 1-Click Auto-Deploy</span></a>
+      <a href="#domain-facade"><span data-lang="ru">2. Домен, фасад и CDN</span><span data-lang="en">2. Domain, Facade &amp; CDN</span></a>
+      <a href="#keys-devices"><span data-lang="ru">3. Ключи и устройства</span><span data-lang="en">3. Keys &amp; Devices</span></a>
+      <a href="#hardening"><span data-lang="ru">4. Защита сервера</span><span data-lang="en">4. Server Hardening</span></a>
+      <a href="#monitoring"><span data-lang="ru">5. Мониторинг и аудит</span><span data-lang="en">5. Monitoring &amp; Audit</span></a>
+    </aside>
+
+    <div class="doc-content">
+      <section class="doc-section" id="autodeploy">
+        <h2><span data-lang="ru">1. Автоматическая установка без консоли</span><span data-lang="en">1. Zero-Terminal Automated Setup</span></h2>
+        <p>
+          <span data-lang="ru">Достаточно указать IP-адрес вашего Linux VPS и данные входа по SSH (пароль или приватный SSH-ключ). NeuroVeil сам подключится к серверу — при необходимости даже через уже активный VPN-туннель — и выполнит полную настройку:</span>
+          <span data-lang="en">Simply enter your Linux VPS IP and SSH credentials (password or private key). NeuroVeil connects automatically — even over an active VPN tunnel if needed — and provisions everything:</span>
+        </p>
+        <ul>
+          <li><span data-lang="ru">Устанавливает выбранные протоколы: <strong>Veil Hybrid</strong>, <strong>Obscure Stealth</strong>, <strong>Enigma v2 Hydra</strong>, <strong>AWG + VLESS Reality</strong>, <strong>AmneziaWG 3.1</strong>, <strong>VLESS Reality</strong>, <strong>Hysteria 2</strong> или <strong>WireGuard</strong>.</span><span data-lang="en">Installs your chosen protocols: <strong>Veil Hybrid</strong>, <strong>Obscure Stealth</strong>, <strong>Enigma v2 Hydra</strong>, <strong>AWG + VLESS Reality</strong>, <strong>AmneziaWG 3.1</strong>, <strong>VLESS Reality</strong>, <strong>Hysteria 2</strong>, or <strong>WireGuard</strong>.</span></li>
+          <li><span data-lang="ru">Настраивает изолированные systemd-сервисы и контейнеры с автозапуском после перезагрузки сервера.</span><span data-lang="en">Configures isolated systemd services and containers with automatic restart on reboot.</span></li>
+          <li><span data-lang="ru">Включает BBR и оптимизирует сетевые буферы ядра Linux для стабильной скорости.</span><span data-lang="en">Enables TCP BBR and tunes Linux kernel network buffers for high throughput.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="domain-facade">
+        <h2><span data-lang="ru">2. Собственный домен, живой HTTPS-фасад и Cloudflare CDN</span><span data-lang="en">2. Custom Domain, Live HTTPS Facade &amp; Cloudflare CDN</span></h2>
+        <p>
+          <span data-lang="ru">Для максимальной защиты от активного зондирования вы можете привязать к своему серверу собственный домен:</span>
+          <span data-lang="en">For maximum resistance against active probing, you can attach your own domain to your VPS:</span>
+        </p>
+        <ul>
+          <li><span data-lang="ru"><strong>Автовыпуск сертификата Let's Encrypt:</strong> сервер получает валидный доверенный TLS-сертификат и работает на стандартном порту <code>443</code> с автоматическим обновлением сертификата без перезапуска.</span><span data-lang="en"><strong>Automated Let's Encrypt TLS:</strong> provisions trusted certificates on standard port <code>443</code> with zero-downtime certificate hot-reload.</span></li>
+          <li><span data-lang="ru"><strong>Живой реверс-прокси фасад:</strong> при обычном открытии домена в браузере или сканировании ботами сервер отдаёт настоящий веб-сайт.</span><span data-lang="en"><strong>Live Reverse-Proxy Facade:</strong> browsers and active scanners visiting your domain receive a real website response.</span></li>
+          <li><span data-lang="ru"><strong>Cloudflare CDN Relay:</strong> дополнительный поддомен для <strong>Obscure Split-HTTP</strong> позволяет пускать трафик через CDN, скрывая IP-адрес VPS.</span><span data-lang="en"><strong>Cloudflare CDN Relay:</strong> attach a proxied CDN subdomain for <strong>Obscure Split-HTTP</strong> to hide your VPS origin IP.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="keys-devices">
+        <h2><span data-lang="ru">3. Выпуск и отзыв ключей для всех устройств</span><span data-lang="en">3. Key Provisioning &amp; Instant Revocation</span></h2>
+        <ul>
+          <li><span data-lang="ru">Создание отдельных ключей для ПК, смартфона и близких в один клик (URI-ссылки, <code>.conf</code>, <code>.nvkey</code> и QR-коды для Android).</span><span data-lang="en">Generate dedicated keys for PC, mobile, and family in one click (URI links, <code>.conf</code>, <code>.nvkey</code>, and QR codes for Android).</span></li>
+          <li><span data-lang="ru">Для каждого ключа фиксируется дата создания, а для <strong>Veil / Obscure</strong> поддерживаются индивидуальные per-client PSK с мгновенным криптографическим отзывом при удалении ключа.</span><span data-lang="en">Each key records its creation timestamp, and <strong>Veil / Obscure</strong> support unique per-client PSKs with instant cryptographic revocation when deleted.</span></li>
+          <li><span data-lang="ru">3-шаговая проверка ключей перед сохранением (синтаксис, доступность узла и реальное рукопожатие).</span><span data-lang="en">3-step pre-save verification checks syntax, server reachability, and live handshake before adding a profile.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="hardening">
+        <h2><span data-lang="ru">4. Встроенная защита сервера и локальных данных</span><span data-lang="en">4. Server &amp; Credential Hardening</span></h2>
+        <ul>
+          <li><span data-lang="ru"><strong>Фаервол UFW:</strong> открывает только SSH и порты активных VPN-протоколов, закрывая всё лишнее.</span><span data-lang="en"><strong>UFW Firewall:</strong> opens only SSH and active VPN ports while denying everything else by default.</span></li>
+          <li><span data-lang="ru"><strong>Фильтрация на уровне ядра (<code>ipset</code> + <code>iptables/ip6tables</code>):</strong> опциональная блокировка нежелательных маршрутов с собственным списком исключений.</span><span data-lang="en"><strong>Kernel-Level Filtering (<code>ipset</code> + <code>iptables/ip6tables</code>):</strong> optional outbound route filtering with customizable allow/block lists.</span></li>
+          <li><span data-lang="ru"><strong>Windows DPAPI и SSH TOFU:</strong> сохранённые SSH-ключи шифруются средствами Windows DPAPI, а отпечатки серверов проверяются по <code>ssh_known_hosts.json</code> с защитой от подмены (MITM).</span><span data-lang="en"><strong>Windows DPAPI &amp; SSH TOFU:</strong> stored SSH private keys are encrypted with Windows DPAPI, and host fingerprints are pinned in <code>ssh_known_hosts.json</code> to prevent MITM attacks.</span></li>
+          <li><span data-lang="ru"><strong>Отключение <code>qemu-guest-agent</code>:</strong> возможность выключить гостевой агент гипервизора прямо из интерфейса VPS Admin.</span><span data-lang="en"><strong><code>qemu-guest-agent</code> Toggle:</strong> disable the hypervisor guest agent directly from VPS Admin.</span></li>
+        </ul>
+      </section>
+
+      <section class="doc-section" id="monitoring">
+        <h2><span data-lang="ru">5. Живой мониторинг и аудит входов</span><span data-lang="en">5. Live Monitoring &amp; SSH Login Audit</span></h2>
+        <p>
+          <span data-lang="ru">Прямо из приложения вы видите нагрузку CPU, RAM, диска, сетевую скорость и аптайм сервера через одну щадящую SSH-сессию, а также можете в один клик проверить историю успешных и неудачных попыток входа по SSH.</span>
+          <span data-lang="en">Monitor CPU, RAM, disk, network throughput, and uptime over a single lightweight SSH session, and inspect successful or failed SSH login attempts with one click.</span>
+        </p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div><strong style="color: var(--text);">NeuroVeil VPN</strong> • MoDiE Software &copy; 2026</div>
+      <div class="footer-links">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./protocols.html"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+        <a href="./modes.html"><span data-lang="ru">Режимы</span><span data-lang="en">Modes</span></a>
+        <a href="./architecture.html"><span data-lang="ru">Архитектура</span><span data-lang="en">Architecture</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Конфиденциальность</span><span data-lang="en">Privacy</span></a>
+        <a href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer">Discord</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

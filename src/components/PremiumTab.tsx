@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
   Check,
-  CreditCard,
+  Clock,
+  Copy,
   Crown,
   Globe,
   Key,
@@ -27,8 +28,8 @@ import {
 } from "../types";
 import { getProtocolBadgeStyle, getProtocolMeta } from "../utils/protocols";
 
-// === ТАРИФЫ И URL API ПО УМОЛЧАНИЮ (редактируются прямо в коде клиента) ===
-export const DEFAULT_PREMIUM_API_URL = "";
+// === ТАРИФЫ И ОФИЦИАЛЬНЫЙ API НА ДОМЕНЕ (без ручного ввода URL у пользователя) ===
+export const DEFAULT_PREMIUM_API_URL = "https://api.neuroveil.net";
 
 export interface BuyLocationOption {
   id: string;
@@ -217,9 +218,44 @@ function getCompactProtocolName(proto: string): string {
   }
 }
 
-function isVeilProtocolName(proto: string): boolean {
+type BuyProtocolId = "veil" | "obscure";
+
+const BUY_PROTOCOL_OPTIONS: Array<{
+  id: BuyProtocolId;
+  label: string;
+  desc: string;
+  recommended?: boolean;
+}> = [
+  {
+    id: "veil",
+    label: "Veil Hybrid",
+    desc: "QUIC / H3 с авто-откатом на Stealth H2",
+    recommended: true,
+  },
+  {
+    id: "obscure",
+    label: "Obscure",
+    desc: "Stealth H2 / Split-HTTP через Cloudflare CDN",
+  },
+];
+
+function normalizeBuyProtocolId(proto: string): BuyProtocolId | null {
   const p = (proto || "").trim().toLowerCase();
-  return p === "veil" || p === "veil_quic" || p === "veil_hybrid";
+  if (p === "veil" || p === "veil_quic" || p === "veil_hybrid") return "veil";
+  if (
+    p === "obscure" ||
+    p === "obscure_h2" ||
+    p === "obscure_split" ||
+    p === "obscure_stealth"
+  ) {
+    return "obscure";
+  }
+  return null;
+}
+
+function serverSupportsAnyBuyProtocol(protocols?: string[]): boolean {
+  if (!protocols || protocols.length === 0) return true;
+  return protocols.some((p) => normalizeBuyProtocolId(p) !== null);
 }
 
 export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
@@ -227,14 +263,11 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   isLightTheme,
   onPremiumUpdated,
   onClose,
-  showNotice,
 }) => {
-  const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
-  const [apiUrlInput, setApiUrlInput] = useState(resolvedDefaultApiUrl);
   const [buyDevices, setBuyDevices] = useState<number>(1);
   const [buyPlanId, setBuyPlanId] = useState<string>("");
   const [buyLocationId, setBuyLocationId] = useState<string>("");
-  const [buyBusy, setBuyBusy] = useState(false);
+  const [buyProtocols, setBuyProtocols] = useState<BuyProtocolId[]>(["veil"]);
   const [catalogServers, setCatalogServers] = useState<PremiumServerPublic[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -289,37 +322,34 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     return tier ? tier.plans : syncedPlans;
   }, [deviceTiers, activeDevices, syncedPlans]);
 
+  const buyPopupMountedRef = useRef(true);
   useEffect(() => {
-    if (resolvedDefaultApiUrl && !apiUrlInput) {
-      setApiUrlInput(resolvedDefaultApiUrl);
-    }
-  }, [resolvedDefaultApiUrl, apiUrlInput]);
+    buyPopupMountedRef.current = true;
+    return () => {
+      buyPopupMountedRef.current = false;
+    };
+  }, []);
 
-  const fetchLiveCatalog = async (overrideUrl?: string) => {
-    const urlToUse = (overrideUrl ?? apiUrlInput ?? resolvedDefaultApiUrl ?? "").trim();
-    if (!urlToUse) {
-      setCatalogServers([]);
-      setCatalogError("Не указан адрес Premium API. Введите адрес сервера для синхронизации локаций и тарифов.");
-      return;
+  const fetchLiveCatalog = async () => {
+    if (buyPopupMountedRef.current) {
+      setCatalogLoading(true);
+      setCatalogError(null);
     }
-    setCatalogLoading(true);
-    setCatalogError(null);
     try {
       const liveServers = await invoke<PremiumServerPublic[]>("premium_fetch_catalog", {
-        apiUrl: urlToUse,
+        apiUrl: DEFAULT_PREMIUM_API_URL,
       });
+      if (!buyPopupMountedRef.current) return;
       try {
         const freshPrem = await invoke<PremiumSubscriptionState>("premium_get_state");
-        onPremiumUpdated(freshPrem);
+        if (buyPopupMountedRef.current) {
+          onPremiumUpdated(freshPrem);
+        }
       } catch {
         // ignore if secondary read fails; state-updated event also propagates
       }
-      const list = (liveServers || []).filter(
-        (s) =>
-          !s.protocols ||
-          s.protocols.length === 0 ||
-          s.protocols.some((p) => isVeilProtocolName(p))
-      );
+      if (!buyPopupMountedRef.current) return;
+      const list = (liveServers || []).filter((s) => serverSupportsAnyBuyProtocol(s.protocols));
       setCatalogServers(list);
       if (list.length > 0) {
         setBuyLocationId((prev) => {
@@ -330,23 +360,24 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         setBuyLocationId("");
       }
     } catch (err: any) {
-      setCatalogError(String(err));
+      if (buyPopupMountedRef.current) {
+        setCatalogError(String(err));
+      }
     } finally {
-      setCatalogLoading(false);
+      if (buyPopupMountedRef.current) {
+        setCatalogLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    void fetchLiveCatalog(resolvedDefaultApiUrl || undefined);
+    void fetchLiveCatalog();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedDefaultApiUrl]);
+  }, []);
 
   const buyLocations: BuyLocationOption[] = useMemo(() => {
-    const fallback = (premium.servers || []).filter(
-      (s) =>
-        !s.protocols ||
-        s.protocols.length === 0 ||
-        s.protocols.some((p) => isVeilProtocolName(p))
+    const fallback = (premium.servers || []).filter((s) =>
+      serverSupportsAnyBuyProtocol(s.protocols)
     );
     const source = catalogServers.length > 0 ? catalogServers : fallback;
     return source.map((s) => ({
@@ -356,7 +387,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
       city: s.city,
       online: s.online,
       load_percent: s.load_percent,
-      protocols: s.protocols || ["veil"],
+      protocols: s.protocols || ["veil", "obscure"],
     }));
   }, [catalogServers, premium.servers]);
 
@@ -370,37 +401,46 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     [visiblePlans, buyPlanId]
   );
 
-  const handleProceedToPayment = async () => {
-    if (!activeBuyLocation || !activeBuyPlan) {
-      showNotice("error", "Выберите тариф и локацию");
+  const selectedPlanDevices = Math.max(1, Number(activeBuyPlan?.max_devices) || activeDevices || 1);
+  const canMultiSelectProtocols = selectedPlanDevices >= 3;
+
+  const availableBuyProtocols: BuyProtocolId[] = useMemo(() => {
+    const allIds: BuyProtocolId[] = ["veil", "obscure"];
+    if (!activeBuyLocation || !activeBuyLocation.protocols || activeBuyLocation.protocols.length === 0) {
+      return allIds;
+    }
+    const availSet = new Set(
+      activeBuyLocation.protocols
+        .map((p) => normalizeBuyProtocolId(p))
+        .filter((p): p is BuyProtocolId => p !== null)
+    );
+    const filtered = allIds.filter((id) => availSet.has(id));
+    return filtered.length > 0 ? filtered : allIds;
+  }, [activeBuyLocation]);
+
+  const effectiveSelectedProtocols: BuyProtocolId[] = useMemo(() => {
+    const valid = buyProtocols.filter((p) => availableBuyProtocols.includes(p));
+    const base = valid.length > 0 ? valid : availableBuyProtocols.slice(0, 1);
+    return canMultiSelectProtocols ? base : base.slice(0, 1);
+  }, [buyProtocols, availableBuyProtocols, canMultiSelectProtocols]);
+
+  useEffect(() => {
+    if (!canMultiSelectProtocols && buyProtocols.length > 1) {
+      setBuyProtocols((prev) => prev.slice(0, 1));
+    }
+  }, [canMultiSelectProtocols, buyProtocols.length]);
+
+  const handleToggleBuyProtocol = (id: BuyProtocolId) => {
+    if (!availableBuyProtocols.includes(id)) return;
+    if (!canMultiSelectProtocols) {
+      setBuyProtocols([id]);
       return;
     }
-    const urlToUse = (apiUrlInput || resolvedDefaultApiUrl || "").trim();
-    if (!urlToUse) {
-      showNotice("error", "Не указан адрес сервера Premium API");
-      return;
-    }
-    const planDevices = Math.max(1, Number(activeBuyPlan.max_devices) || activeDevices || 1);
-    setBuyBusy(true);
-    try {
-      const next = await invoke<PremiumSubscriptionState>("premium_order_and_activate", {
-        apiUrl: urlToUse,
-        planName: `${activeBuyPlan.name} (${formatDevicesLabel(planDevices)})`,
-        durationDays: activeBuyPlan.duration_days || 30,
-        maxDevices: planDevices,
-        serverId: activeBuyLocation.id,
-        protocol: "veil",
-      });
-      onPremiumUpdated(next);
-      showNotice(
-        "success",
-        `Подписка «${activeBuyPlan.name}» (${formatDevicesLabel(planDevices)} • Veil • ${activeBuyLocation.name}) активирована!`
-      );
-      onClose();
-    } catch (err: any) {
-      showNotice("error", String(err));
-    } finally {
-      setBuyBusy(false);
+    if (effectiveSelectedProtocols.includes(id)) {
+      if (effectiveSelectedProtocols.length <= 1) return;
+      setBuyProtocols(effectiveSelectedProtocols.filter((p) => p !== id));
+    } else {
+      setBuyProtocols([...effectiveSelectedProtocols, id]);
     }
   };
 
@@ -424,8 +464,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               Подписка NeuroVeil Premium
             </div>
             <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-              Выберите количество устройств и срок • Протокол{" "}
-              <b className="text-emerald-300">Veil Hybrid</b>
+              Выберите устройства, локацию и протокол{" "}
+              <b className="text-emerald-300">Veil Hybrid / Obscure</b>
             </div>
           </div>
         </div>
@@ -563,28 +603,17 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           ) : catalogError && buyLocations.length === 0 ? (
             <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/35 text-[11px] text-rose-200 space-y-2">
               <div>{catalogError}</div>
-              {!resolvedDefaultApiUrl && (
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={apiUrlInput}
-                    onChange={(e) => setApiUrlInput(e.target.value)}
-                    placeholder="http://IP:8448 или https://api.domain.com"
-                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg nv-stats-strip border border-transparent focus:border-cyan-500/60 text-[11px] font-mono text-white select-text focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void fetchLiveCatalog(apiUrlInput)}
-                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-[11px] font-bold text-white cursor-pointer shrink-0 keep-white"
-                  >
-                    Загрузить
-                  </button>
-                </div>
-              )}
+              <button
+                type="button"
+                onClick={() => void fetchLiveCatalog()}
+                className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-[11px] font-bold text-white cursor-pointer keep-white"
+              >
+                Повторить синхронизацию
+              </button>
             </div>
           ) : buyLocations.length === 0 ? (
             <div className="p-4 rounded-xl nv-stats-strip text-center text-[11px] text-slate-400">
-              Доступные серверы с протоколом Veil пока не добавлены.
+              Доступные серверы пока не добавлены.
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-1.5">
@@ -638,6 +667,98 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           )}
         </div>
 
+        {/* 3. Protocol selection (1 protocol for 1 device, multi-select for 3+ devices) */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+              3. {canMultiSelectProtocols ? "Протоколы" : "Протокол"}
+            </label>
+            <span
+              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                canMultiSelectProtocols
+                  ? isLightTheme
+                    ? "bg-emerald-500/18 text-emerald-900"
+                    : "bg-emerald-500/15 text-emerald-200"
+                  : isLightTheme
+                  ? "bg-slate-500/15 text-slate-700"
+                  : "bg-slate-500/20 text-slate-300"
+              }`}
+            >
+              {canMultiSelectProtocols
+                ? `Можно несколько • выбрано ${effectiveSelectedProtocols.length}`
+                : "1 протокол (тариф на 1 устр.)"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-1.5">
+            {BUY_PROTOCOL_OPTIONS.map((opt) => {
+              const available = availableBuyProtocols.includes(opt.id);
+              const selected = effectiveSelectedProtocols.includes(opt.id);
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={!available}
+                  onClick={() => handleToggleBuyProtocol(opt.id)}
+                  className={`w-full p-2.5 px-3 rounded-xl border text-left transition flex items-center justify-between gap-2 ${
+                    !available
+                      ? "nv-key-row border-transparent opacity-45 cursor-not-allowed"
+                      : selected
+                      ? isLightTheme
+                        ? "bg-emerald-500/14 border-emerald-500/70 cursor-pointer"
+                        : "bg-emerald-500/14 border-emerald-400/60 cursor-pointer"
+                      : "nv-key-row border-transparent cursor-pointer hover:border-white/15"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className="text-[10px] px-1.5 py-0.5 rounded font-mono font-bold border"
+                        style={getProtocolBadgeStyle(getProtocolMeta(opt.id), isLightTheme)}
+                      >
+                        {opt.label}
+                      </span>
+                      {opt.recommended && (
+                        <span
+                          className={`text-[9.5px] px-1.5 py-0.5 rounded-full font-bold border ${
+                            isLightTheme
+                              ? "bg-emerald-500/18 text-emerald-900 border-emerald-500/45"
+                              : "bg-emerald-500/20 text-emerald-300 border-emerald-400/45"
+                          }`}
+                        >
+                          Рекомендуется
+                        </span>
+                      )}
+                      {!available && (
+                        <span className="text-[10px] text-rose-300/80 font-medium">
+                          Нет на сервере
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10.5px] text-slate-400 mt-1 truncate">{opt.desc}</div>
+                  </div>
+                  <span
+                    className={`w-4 h-4 ${
+                      canMultiSelectProtocols ? "rounded" : "rounded-full"
+                    } border flex items-center justify-center shrink-0 transition ${
+                      selected
+                        ? "border-emerald-400 bg-emerald-500 text-slate-950"
+                        : "border-slate-500 bg-transparent"
+                    }`}
+                  >
+                    {selected &&
+                      (canMultiSelectProtocols ? (
+                        <Check className="w-3 h-3 stroke-[3]" />
+                      ) : (
+                        <span className="w-1.5 h-1.5 rounded-full bg-white" />
+                      ))}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {/* Order Summary */}
         <div className="p-3 rounded-xl nv-stats-strip space-y-1.5 text-[11px]">
           <div className="flex items-center justify-between gap-2">
@@ -649,14 +770,16 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">Лимит:</span>
             <span className="font-semibold text-amber-300">
-              {formatDevicesLabel(
-                Math.max(1, activeBuyPlan?.max_devices || activeDevices || 1)
-              )}
+              {formatDevicesLabel(selectedPlanDevices)}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">Протокол:</span>
-            <span className="font-mono font-bold text-emerald-300">Veil Hybrid</span>
+            <span className="text-slate-400">
+              {effectiveSelectedProtocols.length > 1 ? "Протоколы:" : "Протокол:"}
+            </span>
+            <span className="font-mono font-bold text-emerald-300 text-right">
+              {effectiveSelectedProtocols.map((p) => getCompactProtocolName(p)).join(", ")}
+            </span>
           </div>
           {activeBuyLocation && (
             <div className="flex items-center justify-between gap-2">
@@ -672,55 +795,40 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
       {/* Bottom Action Bar */}
       <div className="px-4 py-3 border-t border-white/10 space-y-1.5 shrink-0">
-        {(() => {
-          const PAYMENT_CHECKOUT_ENABLED = false;
-          return (
-            <>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={buyBusy}
-                  onClick={onClose}
-                  className="px-3.5 py-2.5 rounded-xl nv-tonal-btn disabled:opacity-45 text-xs font-semibold text-slate-300 cursor-pointer"
-                >
-                  Отмена
-                </button>
-                <button
-                  type="button"
-                  disabled={!PAYMENT_CHECKOUT_ENABLED || buyBusy || !activeBuyLocation}
-                  onClick={() => {
-                    if (PAYMENT_CHECKOUT_ENABLED) void handleProceedToPayment();
-                  }}
-                  className={
-                    PAYMENT_CHECKOUT_ENABLED
-                      ? "flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-yellow-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-45 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20 transition"
-                      : "flex-1 py-2.5 px-4 rounded-xl nv-tonal-btn text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
-                  }
-                >
-                  {PAYMENT_CHECKOUT_ENABLED ? (
-                    buyBusy ? (
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <CreditCard className="w-4 h-4" />
-                    )
-                  ) : (
-                    <Lock className="w-3.5 h-3.5 text-slate-400" />
-                  )}
-                  <span>{buyBusy ? "Переход к оплате..." : "Перейти к оплате"}</span>
-                </button>
-              </div>
-              {!PAYMENT_CHECKOUT_ENABLED && (
-                <div className="text-center text-[10.5px] font-medium text-amber-300/80">
-                  Оплата в разработке — скоро будет доступна
-                </div>
-              )}
-            </>
-          );
-        })()}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-2.5 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 cursor-pointer"
+          >
+            Отмена
+          </button>
+          <button
+            type="button"
+            disabled
+            className="flex-1 py-2.5 px-4 rounded-xl nv-tonal-btn text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
+          >
+            <Lock className="w-3.5 h-3.5 text-slate-400" />
+            <span>Перейти к оплате</span>
+          </button>
+        </div>
+        <div className="text-center text-[10.5px] font-medium text-amber-300/80">
+          Оплата в разработке — скоро будет доступна
+        </div>
       </div>
     </div>
   );
 };
+
+function formatTrialCountdown(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (h > 0) return `${h}ч ${pad(m)}м ${pad(sec)}с`;
+  return `${pad(m)}м ${pad(sec)}с`;
+}
 
 export const PremiumTab: React.FC<PremiumTabProps> = ({
   premium,
@@ -733,36 +841,44 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   onOpenBuyModal,
   showNotice,
 }) => {
-  const [apiUrlInput, setApiUrlInput] = useState(premium.api_url || DEFAULT_PREMIUM_API_URL);
   const [keyInput, setKeyInput] = useState("");
   const [showAddKeyForm, setShowAddKeyForm] = useState(false);
   const [busyAction, setBusyAction] = useState<
-    "idle" | "activating" | "syncing" | "pinging" | "logout" | "connecting"
+    "idle" | "activating" | "trial" | "syncing" | "pinging" | "logout" | "connecting"
   >("idle");
   const [busySubId, setBusySubId] = useState<string | null>(null);
   const [connectingProfileId, setConnectingProfileId] = useState<string | null>(null);
+  const [copiedClientIdFor, setCopiedClientIdFor] = useState<string | null>(null);
   const [selectedProtoFilter, setSelectedProtoFilter] = useState<string>("all");
   const [selectedServerProtoMap, setSelectedServerProtoMap] = useState<Record<string, string>>({});
 
   const isActive = premium.status === "active";
-  const resolvedDefaultApiUrl = (DEFAULT_PREMIUM_API_URL || premium.api_url || "").trim();
 
-  // Silently sync latest tariff cards & announcement when Premium tab opens
+  // Silently sync latest tariff cards, announcement & anti-reinstall Free Trial status sequentially
   useEffect(() => {
-    if (!resolvedDefaultApiUrl) return;
     let cancelled = false;
-    invoke<PremiumSubscriptionState>("premium_fetch_plans", {
-      apiUrl: resolvedDefaultApiUrl,
-    })
-      .then((fresh) => {
-        if (!cancelled) onPremiumUpdated(fresh);
-      })
-      .catch(() => {});
+    (async () => {
+      try {
+        const freshPlans = await invoke<PremiumSubscriptionState>("premium_fetch_plans", {
+          apiUrl: DEFAULT_PREMIUM_API_URL,
+        });
+        if (!cancelled) onPremiumUpdated(freshPlans);
+      } catch {
+        // ignore offline fetch error
+      }
+      if (cancelled) return;
+      try {
+        const freshTrial = await invoke<PremiumSubscriptionState>("premium_check_trial_status");
+        if (!cancelled) onPremiumUpdated(freshTrial);
+      } catch {
+        // ignore offline trial status check
+      }
+    })();
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedDefaultApiUrl]);
+  }, []);
 
   const syncedPlanSummary = useMemo(() => {
     const src = premium.plans && premium.plans.length > 0 ? premium.plans : PREMIUM_PLANS;
@@ -774,6 +890,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     };
   }, [premium.plans]);
 
+  const isLegacySyntheticSub = !(premium.subscriptions && premium.subscriptions.length > 0);
   const allSubscriptions: PremiumSubscriptionEntry[] = useMemo(() => {
     if (premium.subscriptions && premium.subscriptions.length > 0) {
       return premium.subscriptions;
@@ -793,6 +910,8 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
           used_devices: premium.used_devices,
           devices: premium.devices || [],
           last_sync_at: premium.last_sync_at,
+          is_trial: premium.is_trial,
+          remaining_sec: premium.remaining_sec,
           servers: premium.servers || [],
           safe_profiles: premium.safe_profiles || [],
         },
@@ -800,6 +919,70 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     }
     return [];
   }, [premium, isActive]);
+
+  const activeTrialSub = useMemo(
+    () => allSubscriptions.find((s) => s.is_trial && s.status === "active") || null,
+    [allSubscriptions]
+  );
+  const hasPaidActiveSub = useMemo(
+    () => allSubscriptions.some((s) => !s.is_trial && s.status === "active"),
+    [allSubscriptions]
+  );
+  const trialBaseSec = activeTrialSub?.remaining_sec ?? (premium.is_trial && isActive ? premium.remaining_sec ?? 0 : 0);
+  const [trialRemainingSec, setTrialRemainingSec] = useState<number>(trialBaseSec);
+
+  // Monotonic performance.now() countdown strictly while a Free Trial is active
+  useEffect(() => {
+    if (!activeTrialSub || trialBaseSec <= 0) {
+      setTrialRemainingSec(0);
+      return;
+    }
+    let cancelled = false;
+    const anchorMs = performance.now();
+    setTrialRemainingSec(trialBaseSec);
+    const timer = window.setInterval(() => {
+      const elapsedSec = Math.floor((performance.now() - anchorMs) / 1000);
+      const next = Math.max(0, trialBaseSec - elapsedSec);
+      setTrialRemainingSec(next);
+      if (next === 0) {
+        window.clearInterval(timer);
+        invoke<PremiumSubscriptionState>("premium_sync", {
+          subscriptionId: isLegacySyntheticSub ? null : activeTrialSub.id,
+        })
+          .then((fresh) => {
+            if (!cancelled) onPremiumUpdated(fresh);
+          })
+          .catch(() => {});
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTrialSub?.id, trialBaseSec, isLegacySyntheticSub]);
+
+  const trialDurationMin = Math.max(10, Number(premium.trial_duration_minutes) || 120);
+  const trialDurationLabel =
+    trialDurationMin % 60 === 0
+      ? `${trialDurationMin / 60} ч`
+      : `${trialDurationMin} мин`;
+
+  const handleActivateTrial = async () => {
+    setBusyAction("trial");
+    try {
+      const next = await invoke<PremiumSubscriptionState>("premium_activate_trial");
+      onPremiumUpdated(next);
+      showNotice(
+        "success",
+        `Бесплатный доступ (${trialDurationLabel}) активирован! Серверы уже доступны ниже и в списке туннелей.`
+      );
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setBusyAction("idle");
+    }
+  };
 
   const activeSubsCount = useMemo(
     () => allSubscriptions.filter((s) => s.status === "active").length,
@@ -814,6 +997,12 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     return Array.from(set);
   }, [premium.safe_profiles]);
 
+  useEffect(() => {
+    if (selectedProtoFilter !== "all" && !availableProtocols.includes(selectedProtoFilter)) {
+      setSelectedProtoFilter("all");
+    }
+  }, [selectedProtoFilter, availableProtocols]);
+
   const filteredServers = useMemo(() => {
     return (premium.servers || []).filter((srv) => {
       if (selectedProtoFilter === "all") return true;
@@ -822,11 +1011,6 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   }, [premium.servers, selectedProtoFilter]);
 
   const handleActivate = async () => {
-    const urlToUse = (apiUrlInput || resolvedDefaultApiUrl || "").trim();
-    if (!urlToUse) {
-      showNotice("error", "Укажите адрес сервера активации (Premium API)");
-      return;
-    }
     if (!keyInput.trim()) {
       showNotice("error", "Введите ключ премиум-подписки");
       return;
@@ -834,7 +1018,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     setBusyAction("activating");
     try {
       const next = await invoke<PremiumSubscriptionState>("premium_activate", {
-        apiUrl: urlToUse,
+        apiUrl: DEFAULT_PREMIUM_API_URL,
         key: keyInput.trim(),
         deviceName: null,
       });
@@ -901,6 +1085,23 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       showNotice("error", String(err));
     } finally {
       setBusyAction("idle");
+    }
+  };
+
+  const handleCopyClientId = async (clientId: string, subId: string) => {
+    if (!clientId) return;
+    try {
+      await navigator.clipboard.writeText(clientId);
+      setCopiedClientIdFor(subId);
+      window.setTimeout(() => {
+        setCopiedClientIdFor((cur) => (cur === subId ? null : cur));
+      }, 1800);
+      showNotice(
+        "success",
+        "Идентификатор клиента скопирован — передайте его в поддержку при необходимости"
+      );
+    } catch {
+      showNotice("error", "Не удалось скопировать идентификатор клиента");
     }
   };
 
@@ -1034,6 +1235,11 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               const subLocations = (sub.servers || [])
                 .map((s) => `${countryCodeToFlag(s.country_code)} ${s.country_name || s.name}`)
                 .filter(Boolean);
+              const clientId = (
+                premium.device_id ||
+                sub.devices?.[0]?.device_id ||
+                ""
+              ).trim();
 
               return (
                 <div key={sub.id} className="nv-stats-strip rounded-xl p-2.5 space-y-2 text-[11px]">
@@ -1068,7 +1274,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       <button
                         type="button"
                         disabled={busyAction !== "idle"}
-                        onClick={() => void handleSync(sub.id)}
+                        onClick={() => void handleSync(isLegacySyntheticSub ? undefined : sub.id)}
                         className="h-6 px-2 rounded-lg nv-tonal-btn text-[10px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         title="Обновить эту подписку"
                       >
@@ -1078,7 +1284,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       <button
                         type="button"
                         disabled={busyAction !== "idle"}
-                        onClick={() => void handleLogout(sub.id)}
+                        onClick={() => void handleLogout(isLegacySyntheticSub ? undefined : sub.id)}
                         className="h-6 px-2 rounded-lg bg-rose-500/14 hover:bg-rose-500/24 text-[10px] font-semibold text-rose-300 flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
                         title="Отвязать устройство от этой подписки"
                       >
@@ -1094,9 +1300,20 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       <b className="font-mono text-amber-300">{sub.key_masked || "NV-PREM-••••"}</b>
                     </div>
                     <div className="px-1.5 py-0.5 rounded-lg text-slate-300 truncate">
-                      <span className="text-slate-400">До: </span>
-                      <b className="text-emerald-300">{formatExpiryDate(sub.expires_at)}</b>{" "}
-                      <span className="text-slate-400 text-[10px]">({sub.days_left} д.)</span>
+                      {sub.is_trial && sub.status === "active" ? (
+                        <>
+                          <span className="text-slate-400">Осталось: </span>
+                          <b className="font-mono text-cyan-300">
+                            {formatTrialCountdown(trialRemainingSec)}
+                          </b>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-slate-400">До: </span>
+                          <b className="text-emerald-300">{formatExpiryDate(sub.expires_at)}</b>{" "}
+                          <span className="text-slate-400 text-[10px]">({sub.days_left} д.)</span>
+                        </>
+                      )}
                     </div>
                     <div className="px-1.5 py-0.5 rounded-lg text-slate-300 truncate">
                       <span className="text-slate-400">Устройства: </span>
@@ -1109,6 +1326,35 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       <span className="truncate font-semibold">Конфиги скрыты</span>
                     </div>
                   </div>
+
+                  {clientId && (
+                    <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
+                      <div className="min-w-0 truncate text-[10.5px]">
+                        <span className="text-slate-400">Идентификатор клиента: </span>
+                        <code className="font-mono font-bold text-cyan-300 select-text">
+                          {clientId}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyClientId(clientId, sub.id)}
+                        className="h-6 px-2 rounded-md nv-tonal-btn text-[10px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer shrink-0"
+                        title="Скопировать идентификатор клиента для службы поддержки"
+                      >
+                        {copiedClientIdFor === sub.id ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-400" />
+                            <span className="text-emerald-300">Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>Копировать</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
 
                   {subLocations.length > 0 && (
                     <div className="text-[10px] text-slate-400 px-1.5 truncate">
@@ -1139,6 +1385,72 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
         )}
       </div>
 
+      {/* Free 2-Hour Trial Card (shown when no active paid subscription) */}
+      {!hasPaidActiveSub && (
+        <div className="p-4 rounded-2xl nv-vps-card border border-cyan-500/25 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-cyan-500/15 flex items-center justify-center text-cyan-300 shrink-0">
+                <Clock className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <h3 className="text-xs font-extrabold text-white">
+                    Бесплатный доступ — {trialDurationLabel}
+                  </h3>
+                  <span className="text-[9.5px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/35 text-cyan-200 font-bold uppercase">
+                    Free
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-slate-400 leading-snug mt-0.5">
+                  {activeTrialSub
+                    ? `Пробный режим активен. По истечении времени туннель автоматически отключится.`
+                    : premium.trial_used
+                    ? "Бесплатный пробный период уже был использован на этом устройстве."
+                    : premium.trial_enabled === false
+                    ? "Бесплатный пробный режим временно отключён."
+                    : `Протестируйте скорость и протоколы Премиум-серверов в течение ${trialDurationLabel} без карты и регистрации (1 раз на устройство).`}
+                </p>
+              </div>
+            </div>
+
+            {activeTrialSub ? (
+              <div className="px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/35 text-xs font-mono font-extrabold text-cyan-200 flex items-center gap-1.5 shrink-0">
+                <Clock className="w-3.5 h-3.5 text-cyan-300" />
+                <span>{formatTrialCountdown(trialRemainingSec)}</span>
+              </div>
+            ) : !premium.trial_used && premium.trial_enabled !== false ? (
+              <button
+                type="button"
+                disabled={busyAction !== "idle"}
+                onClick={() => void handleActivateTrial()}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-teal-500 hover:from-cyan-400 hover:to-teal-400 disabled:opacity-45 text-xs font-extrabold text-slate-950 flex items-center gap-1.5 cursor-pointer shadow-md shadow-cyan-500/20 whitespace-nowrap transition shrink-0"
+              >
+                {busyAction === "trial" ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {busyAction === "trial"
+                    ? "Проверка устройства..."
+                    : `Попробовать Free (${trialDurationLabel})`}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenBuyModal}
+                className="px-3.5 py-2 rounded-xl bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/40 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition shrink-0"
+              >
+                <Crown className="w-3.5 h-3.5" />
+                <span>Оформить Premium</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Activation Card (shown when no subscriptions yet OR when user clicks "Активировать ещё ключ") */}
       {(allSubscriptions.length === 0 || showAddKeyForm) && (
         <div className="p-4 rounded-2xl nv-vps-card space-y-3">
@@ -1152,15 +1464,6 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                 : "Активация по ключу подписки"}
             </h3>
           </div>
-          {!resolvedDefaultApiUrl && (
-            <input
-              type="text"
-              value={apiUrlInput}
-              onChange={(e) => setApiUrlInput(e.target.value)}
-              placeholder="Адрес сервера активации (http://IP:8448 или https://api.domain.com)"
-              className="w-full px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-amber-400/60 text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none select-text transition"
-            />
-          )}
           <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="text"
@@ -1327,14 +1630,19 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
                       <button
                         type="button"
-                        disabled={!chosenProf || !srv.online || busyAction !== "idle"}
-                        onClick={() =>
-                          chosenProf &&
-                          void handleConnectPremiumProfile(
-                            chosenProf.id,
-                            `${srv.country_name || srv.name} (${getCompactProtocolName(chosenProf.protocol)})`
-                          )
-                        }
+                        disabled={(!isConnectedHere && (!chosenProf || !srv.online)) || busyAction !== "idle"}
+                        onClick={() => {
+                          if (isConnectedHere) {
+                            void onDisconnect();
+                            return;
+                          }
+                          if (chosenProf) {
+                            void handleConnectPremiumProfile(
+                              chosenProf.id,
+                              `${srv.country_name || srv.name} (${getCompactProtocolName(chosenProf.protocol)})`
+                            );
+                          }
+                        }}
                         className={`h-8 px-3 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition shrink-0 ${
                           isConnectedHere
                             ? "bg-rose-500/18 hover:bg-rose-500/28 text-rose-200"

@@ -7,8 +7,8 @@ interface TourStep {
   id: string;
   tab: TourTabId;
   target: string;
-  fallbackTarget?: string;
   desktopOnly?: boolean;
+  requiresDashboardProfiles?: boolean;
   titleRu: string;
   descRu: string;
   titleEn: string;
@@ -20,6 +20,7 @@ const TOUR_STEPS: TourStep[] = [
     id: "connect",
     tab: "dashboard",
     target: "connect-btn",
+    requiresDashboardProfiles: true,
     titleRu: "Подключение и переподключение",
     descRu:
       "Главная кнопка запускает и останавливает VPN. Справа — кнопка быстрого переподключения, а у нижней границы показан текущий режим сети (WinpkFilter, TUN или Proxy).",
@@ -31,6 +32,7 @@ const TOUR_STEPS: TourStep[] = [
     id: "presets",
     tab: "dashboard",
     target: "presets-bar",
+    requiresDashboardProfiles: true,
     titleRu: "Предустановки маршрутизации",
     descRu:
       "Переключайте готовые наборы правил (например, для браузера, работы или игр) в 1 клик прямо на лету — без разрыва текущего соединения.",
@@ -42,6 +44,7 @@ const TOUR_STEPS: TourStep[] = [
     id: "keys",
     tab: "dashboard",
     target: "keys-list",
+    requiresDashboardProfiles: true,
     titleRu: "Список ключей и профилей",
     descRu:
       "Здесь отображаются все добавленные ключи и подписки. Выберите нужный сервер, проверьте пинг или нажмите «Добавить», чтобы подключить новый ключ.",
@@ -119,6 +122,7 @@ interface OnboardingTourProps {
   language: "ru" | "en";
   isMobilePlatform: boolean;
   isLightTheme: boolean;
+  hasDashboardProfiles?: boolean;
   onSelectTab: (tab: TourTabId) => void;
   onClose: (completed: boolean) => void;
 }
@@ -128,12 +132,18 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
   language,
   isMobilePlatform,
   isLightTheme,
+  hasDashboardProfiles = true,
   onSelectTab,
   onClose,
 }) => {
   const steps = useMemo(
-    () => TOUR_STEPS.filter((s) => !(isMobilePlatform && s.desktopOnly)),
-    [isMobilePlatform]
+    () =>
+      TOUR_STEPS.filter(
+        (s) =>
+          !(isMobilePlatform && s.desktopOnly) &&
+          !(s.requiresDashboardProfiles && !hasDashboardProfiles)
+      ),
+    [isMobilePlatform, hasDashboardProfiles]
   );
 
   const [stepIndex, setStepIndex] = useState(0);
@@ -152,7 +162,14 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const step = steps[Math.min(stepIndex, steps.length - 1)];
+  const safeIndex = Math.min(stepIndex, Math.max(0, steps.length - 1));
+  const step = steps[safeIndex];
+
+  useEffect(() => {
+    if (steps.length > 0 && stepIndex >= steps.length) {
+      setStepIndex(steps.length - 1);
+    }
+  }, [steps.length, stepIndex]);
 
   // Suppress tab-enter Y-slide animations while tour is active so coordinates never jump
   useEffect(() => {
@@ -176,10 +193,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     const vh = window.innerHeight;
     setViewport((prev) => (prev.w === vw && prev.h === vh ? prev : { w: vw, h: vh }));
 
-    let el = document.querySelector(`[data-tour="${step.target}"]`) as HTMLElement | null;
-    if (!el && step.fallbackTarget) {
-      el = document.querySelector(`[data-tour="${step.fallbackTarget}"]`) as HTMLElement | null;
-    }
+    const el = document.querySelector(`[data-tour="${step.target}"]`) as HTMLElement | null;
     if (!el) {
       return false;
     }
@@ -224,6 +238,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     if (!open || !step) return;
     onSelectTabRef.current(step.tab);
     setArrowVisible(false);
+    setTargetRect(null);
 
     let cancelled = false;
     let rafId = 0;
@@ -240,6 +255,8 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
         }, 280);
       } else if (attempts < 25) {
         rafId = window.requestAnimationFrame(tryMeasure);
+      } else {
+        setTargetRect(null);
       }
     };
 
@@ -278,7 +295,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
       } else if (e.key === "ArrowRight" || e.key === "Enter") {
         e.preventDefault();
         if (stepIndex < steps.length - 1) {
-          setStepIndex((i) => i + 1);
+          setStepIndex((i) => Math.min(steps.length - 1, i + 1));
         } else {
           onCloseRef.current(true);
         }
@@ -289,13 +306,13 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, stepIndex, steps.length]);
+  }, [open, safeIndex, steps.length]);
 
   if (!open || !step) return null;
 
   const isEn = language === "en";
-  const isFirst = stepIndex === 0;
-  const isLast = stepIndex === steps.length - 1;
+  const isFirst = safeIndex === 0;
+  const isLast = safeIndex >= steps.length - 1;
   const title = isEn ? step.titleEn : step.titleRu;
   const desc = isEn ? step.descEn : step.descRu;
 
@@ -485,8 +502,8 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                   }`}
                 >
                   {isEn
-                    ? `Guide • Step ${stepIndex + 1} of ${steps.length}`
-                    : `Обучение • Шаг ${stepIndex + 1} из ${steps.length}`}
+                    ? `Guide • Step ${safeIndex + 1} of ${steps.length}`
+                    : `Обучение • Шаг ${safeIndex + 1} из ${steps.length}`}
                 </div>
                 <h3
                   className={`text-[13.5px] font-bold leading-snug ${
@@ -531,11 +548,11 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                 onClick={() => setStepIndex(idx)}
                 aria-label={`${idx + 1}`}
                 className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                  idx === stepIndex
+                  idx === safeIndex
                     ? isLightTheme
                       ? "w-5 bg-sky-600 shadow-[0_0_8px_rgba(2,132,199,0.5)]"
                       : "w-5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.6)]"
-                    : idx < stepIndex
+                    : idx < safeIndex
                     ? isLightTheme
                       ? "w-1.5 bg-sky-400/70"
                       : "w-1.5 bg-white/55"
@@ -568,7 +585,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                 if (isLast) {
                   onCloseRef.current(true);
                 } else {
-                  setStepIndex((i) => i + 1);
+                  setStepIndex((i) => Math.min(steps.length - 1, i + 1));
                 }
               }}
               className={`h-8 px-3.5 rounded-xl font-bold text-[11px] flex items-center gap-1 transition cursor-pointer ${
