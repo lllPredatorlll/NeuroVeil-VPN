@@ -227,10 +227,9 @@ jobs:
             ### NeuroVeil VPN ${{ needs.build-veil-srv.outputs.tag }} (Build ${{ needs.build-veil-srv.outputs.build }})
 
             #### Что нового в этом релизе
-            - **Veil Hybrid & Obscure Stealth (новое поколение `veil-proto`)**: добавлена обфускация QUIC Initial (Salamander) с автодетектом на сервере, Happy Eyeballs с фоновым возвратом на QUIC, Auto-MTU (DPLPMTUD), GSO/GRO, живой HTTPS-фасад, Cloudflare CDN Relay и индивидуальные per-client PSK (`--clients-file`) с мгновенным криптографическим отзывом без перезапуска `neuroveil-veil-srv`.
-            - **Premium через домен `api.neuroveil.net` и Free Trial**: подключение к подпискам без ручного URL, 2-часовой Free Trial (Veil) с многоуровневой защитой от обхода, отображение копируемого идентификатора клиента и даты создания ключей в VPS Admin.
-            - **Аудит безопасности и стабильности ядра**: SHA-256 верификация автообновлений с GitHub Releases, per-session токен Clash API, очистка секретов из бэкапов и `active_config.json`, WebPKI-валидация для Hydra, исправление DNS-резолва доменов и UDP/53 в WinpkFilter, защита от DoS и переполнений в `veil-proto`, а также уникальный `Settings.Secure.ANDROID_ID` на Android.
-            - **Обновлённый сайт `neuroveil.net`**: упрощённая главная страница с понятными сценариями и отдельные технические разделы для протоколов, режимов работы и собственного VPS.
+            - **Чистые параметры добавления собственного VPS**: для Veil Hybrid и Obscure Stealth возвращён стандартный TLS SNI по умолчанию (`www.microsoft.com`), порты `2083`/`2087`, пустые опциональные поля домена/фасада/CDN-релея и автоматическая очистка старых сохранённых значений при обновлении.
+            - **Veil Hybrid & Obscure Stealth (`veil-proto`)**: обфускация QUIC Initial (Salamander) с автодетектом на сервере, Happy Eyeballs с фоновым возвратом на QUIC, Auto-MTU (DPLPMTUD), GSO/GRO, живой HTTPS-фасад, Cloudflare CDN Relay и индивидуальные per-client PSK (`--clients-file`) с мгновенным криптографическим отзывом без перезапуска `neuroveil-veil-srv`.
+            - **Premium и безопасность**: подключение к Premium API через `api.neuroveil.net`, 2-часовой Free Trial (Veil), SHA-256 верификация автообновлений, per-session токен Clash API, WebPKI-валидация Hydra, исправление DNS/UDP-53 в WinpkFilter и уникальный `Settings.Secure.ANDROID_ID` на Android.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`

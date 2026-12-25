@@ -1046,7 +1046,7 @@ fn default_obscure_port() -> u16 {
 }
 
 fn default_veil_sni() -> String {
-    "www.cloudflare.com".to_string()
+    "www.microsoft.com".to_string()
 }
 
 fn default_obscure_mode() -> String {

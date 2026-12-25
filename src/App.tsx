@@ -725,13 +725,13 @@ export default function App() {
       hydra_relay_url: "",
       deploy_veil: true,
       veil_port: 2083,
-      veil_sni: "",
+      veil_sni: "www.microsoft.com",
       veil_domain: "",
       veil_facade_url: "",
       veil_quic_obfs: true,
       deploy_obscure: true,
       obscure_port: 2087,
-      obscure_sni: "",
+      obscure_sni: "www.microsoft.com",
       obscure_mode: "h2",
       obscure_relay_url: "",
       use_ipv6: false,
@@ -2009,10 +2009,24 @@ export default function App() {
               appState.saved_vps!.deploy_veil !== undefined
                 ? Boolean(appState.saved_vps!.deploy_veil)
                 : true,
-            veil_port: appState.saved_vps!.veil_port || 2083,
-            veil_sni: appState.saved_vps!.veil_sni ?? "",
-            veil_domain: appState.saved_vps!.veil_domain ?? "",
-            veil_facade_url: appState.saved_vps!.veil_facade_url ?? "",
+            veil_port:
+              (appState.saved_vps!.veil_domain || "").trim().toLowerCase() === "edge1.neuroveil.net" &&
+              appState.saved_vps!.veil_port === 443
+                ? 2083
+                : appState.saved_vps!.veil_port || 2083,
+            veil_sni:
+              !appState.saved_vps!.veil_sni ||
+              appState.saved_vps!.veil_sni.trim().toLowerCase() === "edge1.neuroveil.net"
+                ? "www.microsoft.com"
+                : appState.saved_vps!.veil_sni,
+            veil_domain:
+              (appState.saved_vps!.veil_domain || "").trim().toLowerCase() === "edge1.neuroveil.net"
+                ? ""
+                : appState.saved_vps!.veil_domain ?? "",
+            veil_facade_url:
+              (appState.saved_vps!.veil_facade_url || "").trim().toLowerCase() === "https://neuroveil.net"
+                ? ""
+                : appState.saved_vps!.veil_facade_url ?? "",
             veil_quic_obfs:
               appState.saved_vps!.veil_quic_obfs !== undefined
                 ? Boolean(appState.saved_vps!.veil_quic_obfs)
@@ -2021,10 +2035,24 @@ export default function App() {
               appState.saved_vps!.deploy_obscure !== undefined
                 ? Boolean(appState.saved_vps!.deploy_obscure)
                 : true,
-            obscure_port: appState.saved_vps!.obscure_port || 2087,
-            obscure_sni: appState.saved_vps!.obscure_sni ?? "",
-            obscure_mode: appState.saved_vps!.obscure_mode || "h2",
-            obscure_relay_url: appState.saved_vps!.obscure_relay_url ?? "",
+            obscure_port:
+              (appState.saved_vps!.obscure_relay_url || "").trim().toLowerCase() === "https://cdn1.neuroveil.net" &&
+              appState.saved_vps!.obscure_port === 443
+                ? 2087
+                : appState.saved_vps!.obscure_port || 2087,
+            obscure_sni:
+              !appState.saved_vps!.obscure_sni ||
+              appState.saved_vps!.obscure_sni.trim().toLowerCase() === "edge1.neuroveil.net"
+                ? "www.microsoft.com"
+                : appState.saved_vps!.obscure_sni,
+            obscure_mode:
+              (appState.saved_vps!.obscure_relay_url || "").trim().toLowerCase() === "https://cdn1.neuroveil.net"
+                ? "h2"
+                : appState.saved_vps!.obscure_mode || "h2",
+            obscure_relay_url:
+              (appState.saved_vps!.obscure_relay_url || "").trim().toLowerCase() === "https://cdn1.neuroveil.net"
+                ? ""
+                : appState.saved_vps!.obscure_relay_url ?? "",
             enable_ufw:
               appState.saved_vps!.enable_ufw !== undefined
                 ? Boolean(appState.saved_vps!.enable_ufw)
@@ -3375,12 +3403,12 @@ export default function App() {
       hydra_sni: (vpsCreds.hydra_sni || vpsCreds.reality_sni || "www.microsoft.com").trim(),
       hydra_relay_url: (vpsCreds.hydra_relay_url || "").trim(),
       veil_port: autoVeilPort,
-      veil_sni: (vpsCreds.veil_sni || "www.cloudflare.com").trim(),
+      veil_sni: (vpsCreds.veil_sni || "www.microsoft.com").trim(),
       veil_domain: (vpsCreds.veil_domain || "").trim(),
       veil_facade_url: (vpsCreds.veil_facade_url || "").trim(),
       veil_quic_obfs: Boolean(vpsCreds.veil_quic_obfs),
       obscure_port: autoObscurePort,
-      obscure_sni: (vpsCreds.obscure_sni || "www.cloudflare.com").trim(),
+      obscure_sni: (vpsCreds.obscure_sni || "www.microsoft.com").trim(),
       obscure_mode: vpsCreds.obscure_mode === "split" ? "split" : "h2",
       obscure_relay_url: (vpsCreds.obscure_relay_url || "").trim(),
       use_ipv6: Boolean(vpsCreds.use_ipv6),
@@ -6865,7 +6893,7 @@ export default function App() {
                         <input
                           type="number"
                           value={vpsCreds.veil_port ? vpsCreds.veil_port : ""}
-                          placeholder="443"
+                          placeholder="2083"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
@@ -6881,8 +6909,8 @@ export default function App() {
                         </label>
                         <input
                           type="text"
-                          value={vpsCreds.veil_sni ?? ""}
-                          placeholder="www.cloudflare.com (опц.)"
+                          value={vpsCreds.veil_sni ?? "www.microsoft.com"}
+                          placeholder="www.microsoft.com"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
@@ -6963,7 +6991,7 @@ export default function App() {
                         <input
                           type="number"
                           value={vpsCreds.obscure_port ? vpsCreds.obscure_port : ""}
-                          placeholder="443"
+                          placeholder="2087"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,
@@ -6997,8 +7025,8 @@ export default function App() {
                         </label>
                         <input
                           type="text"
-                          value={vpsCreds.obscure_sni ?? ""}
-                          placeholder="www.cloudflare.com (опц.)"
+                          value={vpsCreds.obscure_sni ?? "www.microsoft.com"}
+                          placeholder="www.microsoft.com"
                           onChange={(e) =>
                             setVpsCreds({
                               ...vpsCreds,

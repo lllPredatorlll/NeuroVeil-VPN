@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.4.5"
-description = "NeuroVeil VPN Client 2.4.5 by MoDiE Software (Veil/Obscure Salamander obfs & Happy Eyeballs, per-client PSK hot-reload, Premium API over api.neuroveil.net, Free Trial anti-abuse, Android ANDROID_ID & security hardening)"
+version = "2.4.6"
+description = "NeuroVeil VPN Client 2.4.6 by MoDiE Software (clean VPS Veil/Obscure defaults with www.microsoft.com SNI, Veil/Obscure Salamander obfs & per-client PSK, Premium API, Android ANDROID_ID & security hardening)"
 authors = ["vlad"]
 edition = "2021"
 
