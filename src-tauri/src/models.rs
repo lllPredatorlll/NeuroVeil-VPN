@@ -1764,9 +1764,30 @@ pub struct PremiumSubscriptionState {
     pub trial_enabled: bool,
     #[serde(default = "default_trial_duration_minutes")]
     pub trial_duration_minutes: u32,
+    #[serde(default)]
+    pub payments_enabled: bool,
     /// All activated subscriptions on this device (multi-subscription support).
     #[serde(default)]
     pub subscriptions: Vec<PremiumSubscriptionEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PremiumPaymentOrder {
+    pub order_id: String,
+    pub order_secret: String,
+    pub pay_url: String,
+    pub amount_rub: u32,
+    pub plan_name: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PremiumPaymentStatusResult {
+    pub status: String, // "pending" | "paid" | "expired" | "failed"
+    pub order_id: String,
+    pub premium: Option<PremiumSubscriptionState>,
+    pub raw_sub_key: Option<String>,
+    pub error: Option<String>,
 }
 
 fn default_trial_enabled() -> bool {
@@ -1818,6 +1839,7 @@ impl Default for PremiumSubscriptionState {
             trial_used: false,
             trial_enabled: default_trial_enabled(),
             trial_duration_minutes: default_trial_duration_minutes(),
+            payments_enabled: false,
             subscriptions: vec![],
         }
     }

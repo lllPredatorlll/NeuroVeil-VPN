@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.4.9"
-description = "NeuroVeil VPN Client 2.4.9 by MoDiE Software (cross-platform Windows & Android VPN client with WinpkFilter full-traffic & dynamic folder routing, Veil/Obscure single-port UDP transport, per-client PSK, Premium API & security hardening)"
+version = "2.4.10"
+description = "NeuroVeil VPN Client 2.4.10 by MoDiE Software (cross-platform Windows & Android VPN client with integrated Premium online payments, WinpkFilter full-traffic & dynamic folder routing, Veil/Obscure single-port UDP transport & security hardening)"
 authors = ["vlad"]
 edition = "2021"
 

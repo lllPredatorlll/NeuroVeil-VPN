@@ -16,7 +16,8 @@ mod android_vpn;
 use models::{
     default_routing_presets, is_awg_protocol, is_hydra_protocol, is_obscure_protocol,
     is_veil_family_protocol, is_veil_protocol, strip_ip_brackets, AppPersistentState,
-    AppUpdateInfo, DeployResult, PortProbeResult, PremiumDeviceInfo, PremiumPlan,
+    AppUpdateInfo, DeployResult, PortProbeResult, PremiumDeviceInfo, PremiumPaymentOrder,
+    PremiumPaymentStatusResult, PremiumPlan,
     PremiumServerPublic, PremiumSubscriptionEntry, PremiumSubscriptionState, ReplaceVpsIpResult,
     RoutingConfig, RoutingPreset, RunningProcessInfo, SpeedTestHistoryRecord,
     SpeedTestProgressEvent, SpeedTestServiceCheck, TelemetryProtocolSummary,
@@ -12852,6 +12853,9 @@ fn apply_premium_meta_from_payload(
     if val.get("trial_used").and_then(|v| v.as_bool()) == Some(true) {
         prem.trial_used = true;
     }
+    if let Some(pe) = val.get("payments_enabled").and_then(|v| v.as_bool()) {
+        prem.payments_enabled = pe;
+    }
 }
 
 fn parse_subscription_entry_from_payload(
@@ -14384,6 +14388,234 @@ async fn premium_order_and_activate(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn premium_create_payment(
+    api_url: Option<String>,
+    plan_id: String,
+    server_id: String,
+    protocols: Vec<String>,
+    state: State<'_, SharedState>,
+) -> Result<PremiumPaymentOrder, String> {
+    let preferred_url = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        api_url
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = rt.persistent.premium.api_url.trim();
+                if s.is_empty() { None } else { Some(s.to_string()) }
+            })
+    };
+
+    let clean_plan_id = plan_id.trim().to_string();
+    let clean_server_id = server_id.trim().to_string();
+    if clean_plan_id.is_empty() {
+        return Err("Выберите тариф".to_string());
+    }
+    if clean_server_id.is_empty() {
+        return Err("Выберите локацию".to_string());
+    }
+
+    let mut clean_protocols: Vec<String> = Vec::new();
+    for item in protocols {
+        let p = item.trim().to_lowercase();
+        if !p.is_empty() && !clean_protocols.contains(&p) {
+            clean_protocols.push(p);
+        }
+    }
+    if clean_protocols.is_empty() {
+        return Err("Выберите протокол".to_string());
+    }
+
+    let (hw_id, dev_name, client_note) = compute_hardware_identity();
+    let device_id = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        if rt.persistent.premium.device_id.trim().is_empty()
+            || rt.persistent.premium.device_id.starts_with("nvdev_")
+        {
+            rt.persistent.premium.device_id = hw_id.clone();
+            save_persistent_state(&rt.persistent);
+        }
+        rt.persistent.premium.device_id.clone()
+    };
+
+    let body = serde_json::json!({
+        "plan_id": clean_plan_id,
+        "server_id": clean_server_id,
+        "protocols": clean_protocols,
+        "device_id": device_id,
+        "device_name": dev_name,
+        "platform": premium_client_platform_tag(),
+        "client_note": client_note,
+    });
+
+    let (_resolved_url, status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call_with_fallback(
+            "POST",
+            preferred_url.as_deref(),
+            "/api/v1/payments/create",
+            Some(body),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if status >= 400 || val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Не удалось создать счёт на оплату");
+        return Err(msg.to_string());
+    }
+
+    let order_id = val
+        .get("order_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let order_secret = val
+        .get("order_secret")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let pay_url = val
+        .get("pay_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let amount_rub = val.get("amount_rub").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let plan_name = val
+        .get("plan_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Premium")
+        .trim()
+        .to_string();
+    let expires_at = val.get("expires_at").and_then(|v| v.as_i64()).unwrap_or(0);
+
+    if order_id.is_empty() || order_secret.is_empty() || !pay_url.starts_with("https://") {
+        return Err("Сервер вернул некорректные данные счёта".to_string());
+    }
+
+    Ok(PremiumPaymentOrder {
+        order_id,
+        order_secret,
+        pay_url,
+        amount_rub,
+        plan_name,
+        expires_at,
+    })
+}
+
+#[tauri::command]
+async fn premium_check_payment(
+    app: AppHandle,
+    api_url: Option<String>,
+    order_id: String,
+    order_secret: String,
+    state: State<'_, SharedState>,
+) -> Result<PremiumPaymentStatusResult, String> {
+    use tauri::Emitter;
+    let clean_order_id = order_id.trim().to_string();
+    let clean_order_secret = order_secret.trim().to_string();
+    if clean_order_id.is_empty() || clean_order_secret.is_empty() {
+        return Err("Не переданы данные заказа".to_string());
+    }
+
+    let (hw_id, _, _) = compute_hardware_identity();
+    let (preferred_url, device_id) = {
+        let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        if rt.persistent.premium.device_id.trim().is_empty()
+            || rt.persistent.premium.device_id.starts_with("nvdev_")
+        {
+            rt.persistent.premium.device_id = hw_id.clone();
+            save_persistent_state(&rt.persistent);
+        }
+        let pref = api_url
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = rt.persistent.premium.api_url.trim();
+                if s.is_empty() { None } else { Some(s.to_string()) }
+            });
+        (pref, rt.persistent.premium.device_id.clone())
+    };
+
+    let body = serde_json::json!({
+        "order_id": clean_order_id,
+        "order_secret": clean_order_secret,
+        "device_id": device_id,
+    });
+
+    let (resolved_url, status, val) = tauri::async_runtime::spawn_blocking(move || {
+        premium_http_call_with_fallback(
+            "POST",
+            preferred_url.as_deref(),
+            "/api/v1/payments/status",
+            Some(body),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if status >= 400 || val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Не удалось проверить статус платежа");
+        return Err(msg.to_string());
+    }
+
+    let pay_status = val
+        .get("payment_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pending")
+        .trim()
+        .to_lowercase();
+
+    if pay_status == "paid" {
+        let raw_key = val
+            .get("raw_sub_key")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+
+        let redacted = {
+            let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+            upsert_premium_subscription_from_payload(
+                &mut rt.persistent.premium,
+                &val,
+                &resolved_url,
+                raw_key.as_deref(),
+            );
+            refresh_trial_monotonic_deadline(&mut rt);
+            save_persistent_state(&rt.persistent);
+            build_redacted_premium_with_live_remaining(&rt)
+        };
+        let _ = app.emit("state-updated", ());
+        return Ok(PremiumPaymentStatusResult {
+            status: "paid".to_string(),
+            order_id: clean_order_id,
+            premium: Some(redacted),
+            raw_sub_key: raw_key,
+            error: None,
+        });
+    }
+
+    Ok(PremiumPaymentStatusResult {
+        status: pay_status,
+        order_id: clean_order_id,
+        premium: None,
+        raw_sub_key: None,
+        error: None,
+    })
+}
+
+#[tauri::command]
 async fn premium_connect(
     app: AppHandle,
     profile_id: String,
@@ -15071,6 +15303,8 @@ pub fn run() {
             premium_fetch_plans,
             premium_fetch_catalog,
             premium_order_and_activate,
+            premium_create_payment,
+            premium_check_payment,
             premium_check_trial_status,
             premium_activate_trial,
             premium_activate,

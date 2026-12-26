@@ -749,6 +749,24 @@ export interface PremiumSubscriptionState {
   trial_used?: boolean;
   trial_enabled?: boolean;
   trial_duration_minutes?: number;
+  payments_enabled?: boolean;
   subscriptions?: PremiumSubscriptionEntry[];
+}
+
+export interface PremiumPaymentOrder {
+  order_id: string;
+  order_secret: string;
+  pay_url: string;
+  amount_rub: number;
+  plan_name: string;
+  expires_at: number;
+}
+
+export interface PremiumPaymentStatusResult {
+  status: "pending" | "paid" | "expired" | "failed" | string;
+  order_id: string;
+  premium?: PremiumSubscriptionState | null;
+  raw_sub_key?: string | null;
+  error?: string | null;
 }
 

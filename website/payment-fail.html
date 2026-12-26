@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Оплата не завершена — NeuroVeil VPN</title>
+  <meta name="description" content="Платёж был отменён или не завершён." />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="theme-color" content="#05070b" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+  <style>
+    .payment-status-wrap {
+      min-height: calc(100vh - 180px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 48px 20px;
+    }
+    .payment-status-card {
+      max-width: 540px;
+      width: 100%;
+      padding: 36px 32px;
+      border-radius: 24px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      text-align: center;
+    }
+    .payment-status-icon {
+      width: 68px;
+      height: 68px;
+      margin: 0 auto 20px;
+      border-radius: 20px;
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(251, 113, 133, 0.4);
+      color: #fb7185;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .payment-status-card h1 {
+      font-size: 1.75rem;
+      margin: 0 0 12px;
+      color: var(--text, #f8fafc);
+    }
+    .payment-status-card p {
+      color: var(--text-muted, #94a3b8);
+      line-height: 1.65;
+      margin: 0 0 18px;
+      font-size: 0.98rem;
+    }
+    .payment-status-hint {
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: rgba(251, 191, 36, 0.08);
+      border: 1px solid rgba(251, 191, 36, 0.24);
+      color: #fde68a;
+      font-size: 0.9rem;
+      line-height: 1.55;
+      margin-bottom: 24px;
+    }
+    .payment-status-actions {
+      display: flex;
+      gap: 12px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body data-page="payment-fail">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./index.html">
+        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <span>NeuroVeil VPN</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./protocols.html"><span data-lang="ru">Протоколы</span><span data-lang="en">Protocols</span></a>
+        <a href="./modes.html"><span data-lang="ru">Режимы</span><span data-lang="en">Modes</span></a>
+        <a href="./vps.html"><span data-lang="ru">Свой VPS</span><span data-lang="en">Own VPS</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+        <a href="./terms.html"><span data-lang="ru">Оферта</span><span data-lang="en">Terms</span></a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
+          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="payment-status-wrap">
+    <div class="payment-status-card">
+      <div class="payment-status-icon" aria-hidden="true">
+        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="15" y1="9" x2="9" y2="15"></line>
+          <line x1="9" y1="9" x2="15" y2="15"></line>
+        </svg>
+      </div>
+
+      <h1>
+        <span data-lang="ru">Оплата не завершена</span>
+        <span data-lang="en">Payment Not Completed</span>
+      </h1>
+
+      <p>
+        <span data-lang="ru">Платёж был отменён или возникла ошибка при проведении операции. Средства не были списаны.</span>
+        <span data-lang="en">The payment was cancelled or could not be processed. No funds were charged.</span>
+      </p>
+
+      <div class="payment-status-hint">
+        <span data-lang="ru">Вы можете закрыть эту вкладку, вернуться в приложение <strong>NeuroVeil VPN</strong> и попробовать оплатить снова или выбрать другой способ оплаты. Если деньги всё же списались, напишите нам на <strong>modiesoftware@gmail.com</strong>.</span>
+        <span data-lang="en">You can close this tab, return to <strong>NeuroVeil VPN</strong>, and try again with another payment method. If you were charged unexpectedly, contact us at <strong>modiesoftware@gmail.com</strong>.</span>
+      </div>
+
+      <div class="payment-status-actions">
+        <a class="btn btn-primary" href="./index.html">
+          <span data-lang="ru">На главную</span>
+          <span data-lang="en">Back to Home</span>
+        </a>
+        <a class="btn btn-ghost" href="mailto:modiesoftware@gmail.com">
+          <span data-lang="ru">Написать в поддержку</span>
+          <span data-lang="en">Contact Support</span>
+        </a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong style="color: var(--text);">NeuroVeil VPN</strong> • MoDiE Software &copy; 2026 •
+        <a href="mailto:modiesoftware@gmail.com" style="color: var(--text-muted);">modiesoftware@gmail.com</a>
+      </div>
+      <div class="footer-links">
+        <a href="./index.html"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="./privacy.html"><span data-lang="ru">Конфиденциальность</span><span data-lang="en">Privacy</span></a>
+        <a href="./terms.html"><span data-lang="ru">Оферта</span><span data-lang="en">Terms</span></a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

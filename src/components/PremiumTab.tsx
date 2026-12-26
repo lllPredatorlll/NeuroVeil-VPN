@@ -2,10 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
+  AlertTriangle,
+  ArrowLeft,
   Check,
   Clock,
   Copy,
+  CreditCard,
   Crown,
+  ExternalLink,
   Globe,
   Key,
   Lock,
@@ -19,6 +23,8 @@ import {
   Zap,
 } from "lucide-react";
 import {
+  PremiumPaymentOrder,
+  PremiumPaymentStatusResult,
   PremiumPlan,
   PremiumServerPublic,
   PremiumSubscriptionEntry,
@@ -271,6 +277,24 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
+  // Online payment (Lava.ru) state
+  const [creatingOrder, setCreatingOrder] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [pendingOrder, setPendingOrder] = useState<PremiumPaymentOrder | null>(null);
+  const [orderStatus, setOrderStatus] = useState<"pending" | "expired" | "failed">("pending");
+  const [checkingPayment, setCheckingPayment] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [paidKey, setPaidKey] = useState<string | null>(null);
+  const [copiedPaidKey, setCopiedPaidKey] = useState(false);
+  const [paidSummary, setPaidSummary] = useState<{
+    planName: string;
+    devices: number;
+    locationLabel: string;
+    protocolsLabel: string;
+    amountRub: number;
+  } | null>(null);
+  const checkingPaymentRef = useRef(false);
+
   const syncedPlans: PremiumPlan[] = useMemo(() => {
     if (premium.plans && premium.plans.length > 0) {
       return premium.plans;
@@ -443,12 +467,385 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     }
   };
 
+  const paymentsAvailable = premium.payments_enabled !== false;
+
+  const checkPendingPayment = async (order: PremiumPaymentOrder, manual = false) => {
+    if (checkingPaymentRef.current) return;
+    checkingPaymentRef.current = true;
+    if (manual && buyPopupMountedRef.current) {
+      setCheckingPayment(true);
+      setPaymentError(null);
+    }
+    try {
+      const res = await invoke<PremiumPaymentStatusResult>("premium_check_payment", {
+        apiUrl: DEFAULT_PREMIUM_API_URL,
+        orderId: order.order_id,
+        orderSecret: order.order_secret,
+      });
+      if (!buyPopupMountedRef.current) return;
+      if (res.status === "paid") {
+        if (res.premium) {
+          onPremiumUpdated(res.premium);
+        }
+        setPaidKey(res.raw_sub_key || null);
+        setPaidSummary({
+          planName: order.plan_name || activeBuyPlan?.name || "Premium",
+          devices: selectedPlanDevices,
+          locationLabel: activeBuyLocation
+            ? `${countryCodeToFlag(activeBuyLocation.country_code)} ${activeBuyLocation.name}${
+                activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""
+              }`
+            : "",
+          protocolsLabel: effectiveSelectedProtocols
+            .map((p) => getCompactProtocolName(p))
+            .join(", "),
+          amountRub: order.amount_rub,
+        });
+        setPendingOrder(null);
+        setPaymentError(null);
+      } else if (res.status === "expired") {
+        setOrderStatus("expired");
+        setPaymentError("Срок действия счёта истёк. Создайте новый счёт для оплаты.");
+      } else if (res.status === "failed") {
+        setOrderStatus("failed");
+        setPaymentError("Платёж отменён или отклонён. Вы можете создать новый счёт.");
+      } else if (manual) {
+        setPaymentError(
+          "Оплата ещё не подтверждена платёжным шлюзом. Если вы уже оплатили, подождите 5–10 секунд."
+        );
+      }
+    } catch (err: any) {
+      if (manual && buyPopupMountedRef.current) {
+        setPaymentError(String(err));
+      }
+    } finally {
+      checkingPaymentRef.current = false;
+      if (buyPopupMountedRef.current) {
+        setCheckingPayment(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingOrder || orderStatus !== "pending") return;
+    const timer = window.setInterval(() => {
+      void checkPendingPayment(pendingOrder, false);
+    }, 4000);
+    return () => {
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingOrder, orderStatus]);
+
+  const handleStartPayment = async () => {
+    if (!activeBuyPlan || !activeBuyLocation || effectiveSelectedProtocols.length === 0) return;
+    setCreatingOrder(true);
+    setPaymentError(null);
+    try {
+      const order = await invoke<PremiumPaymentOrder>("premium_create_payment", {
+        apiUrl: DEFAULT_PREMIUM_API_URL,
+        planId: activeBuyPlan.id,
+        serverId: activeBuyLocation.id,
+        protocols: effectiveSelectedProtocols,
+      });
+      if (!buyPopupMountedRef.current) return;
+      setPendingOrder(order);
+      setOrderStatus("pending");
+      setCopiedUrl(false);
+      try {
+        await invoke("open_external_url", { url: order.pay_url });
+      } catch {
+        // User can still open or copy the URL manually from the waiting screen
+      }
+    } catch (err: any) {
+      if (buyPopupMountedRef.current) {
+        setPaymentError(String(err));
+      }
+    } finally {
+      if (buyPopupMountedRef.current) {
+        setCreatingOrder(false);
+      }
+    }
+  };
+
+  const handleOpenPayUrl = async (url: string) => {
+    try {
+      await invoke("open_external_url", { url });
+    } catch (err: any) {
+      setPaymentError(String(err));
+    }
+  };
+
+  const handleCopyPayUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(true);
+      window.setTimeout(() => {
+        if (buyPopupMountedRef.current) setCopiedUrl(false);
+      }, 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleCopyPaidKey = async (keyText: string) => {
+    try {
+      await navigator.clipboard.writeText(keyText);
+      setCopiedPaidKey(true);
+      window.setTimeout(() => {
+        if (buyPopupMountedRef.current) setCopiedPaidKey(false);
+      }, 2200);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   const switcherGridCols =
     deviceTiers.length <= 2
       ? "grid-cols-2"
       : deviceTiers.length === 3
       ? "grid-cols-3"
       : "grid-cols-4";
+
+  // === VIEW 3: SUCCESSFULLY PAID & ACTIVATED ===
+  if (paidSummary) {
+    return (
+      <div className="flex-1 flex flex-col overflow-hidden min-h-0 w-full">
+        <div className="flex-1 overflow-y-auto px-4 pb-4 pt-3 space-y-4 custom-scrollbar min-h-0">
+          <div className="p-4 rounded-2xl nv-vps-card text-center space-y-2.5 border border-emerald-400/35">
+            <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 border border-emerald-400/45 text-emerald-300 flex items-center justify-center mx-auto">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+            <div className="text-[15px] font-extrabold text-white">
+              Подписка успешно активирована!
+            </div>
+            <div className="text-[11.5px] text-slate-300 leading-relaxed">
+              Оплата подтверждена. Серверы уже добавлены на это устройство и готовы к подключению.
+            </div>
+          </div>
+
+          {paidKey && (
+            <div className="p-3.5 rounded-2xl nv-stats-strip space-y-2 border border-white/10">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10.5px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
+                  <Key className="w-3.5 h-3.5" />
+                  Ключ вашей подписки
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPaidKey(paidKey)}
+                  className="px-2.5 py-1 rounded-lg nv-tonal-btn text-[10.5px] font-bold text-cyan-200 flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedPaidKey ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-300" />
+                      Скопировано
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      Копировать
+                    </>
+                  )}
+                </button>
+              </div>
+              <div className="p-2.5 rounded-xl bg-black/30 border border-white/10 font-mono text-[12px] font-bold text-emerald-300 text-center tracking-wider select-all break-all">
+                {paidKey}
+              </div>
+              <div className="text-[10.5px] text-slate-400 leading-snug">
+                Сохраните этот ключ — с его помощью вы сможете активировать подписку на других
+                ваших устройствах (в пределах лимита тарифа) или восстановить доступ.
+              </div>
+            </div>
+          )}
+
+          <div className="p-3 rounded-xl nv-stats-strip space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Тариф:</span>
+              <span className="font-bold text-white">
+                {paidSummary.planName} — {formatRubPrice(paidSummary.amountRub)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Устройств:</span>
+              <span className="font-semibold text-amber-300">
+                {formatDevicesLabel(paidSummary.devices)}
+              </span>
+            </div>
+            {paidSummary.locationLabel && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Локация:</span>
+                <span className="font-semibold text-cyan-200">{paidSummary.locationLabel}</span>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Протокол:</span>
+              <span className="font-mono font-bold text-emerald-300">
+                {paidSummary.protocolsLabel}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="px-4 py-3 border-t border-white/10 shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:brightness-110 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-500/20"
+          >
+            <Check className="w-4 h-4 stroke-[2.6]" />
+            <span>Готово — перейти к серверам</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // === VIEW 2: WAITING FOR PAYMENT CONFIRMATION ===
+  if (pendingOrder) {
+    const isTerminal = orderStatus === "expired" || orderStatus === "failed";
+    return (
+      <div className="flex-1 flex flex-col overflow-hidden min-h-0 w-full">
+        <div className="flex-1 overflow-y-auto px-4 pb-4 pt-3 space-y-4 custom-scrollbar min-h-0">
+          <div className="p-4 rounded-2xl nv-vps-card text-center space-y-2.5">
+            <div
+              className={`w-11 h-11 rounded-2xl flex items-center justify-center mx-auto border ${
+                isTerminal
+                  ? "bg-rose-500/15 border-rose-400/40 text-rose-300"
+                  : "bg-amber-500/15 border-amber-400/40 text-amber-300"
+              }`}
+            >
+              {isTerminal ? (
+                <AlertTriangle className="w-5 h-5" />
+              ) : (
+                <RefreshCw className="w-5 h-5 animate-spin" />
+              )}
+            </div>
+            <div className="text-[14px] font-extrabold text-white">
+              {isTerminal ? "Счёт не оплачен" : "Ожидаем подтверждение оплаты"}
+            </div>
+            <div className="text-[11px] text-slate-300 leading-relaxed">
+              {isTerminal
+                ? "Срок действия счёта истёк или платёж был отменён. Вы можете вернуться и оформить новый счёт."
+                : "Завершите оплату на странице Lava в браузере (СБП, банковская карта РФ и другие методы). Как только оплата пройдёт, подписка активируется здесь автоматически."}
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl nv-stats-strip space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Сумма к оплате:</span>
+              <span className="font-extrabold text-amber-300 text-[13px]">
+                {formatRubPrice(pendingOrder.amount_rub)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Тариф:</span>
+              <span className="font-bold text-white">
+                {pendingOrder.plan_name} • {formatDevicesLabel(selectedPlanDevices)}
+              </span>
+            </div>
+            {activeBuyLocation && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Локация:</span>
+                <span className="font-semibold text-cyan-200 truncate">
+                  {countryCodeToFlag(activeBuyLocation.country_code)} {activeBuyLocation.name}
+                  {activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Номер заказа:</span>
+              <span className="font-mono text-[10.5px] text-slate-300">{pendingOrder.order_id}</span>
+            </div>
+          </div>
+
+          {!isTerminal && (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void handleOpenPayUrl(pendingOrder.pay_url)}
+                className="py-2.5 px-3 rounded-xl nv-tonal-btn text-[11px] font-bold text-cyan-200 flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Открыть оплату</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyPayUrl(pendingOrder.pay_url)}
+                className="py-2.5 px-3 rounded-xl nv-tonal-btn text-[11px] font-bold text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {copiedUrl ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-300" />
+                    <span>Скопировано</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Ссылка</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+
+          {paymentError && (
+            <div className="p-2.5 rounded-xl bg-rose-500/12 border border-rose-400/30 text-[11px] text-rose-200 leading-snug">
+              {paymentError}
+            </div>
+          )}
+
+          {!isTerminal && (
+            <div className="text-center text-[10.5px] text-slate-400 flex items-center justify-center gap-1.5">
+              <Clock className="w-3 h-3 text-slate-400" />
+              <span>Автопроверка статуса каждые 4 секунды</span>
+            </div>
+          )}
+        </div>
+
+        <div className="px-4 py-3 border-t border-white/10 space-y-2 shrink-0">
+          {isTerminal ? (
+            <button
+              type="button"
+              onClick={() => {
+                setPendingOrder(null);
+                setOrderStatus("pending");
+                setPaymentError(null);
+              }}
+              className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 hover:brightness-110 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Создать новый счёт</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingOrder(null);
+                  setOrderStatus("pending");
+                  setPaymentError(null);
+                }}
+                className="px-3.5 py-2.5 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 cursor-pointer flex items-center gap-1"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Назад</span>
+              </button>
+              <button
+                type="button"
+                disabled={checkingPayment}
+                onClick={() => void checkPendingPayment(pendingOrder, true)}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:brightness-110 disabled:opacity-60 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin" : ""}`} />
+                <span>{checkingPayment ? "Проверяем..." : "Я оплатил — проверить"}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden min-h-0 w-full">
@@ -801,6 +1198,11 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
       {/* Bottom Action Bar */}
       <div className="px-4 py-3 border-t border-white/10 space-y-1.5 shrink-0">
+        {paymentError && (
+          <div className="p-2 rounded-xl bg-rose-500/12 border border-rose-400/30 text-[10.5px] text-rose-200 leading-snug">
+            {paymentError}
+          </div>
+        )}
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -811,15 +1213,45 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           </button>
           <button
             type="button"
-            disabled
-            className="flex-1 py-2.5 px-4 rounded-xl nv-tonal-btn text-xs font-extrabold text-slate-400 flex items-center justify-center gap-1.5 cursor-not-allowed opacity-60"
+            disabled={
+              creatingOrder ||
+              catalogLoading ||
+              !activeBuyPlan ||
+              !activeBuyLocation ||
+              effectiveSelectedProtocols.length === 0 ||
+              !paymentsAvailable
+            }
+            onClick={() => void handleStartPayment()}
+            className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+              !paymentsAvailable || !activeBuyLocation || !activeBuyPlan
+                ? "nv-tonal-btn text-slate-400 cursor-not-allowed opacity-60"
+                : "bg-gradient-to-r from-amber-400 via-yellow-400 to-orange-500 text-slate-950 hover:brightness-110 shadow-lg shadow-amber-500/20 cursor-pointer disabled:opacity-60"
+            }`}
           >
-            <Lock className="w-3.5 h-3.5 text-slate-400" />
-            <span>Перейти к оплате</span>
+            {creatingOrder ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>Создаём счёт...</span>
+              </>
+            ) : !paymentsAvailable ? (
+              <>
+                <Lock className="w-3.5 h-3.5 text-slate-400" />
+                <span>Оплата временно отключена</span>
+              </>
+            ) : (
+              <>
+                <CreditCard className="w-3.5 h-3.5" />
+                <span>
+                  Оплатить{activeBuyPlan?.price ? ` • ${activeBuyPlan.price}` : ""}
+                </span>
+              </>
+            )}
           </button>
         </div>
-        <div className="text-center text-[10.5px] font-medium text-amber-300/80">
-          Оплата в разработке — скоро будет доступна
+        <div className="text-center text-[10px] font-medium text-slate-400">
+          {paymentsAvailable
+            ? "Откроется безопасная страница оплаты Lava (СБП, карты РФ). Активация автоматическая."
+            : "Платёжный шлюз ещё настраивается на сервере — скоро оплата станет доступна."}
         </div>
       </div>
     </div>
