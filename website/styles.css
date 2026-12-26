@@ -93,6 +93,8 @@ code, pre, .mono {
   font-weight: 700;
   letter-spacing: -0.02em;
   font-size: 1.08rem;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .brand img {
@@ -115,12 +117,13 @@ code, pre, .mono {
 .nav-links {
   display: flex;
   align-items: center;
-  gap: 26px;
+  gap: 24px;
   font-size: 0.92rem;
   color: var(--text-muted);
 }
 
 .nav-links a {
+  white-space: nowrap;
   transition: color 0.18s ease;
 }
 
@@ -817,6 +820,78 @@ section.band {
 }
 
 /* Pricing Section */
+.premium-benefits {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 28px;
+}
+
+.benefit-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  padding: 18px 18px;
+  border-radius: var(--radius-md);
+  background: rgba(13, 18, 28, 0.62);
+  border: 1px solid var(--border);
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.benefit-item:hover {
+  background: var(--bg-card-hover);
+  border-color: rgba(16, 185, 129, 0.34);
+}
+
+.benefit-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+}
+
+.benefit-icon.emerald {
+  background: var(--emerald-soft);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.3);
+}
+
+.benefit-icon.cyan {
+  background: var(--cyan-soft);
+  color: #38bdf8;
+  border-color: rgba(14, 165, 233, 0.3);
+}
+
+.benefit-icon.violet {
+  background: var(--violet-soft);
+  color: #a78bfa;
+  border-color: rgba(139, 92, 246, 0.3);
+}
+
+.benefit-icon.amber {
+  background: var(--amber-soft);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.benefit-item h3 {
+  margin: 0 0 4px;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.benefit-item p {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.48;
+  color: var(--text-muted);
+}
+
 .pricing-controls {
   display: flex;
   flex-wrap: wrap;
@@ -1293,7 +1368,8 @@ html[lang="en"] [data-lang="en"] {
 
   .cards-3,
   .steps-grid,
-  .download-grid {
+  .download-grid,
+  .premium-benefits {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1327,7 +1403,8 @@ html[lang="en"] [data-lang="en"] {
   .cards-2,
   .steps-grid,
   .hub-grid,
-  .download-grid {
+  .download-grid,
+  .premium-benefits {
     grid-template-columns: 1fr;
   }
 
