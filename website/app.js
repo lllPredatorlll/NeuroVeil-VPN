@@ -4,6 +4,81 @@
 
   let currentLang = "ru";
   let activePreviewKey = "gaming";
+  let activeBillingMonths = 1;
+
+  const billingPresets = {
+    1: {
+      discountPct: 0,
+      ruPeriod: "за 30 дней • разовая оплата",
+      enPeriod: "per 30 days • one-time payment"
+    },
+    3: {
+      discountPct: 10,
+      ruPeriod: "за 90 дней • скидка 10%",
+      enPeriod: "for 90 days • save 10%"
+    },
+    6: {
+      discountPct: 20,
+      ruPeriod: "за 180 дней • скидка 20%",
+      enPeriod: "for 180 days • save 20%"
+    }
+  };
+
+  function formatRub(amount) {
+    return `${Math.round(amount).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₽`;
+  }
+
+  function renderPricing(months) {
+    const preset = billingPresets[months] || billingPresets[1];
+    activeBillingMonths = months;
+
+    document.querySelectorAll("[data-billing-months]").forEach((btn) => {
+      const m = Number(btn.getAttribute("data-billing-months"));
+      btn.classList.toggle("active", m === months);
+      btn.setAttribute("aria-pressed", String(m === months));
+    });
+
+    document.querySelectorAll("[data-price-monthly]").forEach((card) => {
+      const monthly = Number(card.getAttribute("data-price-monthly"));
+      if (!Number.isFinite(monthly)) return;
+      const full = monthly * months;
+      const discounted = Math.round(full * (1 - preset.discountPct / 100));
+
+      const valEl = card.querySelector("[data-price-value]");
+      const oldEl = card.querySelector("[data-price-old]");
+      const perEl = card.querySelector("[data-price-period]");
+
+      if (valEl) valEl.textContent = formatRub(discounted);
+      if (oldEl) {
+        if (preset.discountPct > 0) {
+          oldEl.textContent = formatRub(full);
+          oldEl.style.display = "inline";
+        } else {
+          oldEl.textContent = "";
+          oldEl.style.display = "none";
+        }
+      }
+      if (perEl) {
+        perEl.textContent = currentLang === "en" ? preset.enPeriod : preset.ruPeriod;
+      }
+    });
+  }
+
+  function initPricingToggle() {
+    const btns = document.querySelectorAll("[data-billing-months]");
+    if (!btns.length) return;
+
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const months = Number(btn.getAttribute("data-billing-months"));
+        if (billingPresets[months]) {
+          renderPricing(months);
+        }
+      });
+    });
+
+    renderPricing(activeBillingMonths);
+  }
 
   const previewPresets = {
     gaming: {
@@ -176,12 +251,17 @@
       privacy: {
         ru: "Политика конфиденциальности — NeuroVeil VPN",
         en: "Privacy Policy — NeuroVeil VPN"
+      },
+      terms: {
+        ru: "Условия использования, оферта и возврат — NeuroVeil VPN",
+        en: "Terms of Service, Public Offer & Refund Policy — NeuroVeil VPN"
       }
     };
     const titlePair = titles[page] || titles.home;
     document.title = titlePair[lang] || titlePair.ru;
 
     renderPreview(activePreviewKey);
+    renderPricing(activeBillingMonths);
   }
 
   function initLangSwitch() {
@@ -298,6 +378,7 @@
     initLangSwitch();
     initMobileMenu();
     initProtocolPreview();
+    initPricingToggle();
     initLatestRelease();
   });
 })();
