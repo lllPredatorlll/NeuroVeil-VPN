@@ -532,7 +532,7 @@ impl HydraTlsDialer {
                     if locked {
                         if chosen == TLS_MODE_NO_SNI {
                             log_fn(
-                                "[Hydra v2] Автовыбор TLS 1.3: без SNI (IP-literal, обход SNI-блокировки DPI)".to_string(),
+                                "[Hydra v2] Автовыбор TLS 1.3: режим без SNI (IP-literal)".to_string(),
                             );
                         } else {
                             log_fn(format!(

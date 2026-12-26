@@ -227,9 +227,9 @@ jobs:
             ### NeuroVeil VPN ${{ needs.build-veil-srv.outputs.tag }} (Build ${{ needs.build-veil-srv.outputs.build }})
 
             #### Что нового в этом релизе
-            - **Чистые параметры добавления собственного VPS**: для Veil Hybrid и Obscure Stealth возвращён стандартный TLS SNI по умолчанию (`www.microsoft.com`), порты `2083`/`2087`, пустые опциональные поля домена/фасада/CDN-релея и автоматическая очистка старых сохранённых значений при обновлении.
-            - **Veil Hybrid & Obscure Stealth (`veil-proto`)**: обфускация QUIC Initial (Salamander) с автодетектом на сервере, Happy Eyeballs с фоновым возвратом на QUIC, Auto-MTU (DPLPMTUD), GSO/GRO, живой HTTPS-фасад, Cloudflare CDN Relay и индивидуальные per-client PSK (`--clients-file`) с мгновенным криптографическим отзывом без перезапуска `neuroveil-veil-srv`.
-            - **Premium и безопасность**: подключение к Premium API через `api.neuroveil.net`, 2-часовой Free Trial (Veil), SHA-256 верификация автообновлений, per-session токен Clash API, WebPKI-валидация Hydra, исправление DNS/UDP-53 в WinpkFilter и уникальный `Settings.Secure.ANDROID_ID` на Android.
+            - **Обновлённые тексты интерфейса, сайта и документации**: единое и понятное оформление описаний протоколов, настроек подключения и сайта `neuroveil.net` (RU / EN).
+            - **Транспортный стек `veil-proto` (Veil Hybrid & Obscure Stealth)**: шифрование заголовков QUIC Initial (Salamander) с автодетектом на сервере, Happy Eyeballs с фоновым возвратом на QUIC, Auto-MTU (DPLPMTUD), GSO/GRO, веб-фасад HTTPS, Cloudflare CDN Relay и индивидуальные per-client PSK (`--clients-file`) с мгновенным отзывом без перезапуска `neuroveil-veil-srv`.
+            - **Чистые параметры собственного VPS и усиление безопасности**: стандартный TLS SNI по умолчанию (`www.microsoft.com`), SHA-256 верификация автообновлений, per-session токен Clash API, WebPKI-валидация Hydra, исправление DNS/UDP-53 в WinpkFilter и уникальный `Settings.Secure.ANDROID_ID` на Android.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`

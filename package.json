@@ -1,7 +1,7 @@
 {
   "name": "neuroveil-vpn",
   "private": true,
-  "version": "2.4.6",
+  "version": "2.4.7",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {

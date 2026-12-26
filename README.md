@@ -4,7 +4,7 @@
   <h1>NeuroVeil VPN</h1>
 
   <p>
-    <strong>Современный кроссплатформенный VPN-клиент с нативным перехватом по процессам, 8 протоколами обхода DPI и автодеплоем VPS в 1 клик</strong>
+    <strong>Современный кроссплатформенный VPN-клиент с нативным перехватом по процессам, 8 протоколами шифрования и автодеплоем VPS в 1 клик</strong>
   </p>
 
   <p>
@@ -39,7 +39,7 @@
 | Протокол | Транспорт / Механика | Особенности |
 |---|---|---|
 | **Veil Hybrid** | QUIC / HTTP3 (BBR) + авто-фоллбэк TLS 1.3 H2 | Фирменный протокол `veil-proto`: RFC 9221 UDP Datagram, HMAC anti-replay, умный паддинг (Anti-TLS-in-TLS) и HTTPS-фасад |
-| **Obscure Stealth** | TLS 1.3 HTTP/2 • Split-HTTP (<10 КБ) • CDN Relay | Устойчив к блокировке UDP и 16 КБ отсечке, поддержка ретрансляции через CDN |
+| **Obscure Stealth** | TLS 1.3 HTTP/2 • Split-HTTP (<10 КБ) • CDN Relay | Защищённый TCP/HTTPS-транспорт для мобильных и корпоративных сетей с поддержкой CDN Relay |
 | **Enigma v2 «Hydra»** | Multi-Port TLS 1.3 / HTTP2 (`.nvkey`) | Пул параллельных соединений, ротация портов (`443, 8443, 2053, 2083, 2087, 2096`) и HTTP Relay |
 | **AWG + VLESS Reality** | Двухслойный гибрид (`detour`) | Инкапсуляция AmneziaWG / WireGuard внутри TLS 1.3 VLESS Reality (`xtls-rprx-vision` + `xudp`) |
 | **AmneziaWG 3.1 / 2.0** | UDP + ChaCha20 HPK | Рандомизация заголовков `H1–H4`, сдвиги `S1–S4`, мусорные пакеты `Jc`, ротация `ListenPort` |

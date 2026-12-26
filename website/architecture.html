@@ -136,13 +136,13 @@
         <ol>
           <li>
             <strong>Veil Hybrid (QUIC/H3 BBR + TLS 1.3 / H2):</strong>
-            <span data-lang="ru"> высокоскоростной транспорт с BBR и RFC 9221 QUIC DATAGRAM, авто-фоллбэком на Stealth HTTP/2 при блокировке UDP, HMAC anti-replay, паддингом Anti-TLS-in-TLS и HTTPS-фасадом.</span>
-            <span data-lang="en"> high-speed QUIC/H3 transport with BBR and RFC 9221 DATAGRAM, automatic TLS 1.3 H2 fallback when UDP is blocked, HMAC anti-replay, Anti-TLS-in-TLS padding, and HTTPS facade.</span>
+            <span data-lang="ru"> высокоскоростной транспорт с BBR и RFC 9221 QUIC DATAGRAM, авто-фоллбэком на TLS 1.3 HTTP/2 при недоступности UDP, HMAC anti-replay, умным паддингом и HTTPS-фасадом.</span>
+            <span data-lang="en"> high-speed QUIC/H3 transport with BBR and RFC 9221 DATAGRAM, automatic TLS 1.3 H2 fallback when UDP is unavailable, HMAC anti-replay, smart padding, and HTTPS facade.</span>
           </li>
           <li>
             <strong>Obscure Stealth (TLS 1.3 H2 / Split-HTTP &lt;10 КБ / CDN Relay):</strong>
-            <span data-lang="ru"> маскировка под легитимный HTTPS для сетей с жёстким DPI и 16 КБ отсечкой, разбиение исходящего потока на короткие POST-фрагменты и отдельный GET-стрим через CDN.</span>
-            <span data-lang="en"> mimics standard HTTPS traffic under harsh DPI and 16 KB cutoffs, splitting uplink into &lt;10 KB POST bursts plus a dedicated GET stream over CDN.</span>
+            <span data-lang="ru"> защищённый HTTPS-транспорт для корпоративных и мобильных сетей, разбиение исходящего потока на короткие POST-фрагменты и отдельный GET-стрим через CDN.</span>
+            <span data-lang="en"> protected HTTPS transport for corporate and mobile networks, splitting uplink into &lt;10 KB POST bursts plus a dedicated GET stream over CDN.</span>
           </li>
           <li>
             <strong>Enigma v2 «Hydra» (Multi-Port <code>.nvkey</code>):</strong>

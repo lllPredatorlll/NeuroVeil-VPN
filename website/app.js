@@ -36,7 +36,7 @@
         ping: "28 мс",
         pingLabel: "отклик",
         mode: "Умный выбор",
-        shield: "Маскировка",
+        shield: "TLS 1.3",
         facade: "Авто"
       },
       en: {
@@ -45,7 +45,7 @@
         ping: "28 ms",
         pingLabel: "latency",
         mode: "Smart Auto",
-        shield: "Stealth",
+        shield: "TLS 1.3",
         facade: "Auto"
       },
       border: "rgba(14, 165, 233, 0.30)",
@@ -54,20 +54,20 @@
     },
     strict: {
       ru: {
-        name: "Сложные сети и Wi-Fi",
-        transport: "Усиленная маскировка там, где обычный VPN не работает",
+        name: "Публичный Wi-Fi и мобильные сети",
+        transport: "Усиленное шифрование и защита трафика в открытых точках доступа",
         ping: "34 мс",
         pingLabel: "отклик",
-        mode: "Невидимый",
+        mode: "Защищённый",
         shield: "Усиленный",
         facade: "HTTPS"
       },
       en: {
-        name: "Restricted Networks",
-        transport: "Enhanced stealth where standard VPNs get blocked",
+        name: "Public Wi-Fi & Mobile",
+        transport: "Enhanced encryption and traffic protection on public hotspots",
         ping: "34 ms",
         pingLabel: "latency",
-        mode: "Stealth",
+        mode: "Protected",
         shield: "Enhanced",
         facade: "HTTPS"
       },
@@ -158,8 +158,8 @@
         en: "NeuroVeil VPN — Fast & Simple VPN for Windows and Android"
       },
       protocols: {
-        ru: "Протоколы связи и обхода DPI — NeuroVeil VPN",
-        en: "VPN & DPI-Bypass Protocols — NeuroVeil VPN"
+        ru: "Протоколы шифрования и транспорта — NeuroVeil VPN",
+        en: "VPN Transport Protocols — NeuroVeil VPN"
       },
       modes: {
         ru: "Режимы работы и раздельное туннелирование — NeuroVeil VPN",

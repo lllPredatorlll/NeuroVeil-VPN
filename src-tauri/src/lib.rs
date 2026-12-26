@@ -3894,7 +3894,7 @@ fn spawn_and_monitor_singbox(
                                                 warned_16kb_stall = true;
                                                 push_log(
                                                     &mut guard.logs,
-                                                    "[AWG+Reality] Внимание: рукопожатие прошло, но трафик остановился после ~16 КБ (вероятно 16KB-блокировка ТСПУ на TCP/443 этого сервера). Попробуйте Enigma v2 Hydra, Enigma v1 или Мост 2-Hop через РФ VPS.".to_string(),
+                                                    "[AWG+Reality] Внимание: рукопожатие прошло, но трафик остановился после ~16 КБ. Попробуйте переключиться на Veil Hybrid, Obscure Stealth или Enigma v2 Hydra.".to_string(),
                                                 );
                                             }
                                         }

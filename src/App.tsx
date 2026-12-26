@@ -3437,7 +3437,7 @@ export default function App() {
       logMessages.push(`[WireGuard] Выбран стандартный UDP порт ${autoWgPort} (чистый WireGuard, MTU 1420, PersistentKeepalive 25).`);
     }
     if (deployedCreds.deploy_hydra) {
-      logMessages.push(`[Enigma v2 Hydra] Выбран TLS 1.3 порт TCP ${autoHydraPort} (SNI: ${deployedCreds.hydra_sni}, анти-отсечка 16 КБ + книга .nvkey).`);
+      logMessages.push(`[Enigma v2 Hydra] Выбран TLS 1.3 порт TCP ${autoHydraPort} (SNI: ${deployedCreds.hydra_sni}, микро-потоки + книга .nvkey).`);
     }
     if (deployedCreds.deploy_veil) {
       logMessages.push(`[Veil Hybrid] Выбран порт UDP+TCP ${autoVeilPort} (QUIC/H3 BBR + авто-фоллбэк TLS 1.3 HTTP/2, SNI: ${deployedCreds.veil_sni}, HTTPS-фасад).`);
@@ -6399,7 +6399,7 @@ export default function App() {
                   )}
                 </div>
 
-                {/* VPS Hardening & Anti-DPI Controls */}
+                {/* VPS Hardening & Network Controls */}
                 <div className="p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-2">
                   <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-300">
                     <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
@@ -6720,7 +6720,7 @@ export default function App() {
                             </div>
                             <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                               {useAutoVpn
-                                ? "Развёртывание и проверка SSH пойдут сразу через активный VPN-туннель (в обход блокировки IP провайдером)."
+                                ? "Развёртывание и проверка SSH пойдут сразу через активный VPN-туннель."
                                 : "Прямое SSH-подключение (при сбое всё равно сработает резерв через активный VPN)."}
                             </div>
                           </div>
@@ -6939,7 +6939,7 @@ export default function App() {
                       </div>
                       <div>
                         <label className="block text-[10px] text-slate-400 mb-0.5">
-                          Живой фасад (анти-пробинг, опц.)
+                          Веб-фасад (HTTPS, опц.)
                         </label>
                         <input
                           type="text"
@@ -6966,7 +6966,7 @@ export default function App() {
                           })
                         }
                       />
-                      <span>Обфускация QUIC Initial (Salamander — скрывает HTTP/3 и размер Initial от DPI)</span>
+                      <span>Защита QUIC Initial (Salamander — дополнительное шифрование заголовков UDP)</span>
                     </label>
                     <div className="text-[10px] text-slate-500 leading-snug">
                       Если указан домен (A-запись → IP VPS, облако Cloudflare серое), на VPS будет выпущен сертификат Let's Encrypt с автопродлением, а клиент проверит его по WebPKI — продление не ломает ключи. Без домена используется самоподписанный сертификат с SHA-256 пиннингом. Фасад общий для Veil и Obscure.
@@ -6980,7 +6980,7 @@ export default function App() {
                         Параметры Obscure Stealth (TLS 1.3 HTTP/2 / Split-HTTP &lt;10 КБ + Relay)
                       </div>
                       <div className="text-[10px] text-slate-400 leading-snug">
-                        Работает поверх чистого TCP TLS 1.3 с браузерной мимикрией HTTP/2 или раздельными потоками Split-HTTP (POST &lt;10 КБ + GET) против 16 КБ отсечки и блокировки UDP.
+                        Работает поверх чистого TCP TLS 1.3 с HTTP/2 Multiplex или раздельными потоками Split-HTTP (POST &lt;10 КБ + GET) для стабильной работы в корпоративных и мобильных сетях.
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -7016,7 +7016,7 @@ export default function App() {
                           className="w-full px-2.5 py-1 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-purple-500 focus:outline-none"
                         >
                           <option value="h2">TLS 1.3 HTTP/2 Multiplex (быстрый)</option>
-                          <option value="split">Split-HTTP (&lt;10 КБ, анти-16КБ / CDN)</option>
+                          <option value="split">Split-HTTP (&lt;10 КБ / CDN)</option>
                         </select>
                       </div>
                       <div>
@@ -7038,7 +7038,7 @@ export default function App() {
                       </div>
                       <div>
                         <label className="block text-[10px] text-slate-400 mb-0.5">
-                          CDN / Relay URL (если IP VPS в бане)
+                          CDN / Relay URL (опционально)
                         </label>
                         <input
                           type="text"
@@ -7060,10 +7060,10 @@ export default function App() {
                   <div className="p-2.5 rounded-xl bg-cyan-950/20 border border-cyan-500/35 space-y-2.5">
                     <div>
                       <div className="text-[11px] font-bold text-cyan-300">
-                        Параметры Enigma v2 Hydra (TLS 1.3 • Анти-отсечка 16 КБ + Relay)
+                        Параметры Enigma v2 Hydra (TLS 1.3 • Микро-потоки + Relay)
                       </div>
                       <div className="text-[10px] text-slate-400 leading-snug">
-                        На VPS автоматически скомпилируется dual-stack шлюз <code>neuroveil-hydra-srv</code> (IPv4+IPv6) и создастся книга <code>hydra.nvkey</code> (16 384 Б). Короткие микро-потоки (&lt;13 КБ) обходят DPI-отсечку 16 КБ.
+                        На VPS автоматически скомпилируется dual-stack шлюз <code>neuroveil-hydra-srv</code> (IPv4+IPv6) и создастся книга <code>hydra.nvkey</code> (16 384 Б). Короткие микро-потоки (&lt;13 КБ) повышают стабильность на нестабильных каналах.
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -7103,7 +7103,7 @@ export default function App() {
                       </div>
                       <div>
                         <label className="block text-[10px] text-slate-400 mb-0.5">
-                          CDN / Relay URL (если IP VPS в бане)
+                          CDN / Relay URL (опционально)
                         </label>
                         <input
                           type="text"
@@ -9063,7 +9063,7 @@ export default function App() {
                             </div>
                             <span className="text-[10px] text-slate-400">
                               {editingProfile.protocol === "obscure"
-                                ? "Чистый TLS 1.3 стелс против 16 КБ отсечки и блокировки UDP: H2 Multiplex или Split-HTTP (<10 КБ POST + GET), Anti-TLS-in-TLS паддинг и опциональный CDN/Relay."
+                                ? "Защищённый TCP TLS 1.3 транспорт: H2 Multiplex или Split-HTTP (<10 КБ POST + GET), умный паддинг и опциональный CDN/Relay."
                                 : "Высокоскоростной QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с мгновенным авто-фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS умным паддингом и HTTPS-фасадом."}
                             </span>
                           </div>
@@ -9118,7 +9118,7 @@ export default function App() {
                                     className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-purple-500 focus:outline-none"
                                   >
                                     <option value="h2">TLS 1.3 HTTP/2 Multiplex</option>
-                                    <option value="split">Split-HTTP (&lt;10 КБ / анти-16КБ)</option>
+                                    <option value="split">Split-HTTP (&lt;10 КБ / CDN)</option>
                                   </select>
                                 </div>
                                 <div>
@@ -9141,7 +9141,7 @@ export default function App() {
                                 </div>
                                 <div className="sm:col-span-2">
                                   <label className="block text-[10px] text-slate-400 mb-0.5">
-                                    CDN / Relay URL (если IP VPS заблокирован)
+                                    CDN / Relay URL (опционально)
                                   </label>
                                   <input
                                     type="text"
@@ -9172,7 +9172,7 @@ export default function App() {
                                 checked={editForm.tls_fragment ?? true}
                                 onChange={(e) => setEditForm({ ...editForm, tls_fragment: e.target.checked })}
                               />
-                              <span>TCP ClientHello Fragment (обход SNI-DPI)</span>
+                              <span>Фрагментация TCP ClientHello (опц.)</span>
                             </label>
                             {editingProfile.protocol === "veil" && (
                               <>
@@ -9207,7 +9207,7 @@ export default function App() {
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
                               <div className="text-xs font-bold text-sky-300">
-                                Параметры NeuroVeil Enigma v2 Hydra (TLS 1.3 • Анти-16КБ)
+                                Параметры NeuroVeil Enigma v2 Hydra (TLS 1.3 • Микро-потоки)
                               </div>
                               <span className="text-[10px] text-slate-400">
                                 Короткие TLS 1.3 + HTTP/1.1 микро-потоки (&lt;13 КБ/сокет), 16КБ книга .nvkey, пул прогретых соединений и опциональный CDN/Relay.
@@ -10551,7 +10551,7 @@ export default function App() {
                                 )}
                               </div>
                               <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                                Обходит блокировку IP провайдером и сплит-туннелирование
+                                Прямое SSH-подключение через активный VPN-туннель
                               </div>
                             </div>
                             <div
@@ -16962,8 +16962,8 @@ export default function App() {
                       </div>
                       <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
                         {language === "en"
-                          ? "Automatically stops conflicting VPN/DPI clients and services before starting the tunnel"
-                          : "Автоматически завершает конфликтующие VPN/DPI-клиенты и их службы перед запуском туннеля"}
+                          ? "Automatically stops conflicting third-party VPN clients and services before starting the tunnel"
+                          : "Автоматически завершает конфликтующие сторонние VPN-клиенты и их службы перед запуском туннеля"}
                       </div>
                     </div>
                     <div
@@ -17805,7 +17805,7 @@ export default function App() {
                     Obscure Stealth (TLS 1.3 • H2/Split-HTTP)
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Стелс-протокол против 16 КБ отсечки и блокировки UDP: TLS 1.3 HTTP/2 или Split-HTTP (&lt;10 КБ POST + GET), умный паддинг, поддержка CDN/Relay и маскировка под HTTPS.
+                    Защищённый TCP-протокол: TLS 1.3 HTTP/2 или Split-HTTP (&lt;10 КБ POST + GET), умный паддинг, поддержка CDN/Relay и HTTPS.
                   </p>
                 </div>
 
