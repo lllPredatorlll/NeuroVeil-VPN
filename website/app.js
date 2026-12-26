@@ -18,9 +18,9 @@
       enPeriod: "for 90 days • save 10%"
     },
     6: {
-      discountPct: 20,
-      ruPeriod: "за 180 дней • скидка 20%",
-      enPeriod: "for 180 days • save 20%"
+      discountPct: 15,
+      ruPeriod: "за 180 дней • скидка 15%",
+      enPeriod: "for 180 days • save 15%"
     }
   };
 
