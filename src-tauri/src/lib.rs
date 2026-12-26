@@ -94,6 +94,7 @@ struct RuntimeState {
     veil_tunnel: Option<veil::VeilTunnelHandle>,
     obscure_tunnel: Option<obscure::ObscureTunnelHandle>,
     winpkfilter_tunnel: Option<winpkfilter::WinpkFilterHandle>,
+    applied_routing: Option<RoutingConfig>,
     active_telemetry: Option<ActiveTelemetryCollector>,
     bridge_active: bool,
     bridge_entry_profile_id: Option<String>,
@@ -1906,6 +1907,7 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
         push_log(&mut rt.logs, "[Obscure] Локальный Stealth TLS/H2 шлюз остановлен.".to_string());
     }
     let winpkfilter = rt.winpkfilter_tunnel.take();
+    rt.applied_routing = None;
     if winpkfilter.is_some() {
         push_log(&mut rt.logs, "[WinpkFilter] Встроенный Rust-перехватчик остановлен.".to_string());
     }
@@ -2337,6 +2339,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                 if let Some(wf) = rt.winpkfilter_tunnel.take() {
                     wf.stop();
                 }
+                rt.applied_routing = None;
                 rt.child = None;
                 rt.active_profile_id = None;
                 rt.active_profile_name = None;
@@ -3431,6 +3434,7 @@ fn spawn_and_monitor_singbox(
         rt.veil_tunnel = guard.veil.take();
         rt.obscure_tunnel = guard.obscure.take();
         rt.winpkfilter_tunnel = guard.winpkfilter.take();
+        rt.applied_routing = Some(routing_snapshot.clone());
         guard.committed = true;
         let active_direct_socks = rt
             .veil_tunnel
@@ -4051,6 +4055,7 @@ fn spawn_and_monitor_singbox(
                     if let Some(wf) = guard.winpkfilter_tunnel.take() {
                         wf.stop();
                     }
+                    guard.applied_routing = None;
                     ssh_deployer::set_active_tunnel_socks_port(0);
                     guard.child = None;
                     guard.active_profile_id = None;
@@ -4521,6 +4526,7 @@ fn hot_reload_or_restart_singbox(
     }
 
     let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+    rt.applied_routing = Some(routing_snapshot.clone());
     push_log(
         &mut rt.logs,
         format!("{} (Бесшовное переключение без разрыва соединений)", log_msg),
@@ -5302,7 +5308,12 @@ async fn apply_routing_preset(
     let res = tauri::async_runtime::spawn_blocking(move || {
         let (preset, profile, routing_snapshot, is_running, old_routing) = {
             let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
-            let old_routing = rt.persistent.routing.clone();
+            // Compare against the ACTUAL routing running in sing-box/WinpkFilter (`applied_routing`),
+            // because `save_routing_preset` updates `rt.persistent.routing` right before `apply_routing_preset`!
+            let old_routing = rt
+                .applied_routing
+                .clone()
+                .unwrap_or_else(|| rt.persistent.routing.clone());
             let preset = rt
                 .persistent
                 .routing_presets
@@ -5436,7 +5447,10 @@ async fn apply_routing_on_the_fly(
     let res = tauri::async_runtime::spawn_blocking(move || {
         let (profile, routing_snapshot, is_running, old_routing) = {
             let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
-            let old_routing = rt.persistent.routing.clone();
+            let old_routing = rt
+                .applied_routing
+                .clone()
+                .unwrap_or_else(|| rt.persistent.routing.clone());
             rt.persistent.routing = routing.clone();
             rt.persistent.active_preset_id = preset_id;
 
@@ -14525,6 +14539,7 @@ pub fn run() {
             veil_tunnel: None,
             obscure_tunnel: None,
             winpkfilter_tunnel: None,
+            applied_routing: None,
             active_telemetry: None,
             bridge_active: false,
             bridge_entry_profile_id: None,

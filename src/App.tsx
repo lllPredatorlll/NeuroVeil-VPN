@@ -1777,16 +1777,6 @@ export default function App() {
     );
   };
 
-  const handleToggleDnsLeakProtect = async () => {
-    const nextVal = !(routing.dns_leak_protect ?? true);
-    await applySecurityRoutingToggle(
-      { dns_leak_protect: nextVal },
-      nextVal
-        ? "Защита от утечек DNS включена! Все запросы шифруются через DoH"
-        : "Защита от утечек DNS отключена"
-    );
-  };
-
   const handleToggleTlsFragment = async () => {
     const nextVal = !(routing.tls_fragment ?? true);
     await applySecurityRoutingToggle(
@@ -5249,13 +5239,16 @@ export default function App() {
       deferredMobileRoutingReloadRef.current = false;
     }
     try {
-      if (isTunnelActive && !deferVpnReload) {
+      if (!deferVpnReload) {
+        // Always delegate to Rust `apply_routing_on_the_fly` so it checks the live
+        // tunnel state (`is_vpn_running`) and immediately hot-reloads WinpkFilter/sing-box
+        // even when triggered from a popup window whose local `status.connected` may lag.
         const newStatus = await invoke<VpnStatus>("apply_routing_on_the_fly", {
           routing: nextRouting,
           profileId: targetPid || null,
           presetId: activePresetId || null,
         });
-        setStatus(newStatus);
+        applyStatusUpdate(newStatus);
       } else {
         await invoke<RoutingConfig>("save_routing_config", {
           routing: nextRouting,
@@ -5495,25 +5488,17 @@ export default function App() {
     setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
     setIsApplyingPreset(true);
     try {
-      if (status.connected || status.is_connecting) {
-        const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
-          presetId: preset.id,
-          profileId: targetPid || null,
-        });
-        applyStatusUpdate(newStatus);
-        showNotice("success", `⚡ Предустановка «${preset.name}» мгновенно применена на лету!`);
-      } else {
-        const saved = await invoke<RoutingConfig>("save_routing_config", {
-          routing: updatedRouting,
-          profileId: targetPid || null,
-        });
-        setRouting(saved);
-        await invoke("apply_routing_preset", {
-          presetId: preset.id,
-          profileId: targetPid || null,
-        });
-        showNotice("info", `Предустановка «${preset.name}» выбрана`);
-      }
+      const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
+        presetId: preset.id,
+        profileId: targetPid || null,
+      });
+      applyStatusUpdate(newStatus);
+      showNotice(
+        newStatus.connected || newStatus.is_connecting ? "success" : "info",
+        newStatus.connected || newStatus.is_connecting
+          ? `⚡ Предустановка «${preset.name}» мгновенно применена на лету!`
+          : `Предустановка «${preset.name}» выбрана`
+      );
     } catch (err: any) {
       setActivePresetId(prevSnapshot.activePresetId);
       setRouting(prevSnapshot.routing);
@@ -5591,20 +5576,17 @@ export default function App() {
       setRouting(updatedRouting);
       setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
 
-      if (status.connected || status.is_connecting) {
-        const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
-          presetId: savedPreset.id,
-          profileId: targetPid || null,
-        });
-        setStatus(newStatus);
-        showNotice("success", `⚡ Предустановка «${savedPreset.name}» сохранена и применена на лету!`);
-      } else {
-        await invoke<RoutingConfig>("save_routing_config", {
-          routing: updatedRouting,
-          profileId: targetPid || null,
-        });
-        showNotice("success", `Предустановка «${savedPreset.name}» сохранена`);
-      }
+      const newStatus = await invoke<VpnStatus>("apply_routing_preset", {
+        presetId: savedPreset.id,
+        profileId: targetPid || null,
+      });
+      applyStatusUpdate(newStatus);
+      showNotice(
+        newStatus.connected || newStatus.is_connecting ? "success" : "info",
+        newStatus.connected || newStatus.is_connecting
+          ? `⚡ Предустановка «${savedPreset.name}» сохранена и применена на лету!`
+          : `Предустановка «${savedPreset.name}» сохранена`
+      );
       await closePopupWindow();
     } catch (err: any) {
       showNotice("error", `Ошибка сохранения предустановки: ${String(err)}`);
@@ -16585,36 +16567,6 @@ export default function App() {
                     <div
                       className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
                         routing.kill_switch ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* DNS Leak Protection Toggle */}
-                <div
-                  onClick={handleToggleDnsLeakProtect}
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        Защита от утечек DNS (DNS Leak Protection)
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      Шифрует DNS-запросы (53 порт) через Cloudflare DoH (1.1.1.1)
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      (routing.dns_leak_protect ?? true)
-                        ? "theme-toggle-on"
-                        : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        (routing.dns_leak_protect ?? true) ? "translate-x-4" : "translate-x-0"
                       }`}
                     />
                   </div>

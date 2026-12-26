@@ -100,12 +100,32 @@ mod win32 {
 struct MatchRule {
     names_lower: HashSet<String>,
     paths_lower: HashSet<String>,
+    dirs_lower: Vec<String>,
 }
 
 impl MatchRule {
     fn from_entries(raw_entries: &[String]) -> Self {
         let mut names_lower = HashSet::new();
         let mut paths_lower = HashSet::new();
+        let mut dirs_lower: Vec<String> = Vec::new();
+
+        let mut push_dir = |dir_raw: &str| {
+            let mut d = dir_raw
+                .trim()
+                .trim_matches('"')
+                .trim()
+                .to_ascii_lowercase()
+                .replace('/', "\\");
+            while d.ends_with('\\') {
+                d.pop();
+            }
+            if !d.is_empty() {
+                d.push('\\');
+                if !dirs_lower.iter().any(|x| x == &d) {
+                    dirs_lower.push(d);
+                }
+            }
+        };
 
         let mut push_entry = |entry: &str| {
             let cleaned = entry.trim().trim_matches('"').trim();
@@ -139,11 +159,18 @@ impl MatchRule {
                 continue;
             }
             let p = Path::new(cleaned);
-            if p.is_dir() {
-                let mut exes = Vec::new();
-                collect_exe_in_dir(p, 0, &mut exes);
-                for exe in exes {
-                    push_entry(&exe);
+            let lower = cleaned.to_ascii_lowercase().replace('/', "\\");
+            let looks_like_dir = p.is_dir() || (lower.contains('\\') && !lower.ends_with(".exe"));
+            if looks_like_dir {
+                // Prefix match catches binaries dynamically created inside the folder after VPN start
+                // (e.g. BattlEye's BEService_x64.exe inside C:\Program Files (x86)\Common Files\BattlEye).
+                push_dir(cleaned);
+                if p.is_dir() {
+                    let mut exes = Vec::new();
+                    collect_exe_in_dir(p, 0, &mut exes);
+                    for exe in exes {
+                        push_entry(&exe);
+                    }
                 }
             } else {
                 push_entry(cleaned);
@@ -153,11 +180,12 @@ impl MatchRule {
         Self {
             names_lower,
             paths_lower,
+            dirs_lower,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.names_lower.is_empty() && self.paths_lower.is_empty()
+        self.names_lower.is_empty() && self.paths_lower.is_empty() && self.dirs_lower.is_empty()
     }
 
     fn matches_image(&self, exe_name_lower: &str, full_path_lower: &str) -> bool {
@@ -167,8 +195,13 @@ impl MatchRule {
         if self.names_lower.contains(exe_name_lower) {
             return true;
         }
-        if !full_path_lower.is_empty() && self.paths_lower.contains(full_path_lower) {
-            return true;
+        if !full_path_lower.is_empty() {
+            if self.paths_lower.contains(full_path_lower) {
+                return true;
+            }
+            if self.dirs_lower.iter().any(|d| full_path_lower.starts_with(d)) {
+                return true;
+            }
         }
         false
     }
@@ -475,7 +508,7 @@ impl ProcessSocketMapper {
             if rule.names_lower.contains(name) {
                 return true;
             }
-            if rule.paths_lower.is_empty() {
+            if rule.paths_lower.is_empty() && rule.dirs_lower.is_empty() {
                 return false;
             }
         }
@@ -700,5 +733,22 @@ mod tests {
         assert!(!rule.matches_image("sing-box.exe", r"c:\vpn\sing-box.exe"));
         assert!(!rule.matches_image("neuroveil.exe", r"c:\vpn\neuroveil.exe"));
         assert!(!rule.matches_image("steam.exe", r"c:\games\steam.exe"));
+
+        // Dynamic folder-prefix rule catches newly spawned binaries inside the folder
+        let dir_rule = MatchRule::from_entries(&[
+            r"C:\Program Files (x86)\Common Files\BattlEye".to_string(),
+        ]);
+        assert!(dir_rule.matches_image(
+            "beservice_x64.exe",
+            r"c:\program files (x86)\common files\battleye\beservice_x64.exe"
+        ));
+        assert!(!dir_rule.matches_image(
+            "foo.exe",
+            r"c:\program files (x86)\common files\battleye_other\foo.exe"
+        ));
+        assert!(!dir_rule.matches_image(
+            "sing-box.exe",
+            r"c:\program files (x86)\common files\battleye\sing-box.exe"
+        ));
     }
 }
