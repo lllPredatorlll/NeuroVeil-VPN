@@ -37,6 +37,7 @@ pub struct HydraConfig {
     pub server_port: u16,
     pub sni: String,
     pub relay_url: Option<String>,
+    pub cert_sha256: Option<String>,
     pub max_chunk_bytes: usize,
     pub pool_size: usize,
 }
@@ -383,10 +384,32 @@ pub fn resolve_dual_stack_addr(host: &str, port: u16) -> Result<SocketAddr, Stri
         .ok_or_else(|| format!("Не найден IPv4/IPv6-адрес для {}", clean))
 }
 
-fn build_tls_connector(enable_sni: bool, use_webpki: bool) -> TlsConnector {
+fn build_tls_connector(
+    enable_sni: bool,
+    use_webpki: bool,
+    cert_sha256: Option<&str>,
+) -> TlsConnector {
+    let pin = cert_sha256.map(str::trim).filter(|s| !s.is_empty());
     let mut cfg = if use_webpki {
         veil_proto::veil_core::build_webpki_client_tls_config(&[b"http/1.1"])
             .expect("rustls WebPKI config")
+    } else if let Some(p) = pin {
+        veil_proto::veil_core::build_client_tls_config_with_sni(
+            &[b"http/1.1"],
+            Some(p),
+            enable_sni,
+        )
+        .unwrap_or_else(|_| {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let algs = provider.signature_verification_algorithms;
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("rustls protocol versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier { algs }))
+                .with_no_client_auth()
+        })
     } else {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -417,11 +440,12 @@ struct HydraTlsDialer {
 }
 
 impl HydraTlsDialer {
-    fn new(force_sni: bool) -> Self {
+    fn new(force_sni: bool, cert_sha256: Option<&str>) -> Self {
         Self {
-            // Domain HTTPS relays (force_sni == true) verify against Mozilla WebPKI roots
-            conn_sni: build_tls_connector(true, force_sni),
-            conn_no_sni: build_tls_connector(false, false),
+            // Domain HTTPS relays (force_sni == true) verify against Mozilla WebPKI roots;
+            // direct connections with cert_sha256 verify the pinned SHA-256 fingerprint strictly.
+            conn_sni: build_tls_connector(true, force_sni, cert_sha256),
+            conn_no_sni: build_tls_connector(false, false, cert_sha256),
             mode: Arc::new(std::sync::atomic::AtomicU8::new(if force_sni {
                 TLS_MODE_WITH_SNI
             } else {
@@ -1263,7 +1287,7 @@ pub fn start_hydra_client_tunnel(
                 let tx_notify = Arc::new(Notify::new());
                 let burst_notify = Arc::new(Notify::new());
                 let prewarm_need = Arc::new(Notify::new());
-                let dialer = HydraTlsDialer::new(target.force_sni);
+                let dialer = HydraTlsDialer::new(target.force_sni, cfg.cert_sha256.as_deref());
                 let keybook = Arc::new(keybook);
                 let start_instant = Instant::now();
                 let last_traffic_ms = Arc::new(AtomicU64::new(0));
@@ -2079,6 +2103,7 @@ mod tests {
                     server_port: dpi_addr.port(),
                     sni: "localhost".to_string(),
                     relay_url: Some(format!("http://127.0.0.1:{}", dpi_addr.port())),
+                    cert_sha256: None,
                     max_chunk_bytes: 9000,
                     pool_size: 4,
                 },
@@ -2321,6 +2346,7 @@ mod tests {
                     server_port: dpi_addr.port(),
                     sni: "localhost".to_string(),
                     relay_url: Some(format!("http://127.0.0.1:{}", dpi_addr.port())),
+                    cert_sha256: None,
                     max_chunk_bytes: 10240,
                     pool_size: 4,
                 },

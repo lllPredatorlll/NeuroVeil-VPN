@@ -55,6 +55,7 @@ pub struct WinpkFilterHandle {
     pub adapter_count: usize,
     pub relay_port: u16,
     pub driver_version: u32,
+    pub proxy_all: bool,
 }
 
 impl WinpkFilterHandle {
@@ -159,6 +160,7 @@ pub fn start_winpkfilter(
     routing: &RoutingConfig,
     socks_port: u16,
     tcp_only: bool,
+    exclude_server_ips: &[std::net::Ipv4Addr],
 ) -> Result<WinpkFilterHandle, String> {
     #[cfg(target_os = "windows")]
     {
@@ -168,6 +170,8 @@ pub fn start_winpkfilter(
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
+
+    let proxy_all = !routing.split_tunneling || routing.default_outbound == "proxy";
 
     let engine = start_native_engine(
         &routing.proxy_processes,
@@ -179,6 +183,8 @@ pub fn start_winpkfilter(
         socks_port,
         routing.bypass_lan,
         tcp_only,
+        proxy_all,
+        exclude_server_ips,
     )?;
 
     let app_count = engine.app_rule_count;
@@ -187,6 +193,7 @@ pub fn start_winpkfilter(
     let adapter_count = engine.adapter_count;
     let relay_port = engine.relay_port;
     let driver_version = engine.driver_version;
+    let proxy_all = engine.proxy_all;
 
     Ok(WinpkFilterHandle {
         engine: Some(engine),
@@ -196,6 +203,7 @@ pub fn start_winpkfilter(
         adapter_count,
         relay_port,
         driver_version,
+        proxy_all,
     })
 }
 

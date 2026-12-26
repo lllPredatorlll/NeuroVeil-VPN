@@ -72,6 +72,7 @@ export interface VpnProfile {
   multi_group_name?: string | null;
   enigma_keybook?: string | null;
   enigma_key_path?: string | null;
+  enigma_mimic?: string | null;
   hydra_relay_url?: string | null;
   hydra_max_chunk_kb?: number | null;
   hydra_pool_size?: number | null;
@@ -111,8 +112,8 @@ export interface WinpkFilterStatus {
   driver_installed: boolean;
   driver_running: boolean;
   driver_path: string;
-  driver_version?: string;
-  engine_mode?: string;
+  driver_version: string;
+  engine_mode: string;
   ready: boolean;
   message: string;
 }
@@ -286,6 +287,7 @@ export interface AppPersistentState {
   sidebar_expanded?: boolean;
   window_scale?: number;
   passive_telemetry_enabled?: boolean;
+  bridge?: Record<string, unknown>;
   premium?: PremiumSubscriptionState;
 }
 
@@ -306,18 +308,18 @@ export interface VpnStatus {
   logs: string[];
   active_port?: number | null;
   active_listen_port?: number | null;
+  port_hunting_status?: string | null;
   is_handshaking?: boolean;
   handshake_status?: string | null;
   is_connecting?: boolean;
   enigma_rotor_info?: string | null;
   veil_transport_info?: string | null;
-}
-
-export interface PortProbeResult {
-  port: number;
-  reachable: boolean;
-  latency_ms?: number | null;
-  message: string;
+  bridge_active?: boolean;
+  bridge_entry_profile_id?: string | null;
+  bridge_entry_name?: string | null;
+  bridge_exit_name?: string | null;
+  bridge_entry_protocol?: string | null;
+  bridge_exit_protocol?: string | null;
 }
 
 export interface DeployResult {

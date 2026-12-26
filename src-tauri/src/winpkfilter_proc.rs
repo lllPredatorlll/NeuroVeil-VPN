@@ -198,10 +198,12 @@ pub struct ProcessSocketMapper {
     pid_match_cache: HashMap<u32, bool>,
     pid_core_cache: HashMap<u32, bool>,
     pid_parent: HashMap<u32, u32>,
+    pid_exe_lower: HashMap<u32, String>,
     last_tcp_refresh: Instant,
     last_udp_refresh: Instant,
     last_pid_refresh: Instant,
     last_core_pid_refresh: Instant,
+    last_snap_refresh: Instant,
 }
 
 impl ProcessSocketMapper {
@@ -221,10 +223,12 @@ impl ProcessSocketMapper {
             pid_match_cache: HashMap::new(),
             pid_core_cache: HashMap::new(),
             pid_parent: HashMap::new(),
+            pid_exe_lower: HashMap::new(),
             last_tcp_refresh: past,
             last_udp_refresh: past,
             last_pid_refresh: past,
             last_core_pid_refresh: past,
+            last_snap_refresh: past,
         }
     }
 
@@ -298,7 +302,7 @@ impl ProcessSocketMapper {
             .get(&(ip_be, local_port))
             .copied()
             .or_else(|| self.tcp_by_port.get(&local_port).copied());
-        if pid.is_none() && self.last_tcp_refresh.elapsed() >= Duration::from_millis(15) {
+        if pid.is_none() {
             self.refresh_tcp_table();
             pid = self
                 .tcp_by_ip_port
@@ -323,7 +327,7 @@ impl ProcessSocketMapper {
             .copied()
             .or_else(|| self.udp_by_ip_port.get(&(0, local_port)).copied())
             .or_else(|| self.udp_by_port.get(&local_port).copied());
-        if pid.is_none() && self.last_udp_refresh.elapsed() >= Duration::from_millis(15) {
+        if pid.is_none() {
             self.refresh_udp_table();
             pid = self
                 .udp_by_ip_port
@@ -335,6 +339,16 @@ impl ProcessSocketMapper {
         match pid {
             Some(p) => self.pid_is_vpn_core(p),
             None => false,
+        }
+    }
+
+    fn ensure_process_snapshot_for_pid(&mut self, pid: u32) {
+        if self.pid_exe_lower.is_empty()
+            || self.last_snap_refresh.elapsed() >= Duration::from_secs(5)
+            || (!self.pid_exe_lower.contains_key(&pid)
+                && self.last_snap_refresh.elapsed() >= Duration::from_millis(200))
+        {
+            self.refresh_process_snapshot();
         }
     }
 
@@ -352,9 +366,14 @@ impl ProcessSocketMapper {
         if let Some(&cached) = self.pid_core_cache.get(&pid) {
             return cached;
         }
-        let is_core = Self::pid_query_exe_name(pid)
-            .map(|name| is_never_match_exe(&name))
-            .unwrap_or(false);
+        self.ensure_process_snapshot_for_pid(pid);
+        let is_core = if let Some(name) = self.pid_exe_lower.get(&pid) {
+            is_never_match_exe(name)
+        } else {
+            Self::pid_query_exe_name(pid)
+                .map(|name| is_never_match_exe(&name))
+                .unwrap_or(false)
+        };
         if self.pid_core_cache.len() > 2048 {
             self.pid_core_cache.clear();
         }
@@ -397,27 +416,31 @@ impl ProcessSocketMapper {
         }
         if self.last_pid_refresh.elapsed() >= Duration::from_secs(5) {
             self.pid_match_cache.clear();
-            if self.include_children {
-                self.refresh_parent_map();
-            }
+            self.refresh_process_snapshot();
             self.last_pid_refresh = Instant::now();
         }
         if let Some(&cached) = self.pid_match_cache.get(&pid) {
             return cached;
         }
+        self.ensure_process_snapshot_for_pid(pid);
 
-        let mut matched = Self::pid_direct_match(&self.rule, pid);
+        let mut matched = Self::pid_direct_match(
+            &self.rule,
+            pid,
+            self.pid_exe_lower.get(&pid).map(|s| s.as_str()),
+        );
         if !matched && self.include_children {
-            if self.pid_parent.is_empty() {
-                self.refresh_parent_map();
-            }
             let mut cur = pid;
             for _ in 0..8 {
                 if let Some(&ppid) = self.pid_parent.get(&cur) {
                     if ppid == 0 || ppid == 4 || ppid == cur || ppid == self.self_pid {
                         break;
                     }
-                    if Self::pid_direct_match(&self.rule, ppid) {
+                    if Self::pid_direct_match(
+                        &self.rule,
+                        ppid,
+                        self.pid_exe_lower.get(&ppid).map(|s| s.as_str()),
+                    ) {
                         matched = true;
                         break;
                     }
@@ -435,12 +458,27 @@ impl ProcessSocketMapper {
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn pid_direct_match(_rule: &MatchRule, _pid: u32) -> bool {
-        false
+    fn pid_direct_match(rule: &MatchRule, _pid: u32, snap_exe_lower: Option<&str>) -> bool {
+        snap_exe_lower
+            .map(|name| rule.matches_image(name, ""))
+            .unwrap_or(false)
     }
 
     #[cfg(target_os = "windows")]
-    fn pid_direct_match(rule: &MatchRule, pid: u32) -> bool {
+    fn pid_direct_match(rule: &MatchRule, pid: u32, snap_exe_lower: Option<&str>) -> bool {
+        // Prefer exe name from CreateToolhelp32Snapshot first: avoids OpenProcess on
+        // anti-cheat protected processes (e.g. BEService.exe, DayZ_x64.exe, destiny2.exe).
+        if let Some(name) = snap_exe_lower {
+            if is_never_match_exe(name) {
+                return false;
+            }
+            if rule.names_lower.contains(name) {
+                return true;
+            }
+            if rule.paths_lower.is_empty() {
+                return false;
+            }
+        }
         let h = unsafe { win32::OpenProcess(win32::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h.is_null() {
             return false;
@@ -465,11 +503,15 @@ impl ProcessSocketMapper {
     }
 
     #[cfg(not(target_os = "windows"))]
-    fn refresh_parent_map(&mut self) {}
+    fn refresh_process_snapshot(&mut self) {
+        self.last_snap_refresh = Instant::now();
+    }
 
     #[cfg(target_os = "windows")]
-    fn refresh_parent_map(&mut self) {
+    fn refresh_process_snapshot(&mut self) {
+        self.last_snap_refresh = Instant::now();
         self.pid_parent.clear();
+        self.pid_exe_lower.clear();
         let snap = unsafe { win32::CreateToolhelp32Snapshot(win32::TH32CS_SNAPPROCESS, 0) };
         if snap.is_null() || snap as isize == win32::INVALID_HANDLE_VALUE {
             return;
@@ -480,6 +522,16 @@ impl ProcessSocketMapper {
             loop {
                 self.pid_parent
                     .insert(entry.th32_process_id, entry.th32_parent_process_id);
+                let nul = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                if nul > 0 {
+                    let name_lower = String::from_utf16_lossy(&entry.sz_exe_file[..nul])
+                        .to_ascii_lowercase();
+                    self.pid_exe_lower.insert(entry.th32_process_id, name_lower);
+                }
                 if unsafe { win32::Process32NextW(snap, &mut entry) } == 0 {
                     break;
                 }

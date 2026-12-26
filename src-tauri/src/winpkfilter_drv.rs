@@ -625,6 +625,28 @@ impl NdisTxHandle {
 #[cfg(target_os = "windows")]
 impl Drop for NdisDriver {
     fn drop(&mut self) {
+        // Deregister packet events in ndisrd.sys before closing event handles
+        if !self.handle.is_null() {
+            for &adapter_handle in &self.active_adapters {
+                let req = AdapterEvent {
+                    adapter_handle,
+                    event_handle: 0,
+                };
+                let mut returned: u32 = 0;
+                unsafe {
+                    win32::DeviceIoControl(
+                        self.handle,
+                        IOCTL_NDISRD_SET_PACKET_EVENT,
+                        &req as *const AdapterEvent as *const c_void,
+                        size_of::<AdapterEvent>() as u32,
+                        null_mut(),
+                        0,
+                        &mut returned,
+                        null_mut(),
+                    );
+                }
+            }
+        }
         self.reset_all_modes();
         for ev in self.events.drain(..) {
             if !ev.is_null() {

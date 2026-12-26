@@ -510,33 +510,6 @@ pub struct BridgeClientConfig {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateBridgeClientRequest {
-    #[serde(default)]
-    pub name: String,
-    pub protocol: String,
-    pub entry_host: String,
-    #[serde(default = "default_ssh_port_u16")]
-    pub entry_ssh_port: u16,
-    #[serde(default = "default_root_user")]
-    pub entry_username: String,
-    pub entry_password: String,
-    pub exit_profile_id: String,
-    #[serde(default)]
-    pub custom_port: u16,
-    #[serde(default)]
-    pub reality_sni: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeleteBridgeClientRequest {
-    pub config_id: String,
-    #[serde(default)]
-    pub remove_from_server: bool,
-    #[serde(default)]
-    pub entry_password: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BridgeConfig {
     #[serde(default)]
@@ -567,48 +540,12 @@ pub struct BridgeConfig {
     pub last_exit_protocol: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BridgePairDeployRequest {
-    #[serde(default)]
-    pub pair_name: String,
-    pub entry_host: String,
-    #[serde(default = "default_ssh_port_u16")]
-    pub entry_ssh_port: u16,
-    #[serde(default = "default_root_user")]
-    pub entry_username: String,
-    pub entry_password: String,
-    pub entry_protocol: String,
-    pub exit_host: String,
-    #[serde(default = "default_ssh_port_u16")]
-    pub exit_ssh_port: u16,
-    #[serde(default = "default_root_user")]
-    pub exit_username: String,
-    pub exit_password: String,
-    pub exit_protocol: String,
-    #[serde(default = "default_true")]
-    pub save_pair_preset: bool,
-    #[serde(default = "default_true")]
-    pub auto_connect_after_deploy: bool,
-}
-
 fn default_ssh_port_u16() -> u16 {
     22
 }
 
 fn default_root_user() -> String {
     "root".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BridgePairDeployResult {
-    pub success: bool,
-    pub message: String,
-    pub entry_profile: VpnProfile,
-    pub exit_profile: VpnProfile,
-    pub saved_pair: Option<BridgePairPreset>,
-    pub entry_new_ssh_port: Option<u16>,
-    pub exit_new_ssh_port: Option<u16>,
-    pub auto_connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1932,16 +1869,27 @@ impl PremiumSubscriptionState {
         if !out.subscription_key.is_empty() && out.key_masked.is_empty() {
             out.key_masked = mask_sub_key_str(&out.subscription_key);
         }
-        // Backwards-compatible fallback: synthesize single entry if legacy state has no `subscriptions` vec yet
+        // Backwards-compatible fallback: synthesize single entry using exact same psub_<12hex> ID as ensure_legacy_subscription_migrated
         if out.subscriptions.is_empty()
             && (!self.subscription_key.trim().is_empty() || out.status == "active")
         {
+            let key_clean = self.subscription_key.trim().to_uppercase();
+            let entry_id = if !key_clean.is_empty() {
+                let digest = ring::digest::digest(&ring::digest::SHA256, key_clean.as_bytes());
+                let hex_part: String = digest
+                    .as_ref()
+                    .iter()
+                    .take(6)
+                    .map(|b| format!("{:02x}", b))
+                    .collect();
+                format!("psub_{}", hex_part)
+            } else if !out.key_masked.is_empty() {
+                out.key_masked.clone()
+            } else {
+                "psub_legacy".to_string()
+            };
             out.subscriptions.push(PremiumSubscriptionEntry {
-                id: if !out.key_masked.is_empty() {
-                    out.key_masked.clone()
-                } else {
-                    "sub_legacy".to_string()
-                },
+                id: entry_id,
                 api_url: out.api_url.clone(),
                 subscription_key: String::new(),
                 key_masked: out.key_masked.clone(),

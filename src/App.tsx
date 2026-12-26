@@ -1406,8 +1406,8 @@ export default function App() {
         localStorage.removeItem("aegis_window_opacity");
         localStorage.removeItem("neuroveil_lang");
         localStorage.removeItem("aegis_lang");
-        localStorage.removeItem("neuroveil_qr_profile");
         localStorage.removeItem("neuroveil_sidebar_expanded");
+        localStorage.removeItem("neuroveil_welcome_seen_v1");
         await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
       } catch {}
 
@@ -1734,12 +1734,19 @@ export default function App() {
       showNotice("success", successMsg);
       const reconnectPid = status.active_profile_id || selectedProfile?.id;
       if (status.connected && reconnectPid) {
-        const st = await invoke<VpnStatus>("connect_vpn", {
-          profileId: reconnectPid,
-          mode: nextRouting.mode,
-          splitTunneling: nextRouting.split_tunneling,
-          preserveListenPort: true,
-        });
+        const isPremPid = (premiumState.safe_profiles || []).some((p) => p.id === reconnectPid);
+        const st = isPremPid
+          ? await invoke<VpnStatus>("premium_connect", {
+              profileId: reconnectPid,
+              mode: nextRouting.mode,
+              splitTunneling: nextRouting.split_tunneling,
+            })
+          : await invoke<VpnStatus>("connect_vpn", {
+              profileId: reconnectPid,
+              mode: nextRouting.mode,
+              splitTunneling: nextRouting.split_tunneling,
+              preserveListenPort: true,
+            });
         applyStatusUpdate(st);
       }
     } catch (err: any) {
@@ -1814,12 +1821,19 @@ export default function App() {
       if (status.connected && !connecting && reconnectPid && nextRouting.mode === "tun") {
         setConnecting(true);
         try {
-          const st = await invoke<VpnStatus>("connect_vpn", {
-            profileId: reconnectPid,
-            mode: nextRouting.mode,
-            splitTunneling: nextRouting.split_tunneling,
-            preserveListenPort: true,
-          });
+          const isPremPid = (premiumState.safe_profiles || []).some((p) => p.id === reconnectPid);
+          const st = isPremPid
+            ? await invoke<VpnStatus>("premium_connect", {
+                profileId: reconnectPid,
+                mode: nextRouting.mode,
+                splitTunneling: nextRouting.split_tunneling,
+              })
+            : await invoke<VpnStatus>("connect_vpn", {
+                profileId: reconnectPid,
+                mode: nextRouting.mode,
+                splitTunneling: nextRouting.split_tunneling,
+                preserveListenPort: true,
+              });
           applyStatusUpdate(st);
           showNotice("success", `${noticeMsg} (адаптер переподключён)`);
         } finally {
@@ -1884,10 +1898,12 @@ export default function App() {
   };
 
   // Initial load & polling
+  const initGenRef = useRef(0);
   useEffect(() => {
     let cancelled = false;
     mountedRef.current = true;
     async function init(hydrateVpsCreds = true) {
+      const myGen = ++initGenRef.current;
       try {
         invoke<{ platform?: string; is_mobile?: boolean }>("get_platform_info")
           .then((info) => {
@@ -1906,7 +1922,7 @@ export default function App() {
         let appState: AppPersistentState | null = null;
         let lastInitErr: unknown = null;
         for (let attempt = 0; attempt < 5; attempt++) {
-          if (cancelled) return;
+          if (cancelled || myGen !== initGenRef.current) return;
           try {
             appState = await invoke<AppPersistentState>("get_app_state");
             break;
@@ -1915,7 +1931,7 @@ export default function App() {
             await new Promise((r) => setTimeout(r, 400));
           }
         }
-        if (cancelled) return;
+        if (cancelled || myGen !== initGenRef.current) return;
         if (!appState) {
           throw lastInitErr || new Error("Не удалось загрузить состояние приложения");
         }
@@ -2009,24 +2025,10 @@ export default function App() {
               appState.saved_vps!.deploy_veil !== undefined
                 ? Boolean(appState.saved_vps!.deploy_veil)
                 : true,
-            veil_port:
-              (appState.saved_vps!.veil_domain || "").trim().toLowerCase() === "edge1.neuroveil.net" &&
-              appState.saved_vps!.veil_port === 443
-                ? 2083
-                : appState.saved_vps!.veil_port || 2083,
-            veil_sni:
-              !appState.saved_vps!.veil_sni ||
-              appState.saved_vps!.veil_sni.trim().toLowerCase() === "edge1.neuroveil.net"
-                ? "www.microsoft.com"
-                : appState.saved_vps!.veil_sni,
-            veil_domain:
-              (appState.saved_vps!.veil_domain || "").trim().toLowerCase() === "edge1.neuroveil.net"
-                ? ""
-                : appState.saved_vps!.veil_domain ?? "",
-            veil_facade_url:
-              (appState.saved_vps!.veil_facade_url || "").trim().toLowerCase() === "https://neuroveil.net"
-                ? ""
-                : appState.saved_vps!.veil_facade_url ?? "",
+            veil_port: appState.saved_vps!.veil_port || 2083,
+            veil_sni: appState.saved_vps!.veil_sni || "www.microsoft.com",
+            veil_domain: appState.saved_vps!.veil_domain ?? "",
+            veil_facade_url: appState.saved_vps!.veil_facade_url ?? "",
             veil_quic_obfs:
               appState.saved_vps!.veil_quic_obfs !== undefined
                 ? Boolean(appState.saved_vps!.veil_quic_obfs)
@@ -2035,24 +2037,10 @@ export default function App() {
               appState.saved_vps!.deploy_obscure !== undefined
                 ? Boolean(appState.saved_vps!.deploy_obscure)
                 : true,
-            obscure_port:
-              (appState.saved_vps!.obscure_relay_url || "").trim().toLowerCase() === "https://cdn1.neuroveil.net" &&
-              appState.saved_vps!.obscure_port === 443
-                ? 2087
-                : appState.saved_vps!.obscure_port || 2087,
-            obscure_sni:
-              !appState.saved_vps!.obscure_sni ||
-              appState.saved_vps!.obscure_sni.trim().toLowerCase() === "edge1.neuroveil.net"
-                ? "www.microsoft.com"
-                : appState.saved_vps!.obscure_sni,
-            obscure_mode:
-              (appState.saved_vps!.obscure_relay_url || "").trim().toLowerCase() === "https://cdn1.neuroveil.net"
-                ? "h2"
-                : appState.saved_vps!.obscure_mode || "h2",
-            obscure_relay_url:
-              (appState.saved_vps!.obscure_relay_url || "").trim().toLowerCase() === "https://cdn1.neuroveil.net"
-                ? ""
-                : appState.saved_vps!.obscure_relay_url ?? "",
+            obscure_port: appState.saved_vps!.obscure_port || 2087,
+            obscure_sni: appState.saved_vps!.obscure_sni || "www.microsoft.com",
+            obscure_mode: appState.saved_vps!.obscure_mode || "h2",
+            obscure_relay_url: appState.saved_vps!.obscure_relay_url ?? "",
             enable_ufw:
               appState.saved_vps!.enable_ufw !== undefined
                 ? Boolean(appState.saved_vps!.enable_ufw)
@@ -2298,6 +2286,14 @@ export default function App() {
       if (routingSavedBadgeTimerRef.current) {
         clearTimeout(routingSavedBadgeTimerRef.current);
         routingSavedBadgeTimerRef.current = null;
+      }
+      if (toastHideTimerRef.current) {
+        clearTimeout(toastHideTimerRef.current);
+        toastHideTimerRef.current = null;
+      }
+      if (toastRemoveTimerRef.current) {
+        clearTimeout(toastRemoveTimerRef.current);
+        toastRemoveTimerRef.current = null;
       }
       window.removeEventListener("focus", refreshBatteryOptStatus);
       document.removeEventListener("visibilitychange", refreshBatteryOptStatus);
@@ -5865,8 +5861,9 @@ export default function App() {
           </div>
         )}
 
-        {/* Persistent New Update Notification Banner */}
-        {updateInfo?.has_update &&
+        {/* Persistent New Update Notification Banner (mobile overlay only — desktop popups have no tabs) */}
+        {overlayMode &&
+          updateInfo?.has_update &&
           !installingUpdate &&
           dismissedUpdateBannerVer !== updateInfo.latest_version && (
             <div
@@ -5878,7 +5875,10 @@ export default function App() {
             >
               <button
                 type="button"
-                onClick={() => setActiveTab("about")}
+                onClick={() => {
+                  void closePopupWindow();
+                  setActiveTab("about");
+                }}
                 className="flex items-center gap-2 min-w-0 text-left cursor-pointer group"
                 title="Открыть описание обновления в разделе «О программе»"
               >
@@ -9515,33 +9515,6 @@ export default function App() {
                                 value={editForm.hop_ports || ""}
                                 placeholder="20000:65000"
                                 onChange={(e) => setEditForm({ ...editForm, hop_ports: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {editingProfile.protocol === "shadowtls" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
-                          <div className="text-xs font-bold text-pink-400">Параметры ShadowTLS v3:</div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Пароль ShadowTLS рукопожатия</label>
-                              <input
-                                type="text"
-                                value={editForm.shadowtls_password || ""}
-                                onChange={(e) => setEditForm({ ...editForm, shadowtls_password: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Паразитный SNI (Apple / Microsoft)</label>
-                              <input
-                                type="text"
-                                value={editForm.shadowtls_sni || ""}
-                                placeholder="gateway.icloud.com"
-                                onChange={(e) => setEditForm({ ...editForm, shadowtls_sni: e.target.value })}
                                 className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
                               />
                             </div>
@@ -13408,7 +13381,6 @@ export default function App() {
               setPremiumState(next);
             }}
             onClose={() => void closePopupWindow()}
-            showNotice={showNotice}
           />
         )}
 
@@ -15177,7 +15149,17 @@ export default function App() {
             }}
             onStatusUpdated={(next) => applyStatusUpdate(next)}
             onDisconnect={async () => {
-              await handleToggleConnect();
+              if (!status.connected && !status.is_connecting && !connecting) return;
+              try {
+                setConnecting(true);
+                const st = await invoke<VpnStatus>("disconnect_vpn");
+                applyStatusUpdate(st);
+                showNotice("info", "VPN отключён");
+              } catch (err: any) {
+                showNotice("error", String(err));
+              } finally {
+                setConnecting(false);
+              }
             }}
             onOpenBuyModal={() => void openPopupWindow("premium_buy")}
             showNotice={showNotice}

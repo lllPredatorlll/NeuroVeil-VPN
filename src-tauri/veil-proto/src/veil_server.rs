@@ -86,7 +86,17 @@ struct SplitSession {
 }
 
 type UdpSocketPair = (Option<Arc<UdpSocket>>, Option<Arc<UdpSocket>>);
-type UdpFlowSocketMap = Arc<Mutex<HashMap<u32, (UdpSocketPair, Arc<Mutex<Instant>>)>>>;
+struct SharedQuicUdpFlow {
+    pair: UdpSocketPair,
+    last_active: Arc<Mutex<Instant>>,
+    overflow_ret_tx: Arc<Mutex<Option<mpsc::Sender<(SocketAddr, Bytes)>>>>,
+}
+type UdpFlowSocketMap = Arc<Mutex<HashMap<u32, Arc<SharedQuicUdpFlow>>>>;
+type QuicUniOverflowTx =
+    Arc<tokio::sync::Mutex<Option<mpsc::Sender<(u32, TargetAddr, Bytes)>>>>;
+type QuicFlowTaskList = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
+const QUIC_UDP_FLOW_IDLE_SECS: u64 = 120;
 
 struct DomainFilterCache {
     inner: Mutex<(Instant, Vec<String>, Vec<String>)>,
@@ -849,9 +859,18 @@ impl ServerShared {
                     }
                     drop(tx_ret);
 
+                    let udp_closed = Arc::new(Notify::new());
+                    let udp_closed_up = udp_closed.clone();
                     let sess_up = sess_for_worker.clone();
                     let shared_up = shared_worker.clone();
                     let up_pump = tokio::spawn(async move {
+                        struct NotifyOnDrop(Arc<Notify>);
+                        impl Drop for NotifyOnDrop {
+                            fn drop(&mut self) {
+                                self.0.notify_one();
+                            }
+                        }
+                        let _notify_guard = NotifyOnDrop(udp_closed_up);
                         let send_udp_frame = |target: TargetAddr,
                                               udp_data: Bytes,
                                               sh: Arc<ServerShared>,
@@ -939,9 +958,14 @@ impl ServerShared {
                     });
 
                     let mut out = BytesMut::with_capacity(4096);
-                    while let Ok(Some((src_sa, payload))) =
-                        tokio::time::timeout(Duration::from_secs(90), rx_ret.recv()).await
-                    {
+                    loop {
+                        let recv_opt = tokio::select! {
+                            _ = udp_closed.notified() => break,
+                            res = tokio::time::timeout(Duration::from_secs(90), rx_ret.recv()) => res,
+                        };
+                        let Ok(Some((src_sa, payload))) = recv_opt else {
+                            break;
+                        };
                         if let Ok(mut g) = sess_for_worker.lock() {
                             g.last_activity = Instant::now();
                         }
@@ -2031,8 +2055,17 @@ async fn handle_h2_request(
             }
             drop(tx_ret);
 
+            let udp_closed = Arc::new(Notify::new());
+            let udp_closed_up = udp_closed.clone();
             let shared_up = shared.clone();
             let up_task = tokio::spawn(async move {
+                struct NotifyOnDrop(Arc<Notify>);
+                impl Drop for NotifyOnDrop {
+                    fn drop(&mut self) {
+                        self.0.notify_one();
+                    }
+                }
+                let _notify_guard = NotifyOnDrop(udp_closed_up);
                 // Drain any UDP frames already buffered alongside the opening frame
                 loop {
                     match dec.next_frame() {
@@ -2102,9 +2135,14 @@ async fn handle_h2_request(
             });
 
             let mut out = BytesMut::with_capacity(4096);
-            while let Ok(Some((src_sa, payload))) =
-                tokio::time::timeout(Duration::from_secs(90), rx_ret.recv()).await
-            {
+            loop {
+                let recv_opt = tokio::select! {
+                    _ = udp_closed.notified() => break,
+                    res = tokio::time::timeout(Duration::from_secs(90), rx_ret.recv()) => res,
+                };
+                let Ok(Some((src_sa, payload))) = recv_opt else {
+                    break;
+                };
                 let src_target = match src_sa {
                     SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
                     SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
@@ -2295,20 +2333,30 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
     }
     let _ = auth_send.finish();
 
-    // 2. Spawn QUIC RFC 9221 DATAGRAM UDP relay handler for this connection
-    let dgram_conn = conn.clone();
-    let dgram_shared = shared.clone();
-    let dgram_task = tokio::spawn(async move {
-        struct FlowTaskGuard(Vec<tokio::task::JoinHandle<()>>);
-        impl Drop for FlowTaskGuard {
-            fn drop(&mut self) {
-                for h in self.0.drain(..) {
+    // 2. Shared UDP flow table + lazy server->client uni overflow stream for oversized (> MTU)
+    //    return packets, so QUIC DATAGRAM and CMD_UDP_RELAY streams always reuse the EXACT SAME
+    //    UDP source port per flow_id (single-port Full Cone NAT for games & anti-cheats).
+    struct FlowTaskGuard(QuicFlowTaskList);
+    impl Drop for FlowTaskGuard {
+        fn drop(&mut self) {
+            if let Ok(mut list) = self.0.lock() {
+                for h in list.drain(..) {
                     h.abort();
                 }
             }
         }
-        let sockets: UdpFlowSocketMap = Arc::new(Mutex::new(HashMap::new()));
-        let mut flow_tasks = FlowTaskGuard(Vec::new());
+    }
+    let sockets: UdpFlowSocketMap = Arc::new(Mutex::new(HashMap::new()));
+    let uni_overflow: QuicUniOverflowTx = Arc::new(tokio::sync::Mutex::new(None));
+    let flow_tasks: QuicFlowTaskList = Arc::new(Mutex::new(Vec::new()));
+    let _flow_tasks_guard = FlowTaskGuard(flow_tasks.clone());
+
+    let dgram_conn = conn.clone();
+    let dgram_shared = shared.clone();
+    let dgram_sockets = sockets.clone();
+    let dgram_uni_overflow = uni_overflow.clone();
+    let dgram_flow_tasks = flow_tasks.clone();
+    let dgram_task = tokio::spawn(async move {
         loop {
             let pkt = match dgram_conn.read_datagram().await {
                 Ok(p) => p,
@@ -2327,93 +2375,23 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
             else {
                 continue;
             };
-            let existing = sockets.lock().ok().and_then(|g| g.get(&flow_id).cloned());
-            let (pair, last_active) = if let Some((p, ts)) = existing {
-                if let Ok(mut t) = ts.lock() {
-                    *t = Instant::now();
-                }
-                (p, ts)
-            } else {
-                if sockets.lock().map(|g| g.len() >= 256).unwrap_or(true) {
-                    continue;
-                }
-                let Some(bound_pair) = bind_udp_pair().await else {
-                    continue;
-                };
-                let last_active = Arc::new(Mutex::new(Instant::now()));
-                if let Ok(mut g) = sockets.lock() {
-                    g.insert(flow_id, (bound_pair.clone(), last_active.clone()));
-                }
-
-                // Prune completed JoinHandles before adding new ones
-                flow_tasks.0.retain(|h| !h.is_finished());
-
-                // Spawn return path readers (IPv4 + IPv6) for this UDP flow.
-                // Never evict `flow_id` just because the unused address family (e.g. IPv6) timed out!
-                for ret_sock in [bound_pair.0.clone(), bound_pair.1.clone()].into_iter().flatten() {
-                    let ret_conn = dgram_conn.clone();
-                    let ret_sockets = sockets.clone();
-                    let ret_last_active = last_active.clone();
-                    flow_tasks.0.push(tokio::spawn(async move {
-                        let mut buf = vec![0u8; 65535];
-                        loop {
-                            match tokio::time::timeout(
-                                Duration::from_secs(60),
-                                ret_sock.recv_from(&mut buf),
-                            )
-                            .await
-                            {
-                                Ok(Ok((n, src_sa))) => {
-                                    if let Ok(mut t) = ret_last_active.lock() {
-                                        *t = Instant::now();
-                                    }
-                                    let src_target = match src_sa {
-                                        SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
-                                        SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
-                                    };
-                                    let dgram = encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
-                                    match ret_conn.send_datagram(dgram) {
-                                        Ok(()) => {}
-                                        Err(quinn::SendDatagramError::TooLarge) => continue,
-                                        Err(_) => break,
-                                    }
-                                }
-                                Ok(Err(_)) => break,
-                                Err(_) => {
-                                    if ret_conn.close_reason().is_some() {
-                                        break;
-                                    }
-                                    let idle = ret_last_active
-                                        .lock()
-                                        .map(|t| t.elapsed() >= Duration::from_secs(60))
-                                        .unwrap_or(true);
-                                    if idle {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        let should_remove = ret_conn.close_reason().is_some()
-                            || ret_last_active
-                                .lock()
-                                .map(|t| t.elapsed() >= Duration::from_secs(60))
-                                .unwrap_or(true);
-                        if should_remove {
-                            if let Ok(mut g) = ret_sockets.lock() {
-                                g.remove(&flow_id);
-                            }
-                        }
-                    }));
-                }
-
-                (bound_pair, last_active)
+            let Some(flow) = get_or_spawn_quic_udp_flow(
+                flow_id,
+                &dgram_conn,
+                &dgram_sockets,
+                &dgram_uni_overflow,
+                &dgram_flow_tasks,
+                dgram_shared.padding,
+            )
+            .await
+            else {
+                continue;
             };
-            let _ = last_active;
 
             let sock_ref = if dst_sa.is_ipv4() {
-                pair.0.as_ref()
+                flow.pair.0.as_ref()
             } else {
-                pair.1.as_ref()
+                flow.pair.1.as_ref()
             };
             if let Some(sock) = sock_ref {
                 let _ = sock.send_to(&payload, dst_sa).await;
@@ -2421,19 +2399,226 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
         }
     });
 
-    // 3. Accept multiplexed bidirectional TCP streams
+    // 3. Accept multiplexed bidirectional TCP & overflow UDP streams
     while let Ok((q_send, q_recv)) = conn.accept_bi().await {
         let sh = shared.clone();
+        let c = conn.clone();
+        let s = sockets.clone();
+        let u = uni_overflow.clone();
+        let ft = flow_tasks.clone();
         tokio::spawn(async move {
-            handle_quic_tcp_stream(q_send, q_recv, sh).await;
+            handle_quic_tcp_stream(q_send, q_recv, c, s, u, ft, sh).await;
         });
     }
     dgram_task.abort();
 }
 
+async fn send_via_quic_uni_overflow(
+    conn: &quinn::Connection,
+    uni_overflow: &QuicUniOverflowTx,
+    padding_enabled: bool,
+    flow_tasks: &QuicFlowTaskList,
+    flow_id: u32,
+    src_target: TargetAddr,
+    payload: Bytes,
+) {
+    let tx = {
+        let mut guard = uni_overflow.lock().await;
+        let need_new = guard.as_ref().map(|t| t.is_closed()).unwrap_or(true);
+        if need_new {
+            let Ok(mut send_stream) =
+                tokio::time::timeout(Duration::from_secs(5), conn.open_uni())
+                    .await
+                    .unwrap_or_else(|_| Err(quinn::ConnectionError::TimedOut))
+            else {
+                return;
+            };
+            let mut padder = SmartPadder::new(padding_enabled);
+            if write_framed_async(
+                &mut send_stream,
+                &mut padder,
+                FRAME_DATA,
+                &[VEIL_PROTO_VERSION, CMD_UDP_RELAY],
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+            let (tx_new, mut rx_new) = mpsc::channel::<(u32, TargetAddr, Bytes)>(256);
+            let writer_handle = tokio::spawn(async move {
+                while let Some((fid, target, data)) = rx_new.recv().await {
+                    let encoded = encode_udp_frame_payload(&target, &data);
+                    if 4 + encoded.len() > crate::veil_core::MAX_FRAME_PAYLOAD {
+                        continue;
+                    }
+                    let mut body = Vec::with_capacity(4 + encoded.len());
+                    body.extend_from_slice(&fid.to_be_bytes());
+                    body.extend_from_slice(&encoded);
+                    if write_framed_async(&mut send_stream, &mut padder, FRAME_UDP, &body)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = write_framed_async(&mut send_stream, &mut padder, FRAME_CLOSE, &[]).await;
+                let _ = send_stream.finish();
+            });
+            if let Ok(mut list) = flow_tasks.lock() {
+                list.retain(|h| !h.is_finished());
+                list.push(writer_handle);
+            }
+            *guard = Some(tx_new.clone());
+            tx_new
+        } else {
+            guard.as_ref().unwrap().clone()
+        }
+    };
+    let _ = tx.try_send((flow_id, src_target, payload));
+}
+
+async fn get_or_spawn_quic_udp_flow(
+    flow_id: u32,
+    conn: &quinn::Connection,
+    sockets: &UdpFlowSocketMap,
+    uni_overflow: &QuicUniOverflowTx,
+    flow_tasks: &QuicFlowTaskList,
+    padding_enabled: bool,
+) -> Option<Arc<SharedQuicUdpFlow>> {
+    if let Some(existing) = sockets.lock().ok().and_then(|g| g.get(&flow_id).cloned()) {
+        if let Ok(mut t) = existing.last_active.lock() {
+            *t = Instant::now();
+        }
+        return Some(existing);
+    }
+    if sockets.lock().map(|g| g.len() >= 256).unwrap_or(true) {
+        return None;
+    }
+    let bound_pair = bind_udp_pair().await?;
+    let flow = Arc::new(SharedQuicUdpFlow {
+        pair: bound_pair.clone(),
+        last_active: Arc::new(Mutex::new(Instant::now())),
+        overflow_ret_tx: Arc::new(Mutex::new(None)),
+    });
+    let inserted = if let Ok(mut g) = sockets.lock() {
+        if let Some(raced) = g.get(&flow_id).cloned() {
+            if let Ok(mut t) = raced.last_active.lock() {
+                *t = Instant::now();
+            }
+            return Some(raced);
+        }
+        g.insert(flow_id, flow.clone());
+        true
+    } else {
+        false
+    };
+    if !inserted {
+        return None;
+    }
+
+    // Spawn return-path readers (IPv4 + IPv6) once per flow_id.
+    // Small packets return via 0-latency QUIC DATAGRAM; oversized (> MTU) return packets
+    // transparently spill to the attached CMD_UDP_RELAY bi-stream or per-conn uni overflow stream.
+    for ret_sock in [bound_pair.0.clone(), bound_pair.1.clone()]
+        .into_iter()
+        .flatten()
+    {
+        let ret_conn = conn.clone();
+        let ret_sockets = sockets.clone();
+        let ret_flow = flow.clone();
+        let ret_uni = uni_overflow.clone();
+        let ret_tasks = flow_tasks.clone();
+        let h = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            let idle_dur = Duration::from_secs(QUIC_UDP_FLOW_IDLE_SECS);
+            loop {
+                match tokio::time::timeout(idle_dur, ret_sock.recv_from(&mut buf)).await {
+                    Ok(Ok((n, src_sa))) => {
+                        if let Ok(mut t) = ret_flow.last_active.lock() {
+                            *t = Instant::now();
+                        }
+                        let src_target = match src_sa {
+                            SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+                            SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+                        };
+                        let dgram = encode_quic_udp_datagram(flow_id, &src_target, &buf[..n]);
+                        match ret_conn.send_datagram(dgram) {
+                            Ok(()) => {}
+                            Err(quinn::SendDatagramError::TooLarge) => {
+                                let payload = Bytes::copy_from_slice(&buf[..n]);
+                                let sent_via_bi = ret_flow
+                                    .overflow_ret_tx
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .map(|tx| tx.try_send((src_sa, payload.clone())).is_ok())
+                                    .unwrap_or(false);
+                                if !sent_via_bi {
+                                    send_via_quic_uni_overflow(
+                                        &ret_conn,
+                                        &ret_uni,
+                                        padding_enabled,
+                                        &ret_tasks,
+                                        flow_id,
+                                        src_target,
+                                        payload,
+                                    )
+                                    .await;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if ret_conn.close_reason().is_some() {
+                            break;
+                        }
+                        let idle = ret_flow
+                            .last_active
+                            .lock()
+                            .map(|t| t.elapsed() >= idle_dur)
+                            .unwrap_or(true);
+                        if idle {
+                            break;
+                        }
+                    }
+                }
+            }
+            let should_remove = ret_conn.close_reason().is_some()
+                || ret_flow
+                    .last_active
+                    .lock()
+                    .map(|t| t.elapsed() >= idle_dur)
+                    .unwrap_or(true);
+            if should_remove {
+                if let Ok(mut g) = ret_sockets.lock() {
+                    if g.get(&flow_id)
+                        .map(|cur| Arc::ptr_eq(cur, &ret_flow))
+                        .unwrap_or(false)
+                    {
+                        g.remove(&flow_id);
+                    }
+                }
+            }
+        });
+        if let Ok(mut list) = flow_tasks.lock() {
+            list.retain(|t| !t.is_finished());
+            list.push(h);
+        }
+    }
+
+    Some(flow)
+}
+
 async fn handle_quic_tcp_stream(
     mut q_send: quinn::SendStream,
     mut q_recv: quinn::RecvStream,
+    conn: quinn::Connection,
+    sockets: UdpFlowSocketMap,
+    uni_overflow: QuicUniOverflowTx,
+    flow_tasks: QuicFlowTaskList,
     shared: Arc<ServerShared>,
 ) {
     let mut padder = SmartPadder::new(shared.padding);
@@ -2451,11 +2636,37 @@ async fn handle_quic_tcp_stream(
     }
 
     if open[1] == CMD_UDP_RELAY {
-        let Some((sock_v4, sock_v6)) = bind_udp_pair().await else {
-            let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
-            let _ = q_send.finish();
-            return;
+        let bound_flow_id = if open.len() >= 6 {
+            Some(u32::from_be_bytes([open[2], open[3], open[4], open[5]]))
+        } else {
+            None
         };
+
+        let (sock_v4, sock_v6, shared_flow) = if let Some(fid) = bound_flow_id {
+            let Some(flow) = get_or_spawn_quic_udp_flow(
+                fid,
+                &conn,
+                &sockets,
+                &uni_overflow,
+                &flow_tasks,
+                shared.padding,
+            )
+            .await
+            else {
+                let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
+                let _ = q_send.finish();
+                return;
+            };
+            (flow.pair.0.clone(), flow.pair.1.clone(), Some(flow))
+        } else {
+            let Some((v4, v6)) = bind_udp_pair().await else {
+                let _ = write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_ERR]).await;
+                let _ = q_send.finish();
+                return;
+            };
+            (v4, v6, None)
+        };
+
         if write_framed_async(&mut q_send, &mut padder, FRAME_DATA, &[STATUS_OK])
             .await
             .is_err()
@@ -2464,26 +2675,59 @@ async fn handle_quic_tcp_stream(
         }
         let (tx_ret, mut rx_ret) = mpsc::channel::<(SocketAddr, Bytes)>(256);
         let mut ret_tasks = Vec::new();
-        for s in [sock_v4.clone(), sock_v6.clone()].into_iter().flatten() {
-            let tx_c = tx_ret.clone();
-            ret_tasks.push(tokio::spawn(async move {
-                let mut buf = vec![0u8; 65535];
-                while let Ok(Ok((n, src_sa))) =
-                    tokio::time::timeout(Duration::from_secs(90), s.recv_from(&mut buf)).await
-                {
-                    if tx_c.send((src_sa, Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
-                        break;
+        struct ClearOverflowTxGuard(Option<Arc<SharedQuicUdpFlow>>);
+        impl Drop for ClearOverflowTxGuard {
+            fn drop(&mut self) {
+                if let Some(ref flow) = self.0 {
+                    if let Ok(mut g) = flow.overflow_ret_tx.lock() {
+                        *g = None;
                     }
                 }
-            }));
+            }
         }
-        drop(tx_ret);
+        let _clear_overflow_guard = if let Some(ref flow) = shared_flow {
+            if let Ok(mut g) = flow.overflow_ret_tx.lock() {
+                *g = Some(tx_ret);
+            }
+            ClearOverflowTxGuard(Some(flow.clone()))
+        } else {
+            for s in [sock_v4.clone(), sock_v6.clone()].into_iter().flatten() {
+                let tx_c = tx_ret.clone();
+                ret_tasks.push(tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65535];
+                    while let Ok(Ok((n, src_sa))) =
+                        tokio::time::timeout(Duration::from_secs(QUIC_UDP_FLOW_IDLE_SECS), s.recv_from(&mut buf)).await
+                    {
+                        if tx_c.send((src_sa, Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            drop(tx_ret);
+            ClearOverflowTxGuard(None)
+        };
 
+        let udp_closed = Arc::new(Notify::new());
+        let udp_closed_up = udp_closed.clone();
         let shared_up = shared.clone();
+        let flow_up = shared_flow.clone();
         let up_task = tokio::spawn(async move {
+            struct NotifyOnDrop(Arc<Notify>);
+            impl Drop for NotifyOnDrop {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _notify_guard = NotifyOnDrop(udp_closed_up);
             loop {
                 match read_frame_async(&mut q_recv).await {
                     Ok(Some((FRAME_UDP, payload))) => {
+                        if let Some(ref fl) = flow_up {
+                            if let Ok(mut t) = fl.last_active.lock() {
+                                *t = Instant::now();
+                            }
+                        }
                         if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
                             if shared_up.is_target_blocked(&target) {
                                 continue;
@@ -2511,9 +2755,14 @@ async fn handle_quic_tcp_stream(
             }
         });
 
-        while let Ok(Some((src_sa, payload))) =
-            tokio::time::timeout(Duration::from_secs(90), rx_ret.recv()).await
-        {
+        loop {
+            let recv_opt = tokio::select! {
+                _ = udp_closed.notified() => break,
+                res = tokio::time::timeout(Duration::from_secs(QUIC_UDP_FLOW_IDLE_SECS), rx_ret.recv()) => res,
+            };
+            let Ok(Some((src_sa, payload))) = recv_opt else {
+                break;
+            };
             let src_target = match src_sa {
                 SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
                 SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
@@ -3395,5 +3644,133 @@ mod tests {
 
         srv.stop();
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn test_veil_quic_udp_single_port_and_oversized_return_stream() {
+        let secret = "7777777777777777777777777777777777777777777777777777777777777777".to_string();
+        let srv = start_veil_server(VeilServerConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            secret: secret.clone(),
+            clients_files: Vec::new(),
+            sni: "edge1.neuroveil.net".to_string(),
+            cert_pem_path: None,
+            key_pem_path: None,
+            facade_upstream: None,
+            mode: VeilServerMode::Dual,
+            enable_udp_quic: true,
+            block_ru: false,
+            padding: true,
+            allow_private_targets: true,
+        })
+        .await
+        .unwrap();
+
+        // Mock game server: records every observed client SocketAddr; replies with 1420B on "SEND_LARGE"
+        // and echoes all other packets back to the exact peer address.
+        let observed_peers: Arc<Mutex<Vec<SocketAddr>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = observed_peers.clone();
+        let game_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let game_addr = game_sock.local_addr().unwrap();
+        let large_server_reply: Vec<u8> = (0..1420).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let large_reply_clone = large_server_reply.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = game_sock.recv_from(&mut buf).await {
+                if let Ok(mut g) = observed_clone.lock() {
+                    g.push(peer);
+                }
+                if &buf[..n] == b"SEND_LARGE" {
+                    let _ = game_sock.send_to(&large_reply_clone, peer).await;
+                } else {
+                    let _ = game_sock.send_to(&buf[..n], peer).await;
+                }
+            }
+        });
+
+        let client = start_veil_client_tunnel(
+            VeilConfig {
+                server_host: "127.0.0.1".to_string(),
+                server_port: srv.tcp_addr.port(),
+                sni: "edge1.neuroveil.net".to_string(),
+                secret,
+                cert_sha256: Some(srv.cert_sha256.clone()),
+                padding: true,
+                quic_obfs: false,
+                tls_fragment: false,
+                auto_fallback: false,
+                quic_timeout_ms: 2500,
+                fallback_recovery_secs: 30,
+            },
+            Arc::new(Mutex::new(VecDeque::new())),
+        )
+        .unwrap();
+
+        // 1. Single SOCKS5 UDP association: send 64B (QUIC DATAGRAM) then 1420B (> MTU bi-stream)
+        let mut ctrl = TcpStream::connect(("127.0.0.1", client.local_socks_port))
+            .await
+            .unwrap();
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g = [0u8; 2];
+        ctrl.read_exact(&mut g).await.unwrap();
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        ctrl.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], 0x00);
+        let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let send_udp = |payload: &[u8]| {
+            let mut pkt = vec![0x00, 0x00, 0x00, 0x01];
+            if let SocketAddr::V4(v4) = game_addr {
+                pkt.extend_from_slice(&v4.ip().octets());
+                pkt.extend_from_slice(&v4.port().to_be_bytes());
+            }
+            pkt.extend_from_slice(payload);
+            pkt
+        };
+
+        let small_payload = vec![0x42u8; 64];
+        cli_udp
+            .send_to(&send_udp(&small_payload), ("127.0.0.1", relay_port))
+            .await
+            .unwrap();
+        let mut rx = vec![0u8; 4096];
+        let (n1, _) = tokio::time::timeout(Duration::from_secs(5), cli_udp.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rx[10..n1], small_payload.as_slice());
+
+        let big_payload: Vec<u8> = (0..1420).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        cli_udp
+            .send_to(&send_udp(&big_payload), ("127.0.0.1", relay_port))
+            .await
+            .unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(5), cli_udp.recv_from(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rx[10..n2], big_payload.as_slice());
+
+        // CRITICAL: both 64B (DATAGRAM) and 1420B (QUIC bi-stream) MUST hit the game server from the EXACT SAME UDP port!
+        let peers_snapshot = observed_peers.lock().unwrap().clone();
+        assert_eq!(peers_snapshot.len(), 2);
+        assert_eq!(
+            peers_snapshot[0], peers_snapshot[1],
+            "Oversized UDP packet switched source port ({} != {}) — breaks DayZ/BattlEye!",
+            peers_snapshot[0], peers_snapshot[1]
+        );
+        drop(ctrl);
+
+        // 2. Fresh SOCKS5 UDP association where client ONLY sends small 10B packet,
+        //    and server returns 1420B (> MTU) via server-initiated unidirectional QUIC overflow stream!
+        let got_large = socks5_udp_roundtrip(client.local_socks_port, game_addr, b"SEND_LARGE").await;
+        assert_eq!(got_large, large_server_reply);
+
+        client.stop();
+        srv.stop();
     }
 }

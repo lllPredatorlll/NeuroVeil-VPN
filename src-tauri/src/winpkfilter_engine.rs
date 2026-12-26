@@ -679,6 +679,7 @@ pub struct NativeEngineHandle {
     pub adapter_count: usize,
     pub relay_port: u16,
     pub driver_version: u32,
+    pub proxy_all: bool,
 }
 
 impl NativeEngineHandle {
@@ -719,6 +720,8 @@ pub fn start_native_engine(
     _socks_port: u16,
     _bypass_lan: bool,
     _tcp_only: bool,
+    _proxy_all: bool,
+    _exclude_server_ips: &[Ipv4Addr],
 ) -> Result<NativeEngineHandle, String> {
     Err("Встроенный движок WinpkFilter поддерживается только на Windows.".to_string())
 }
@@ -735,6 +738,8 @@ pub fn start_native_engine(
     socks_port: u16,
     bypass_lan: bool,
     tcp_only: bool,
+    proxy_all: bool,
+    exclude_server_ips: &[Ipv4Addr],
 ) -> Result<NativeEngineHandle, String> {
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -837,6 +842,7 @@ pub fn start_native_engine(
     // Clone handles for worker thread
     let proxy_procs_owned = proxy_processes.to_vec();
     let direct_procs_owned = direct_processes.to_vec();
+    let exclude_server_ip_set: HashSet<Ipv4Addr> = exclude_server_ips.iter().copied().collect();
     let stop_for_thread = stop_flag.clone();
     let nat_for_tcp = nat_table.clone();
     let stop_for_tcp = stop_flag.clone();
@@ -1294,7 +1300,9 @@ pub fn start_native_engine(
                             buf.ibuffer[ip_start + 19],
                         );
 
-                        if is_lan_or_special_v4(dst_ip, bypass_lan) {
+                        if is_lan_or_special_v4(dst_ip, bypass_lan)
+                            || exclude_server_ip_set.contains(&dst_ip)
+                        {
                             driver.send_to_adapter(ad_handle, &mut buf);
                             continue;
                         }
@@ -1350,6 +1358,11 @@ pub fn start_native_engine(
                                     src_ip,
                                     relay_port,
                                 ) {
+                                    if (tcp_flags & 0x04) != 0 {
+                                        if let Ok(mut t) = nat_table.lock() {
+                                            t.remove_by_nat(nat_port);
+                                        }
+                                    }
                                     driver.send_to_mstcp(ad_handle, &mut buf);
                                     continue;
                                 }
@@ -1370,7 +1383,8 @@ pub fn start_native_engine(
                                 }
                             }
 
-                            // Direction 3: New SYN from a matched app process OR matching proxy_domains / proxy_ips
+                            // Direction 3: New SYN from a matched app process, matching proxy_domains/proxy_ips,
+                            // or any non-core app when `proxy_all` ("Весь трафик через VPN") is active.
                             if is_syn {
                                 let match_by_proc =
                                     !proc_mapper.is_empty() && proc_mapper.matches_tcp(src_ip, src_port);
@@ -1378,7 +1392,11 @@ pub fn start_native_engine(
                                     && targets_for_thread.has_ip_or_domain_rules()
                                     && targets_for_thread.matches_ip(dst_ip)
                                     && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
-                                if match_by_proc || match_by_target {
+                                let match_all = proxy_all
+                                    && !match_by_proc
+                                    && !match_by_target
+                                    && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
+                                if match_by_proc || match_by_target || match_all {
                                     let new_nat = nat_table
                                         .lock()
                                         .ok()
@@ -1462,7 +1480,12 @@ pub fn start_native_engine(
                                     && targets_for_thread.has_ip_or_domain_rules()
                                     && targets_for_thread.matches_ip(dst_ip)
                                     && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
-                                if match_by_proc || match_by_dns || match_by_target {
+                                let match_all = proxy_all
+                                    && !match_by_proc
+                                    && !match_by_dns
+                                    && !match_by_target
+                                    && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
+                                if match_by_proc || match_by_dns || match_by_target || match_all {
                                     let mut gw_mac = [0u8; 6];
                                     let mut app_mac = [0u8; 6];
                                     gw_mac.copy_from_slice(&buf.ibuffer[0..6]);
@@ -1511,6 +1534,7 @@ pub fn start_native_engine(
         adapter_count,
         relay_port,
         driver_version,
+        proxy_all,
     })
 }
 

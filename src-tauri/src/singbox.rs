@@ -77,6 +77,29 @@ fn collect_server_exclude_cidrs(profile: &VpnProfile, resolve_dns: bool) -> Vec<
     cidrs
 }
 
+pub(crate) fn collect_server_exclude_ipv4s(
+    profile: &VpnProfile,
+    entry_profile: Option<&VpnProfile>,
+) -> Vec<std::net::Ipv4Addr> {
+    let mut ips = Vec::new();
+    let mut push_profile = |p: &VpnProfile| {
+        for cidr in collect_server_exclude_cidrs(p, true) {
+            if let Some(ip_str) = cidr.strip_suffix("/32") {
+                if let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    if !ips.contains(&v4) {
+                        ips.push(v4);
+                    }
+                }
+            }
+        }
+    };
+    if let Some(entry) = entry_profile {
+        push_profile(entry);
+    }
+    push_profile(profile);
+    ips
+}
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -291,10 +314,21 @@ pub fn download_singbox_core() -> Result<String, String> {
         .ok_or_else(|| "В релизе sing-box не найден список файлов".to_string())?;
 
     let mut download_url = None;
+    let mut expected_sha256: Option<String> = None;
     for asset in assets {
         if let Some(name) = asset["name"].as_str() {
             if name.contains("windows-amd64.zip") && !name.contains("legacy") {
                 download_url = asset["browser_download_url"].as_str().map(|s| s.to_string());
+                if let Some(digest_str) = asset["digest"].as_str() {
+                    let clean = digest_str
+                        .trim()
+                        .strip_prefix("sha256:")
+                        .unwrap_or(digest_str.trim())
+                        .to_ascii_lowercase();
+                    if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        expected_sha256 = Some(clean);
+                    }
+                }
                 break;
             }
         }
@@ -321,6 +355,24 @@ pub fn download_singbox_core() -> Result<String, String> {
         .map_err(|e| format!("Ошибка чтения потока архива: {}", e))?;
     if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err("Архив sing-box превышает допустимый размер (150 МБ).".to_string());
+    }
+
+    if let Some(expected_hex) = expected_sha256 {
+        use ring::digest::{digest, SHA256};
+        let actual_hex: String = digest(&SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect();
+        if actual_hex != expected_hex {
+            return Err(format!(
+                "Контрольная сумма SHA-256 архива sing-box не совпадает (ожидалась {}..., получена {}...). Установка отменена.",
+                &expected_hex[..12],
+                &actual_hex[..12]
+            ));
+        }
+    } else {
+        return Err("GitHub релиз sing-box-lx не содержит SHA-256 digest для проверки целостности. Установка отменена.".to_string());
     }
 
     let reader = Cursor::new(bytes);
@@ -1616,45 +1668,6 @@ fn append_bridge_profile_nodes(
     }
 }
 
-/// Builds sing-box `endpoints` and `outbounds` entries for an Exit VPS profile
-/// running inside a server-side Bridge Gateway on Entry VPS (`tag = "bridge-exit"`).
-pub fn build_bridge_exit_nodes(
-    exit_profile: &VpnProfile,
-    nested_wg_mtu: Option<u16>,
-) -> (Vec<Value>, Vec<Value>) {
-    let mut endpoints = Vec::new();
-    let mut outbounds = Vec::new();
-    append_bridge_profile_nodes(
-        exit_profile,
-        "bridge-exit",
-        None,
-        None,
-        true,
-        nested_wg_mtu,
-        &mut endpoints,
-        &mut outbounds,
-    );
-    if let Some(mtu) = nested_wg_mtu {
-        for ep in endpoints.iter_mut() {
-            if ep.get("tag").and_then(|v| v.as_str()) == Some("bridge-exit") {
-                ep["mtu"] = json!(mtu);
-            }
-        }
-    }
-    for ep in endpoints.iter_mut() {
-        if let Some(obj) = ep.as_object_mut() {
-            obj.remove("listen_port");
-            obj.remove("inet4_bind_address");
-        }
-    }
-    for ob in outbounds.iter_mut() {
-        if let Some(obj) = ob.as_object_mut() {
-            obj.remove("inet4_bind_address");
-        }
-    }
-    (endpoints, outbounds)
-}
-
 fn normalize_route_exclude_cidr(raw: &str, allow_ipv6: bool) -> Option<String> {
     let t = raw.trim();
     if t.is_empty() {
@@ -1806,6 +1819,15 @@ pub fn generate_singbox_config_with_bridge(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
     let tun_has_ipv6 = (!routing.block_ipv6 && !wg_lacks_ipv6) || outer_is_ipv6;
+    let desktop_whitelist_tun = !for_mobile
+        && routing.mode == "tun"
+        && routing.split_tunneling
+        && routing.default_outbound != "proxy";
+    // Keep IPv6 address on TUN whenever IPv6 is enabled OR `block_ipv6` is active in full-tunnel mode
+    // so `auto_route` installs IPv6 default routes into TUN and blocks leaks. In desktop whitelist mode,
+    // omit the IPv6 TUN address when `block_ipv6` is active so non-tunneled games/anti-cheats keep
+    // native IPv6 untouched instead of getting blackholed.
+    let tun_has_v6_addr = tun_has_ipv6 || (routing.block_ipv6 && !desktop_whitelist_tun);
 
     if routing.mode == "tun" {
         let tun_mtu: u16 = if !for_mobile {
@@ -1845,12 +1867,10 @@ pub fn generate_singbox_config_with_bridge(
         } else {
             format!("{}s", udp_secs)
         };
-        // Keep IPv6 address on TUN whenever `block_ipv6` is enabled so `auto_route` installs IPv6
-        // default routes into TUN and the `ip_version: 6 -> block` rule actually drops IPv6 instead of leaking it.
-        let tun_addrs = if !tun_has_ipv6 && !routing.block_ipv6 {
-            json!(["172.19.0.1/30"])
-        } else {
+        let tun_addrs = if tun_has_v6_addr {
             json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+        } else {
+            json!(["172.19.0.1/30"])
         };
         let mut tun_obj = json!({
             "type": "tun",
@@ -1928,7 +1948,7 @@ pub fn generate_singbox_config_with_bridge(
         })]
     } else {
         let mut tun_dns_cidrs = vec!["172.19.0.2/32"];
-        if tun_has_ipv6 {
+        if tun_has_v6_addr {
             tun_dns_cidrs.push("fdfe:dcba:9876::2/128");
         }
         vec![json!({
@@ -1952,13 +1972,6 @@ pub fn generate_singbox_config_with_bridge(
         }));
     }
 
-    if !tun_has_ipv6 && !outer_is_ipv6 {
-        route_rules.push(json!({
-            "ip_version": 6,
-            "outbound": "block"
-        }));
-    }
-
     if !for_mobile {
         route_rules.push(json!({
             "inbound": ["vpn-tunnel-in"],
@@ -1970,6 +1983,13 @@ pub fn generate_singbox_config_with_bridge(
         route_rules.push(json!({
             "ip_is_private": true,
             "outbound": "direct"
+        }));
+    }
+
+    if for_mobile && !tun_has_ipv6 && !outer_is_ipv6 {
+        route_rules.push(json!({
+            "ip_version": 6,
+            "outbound": "block"
         }));
     }
 
@@ -2162,6 +2182,14 @@ pub fn generate_singbox_config_with_bridge(
             route_rules.push(json!({
                 "rule_set": "direct-proc-rules",
                 "outbound": "direct"
+            }));
+        }
+        // Block non-LAN / non-direct-app IPv6 leaks only after `bypass_lan` and `direct-proc-rules`,
+        // and never block IPv6 globally in TUN whitelist mode (`default_outbound == "direct"`).
+        if !tun_has_ipv6 && !outer_is_ipv6 && !whitelist_mode {
+            route_rules.push(json!({
+                "ip_version": 6,
+                "outbound": "block"
             }));
         }
         if !defer_proxy_proc_for_direct_override {
@@ -3708,55 +3736,8 @@ pub fn build_profile_uri(profile: &VpnProfile) -> String {
                 params.push_str(&format!("&keybook={}", urlencoding::encode(kb.trim())));
             }
         }
-        if let Some(ref kp) = profile.enigma_key_path {
-            if !kp.trim().is_empty() {
-                params.push_str(&format!("&key_path={}", urlencoding::encode(kp.trim())));
-            }
-        }
         format!(
             "hydra://{}@{}?{}#{}",
-            urlencoding::encode(priv_key),
-            host_port,
-            params,
-            encoded_name
-        )
-    } else if profile.protocol == "enigma" {
-        let priv_key = profile.awg_private_key.as_deref().unwrap_or(&profile.password);
-        let pub_key = profile.awg_public_key.as_deref().unwrap_or_default();
-        let addr = profile.awg_local_address.as_deref().unwrap_or("10.8.7.2/24");
-        let psk = profile.awg_preshared_key.as_deref().unwrap_or_default();
-        let mimic = profile.enigma_mimic.as_deref().unwrap_or("auto");
-        let mut params = format!(
-            "public_key={}&address={}&mimic={}",
-            urlencoding::encode(pub_key),
-            urlencoding::encode(addr),
-            urlencoding::encode(mimic)
-        );
-        if let Some(ref addr6) = profile.awg_local_address_v6 {
-            if !addr6.trim().is_empty() {
-                params.push_str(&format!("&address6={}", urlencoding::encode(addr6.trim())));
-            }
-        }
-        if !psk.is_empty() {
-            params.push_str(&format!("&psk={}", urlencoding::encode(psk)));
-        }
-        if let Some(hop) = profile.hop_ports.as_ref().or(profile.awg_hop_ports.as_ref()) {
-            if !hop.trim().is_empty() {
-                params.push_str(&format!("&hop_ports={}", urlencoding::encode(hop.trim())));
-            }
-        }
-        if let Some(ref kb) = profile.enigma_keybook {
-            if !kb.trim().is_empty() {
-                params.push_str(&format!("&keybook={}", urlencoding::encode(kb.trim())));
-            }
-        }
-        if let Some(ref kp) = profile.enigma_key_path {
-            if !kp.trim().is_empty() {
-                params.push_str(&format!("&key_path={}", urlencoding::encode(kp.trim())));
-            }
-        }
-        format!(
-            "enigma://{}@{}?{}#{}",
             urlencoding::encode(priv_key),
             host_port,
             params,
@@ -4192,6 +4173,11 @@ pub fn parse_profile_uri(uri_str: &str) -> Result<VpnProfile, String> {
     // Support direct JSON import (either VpnProfile JSON or exported sing-box config JSON)
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         if let Ok(mut prof) = serde_json::from_str::<VpnProfile>(trimmed) {
+            if prof.protocol.eq_ignore_ascii_case("enigma") {
+                return Err("Протокол Enigma v1 больше не поддерживается. Используйте Enigma v2 Hydra.".to_string());
+            }
+            // Strip untrusted local/UNC key_path from external JSON imports
+            prof.enigma_key_path = None;
             prof.id = Uuid::new_v4().to_string();
             prof.uri = build_profile_uri(&prof);
             return Ok(prof);
@@ -5045,7 +5031,7 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
     let mut reality_short_id = None;
     let mut vless_sni = String::new();
     let mut enigma_keybook = None;
-    let mut enigma_key_path = None;
+    let enigma_key_path: Option<String> = None;
     let mut enigma_mimic = None;
     let mut hydra_relay_url = None;
     let mut hydra_max_chunk_kb = None;
@@ -5097,7 +5083,8 @@ pub fn parse_awg_uri(uri_str: &str) -> Result<VpnProfile, String> {
                     "i4" => i4 = Some(dec_v),
                     "hop_ports" | "mport" | "ports" => hop_ports = Some(dec_v),
                     "keybook" | "enigma_keybook" | "kb" => enigma_keybook = Some(dec_v),
-                    "key_path" | "enigma_key_path" => enigma_key_path = Some(dec_v),
+                    // Ignore untrusted key_path/enigma_key_path from external URIs (prevents UNC/SMB leaks)
+                    "key_path" | "enigma_key_path" => {}
                     "mimic" | "enigma_mimic" => enigma_mimic = Some(dec_v),
                     "relay" | "hydra_relay_url" | "relay_url" => {
                         if !dec_v.trim().is_empty() {

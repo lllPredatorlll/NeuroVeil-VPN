@@ -90,7 +90,6 @@ struct RuntimeState {
     down_bytes: u64,
     up_speed: u64,
     down_speed: u64,
-    enigma_tunnel: Option<enigma::EnigmaTunnelHandle>,
     hydra_tunnel: Option<hydra::HydraTunnelHandle>,
     veil_tunnel: Option<veil::VeilTunnelHandle>,
     obscure_tunnel: Option<obscure::ObscureTunnelHandle>,
@@ -1263,17 +1262,6 @@ impl ActiveTelemetryCollector {
         }
     }
 
-    fn update_enigma(&mut self, handle: Option<&enigma::EnigmaTunnelHandle>) {
-        if let Some(h) = handle {
-            if let Some(snap) = h.snapshot() {
-                self.enigma_handshakes = Some(snap.handshakes_sent);
-                self.enigma_decoys = Some(snap.decoys_sent);
-                self.enigma_packets_tx = Some(snap.packets_tx);
-                self.enigma_packets_rx = Some(snap.packets_rx);
-            }
-        }
-    }
-
     fn to_record(&self, ended_at: Option<String>, disconnect_reason: &str) -> TelemetrySessionRecord {
         let mut sorted = self.ping_samples_ms.clone();
         sorted.sort_unstable();
@@ -1422,8 +1410,7 @@ fn append_telemetry_speedtest(rec: SpeedTestHistoryRecord) {
 }
 
 fn take_finalized_telemetry(rt: &mut RuntimeState, reason: &str) -> Option<TelemetrySessionRecord> {
-    if let Some(mut collector) = rt.active_telemetry.take() {
-        collector.update_enigma(rt.enigma_tunnel.as_ref());
+    if let Some(collector) = rt.active_telemetry.take() {
         let ended = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let rec = collector.to_record(Some(ended), reason);
         // Save on any session lasting >= 2s or having any data/handshake activity
@@ -1892,7 +1879,6 @@ fn mark_active_handshake_failed_if_pending(rt: &mut RuntimeState) {
 #[cfg(not(target_os = "android"))]
 struct DetachedDesktopTunnel {
     child: Option<Child>,
-    enigma: Option<enigma::EnigmaTunnelHandle>,
     hydra: Option<hydra::HydraTunnelHandle>,
     veil: Option<veil::VeilTunnelHandle>,
     obscure: Option<obscure::ObscureTunnelHandle>,
@@ -1907,10 +1893,6 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
     rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
     mark_active_handshake_failed_if_pending(rt);
     let telemetry_rec = take_finalized_telemetry(rt, "user");
-    let enigma = rt.enigma_tunnel.take();
-    if enigma.is_some() {
-        push_log(&mut rt.logs, "[Enigma] Локальный роторный шлюз остановлен.".to_string());
-    }
     let hydra = rt.hydra_tunnel.take();
     if hydra.is_some() {
         push_log(&mut rt.logs, "[Hydra v2] Локальный TLS микро-потоковый шлюз остановлен.".to_string());
@@ -1956,7 +1938,6 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
 
     DetachedDesktopTunnel {
         child,
-        enigma,
         hydra,
         veil,
         obscure,
@@ -1969,9 +1950,6 @@ fn detach_desktop_tunnel(rt: &mut RuntimeState) -> DetachedDesktopTunnel {
 
 #[cfg(not(target_os = "android"))]
 fn cleanup_detached_desktop_tunnel(detached: DetachedDesktopTunnel, async_post_cleanup: bool) {
-    if let Some(et) = detached.enigma {
-        et.stop();
-    }
     if let Some(ht) = detached.hydra {
         ht.stop();
     }
@@ -2025,9 +2003,6 @@ fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
         rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
         mark_active_handshake_failed_if_pending(rt);
         finalize_active_telemetry(rt, "user");
-        if let Some(et) = rt.enigma_tunnel.take() {
-            et.stop();
-        }
         if let Some(ht) = rt.hydra_tunnel.take() {
             ht.stop();
         }
@@ -2069,7 +2044,7 @@ fn stop_singbox_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
     #[cfg(not(target_os = "android"))]
     {
         let detached = detach_desktop_tunnel(rt);
-        cleanup_detached_desktop_tunnel(detached, false);
+        cleanup_detached_desktop_tunnel(detached, true);
         None
     }
 }
@@ -2349,9 +2324,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                 rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
                 mark_active_handshake_failed_if_pending(rt);
                 finalize_active_telemetry(rt, &format!("unexpected_exit_{}", code));
-                if let Some(et) = rt.enigma_tunnel.take() {
-                    et.stop();
-                }
+                let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
                 if let Some(ht) = rt.hydra_tunnel.take() {
                     ht.stop();
                 }
@@ -2398,11 +2371,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             rt.singbox_version = "sing-box (установлен)".to_string();
         }
 
-        let enigma_rotor_info = rt
-            .enigma_tunnel
-            .as_ref()
-            .and_then(|h| h.summary())
-            .or_else(|| rt.hydra_tunnel.as_ref().and_then(|h| h.summary()));
+        let enigma_rotor_info = rt.hydra_tunnel.as_ref().and_then(|h| h.summary());
 
         let veil_transport_info = rt
             .veil_tunnel
@@ -2530,7 +2499,7 @@ fn get_app_state(state: State<'_, SharedState>) -> Result<AppPersistentState, St
     let rt = state.lock().map_err(|_| "Lock error".to_string())?;
     sync_android_tile_from_state(&rt);
     let mut out = rt.persistent.clone();
-    out.premium = out.premium.redacted_for_ui();
+    out.premium = build_redacted_premium_with_live_remaining(&rt);
     Ok(out)
 }
 
@@ -2842,6 +2811,7 @@ fn start_singbox_child(
                 })
                 .unwrap_or_default();
             let code = exit_status.code().unwrap_or(-1);
+            let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
             return Err(if diag.is_empty() {
                 format!("Ядро sing-box сразу завершилось после запуска (код: {}).", code)
             } else {
@@ -3082,17 +3052,6 @@ fn spawn_and_monitor_singbox(
     #[cfg(not(target_os = "android"))]
     {
     let enigma_logs_buf = Arc::new(Mutex::new(Vec::<String>::new()));
-    let enigma_target = if let Some(entry) = bridge_entry {
-        if entry.protocol == "enigma" {
-            Some((entry, entry.port, true))
-        } else {
-            None
-        }
-    } else if profile.protocol == "enigma" {
-        Some((profile, active_port, false))
-    } else {
-        None
-    };
 
     let hydra_target = if let Some(entry) = bridge_entry {
         if is_hydra_protocol(&entry.protocol) {
@@ -3133,22 +3092,19 @@ fn spawn_and_monitor_singbox(
     // RAII guard ensures any started local gateway, child process, or Windows proxy is cleanly
     // stopped if an error occurs before committing into RuntimeState.
     struct StartupGuard {
-        enigma: Option<enigma::EnigmaTunnelHandle>,
         hydra: Option<hydra::HydraTunnelHandle>,
         veil: Option<veil::VeilTunnelHandle>,
         obscure: Option<obscure::ObscureTunnelHandle>,
         winpkfilter: Option<winpkfilter::WinpkFilterHandle>,
         child: Option<Child>,
         proxy_port: Option<u16>,
+        committed: bool,
     }
     impl Drop for StartupGuard {
         fn drop(&mut self) {
             if let Some(mut c) = self.child.take() {
                 let _ = c.kill();
                 let _ = c.wait();
-            }
-            if let Some(h) = self.enigma.take() {
-                h.stop();
             }
             if let Some(h) = self.hydra.take() {
                 h.stop();
@@ -3165,37 +3121,19 @@ fn spawn_and_monitor_singbox(
             if let Some(port) = self.proxy_port.take() {
                 let _ = set_windows_system_proxy(false, port);
             }
+            if !self.committed {
+                let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
+            }
         }
     }
     let mut guard = StartupGuard {
-        enigma: None,
         hydra: None,
         veil: None,
         obscure: None,
         winpkfilter: None,
         child: None,
         proxy_port: None,
-    };
-
-    let enigma_is_entry = if let Some((ep_prof, ep_port, is_entry)) = enigma_target {
-        let (kb, _kb_path) = crate::enigma::ensure_profile_keybook(
-            &get_app_data_dir(),
-            &ep_prof.id,
-            ep_prof.enigma_keybook.as_deref(),
-            ep_prof.enigma_key_path.as_deref(),
-        )?;
-        let mimic = crate::enigma::MimicMode::from_str_opt(ep_prof.enigma_mimic.as_deref());
-        let h = crate::enigma::start_enigma_client_tunnel(
-            &ep_prof.server,
-            ep_port,
-            kb,
-            mimic,
-            enigma_logs_buf.clone(),
-        )?;
-        guard.enigma = Some(h);
-        is_entry
-    } else {
-        false
+        committed: false,
     };
 
     let hydra_is_entry = if let Some((hp_prof, hp_port, is_entry)) = hydra_target {
@@ -3222,6 +3160,7 @@ fn spawn_and_monitor_singbox(
             server_port: hp_port,
             sni,
             relay_url,
+            cert_sha256: hp_prof.veil_cert_sha256.clone(),
             max_chunk_bytes: chunk_kb * 1024,
             pool_size,
         };
@@ -3319,13 +3258,12 @@ fn spawn_and_monitor_singbox(
     };
 
     let local_gw_port = guard
-        .enigma
+        .hydra
         .as_ref()
         .map(|h| h.local_wg_port)
-        .or_else(|| guard.hydra.as_ref().map(|h| h.local_wg_port))
         .or_else(|| guard.veil.as_ref().map(|h| h.local_socks_port))
         .or_else(|| guard.obscure.as_ref().map(|h| h.local_socks_port));
-    let local_gw_is_entry = enigma_is_entry || hydra_is_entry || veil_is_entry || obscure_is_entry;
+    let local_gw_is_entry = hydra_is_entry || veil_is_entry || obscure_is_entry;
 
     let sb_peer_port = if !local_gw_is_entry {
         local_gw_port.unwrap_or(active_port)
@@ -3358,10 +3296,12 @@ fn spawn_and_monitor_singbox(
             || bridge_entry
                 .map(|e| e.protocol == "ssh" || e.protocol == "shadowtls")
                 .unwrap_or(false);
+        let exclude_server_ips = singbox::collect_server_exclude_ipv4s(profile, bridge_entry);
         let wf = winpkfilter::start_winpkfilter(
             routing_snapshot,
             routing_snapshot.local_mixed_port,
             tcp_only,
+            &exclude_server_ips,
         )?;
         guard.winpkfilter = Some(wf);
     }
@@ -3371,7 +3311,6 @@ fn spawn_and_monitor_singbox(
     let (status, _telemetry_session_id, session_gen, session_clash_secret) = {
         let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
         if rt.child.is_some()
-            || rt.enigma_tunnel.is_some()
             || rt.hydra_tunnel.is_some()
             || rt.veil_tunnel.is_some()
             || rt.obscure_tunnel.is_some()
@@ -3379,7 +3318,6 @@ fn spawn_and_monitor_singbox(
         {
             raced_old_handles = Some((
                 rt.child.take(),
-                rt.enigma_tunnel.take(),
                 rt.hydra_tunnel.take(),
                 rt.veil_tunnel.take(),
                 rt.obscure_tunnel.take(),
@@ -3436,16 +3374,38 @@ fn spawn_and_monitor_singbox(
                 ),
             );
         } else if routing_snapshot.mode == "winpkfilter" {
-            let (app_count, adapter_count, relay_port) = guard
+            let (app_count, domain_count, ip_count, adapter_count, relay_port, proxy_all) = guard
                 .winpkfilter
                 .as_ref()
-                .map(|w| (w.app_count, w.adapter_count, w.relay_port))
-                .unwrap_or((0, 0, 0));
-            if app_count == 0 {
+                .map(|w| {
+                    (
+                        w.app_count,
+                        w.domain_count,
+                        w.ip_count,
+                        w.adapter_count,
+                        w.relay_port,
+                        w.proxy_all,
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0, 0, false));
+            if proxy_all {
                 push_log(
                     &mut rt.logs,
                     format!(
-                        "[WinpkFilter] Встроенный Rust-движок запущен (адаптеров: {}, relay: {}), но список приложений пуст — добавьте .exe в «Предустановки / Маршрутизация».",
+                        "[WinpkFilter] Встроенный Rust-движок активен: ВЕСЬ трафик через VPN на {} адапт. (relay :{} → 127.0.0.1:{}, прямых исключений: {} прил. / {} доменов / {} IP).",
+                        adapter_count,
+                        relay_port,
+                        routing_snapshot.local_mixed_port,
+                        routing_snapshot.direct_processes.len(),
+                        routing_snapshot.direct_domains.len(),
+                        routing_snapshot.direct_ips.len()
+                    ),
+                );
+            } else if app_count == 0 && domain_count == 0 && ip_count == 0 {
+                push_log(
+                    &mut rt.logs,
+                    format!(
+                        "[WinpkFilter] Встроенный Rust-движок запущен (адаптеров: {}, relay: {}), но список приложений и доменов пуст — добавьте .exe или домены в «Маршрутизация».",
                         adapter_count, relay_port
                     ),
                 );
@@ -3453,8 +3413,13 @@ fn spawn_and_monitor_singbox(
                 push_log(
                     &mut rt.logs,
                     format!(
-                        "[WinpkFilter] Встроенный Rust-движок активен: {} прил. на {} адапт. (relay :{} → 127.0.0.1:{}, остальной трафик идёт напрямую мимо VPN).",
-                        app_count, adapter_count, relay_port, routing_snapshot.local_mixed_port
+                        "[WinpkFilter] Встроенный Rust-движок активен: {} прил. / {} доменов / {} IP на {} адапт. (relay :{} → 127.0.0.1:{}, остальной трафик идёт напрямую мимо VPN).",
+                        app_count,
+                        domain_count,
+                        ip_count,
+                        adapter_count,
+                        relay_port,
+                        routing_snapshot.local_mixed_port
                     ),
                 );
             }
@@ -3462,11 +3427,11 @@ fn spawn_and_monitor_singbox(
         rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
         let gen = rt.tunnel_gen;
         rt.child = guard.child.take();
-        rt.enigma_tunnel = guard.enigma.take();
         rt.hydra_tunnel = guard.hydra.take();
         rt.veil_tunnel = guard.veil.take();
         rt.obscure_tunnel = guard.obscure.take();
         rt.winpkfilter_tunnel = guard.winpkfilter.take();
+        guard.committed = true;
         let active_direct_socks = rt
             .veil_tunnel
             .as_ref()
@@ -3498,9 +3463,8 @@ fn spawn_and_monitor_singbox(
             rt.bridge_exit_protocol = None;
         }
         if rt.persistent.passive_telemetry_enabled {
-            let mut collector =
+            let collector =
                 ActiveTelemetryCollector::new(profile, active_port, &routing_snapshot.mode);
-            collector.update_enigma(rt.enigma_tunnel.as_ref());
             rt.active_telemetry = Some(collector);
         } else {
             rt.active_telemetry = None;
@@ -3510,9 +3474,7 @@ fn spawn_and_monitor_singbox(
         let is_awg = is_awg_protocol(&profile.protocol)
             || bridge_entry.map(|e| is_awg_protocol(&e.protocol)).unwrap_or(false);
         rt.active_listen_port = if let Some(entry) = bridge_entry {
-            if entry.protocol == "enigma" {
-                rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port)
-            } else if is_hydra_protocol(&entry.protocol) {
+            if is_hydra_protocol(&entry.protocol) {
                 rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port)
             } else if is_veil_protocol(&entry.protocol) {
                 rt.veil_tunnel.as_ref().map(|h| h.local_socks_port)
@@ -3523,8 +3485,6 @@ fn spawn_and_monitor_singbox(
             } else {
                 None
             }
-        } else if profile.protocol == "enigma" {
-            rt.enigma_tunnel.as_ref().map(|h| h.local_wg_port)
         } else if is_hydra_protocol(&profile.protocol) {
             rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port)
         } else if is_veil_protocol(&profile.protocol) {
@@ -3570,9 +3530,8 @@ fn spawn_and_monitor_singbox(
             .unwrap_or(false);
     let warmup_gen = session_gen;
     let warmup_clash_auth = clash_auth_header(&session_clash_secret);
-    if let Some((old_child, old_enigma, old_hydra, old_veil, old_obscure, old_wf)) = raced_old_handles {
+    if let Some((old_child, old_hydra, old_veil, old_obscure, old_wf)) = raced_old_handles {
         thread::spawn(move || {
-            if let Some(h) = old_enigma { h.stop(); }
             if let Some(h) = old_hydra { h.stop(); }
             if let Some(h) = old_veil { h.stop(); }
             if let Some(h) = old_obscure { h.stop(); }
@@ -3816,10 +3775,9 @@ fn spawn_and_monitor_singbox(
                             break;
                         }
                         let enigma_snap = guard
-                            .enigma_tunnel
+                            .hydra_tunnel
                             .as_ref()
-                            .and_then(|h| h.snapshot())
-                            .or_else(|| guard.hydra_tunnel.as_ref().and_then(|h| h.snapshot()));
+                            .and_then(|h| h.snapshot());
                         let hydra_flows_ok = guard
                             .hydra_tunnel
                             .as_ref()
@@ -4080,9 +4038,7 @@ fn spawn_and_monitor_singbox(
                     guard.tunnel_gen = guard.tunnel_gen.wrapping_add(1);
                     mark_active_handshake_failed_if_pending(&mut guard);
                     finalize_active_telemetry(&mut guard, &format!("unexpected_exit_{}", code));
-                    if let Some(et) = guard.enigma_tunnel.take() {
-                        et.stop();
-                    }
+                    let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
                     if let Some(ht) = guard.hydra_tunnel.take() {
                         ht.stop();
                     }
@@ -4360,10 +4316,9 @@ fn hot_reload_or_restart_singbox(
         .ok()
         .map(|rt| {
             let e_port = rt
-                .enigma_tunnel
+                .hydra_tunnel
                 .as_ref()
                 .map(|h| h.local_wg_port)
-                .or_else(|| rt.hydra_tunnel.as_ref().map(|h| h.local_wg_port))
                 .or_else(|| rt.veil_tunnel.as_ref().map(|h| h.local_socks_port))
                 .or_else(|| rt.obscure_tunnel.as_ref().map(|h| h.local_socks_port));
             let entry = if rt.bridge_active {
@@ -4523,24 +4478,40 @@ fn hot_reload_or_restart_singbox(
         if let Some(wf) = old_wf {
             wf.stop();
         }
+        let exclude_server_ips =
+            singbox::collect_server_exclude_ipv4s(&profile, bridge_entry.as_ref());
         match winpkfilter::start_winpkfilter(
             routing_snapshot,
             routing_snapshot.local_mixed_port,
             tcp_only,
+            &exclude_server_ips,
         ) {
             Ok(new_wf) => {
                 let app_count = new_wf.app_count;
                 let domain_count = new_wf.domain_count;
                 let ip_count = new_wf.ip_count;
+                let proxy_all = new_wf.proxy_all;
                 let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
                 rt.winpkfilter_tunnel = Some(new_wf);
-                push_log(
-                    &mut rt.logs,
-                    format!(
-                        "[WinpkFilter] Правила встроенного движка обновлены ({} прил., {} доменов, {} IP).",
-                        app_count, domain_count, ip_count
-                    ),
-                );
+                if proxy_all {
+                    push_log(
+                        &mut rt.logs,
+                        format!(
+                            "[WinpkFilter] Движок переключён в режим «Весь трафик через VPN» (прямых исключений: {} прил., {} доменов, {} IP).",
+                            routing_snapshot.direct_processes.len(),
+                            routing_snapshot.direct_domains.len(),
+                            routing_snapshot.direct_ips.len()
+                        ),
+                    );
+                } else {
+                    push_log(
+                        &mut rt.logs,
+                        format!(
+                            "[WinpkFilter] Правила встроенного движка обновлены ({} прил., {} доменов, {} IP).",
+                            app_count, domain_count, ip_count
+                        ),
+                    );
+                }
             }
             Err(e) => {
                 let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
@@ -9201,7 +9172,14 @@ fn emit_window_event(
     payload: Option<serde_json::Value>,
 ) {
     use tauri::Emitter;
-    let _ = app.emit(&event, payload.unwrap_or(serde_json::Value::Null));
+    const ALLOWED_EVENTS: &[&str] = &[
+        "ui-prefs-updated",
+        "process-picked",
+        "confirm-clean-vps",
+    ];
+    if ALLOWED_EVENTS.contains(&event.as_str()) {
+        let _ = app.emit(&event, payload.unwrap_or(serde_json::Value::Null));
+    }
 }
 
 #[tauri::command]
@@ -10636,10 +10614,10 @@ async fn download_and_install_update(
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+    if !trimmed.starts_with("https://")
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err("Разрешены только корректные HTTP/HTTPS ссылки".to_string());
+        return Err("Разрешены только безопасные HTTPS-ссылки".to_string());
     }
     #[cfg(target_os = "android")]
     {
@@ -10811,7 +10789,7 @@ fn save_system_settings(
             },
         );
         let mut safe_state = rt.persistent.clone();
-        safe_state.premium = safe_state.premium.redacted_for_ui();
+        safe_state.premium = build_redacted_premium_with_live_remaining(&rt);
         safe_state
     };
     Ok(res)
@@ -11039,10 +11017,17 @@ async fn factory_reset_app(
             "rules_proxy_proc_ip.json",
             "rules_proxy_ip.json",
             "rules_direct_ip.json",
+            "ssh_known_hosts.json",
         ] {
             let p = dir.join(fname);
             if p.exists() {
                 let _ = fs::remove_file(p);
+            }
+        }
+        for dname in ["enigma_keys", "updates"] {
+            let dp = dir.join(dname);
+            if dp.exists() {
+                let _ = fs::remove_dir_all(dp);
             }
         }
         save_persistent_state(&rt.persistent);
@@ -12119,9 +12104,7 @@ async fn run_connection_speed_test(
 fn build_telemetry_report_from_state(rt: &RuntimeState) -> TelemetryReportResponse {
     let store = load_telemetry_store();
     let active_session = rt.active_telemetry.as_ref().map(|col| {
-        let mut c = col.clone();
-        c.update_enigma(rt.enigma_tunnel.as_ref());
-        c.to_record(None, "active")
+        col.to_record(None, "active")
     });
     let summaries =
         compute_protocol_summaries(&store.sessions, active_session.as_ref(), &store.speedtests);
@@ -12158,7 +12141,6 @@ fn set_passive_telemetry_enabled(
                 if !rt.is_handshaking {
                     col.handshake_ok = true;
                 }
-                col.update_enigma(rt.enigma_tunnel.as_ref());
                 rt.active_telemetry = Some(col);
             }
         }
@@ -13467,6 +13449,9 @@ fn expire_active_trial_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
 
 fn build_redacted_premium_with_live_remaining(rt: &RuntimeState) -> PremiumSubscriptionState {
     let mut out = rt.persistent.premium.redacted_for_ui();
+    if out.device_id.trim().is_empty() || out.device_id.starts_with("nvdev_") {
+        out.device_id = compute_hardware_identity().0;
+    }
     if let Some(deadline) = rt.trial_monotonic_deadline {
         let now_inst = Instant::now();
         let rem = deadline.saturating_duration_since(now_inst).as_secs();
@@ -13749,7 +13734,7 @@ async fn premium_fetch_plans(
         apply_premium_meta_from_payload(&mut rt.persistent.premium, &val, &resolved_url);
         rt.persistent.premium.last_sync_at = chrono::Local::now().format("%d.%m.%Y %H:%M").to_string();
         save_persistent_state(&rt.persistent);
-        rt.persistent.premium.redacted_for_ui()
+        build_redacted_premium_with_live_remaining(&rt)
     };
     let _ = app.emit("state-updated", ());
     Ok(redacted)
@@ -14264,6 +14249,7 @@ async fn premium_fetch_catalog(
 async fn premium_order_and_activate(
     app: AppHandle,
     api_url: Option<String>,
+    plan_id: Option<String>,
     plan_name: String,
     duration_days: u32,
     max_devices: Option<u32>,
@@ -14313,7 +14299,23 @@ async fn premium_order_and_activate(
     let primary_proto = clean_protocols[0].clone();
 
     let (hw_id, dev_name, client_note) = compute_hardware_identity();
+    let derived_plan_id = plan_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            let period_code = if duration_days >= 180 {
+                "6m"
+            } else if duration_days >= 90 {
+                "3m"
+            } else {
+                "1m"
+            };
+            format!("plan_{}d_{}", eff_devices, period_code)
+        });
     let body = serde_json::json!({
+        "plan_id": derived_plan_id,
         "plan_name": if plan_name.trim().is_empty() { "Premium" } else { plan_name.trim() },
         "duration_days": duration_days.clamp(1, 3650),
         "max_devices": eff_devices,
@@ -14519,7 +14521,6 @@ pub fn run() {
             down_bytes: 0,
             up_speed: 0,
             down_speed: 0,
-            enigma_tunnel: None,
             hydra_tunnel: None,
             veil_tunnel: None,
             obscure_tunnel: None,
@@ -14768,6 +14769,7 @@ pub fn run() {
                     if should_cleanup {
                         kill_own_singbox_processes_blocking();
                         let _ = set_windows_system_proxy(false, local_port);
+                        let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
                     }
 
                     // Run exact sing-box version check strictly AFTER orphan taskkill completes

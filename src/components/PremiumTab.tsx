@@ -29,9 +29,9 @@ import {
 import { getProtocolBadgeStyle, getProtocolMeta } from "../utils/protocols";
 
 // === ТАРИФЫ И ОФИЦИАЛЬНЫЙ API НА ДОМЕНЕ (без ручного ввода URL у пользователя) ===
-export const DEFAULT_PREMIUM_API_URL = "https://api.neuroveil.net";
+const DEFAULT_PREMIUM_API_URL = "https://api.neuroveil.net";
 
-export interface BuyLocationOption {
+interface BuyLocationOption {
   id: string;
   name: string;
   country_code: string;
@@ -41,16 +41,16 @@ export interface BuyLocationOption {
   protocols: string[];
 }
 
-export type PremiumDeviceTier = 1 | 3 | 5 | 7;
+type PremiumDeviceTier = 1 | 3 | 5 | 7;
 
-export const PREMIUM_DEVICE_TIERS: Array<{
+const PREMIUM_DEVICE_TIERS: Array<{
   devices: PremiumDeviceTier;
   monthlyRub: number;
 }> = [
-  { devices: 1, monthlyRub: 100 },
-  { devices: 3, monthlyRub: 150 },
-  { devices: 5, monthlyRub: 200 },
-  { devices: 7, monthlyRub: 250 },
+  { devices: 1, monthlyRub: 200 },
+  { devices: 3, monthlyRub: 250 },
+  { devices: 5, monthlyRub: 300 },
+  { devices: 7, monthlyRub: 350 },
 ];
 
 const PREMIUM_PERIOD_PRESETS: Array<{
@@ -75,12 +75,12 @@ const PREMIUM_PERIOD_PRESETS: Array<{
     name: "6 месяцев",
     months: 6,
     duration_days: 180,
-    discountPct: 20,
-    badge: "Выгодно -20%",
+    discountPct: 15,
+    badge: "Выгодно -15%",
   },
 ];
 
-export function formatDevicesLabel(count: number): string {
+function formatDevicesLabel(count: number): string {
   if (count === 1) return "1 устройство";
   if (count >= 2 && count <= 4) return `${count} устройства`;
   return `${count} устройств`;
@@ -90,14 +90,14 @@ function formatRubPrice(amount: number): string {
   return `${Math.round(amount).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₽`;
 }
 
-export interface ComputedPremiumPlan extends PremiumPlan {
+interface ComputedPremiumPlan extends PremiumPlan {
   priceRub: number;
   fullPriceRub: number;
   fullPrice: string;
   discountPct: number;
 }
 
-export function buildPremiumPlansForDevices(devices: PremiumDeviceTier): ComputedPremiumPlan[] {
+function buildPremiumPlansForDevices(devices: PremiumDeviceTier): ComputedPremiumPlan[] {
   const tier =
     PREMIUM_DEVICE_TIERS.find((t) => t.devices === devices) || PREMIUM_DEVICE_TIERS[0];
   const devLabel = formatDevicesLabel(tier.devices);
@@ -127,7 +127,7 @@ export function buildPremiumPlansForDevices(devices: PremiumDeviceTier): Compute
   });
 }
 
-export function buildAllDefaultPremiumPlans(): PremiumPlan[] {
+function buildAllDefaultPremiumPlans(): PremiumPlan[] {
   return PREMIUM_DEVICE_TIERS.flatMap((tier) => buildPremiumPlansForDevices(tier.devices));
 }
 
@@ -147,7 +147,7 @@ function formatDeviceListRu(counts: number[]): string {
   return `${head} или ${formatDevicesLabel(last)}`;
 }
 
-export const PREMIUM_PLANS: PremiumPlan[] = buildAllDefaultPremiumPlans();
+const PREMIUM_PLANS: PremiumPlan[] = buildAllDefaultPremiumPlans();
 
 interface PremiumTabProps {
   premium: PremiumSubscriptionState;
@@ -166,7 +166,6 @@ interface PremiumBuyPopupProps {
   isLightTheme: boolean;
   onPremiumUpdated: (next: PremiumSubscriptionState) => void;
   onClose: () => void;
-  showNotice: (type: "success" | "error" | "info", text: string) => void;
 }
 
 function countryCodeToFlag(code: string): string {
@@ -496,7 +495,14 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                   <button
                     key={tier.devices}
                     type="button"
-                    onClick={() => setBuyDevices(tier.devices)}
+                    onClick={() => {
+                      const prevDur = activeBuyPlan?.duration_days;
+                      setBuyDevices(tier.devices);
+                      if (prevDur) {
+                        const match = tier.plans.find((p) => p.duration_days === prevDur);
+                        if (match) setBuyPlanId(match.id);
+                      }
+                    }}
                     className={`py-1.5 px-2 rounded-lg text-center transition cursor-pointer border ${
                       active
                         ? isLightTheme
@@ -1199,7 +1205,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
             <p className="text-[11px] text-slate-300 mt-0.5 leading-snug">
               {isActive
                 ? "Выделенные премиум-локации со скрытыми конфигами и автообновлением."
-                : "Активируйте ключ подписки для доступа к быстрым серверам Veil Hybrid."}
+                : "Активируйте ключ подписки для доступа к быстрым серверам Veil Hybrid и Obscure."}
             </p>
           </div>
         </div>
@@ -1235,11 +1241,8 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
               const subLocations = (sub.servers || [])
                 .map((s) => `${countryCodeToFlag(s.country_code)} ${s.country_name || s.name}`)
                 .filter(Boolean);
-              const clientId = (
-                premium.device_id ||
-                sub.devices?.[0]?.device_id ||
-                ""
-              ).trim();
+              const clientId = (premium.device_id || "").trim();
+              const isLegacySub = isLegacySyntheticSub || !sub.id.startsWith("psub_");
 
               return (
                 <div key={sub.id} className="nv-stats-strip rounded-xl p-2.5 space-y-2 text-[11px]">
@@ -1274,7 +1277,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       <button
                         type="button"
                         disabled={busyAction !== "idle"}
-                        onClick={() => void handleSync(isLegacySyntheticSub ? undefined : sub.id)}
+                        onClick={() => void handleSync(isLegacySub ? undefined : sub.id)}
                         className="h-6 px-2 rounded-lg nv-tonal-btn text-[10px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         title="Обновить эту подписку"
                       >
@@ -1284,7 +1287,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       <button
                         type="button"
                         disabled={busyAction !== "idle"}
-                        onClick={() => void handleLogout(isLegacySyntheticSub ? undefined : sub.id)}
+                        onClick={() => void handleLogout(isLegacySub ? undefined : sub.id)}
                         className="h-6 px-2 rounded-lg bg-rose-500/14 hover:bg-rose-500/24 text-[10px] font-semibold text-rose-300 flex items-center gap-1 cursor-pointer disabled:opacity-50 transition"
                         title="Отвязать устройство от этой подписки"
                       >
@@ -1574,6 +1577,10 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                   status.connected &&
                   Boolean(status.active_profile_id) &&
                   srvProfiles.some((p) => p.id === status.active_profile_id);
+                const isChosenProfileConnected =
+                  status.connected &&
+                  Boolean(chosenProf) &&
+                  status.active_profile_id === chosenProf.id;
                 const isThisConnecting =
                   busyAction === "connecting" &&
                   Boolean(connectingProfileId) &&
@@ -1630,9 +1637,9 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
                       <button
                         type="button"
-                        disabled={(!isConnectedHere && (!chosenProf || !srv.online)) || busyAction !== "idle"}
+                        disabled={(!isChosenProfileConnected && (!chosenProf || !srv.online)) || busyAction !== "idle"}
                         onClick={() => {
-                          if (isConnectedHere) {
+                          if (isChosenProfileConnected) {
                             void onDisconnect();
                             return;
                           }
@@ -1644,7 +1651,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                           }
                         }}
                         className={`h-8 px-3 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40 transition shrink-0 ${
-                          isConnectedHere
+                          isChosenProfileConnected
                             ? "bg-rose-500/18 hover:bg-rose-500/28 text-rose-200"
                             : "bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-sm shadow-amber-500/20"
                         }`}
@@ -1657,8 +1664,10 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                         <span>
                           {isThisConnecting
                             ? "Вход..."
-                            : isConnectedHere
+                            : isChosenProfileConnected
                             ? "Отключить"
+                            : isConnectedHere
+                            ? "Переключить"
                             : "Подключить"}
                         </span>
                       </button>

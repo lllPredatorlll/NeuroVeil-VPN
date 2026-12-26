@@ -22,42 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-const ENIGMA_SRV_C_SRC: &str = include_str!("enigma_srv.c");
 const HYDRA_SRV_C_SRC: &str = include_str!("hydra_srv.c");
-
-fn build_enigma_binary_install_cmd() -> String {
-    format!(
-        r#"
-set -e
-if ! command -v gcc >/dev/null 2>&1; then
-    if command -v apt-get >/dev/null 2>&1; then
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -y >/dev/null 2>&1 || true
-        apt-get install -y gcc libc6-dev >/dev/null 2>&1 || true
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y gcc glibc-devel >/dev/null 2>&1 || true
-    elif command -v yum >/dev/null 2>&1; then
-        yum install -y gcc glibc-devel >/dev/null 2>&1 || true
-    elif command -v apk >/dev/null 2>&1; then
-        apk add --no-cache gcc musl-dev >/dev/null 2>&1 || true
-    fi
-fi
-if ! command -v gcc >/dev/null 2>&1; then
-    echo "ERR_NO_GCC"
-    exit 1
-fi
-mkdir -p /usr/local/src /usr/local/bin
-cat << 'EOF_ENIGMA_C_SRC' > /usr/local/src/neuroveil-enigma-srv.c
-{src}
-EOF_ENIGMA_C_SRC
-gcc -O3 -std=c99 -Wall -Wextra -o /usr/local/bin/neuroveil-enigma-srv.tmp /usr/local/src/neuroveil-enigma-srv.c
-chmod +x /usr/local/bin/neuroveil-enigma-srv.tmp
-mv -f /usr/local/bin/neuroveil-enigma-srv.tmp /usr/local/bin/neuroveil-enigma-srv
-echo "ENIGMA_BIN_OK"
-"#,
-        src = ENIGMA_SRV_C_SRC
-    )
-}
 
 fn build_hydra_binary_install_cmd() -> String {
     format!(
@@ -97,58 +62,6 @@ mv -f /usr/local/bin/neuroveil-hydra-srv.tmp /usr/local/bin/neuroveil-hydra-srv
 echo "HYDRA_BIN_OK"
 "#,
         src = HYDRA_SRV_C_SRC
-    )
-}
-
-fn build_enigma_service_start_cmd(cid: &str, cdir: &str, ext_port: u16, wg_port: u16) -> String {
-    format!(
-        r#"
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    cat << 'EOF_ENIGMA_SVC' > "/etc/systemd/system/neuroveil-enigma-{cid}.service"
-[Unit]
-Description=NeuroVeil Enigma v1 Polymorphic Gateway ({cid})
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/neuroveil-enigma-srv {ext_p} {wg_p} {cdir}/enigma.nvkey
-Restart=always
-RestartSec=2
-OOMScoreAdjust=-900
-LimitNOFILE=65535
-
-[Install]
-WantedBy=multi-user.target
-EOF_ENIGMA_SVC
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable "neuroveil-enigma-{cid}" >/dev/null 2>&1 || true
-    systemctl restart "neuroveil-enigma-{cid}"
-    sleep 1
-    if systemctl is-active --quiet "neuroveil-enigma-{cid}"; then
-        echo "ENIGMA_ACTIVE"
-    else
-        journalctl -u "neuroveil-enigma-{cid}" -n 15 --no-pager || true
-        exit 1
-    fi
-else
-    if [ -f "{cdir}/enigma.pid" ]; then
-        kill "$(cat "{cdir}/enigma.pid")" >/dev/null 2>&1 || true
-    fi
-    nohup /usr/local/bin/neuroveil-enigma-srv {ext_p} {wg_p} "{cdir}/enigma.nvkey" >/var/log/neuroveil-enigma-{cid}.log 2>&1 &
-    echo $! > "{cdir}/enigma.pid"
-    sleep 1
-    if kill -0 "$(cat "{cdir}/enigma.pid")" 2>/dev/null; then
-        echo "ENIGMA_ACTIVE"
-    else
-        cat /var/log/neuroveil-enigma-{cid}.log 2>/dev/null || true
-        exit 1
-    fi
-fi
-"#,
-        cid = cid,
-        cdir = cdir,
-        ext_p = ext_port,
-        wg_p = wg_port
     )
 }
 
@@ -631,8 +544,13 @@ else
     if [ -f "{cdir}/{unit_prefix}.pid" ]; then
         kill "$(cat "{cdir}/{unit_prefix}.pid")" >/dev/null 2>&1 || true
     fi
-    VEIL_SECRET="{secret}" nohup /usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert "{cert_file}" --key "{key_file}"{quic_flag}{ru_flag}{facade_flag}${{CLIENTS_ARGS}} >/var/log/{svc_name}.log 2>&1 &
-    echo $! > "{cdir}/{unit_prefix}.pid"
+    (
+        set -a
+        . "{env_file}"
+        set +a
+        nohup /usr/local/bin/neuroveil-veil-srv --listen 0.0.0.0:{port} --mode {mode} --sni {sni} --cert "{cert_file}" --key "{key_file}"{quic_flag}{ru_flag}{facade_flag}${{CLIENTS_ARGS}} >/var/log/{svc_name}.log 2>&1 &
+        echo $! > "{cdir}/{unit_prefix}.pid"
+    )
     sleep 1
     if kill -0 "$(cat "{cdir}/{unit_prefix}.pid")" 2>/dev/null; then
         echo "VEIL_SVC_ACTIVE FP=$CERT_FP"
@@ -1809,22 +1727,6 @@ uname -m
     );
 
     if !need_container {
-        // SSH-only deployment
-        let _ = run_remote_cmd(
-            &sess,
-            r#"
-mkdir -p /etc/ssh/sshd_config.d
-cat << 'EOF' > /etc/ssh/sshd_config.d/99-neuroveil-forwarding.conf
-AllowTcpForwarding yes
-GatewayPorts clientspecified
-TCPKeepAlive yes
-ClientAliveInterval 30
-ClientAliveCountMax 5
-EOF
-systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
-"#,
-        )
-        .await;
         let _ = sess
             .disconnect(russh::Disconnect::ByApplication, "deploy completed", "en")
             .await;
@@ -2558,82 +2460,14 @@ chmod 600 "{cdir}/wg.json"
         enigma_client_pub,
         enigma_psk,
         enigma_keybook_b64,
-    ) = if creds.deploy_enigma {
-        emit_log(app, "Шаг 3/6: Генерация ключей и книги роторов (.nvkey 16 KB) для Enigma v1...");
-        let (s_priv, s_pub) = generate_wg_keypair_remote(&sess).await?;
-        let (c_priv, c_pub) = generate_wg_keypair_remote(&sess).await?;
-        let psk = generate_random_base64_32();
-        let kb_b64 = crate::enigma::EnigmaKeybook::generate()?.to_base64();
-        let enigma_hop = if creds.enable_port_hopping && !is_additional_container && !creds.deploy_hy2 {
-            "20000:65000"
-        } else {
-            ""
-        };
-
-        let enigma_save_cmd = format!(
-            r#"set -e
-printf '%s' '{kb_b64}' | base64 -d > "{cdir}/enigma.nvkey"
-chmod 600 "{cdir}/enigma.nvkey"
-NV_SZ=$(wc -c < "{cdir}/enigma.nvkey" | tr -d ' ')
-if [ "$NV_SZ" != "16384" ]; then
-    echo "ERR_NVKEY_SIZE=$NV_SZ"
-    exit 1
-fi
-cat << 'EOF_ENIGMA_JSON' > "{cdir}/enigma.json"
-{{
-  "server_private_key": "{s_priv}",
-  "server_public_key": "{s_pub}",
-  "client_private_key": "{c_priv}",
-  "client_public_key": "{c_pub}",
-  "preshared_key": "{psk}",
-  "external_port": {ext_p},
-  "wg_port": {wg_p},
-  "keybook_b64": "{kb_b64}",
-  "mimic": "auto",
-  "hop_ports": "{enigma_hop}",
-  "devices": [
-    {{
-      "name": "default",
-      "protocol": "enigma",
-      "client_private_key": "{c_priv}",
-      "client_public_key": "{c_pub}",
-      "preshared_key": "{psk}",
-      "ip": "{client_ip}",
-      "mimic": "auto"
-    }}
-  ]
-}}
-EOF_ENIGMA_JSON
-chmod 600 "{cdir}/enigma.json"
-echo "ENIGMA_KEYS_OK"
-"#,
-            cdir = container_dir,
-            kb_b64 = kb_b64,
-            s_priv = s_priv,
-            s_pub = s_pub,
-            c_priv = c_priv,
-            c_pub = c_pub,
-            psk = psk,
-            ext_p = creds.enigma_port,
-            wg_p = enigma_wg_port,
-            enigma_hop = enigma_hop,
-            client_ip = enigma_client_ip_32
-        );
-        let (ek_code, ek_out) = run_remote_cmd(&sess, &enigma_save_cmd).await?;
-        if ek_code != 0 || !ek_out.contains("ENIGMA_KEYS_OK") {
-            return Err(format!("Ошибка записи книги ключей Enigma на VPS: {}", ek_out));
-        }
-
-        emit_log(app, "Компиляция и установка шлюза Enigma v1 на VPS (C99)... ");
-        let (eb_code, eb_out) = run_remote_cmd(&sess, &build_enigma_binary_install_cmd()).await?;
-        if eb_code != 0 || !eb_out.contains("ENIGMA_BIN_OK") {
-            return Err(format!("Ошибка сборки шлюза Enigma v1 на VPS: {}", eb_out));
-        }
-
-        (s_priv, s_pub, c_priv, c_pub, psk, kb_b64)
-    } else {
-        (String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
-    };
+    ) = (
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    );
 
     let hydra_client_ip_32 = format!("10.8.{}.2/32", hydra_octet);
     let hydra_client_ip_24 = format!("10.8.{}.2/24", hydra_octet);
@@ -2790,15 +2624,6 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
 sysctl --system >/dev/null 2>&1 || true
-mkdir -p /etc/ssh/sshd_config.d
-cat << 'EOF' > /etc/ssh/sshd_config.d/99-neuroveil-forwarding.conf
-AllowTcpForwarding yes
-GatewayPorts clientspecified
-TCPKeepAlive yes
-ClientAliveInterval 30
-ClientAliveCountMax 5
-EOF
-systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
 "#;
     let _ = run_remote_cmd(&sess, sysctl_cmd).await;
     emit_log(
@@ -3697,33 +3522,6 @@ if [ -n "{port}" ]; then iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/de
             "Контейнер neuroveil-{} не запустился ({}):\n{}",
             container_id, svc_out, journal
         ));
-    }
-
-    if creds.deploy_enigma {
-        emit_log(
-            app,
-            &format!(
-                "Запуск шлюза Enigma v1 (UDP {} <-> 127.0.0.1:{})...",
-                creds.enigma_port, enigma_wg_port
-            ),
-        );
-        let enigma_svc_cmd = build_enigma_service_start_cmd(
-            &container_id,
-            &container_dir,
-            creds.enigma_port,
-            enigma_wg_port,
-        );
-        let (e_code, e_out) = run_remote_cmd(&sess, &enigma_svc_cmd).await?;
-        if e_code != 0 || !e_out.contains("ENIGMA_ACTIVE") {
-            rollback_failed_container(&sess, &container_id, &container_dir, use_docker).await;
-            let _ = sess
-                .disconnect(russh::Disconnect::ByApplication, "error", "en")
-                .await;
-            return Err(format!(
-                "Шлюз Enigma v1 (neuroveil-enigma-{}) не запустился: {}",
-                container_id, e_out
-            ));
-        }
     }
 
     if creds.deploy_hydra {
@@ -4962,8 +4760,6 @@ rm -rf /opt/neuroveil/containers
 
 systemctl stop sing-box >/dev/null 2>&1 || true
 systemctl disable sing-box >/dev/null 2>&1 || true
-systemctl stop fail2ban >/dev/null 2>&1 || true
-systemctl disable fail2ban >/dev/null 2>&1 || true
 systemctl disable neuroveil-iptables >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/sing-box.service
 rm -f /etc/systemd/system/neuroveil-iptables.service
@@ -5011,13 +4807,28 @@ if command -v ufw >/dev/null 2>&1; then
     ufw delete allow {hy2_port}/udp >/dev/null 2>&1 || true
     ufw delete allow {tuic_port}/udp >/dev/null 2>&1 || true
 fi
-iptables -P INPUT ACCEPT >/dev/null 2>&1 || true
-iptables -P FORWARD ACCEPT >/dev/null 2>&1 || true
-iptables -P OUTPUT ACCEPT >/dev/null 2>&1 || true
-iptables -F >/dev/null 2>&1 || true
-iptables -X >/dev/null 2>&1 || true
-iptables -t nat -F >/dev/null 2>&1 || true
-iptables -t nat -X >/dev/null 2>&1 || true
+# Remove only NeuroVeil-specific IPv4/IPv6 firewall/NAT rules (preserve host/Docker/fail2ban rules)
+for sname in neuroveil_ru neuroveil_allow; do
+    while iptables -D OUTPUT -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do :; done
+    while iptables -D FORWARD -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do :; done
+    while iptables -D OUTPUT -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D FORWARD -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
+    ipset destroy "$sname" >/dev/null 2>&1 || true
+done
+for sname in neuroveil_ru6 neuroveil_allow6; do
+    while ip6tables -D OUTPUT -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done
+    while ip6tables -D FORWARD -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done
+    while ip6tables -D OUTPUT -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
+    while ip6tables -D FORWARD -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
+    ipset destroy "$sname" >/dev/null 2>&1 || true
+done
+for tbl in iptables ip6tables; do
+    if command -v "$tbl" >/dev/null 2>&1; then
+        "$tbl" -t nat -S PREROUTING 2>/dev/null | grep -E '20000:65000.*REDIRECT' | sed 's/^-A /-D /' | while read -r r; do
+            [ -n "$r" ] && "$tbl" -t nat $r >/dev/null 2>&1 || true
+        done
+    fi
+done
 echo "CLEAN_OK"
 "#,
         vless_port = creds.vless_port,
@@ -6245,207 +6056,6 @@ async fn ensure_standard_inbound_ready(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn ensure_enigma_ready(
-    app: &AppHandle,
-    sess: &Handle<SshClientHandler>,
-    target: &ResolvedContainer,
-    creds: &VpsCredentials,
-    cfg: &mut serde_json::Value,
-    enigma_json_opt: &mut Option<serde_json::Value>,
-    enigma_loaded: &mut bool,
-    enigma_dirty: &mut bool,
-    enigma_need_daemon: &mut bool,
-    cfg_dirty: &mut bool,
-    host_probe: &mut Option<(HashSet<u16>, HashSet<u8>)>,
-    fw_rules: &mut String,
-) -> Result<(), String> {
-    let file_path = format!("{}/enigma.json", target.cdir);
-    if !*enigma_loaded {
-        let (_, raw) = run_remote_cmd(sess, &format!("cat \"{}\" 2>/dev/null || true", file_path)).await?;
-        *enigma_json_opt = serde_json::from_str(&raw).ok();
-        *enigma_loaded = true;
-    }
-
-    let ep_idx = find_wg_endpoint_idx(cfg, WgVariant::WireGuard, "enigma-in", 0);
-    let json_valid = enigma_json_opt
-        .as_ref()
-        .map(|j| {
-            !j["server_public_key"].as_str().unwrap_or("").trim().is_empty()
-                && !j["keybook_b64"].as_str().unwrap_or("").trim().is_empty()
-                && j["external_port"].as_u64().unwrap_or(0) > 0
-                && j["wg_port"].as_u64().unwrap_or(0) > 0
-        })
-        .unwrap_or(false);
-
-    if json_valid && ep_idx.is_some() {
-        return Ok(());
-    }
-
-    if host_probe.is_none() {
-        *host_probe = Some(probe_vps_used_ports_and_octets(sess, cfg).await);
-    }
-    let (used_ports, used_octets) = host_probe.as_mut().unwrap();
-
-    let (ep_existing_wg_port, ep_existing_octet) = if let Some(idx) = ep_idx {
-        let ep = &cfg["endpoints"][idx];
-        let p = ep["listen_port"].as_u64().unwrap_or(0) as u16;
-        let oct = ep["address"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.strip_prefix("10.8."))
-            .and_then(|rest| rest.split('.').next())
-            .and_then(|o| o.parse::<u8>().ok());
-        (if p > 0 { Some(p) } else { None }, oct)
-    } else {
-        (None, None)
-    };
-
-    let subnet_octet = ep_existing_octet.unwrap_or_else(|| allocate_free_subnet_octet(used_octets));
-    let wg_port = if let Some(p) = ep_existing_wg_port {
-        used_ports.insert(p);
-        p
-    } else if let Some(jp) = enigma_json_opt
-        .as_ref()
-        .and_then(|j| j["wg_port"].as_u64())
-        .map(|v| v as u16)
-        .filter(|&p| p >= 1024 && !used_ports.contains(&p))
-    {
-        used_ports.insert(jp);
-        jp
-    } else {
-        allocate_free_port(random_u32_in_range(40000, 58000) as u16, used_ports, true)
-    };
-
-    let ext_port = if let Some(jp) = enigma_json_opt
-        .as_ref()
-        .and_then(|j| j["external_port"].as_u64())
-        .map(|v| v as u16)
-        .filter(|&p| p >= 1024 && !used_ports.contains(&p))
-    {
-        used_ports.insert(jp);
-        jp
-    } else {
-        let pref = if creds.enigma_port == 0 || creds.enigma_port == 51820 || creds.enigma_port == 51821 {
-            random_u32_in_range(20000, 55000) as u16
-        } else {
-            creds.enigma_port
-        };
-        allocate_free_port(pref, used_ports, true)
-    };
-
-    if !json_valid {
-        let (s_priv, s_pub) = generate_wg_keypair_remote(sess).await?;
-        let psk = generate_random_base64_32();
-        let kb_b64 = crate::enigma::EnigmaKeybook::generate()?.to_base64();
-        let has_hy2 = cfg["inbounds"]
-            .as_array()
-            .map(|a| a.iter().any(|ib| ib["type"].as_str() == Some("hysteria2")))
-            .unwrap_or(false);
-        let has_awg = cfg["endpoints"]
-            .as_array()
-            .map(|a| a.iter().any(|ep| ep["tag"].as_str() == Some("awg-in")))
-            .unwrap_or(false);
-        let hop_ports = if target.enable_port_hopping && !has_hy2 && !has_awg {
-            "20000:65000"
-        } else {
-            ""
-        };
-        *enigma_json_opt = Some(json!({
-            "server_private_key": s_priv,
-            "server_public_key": s_pub,
-            "client_private_key": "",
-            "client_public_key": "",
-            "preshared_key": psk,
-            "external_port": ext_port,
-            "wg_port": wg_port,
-            "keybook_b64": kb_b64,
-            "mimic": "auto",
-            "hop_ports": hop_ports,
-            "devices": []
-        }));
-        *enigma_dirty = true;
-        *enigma_need_daemon = true;
-    }
-
-    let ej = enigma_json_opt.as_ref().unwrap();
-    let server_priv = ej["server_private_key"].as_str().unwrap_or("").to_string();
-    let enigma_owns_hop = !ej["hop_ports"].as_str().unwrap_or("").trim().is_empty();
-    let server_ip = format!("10.8.{}.1/24", subnet_octet);
-    let cidr = format!("10.8.{}.0/24", subnet_octet);
-
-    if ep_idx.is_none() {
-        let ep_json = json!({
-            "type": "wireguard",
-            "tag": "enigma-in",
-            "listen_port": wg_port,
-            "address": [server_ip],
-            "private_key": server_priv,
-            "mtu": 1280,
-            "peers": []
-        });
-        if !cfg["endpoints"].is_array() {
-            cfg["endpoints"] = json!([]);
-        }
-        if let Some(endpoints) = cfg["endpoints"].as_array_mut() {
-            endpoints.push(ep_json);
-        }
-        ensure_route_direct_for_wg(cfg, "enigma-in", &cidr);
-        fw_rules.push_str(&format!(
-            "if command -v ufw >/dev/null 2>&1; then ufw allow {ext_p}/udp >/dev/null 2>&1 || true; ufw default allow routed >/dev/null 2>&1 || true; fi\n\
-             if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port={ext_p}/udp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-masquerade >/dev/null 2>&1 || true; fi\n\
-             iptables -C INPUT -p udp --dport {ext_p} -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport {ext_p} -j ACCEPT >/dev/null 2>&1 || true\n\
-             iptables -C OUTPUT -p udp --sport {ext_p} -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -p udp --sport {ext_p} -j ACCEPT >/dev/null 2>&1 || true\n\
-             iptables -C INPUT -p udp ! -i lo --dport {wg_p} -j DROP 2>/dev/null || iptables -I INPUT 1 -p udp ! -i lo --dport {wg_p} -j DROP >/dev/null 2>&1 || true\n\
-             iptables -C FORWARD -s {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -s {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
-             iptables -C FORWARD -d {cidr} -j ACCEPT 2>/dev/null || iptables -I FORWARD -d {cidr} -j ACCEPT >/dev/null 2>&1 || true\n\
-             iptables -t nat -C POSTROUTING -s {cidr} -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {cidr} -j MASQUERADE >/dev/null 2>&1 || true\n\
-             iptables -t nat -C PREROUTING -p udp --dport {ext_p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {ext_p} -j RETURN >/dev/null 2>&1 || true\n",
-            ext_p = ext_port,
-            wg_p = wg_port,
-            cidr = cidr
-        ));
-        if enigma_owns_hop {
-            for udp_p in collect_cfg_udp_ports(cfg) {
-                fw_rules.push_str(&format!(
-                    "iptables -t nat -C PREROUTING -p udp --dport {p} -j RETURN 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport {p} -j RETURN >/dev/null 2>&1 || true\n",
-                    p = udp_p
-                ));
-            }
-            fw_rules.push_str(&format!(
-                "if command -v ufw >/dev/null 2>&1; then ufw allow 20000:65000/udp >/dev/null 2>&1 || true; fi\n\
-                 if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=20000-65000/udp >/dev/null 2>&1 || true; fi\n\
-                 iptables -C INPUT -p udp --dport 20000:65000 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport 20000:65000 -j ACCEPT >/dev/null 2>&1 || true\n\
-                 iptables -t nat -C PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {ext_p} 2>/dev/null || iptables -t nat -A PREROUTING -p udp --dport 20000:65000 -j REDIRECT --to-ports {ext_p} >/dev/null 2>&1 || true\n",
-                ext_p = ext_port
-            ));
-        }
-        *cfg_dirty = true;
-        *enigma_need_daemon = true;
-    }
-
-    if *enigma_need_daemon {
-        let (has_bin, _) = run_remote_cmd(sess, "test -x /usr/local/bin/neuroveil-enigma-srv").await?;
-        if has_bin != 0 {
-            emit_log(app, "Компиляция шлюза Enigma v1 на VPS (C99)...");
-            let (eb_code, eb_out) = run_remote_cmd(sess, &build_enigma_binary_install_cmd()).await?;
-            if eb_code != 0 || !eb_out.contains("ENIGMA_BIN_OK") {
-                return Err(format!("Ошибка сборки шлюза Enigma v1 на VPS: {}", eb_out));
-            }
-        }
-        emit_log(
-            app,
-            &format!(
-                "В контейнере {} инициализирована Enigma v1 (UDP {} -> loopback {}).",
-                target.id, ext_port, wg_port
-            ),
-        );
-    }
-
-    Ok(())
-}
-
 fn extract_wg_ipv6_prefix(wg_ep: &serde_json::Value) -> Option<String> {
     wg_ep["address"].as_array()?.iter().find_map(|v| {
         let s = v.as_str()?;
@@ -6770,8 +6380,7 @@ rm -rf /tmp/sb-install
     let mut awg2_loaded = false;
     let mut wg_json_opt: Option<serde_json::Value> = None;
     let mut wg_loaded = false;
-    let mut enigma_json_opt: Option<serde_json::Value> = None;
-    let mut enigma_loaded = false;
+    let enigma_json_opt: Option<serde_json::Value> = None;
     let mut hydra_json_opt: Option<serde_json::Value> = None;
     let mut hydra_loaded = false;
     let mut veil_json_opt: Option<serde_json::Value> = None;
@@ -6785,8 +6394,7 @@ rm -rf /tmp/sb-install
     let mut awg_dirty = false;
     let mut awg2_dirty = false;
     let mut wg_dirty = false;
-    let mut enigma_dirty = false;
-    let mut enigma_need_daemon = false;
+    let enigma_dirty = false;
     let mut hydra_dirty = false;
     let mut hydra_need_daemon = false;
     let mut veil_dirty = false;
@@ -7318,170 +6926,6 @@ rm -rf /tmp/sb-install
             };
             hydra_prof.uri = build_profile_uri(&hydra_prof);
             created_profiles.push(hydra_prof);
-            continue;
-        }
-
-        if proto == "enigma" {
-            if let Err(err) = ensure_enigma_ready(
-                app,
-                &sess,
-                &target,
-                creds,
-                &mut cfg,
-                &mut enigma_json_opt,
-                &mut enigma_loaded,
-                &mut enigma_dirty,
-                &mut enigma_need_daemon,
-                &mut cfg_dirty,
-                &mut host_probe,
-                &mut extra_fw_rules,
-            )
-            .await
-            {
-                skipped_reasons.push(err);
-                continue;
-            }
-
-            let Some(enigma_json) = enigma_json_opt.as_mut() else {
-                skipped_reasons.push(format!("Не удалось инициализировать enigma.json в {}.", target.id));
-                continue;
-            };
-            let Some(wg_idx) = find_wg_endpoint_idx(&cfg, WgVariant::WireGuard, "enigma-in", 0) else {
-                skipped_reasons.push(format!("В контейнере {} не найден endpoint enigma-in.", target.id));
-                continue;
-            };
-            let Some(endpoints) = cfg["endpoints"].as_array_mut() else {
-                skipped_reasons.push("В конфиге отсутствует секция endpoints.".to_string());
-                continue;
-            };
-
-            let (dev_priv, dev_pub) = match generate_wg_keypair_remote(&sess).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    skipped_reasons.push(e);
-                    continue;
-                }
-            };
-
-            let wg_ep = &mut endpoints[wg_idx];
-            let subnet_prefix = wg_ep["address"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-                .and_then(|cidr| {
-                    let ip_part = cidr.split('/').next()?;
-                    let mut parts: Vec<&str> = ip_part.split('.').collect();
-                    if parts.len() == 4 {
-                        parts.pop();
-                        Some(format!("{}.", parts.join(".")))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| "10.8.7.".to_string());
-
-            let ext_port = enigma_json["external_port"].as_u64().unwrap_or(creds.enigma_port as u64) as u16;
-            let psk = enigma_json["preshared_key"].as_str().map(|s| s.to_string());
-            let kb_b64 = enigma_json["keybook_b64"].as_str().unwrap_or("").to_string();
-            let mimic = enigma_json["mimic"].as_str().unwrap_or("auto").to_string();
-            let hop_opt = enigma_json["hop_ports"]
-                .as_str()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            let Some(peers) = wg_ep["peers"].as_array_mut() else {
-                skipped_reasons.push(format!("В endpoint enigma-in контейнера {} отсутствует массив peers.", target.id));
-                continue;
-            };
-            let mut used_ips = HashSet::new();
-            for p in peers.iter() {
-                if let Some(arr) = p["allowed_ips"].as_array() {
-                    for a in arr {
-                        if let Some(s) = a.as_str() {
-                            used_ips.insert(s.to_string());
-                        }
-                    }
-                }
-            }
-            let mut chosen_octet = 2;
-            for octet in 2..=254 {
-                let candidate = format!("{}{}/32", subnet_prefix, octet);
-                if !used_ips.contains(&candidate) {
-                    chosen_octet = octet;
-                    break;
-                }
-            }
-            let peer_ip_32 = format!("{}{}/32", subnet_prefix, chosen_octet);
-            let peer_ip_24 = format!("{}{}/24", subnet_prefix, chosen_octet);
-
-            let mut new_peer = json!({
-                "public_key": dev_pub,
-                "allowed_ips": [peer_ip_32]
-            });
-            if let Some(ref p) = psk {
-                if !p.trim().is_empty() {
-                    new_peer["pre_shared_key"] = json!(p.trim());
-                }
-            }
-            peers.push(new_peer);
-            cfg_dirty = true;
-
-            if !enigma_json["devices"].is_array() {
-                enigma_json["devices"] = json!([]);
-            }
-            let dev_label = if unique_protos.len() > 1 {
-                format!("{} (Enigma)", clean_name)
-            } else {
-                clean_name.clone()
-            };
-            if let Some(devs) = enigma_json["devices"].as_array_mut() {
-                let mut dev_entry = json!({
-                    "name": dev_label,
-                    "protocol": "enigma",
-                    "client_private_key": dev_priv,
-                    "client_public_key": dev_pub,
-                    "ip": peer_ip_32,
-                    "mimic": mimic
-                });
-                if let Some(ref p) = psk {
-                    if !p.trim().is_empty() {
-                        dev_entry["preshared_key"] = json!(p.trim());
-                    }
-                }
-                devs.push(dev_entry);
-            }
-            if enigma_json["client_private_key"].as_str().unwrap_or("").trim().is_empty() {
-                enigma_json["client_private_key"] = json!(dev_priv);
-            }
-            if enigma_json["client_public_key"].as_str().unwrap_or("").trim().is_empty() {
-                enigma_json["client_public_key"] = json!(dev_pub);
-            }
-            enigma_dirty = true;
-
-            let server_pub = enigma_json["server_public_key"].as_str().unwrap_or("").to_string();
-            let mut enigma_prof = VpnProfile {
-                id: Uuid::new_v4().to_string(),
-                name: dev_label,
-                protocol: "enigma".to_string(),
-                server: connect_host.clone(),
-                port: ext_port,
-                password: dev_priv.clone(),
-                awg_private_key: Some(dev_priv),
-                awg_public_key: Some(server_pub),
-                awg_preshared_key: psk,
-                awg_local_address: Some(peer_ip_24),
-                awg_hop_ports: hop_opt.clone(),
-                hop_ports: hop_opt,
-                enigma_keybook: Some(kb_b64),
-                enigma_mimic: Some(mimic),
-                up_mbps: 100,
-                down_mbps: 100,
-                pinned_on_pc: Some(false),
-                container_id: Some(target.id.clone()),
-                ..Default::default()
-            };
-            enigma_prof.uri = build_profile_uri(&enigma_prof);
-            created_profiles.push(enigma_prof);
             continue;
         }
 
@@ -8329,7 +7773,7 @@ rm -rf /tmp/sb-install
         multi_dirty = true;
     }
 
-    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || enigma_need_daemon || hydra_dirty || hydra_need_daemon || veil_dirty || obscure_dirty || reality_dirty || multi_dirty || key_dates_dirty || !extra_fw_rules.is_empty() {
+    if cfg_dirty || awg_dirty || awg2_dirty || wg_dirty || enigma_dirty || hydra_dirty || hydra_need_daemon || veil_dirty || obscure_dirty || reality_dirty || multi_dirty || key_dates_dirty || !extra_fw_rules.is_empty() {
         let mut cmd_parts = Vec::new();
         if key_dates_dirty {
             cmd_parts.push(format!(
@@ -8501,26 +7945,6 @@ rm -rf /tmp/sb-install
                 "Ошибка перезапуска контейнера {} после добавления устройства: {}",
                 target.id, restart_out
             ));
-        }
-
-        if enigma_need_daemon {
-            if let Some(ref ej) = enigma_json_opt {
-                let ext_p = ej["external_port"].as_u64().unwrap_or(creds.enigma_port as u64) as u16;
-                let wg_p = ej["wg_port"].as_u64().unwrap_or(0) as u16;
-                if ext_p > 0 && wg_p > 0 {
-                    let e_cmd = build_enigma_service_start_cmd(&target.id, &target.cdir, ext_p, wg_p);
-                    let (ec, eo) = run_remote_cmd(&sess, &e_cmd).await?;
-                    if ec != 0 || !eo.contains("ENIGMA_ACTIVE") {
-                        let _ = sess
-                            .disconnect(russh::Disconnect::ByApplication, "err", "en")
-                            .await;
-                        return Err(format!(
-                            "Ошибка запуска шлюза Enigma v1 в контейнере {}: {}",
-                            target.id, eo
-                        ));
-                    }
-                }
-            }
         }
 
         if hydra_need_daemon {

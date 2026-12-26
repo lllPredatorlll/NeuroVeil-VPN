@@ -91,10 +91,10 @@ const TOUR_STEPS: TourStep[] = [
     target: "network-mode",
     titleRu: "Режим работы сети",
     descRu:
-      "На Windows доступны 3 режима: WinpkFilter (в VPN идут только выбранные программы, остальные работают напрямую в ядре), TUN (весь ПК) и лёгкий System Proxy.",
+      "На Windows доступны 3 режима: WinpkFilter (в VPN идут только выбранные программы, остальные работают напрямую в ядре), TUN (весь ПК) и лёгкий System Proxy. На Android используется встроенный системный VpnService с выбором приложений.",
     titleEn: "Network Operating Mode",
     descEn:
-      "On Windows choose between WinpkFilter (only selected apps enter VPN while games stay native), TUN (system-wide), or lightweight System Proxy.",
+      "On Windows choose between WinpkFilter (only selected apps enter VPN while games stay native), TUN (system-wide), or lightweight System Proxy. On Android, the native VpnService tunnel handles per-app routing.",
   },
   {
     id: "sidebar_tools",
@@ -294,7 +294,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
         onCloseRef.current(false);
       } else if (e.key === "ArrowRight" || e.key === "Enter") {
         e.preventDefault();
-        if (stepIndex < steps.length - 1) {
+        if (safeIndex < steps.length - 1) {
           setStepIndex((i) => Math.min(steps.length - 1, i + 1));
         } else {
           onCloseRef.current(true);

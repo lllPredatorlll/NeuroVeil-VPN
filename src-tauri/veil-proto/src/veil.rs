@@ -84,11 +84,13 @@ struct ActiveQuicSession {
     endpoint: Endpoint,
     udp_flows: UdpFlowMap,
     dgram_task: tokio::task::JoinHandle<()>,
+    uni_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for ActiveQuicSession {
     fn drop(&mut self) {
         self.dgram_task.abort();
+        self.uni_task.abort();
         self.conn.close(0u32.into(), b"shutdown");
         self.endpoint.close(0u32.into(), b"shutdown");
     }
@@ -273,6 +275,46 @@ impl VeilHybridTransport {
             }
         });
 
+        // Spawn server-initiated unidirectional QUIC stream reader for oversized (> MTU)
+        // return UDP packets from the remote server, keeping single-port Full Cone NAT intact.
+        let uni_conn = conn.clone();
+        let uni_flows = udp_flows.clone();
+        let uni_task = tokio::spawn(async move {
+            loop {
+                let mut recv_stream = match uni_conn.accept_uni().await {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let flows_c = uni_flows.clone();
+                tokio::spawn(async move {
+                    let Ok(Ok(Some((FRAME_DATA, open)))) =
+                        tokio::time::timeout(Duration::from_secs(10), read_frame_async(&mut recv_stream)).await
+                    else {
+                        return;
+                    };
+                    if open.len() < 2 || open[0] != VEIL_PROTO_VERSION || open[1] != CMD_UDP_RELAY {
+                        return;
+                    }
+                    while let Ok(Some((flags, data))) = read_frame_async(&mut recv_stream).await {
+                        if flags == FRAME_UDP && data.len() >= 6 {
+                            let flow_id = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                            if let Ok((src_target, udp_data)) = decode_udp_frame_payload(&data[4..]) {
+                                let tx_opt = flows_c
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&flow_id).cloned());
+                                if let Some(tx) = tx_opt {
+                                    let _ = tx.try_send((src_target, udp_data));
+                                }
+                            }
+                        } else if flags == FRAME_CLOSE {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
         push_log(
             &self.logs,
             format!(
@@ -289,6 +331,7 @@ impl VeilHybridTransport {
             endpoint,
             udp_flows,
             dgram_task,
+            uni_task,
         }))
     }
 
@@ -651,7 +694,18 @@ impl VeilHybridTransport {
                                     .unwrap_or_else(|_| Err(quinn::ConnectionError::TimedOut))
                             {
                                 let mut padder = SmartPadder::new(padding_enabled);
-                                let init = [VEIL_PROTO_VERSION, CMD_UDP_RELAY];
+                                // Include flow_id (4B BE) so server reuses the EXACT SAME UDP socket/port
+                                // as QUIC DATAGRAM packets for this flow (preserves single-port Full Cone NAT
+                                // for games/anti-cheats like DayZ & BattlEye when packets exceed QUIC MTU).
+                                let fid_be = flow_id.to_be_bytes();
+                                let init = [
+                                    VEIL_PROTO_VERSION,
+                                    CMD_UDP_RELAY,
+                                    fid_be[0],
+                                    fid_be[1],
+                                    fid_be[2],
+                                    fid_be[3],
+                                ];
                                 let ok_open = write_framed_async(&mut qs, &mut padder, FRAME_DATA, &init)
                                     .await
                                     .is_ok()

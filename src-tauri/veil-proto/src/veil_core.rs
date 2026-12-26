@@ -261,8 +261,45 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 // Per-Client PSK Store (Hot-Reloadable from veil.json / obscure.json)
 // ---------------------------------------------------------------------------
 
+fn unescape_json_str(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{0008}'),
+            Some('f') => out.push('\u{000C}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        out.push(ch);
+                    }
+                }
+            }
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
 /// Extracts per-client `"psk"` / `"token"` secrets from a JSON file (e.g. `veil.json` or
 /// `obscure.json`) without requiring `serde_json`, or from a plain one-secret-per-line file.
+/// When the root is a JSON object containing `"clients": [...]`, only entries inside `"clients"`
+/// are scanned so unrelated metadata fields are ignored.
 pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -282,7 +319,52 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
     };
 
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        let bytes = trimmed.as_bytes();
+        // If root is an object with a `"clients": [...]` array, restrict parsing strictly to that array slice.
+        let scan_slice = if trimmed.starts_with('{') {
+            if let Some(cpos) = trimmed.find("\"clients\"") {
+                let after = &trimmed[cpos + "\"clients\"".len()..];
+                if let Some(arr_open) = after.find('[') {
+                    let abytes = after.as_bytes();
+                    let mut depth = 0usize;
+                    let mut in_str = false;
+                    let mut esc = false;
+                    let mut arr_end = after.len();
+                    for (idx, &b) in abytes.iter().enumerate().skip(arr_open) {
+                        if in_str {
+                            if esc {
+                                esc = false;
+                            } else if b == b'\\' {
+                                esc = true;
+                            } else if b == b'"' {
+                                in_str = false;
+                            }
+                            continue;
+                        }
+                        if b == b'"' {
+                            in_str = true;
+                        } else if b == b'[' {
+                            depth += 1;
+                        } else if b == b']' {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                arr_end = idx + 1;
+                                break;
+                            }
+                        }
+                    }
+                    &after[arr_open..arr_end]
+                } else {
+                    ""
+                }
+            } else {
+                // Object without `"clients"` — do not blindly accept arbitrary `"token"`/`"psk"` keys
+                ""
+            }
+        } else {
+            trimmed
+        };
+
+        let bytes = scan_slice.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
         while i < len {
@@ -290,7 +372,6 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
                 i += 1;
                 continue;
             }
-            // Parse JSON string literal starting at i
             let start = i + 1;
             i += 1;
             let mut escaped = false;
@@ -308,13 +389,12 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
             if i >= len {
                 break;
             }
-            let key = &trimmed[start..i];
-            i += 1; // skip closing '"'
+            let key = unescape_json_str(&scan_slice[start..i]);
+            i += 1;
 
             if key != "psk" && key != "token" {
                 continue;
             }
-            // Skip whitespace and expect ':'
             let mut j = i;
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -344,8 +424,8 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
                 j += 1;
             }
             if j < len {
-                let val_str = &trimmed[val_start..j];
-                push_val(val_str);
+                let val_str = unescape_json_str(&scan_slice[val_start..j]);
+                push_val(&val_str);
                 i = j + 1;
             }
         }
