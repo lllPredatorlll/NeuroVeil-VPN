@@ -263,6 +263,47 @@ function serverSupportsAnyBuyProtocol(protocols?: string[]): boolean {
   return protocols.some((p) => normalizeBuyProtocolId(p) !== null);
 }
 
+const PENDING_PAYMENT_STORAGE_KEY = "nv_pending_payment_order_v1";
+
+interface SavedPendingPayment {
+  order: PremiumPaymentOrder;
+  devices: number;
+  locationLabel: string;
+  protocolsLabel: string;
+}
+
+function loadSavedPendingPayment(): SavedPendingPayment | null {
+  try {
+    const raw = window.localStorage.getItem(PENDING_PAYMENT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedPendingPayment;
+    if (!parsed?.order?.order_id || !parsed?.order?.order_secret || !parsed?.order?.pay_url) {
+      window.localStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+      return null;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.order.expires_at > 0 && nowSec > parsed.order.expires_at + 120) {
+      window.localStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function persistPendingPayment(data: SavedPendingPayment | null): void {
+  try {
+    if (!data) {
+      window.localStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(PENDING_PAYMENT_STORAGE_KEY, JSON.stringify(data));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   premium,
   isLightTheme,
@@ -277,10 +318,26 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  // Online payment (Lava.ru) state
+  // Online payment (Lava.ru) state — restored from localStorage if user closed popup or returned from bank app
+  const initialSavedPayment = useMemo(() => loadSavedPendingPayment(), []);
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
-  const [pendingOrder, setPendingOrder] = useState<PremiumPaymentOrder | null>(null);
+  const [pendingOrder, setPendingOrder] = useState<PremiumPaymentOrder | null>(
+    initialSavedPayment?.order || null
+  );
+  const [pendingMeta, setPendingMeta] = useState<{
+    devices: number;
+    locationLabel: string;
+    protocolsLabel: string;
+  } | null>(
+    initialSavedPayment
+      ? {
+          devices: initialSavedPayment.devices,
+          locationLabel: initialSavedPayment.locationLabel,
+          protocolsLabel: initialSavedPayment.protocolsLabel,
+        }
+      : null
+  );
   const [orderStatus, setOrderStatus] = useState<"pending" | "expired" | "failed">("pending");
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -484,29 +541,35 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
       });
       if (!buyPopupMountedRef.current) return;
       if (res.status === "paid") {
+        persistPendingPayment(null);
         if (res.premium) {
           onPremiumUpdated(res.premium);
         }
         setPaidKey(res.raw_sub_key || null);
         setPaidSummary({
           planName: order.plan_name || activeBuyPlan?.name || "Premium",
-          devices: selectedPlanDevices,
-          locationLabel: activeBuyLocation
-            ? `${countryCodeToFlag(activeBuyLocation.country_code)} ${activeBuyLocation.name}${
-                activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""
-              }`
-            : "",
-          protocolsLabel: effectiveSelectedProtocols
-            .map((p) => getCompactProtocolName(p))
-            .join(", "),
+          devices: pendingMeta?.devices || selectedPlanDevices,
+          locationLabel:
+            pendingMeta?.locationLabel ||
+            (activeBuyLocation
+              ? `${countryCodeToFlag(activeBuyLocation.country_code)} ${activeBuyLocation.name}${
+                  activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""
+                }`
+              : ""),
+          protocolsLabel:
+            pendingMeta?.protocolsLabel ||
+            effectiveSelectedProtocols.map((p) => getCompactProtocolName(p)).join(", "),
           amountRub: order.amount_rub,
         });
         setPendingOrder(null);
+        setPendingMeta(null);
         setPaymentError(null);
       } else if (res.status === "expired") {
+        persistPendingPayment(null);
         setOrderStatus("expired");
         setPaymentError("Срок действия счёта истёк. Создайте новый счёт для оплаты.");
       } else if (res.status === "failed") {
+        persistPendingPayment(null);
         setOrderStatus("failed");
         setPaymentError("Платёж отменён или отклонён. Вы можете создать новый счёт.");
       } else if (manual) {
@@ -528,6 +591,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
   useEffect(() => {
     if (!pendingOrder || orderStatus !== "pending") return;
+    // Check immediately when restored/mounted, then poll every 4 seconds
+    void checkPendingPayment(pendingOrder, false);
     const timer = window.setInterval(() => {
       void checkPendingPayment(pendingOrder, false);
     }, 4000);
@@ -549,6 +614,15 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         protocols: effectiveSelectedProtocols,
       });
       if (!buyPopupMountedRef.current) return;
+      const meta = {
+        devices: selectedPlanDevices,
+        locationLabel: `${countryCodeToFlag(activeBuyLocation.country_code)} ${activeBuyLocation.name}${
+          activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""
+        }`,
+        protocolsLabel: effectiveSelectedProtocols.map((p) => getCompactProtocolName(p)).join(", "),
+      };
+      persistPendingPayment({ order, ...meta });
+      setPendingMeta(meta);
       setPendingOrder(order);
       setOrderStatus("pending");
       setCopiedUrl(false);
@@ -741,15 +815,20 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-400">Тариф:</span>
               <span className="font-bold text-white">
-                {pendingOrder.plan_name} • {formatDevicesLabel(selectedPlanDevices)}
+                {pendingOrder.plan_name} •{" "}
+                {formatDevicesLabel(pendingMeta?.devices || selectedPlanDevices)}
               </span>
             </div>
-            {activeBuyLocation && (
+            {(pendingMeta?.locationLabel || activeBuyLocation) && (
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-400">Локация:</span>
                 <span className="font-semibold text-cyan-200 truncate">
-                  {countryCodeToFlag(activeBuyLocation.country_code)} {activeBuyLocation.name}
-                  {activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""}
+                  {pendingMeta?.locationLabel ||
+                    (activeBuyLocation
+                      ? `${countryCodeToFlag(activeBuyLocation.country_code)} ${activeBuyLocation.name}${
+                          activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""
+                        }`
+                      : "")}
                 </span>
               </div>
             )}
@@ -808,7 +887,9 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
             <button
               type="button"
               onClick={() => {
+                persistPendingPayment(null);
                 setPendingOrder(null);
+                setPendingMeta(null);
                 setOrderStatus("pending");
                 setPaymentError(null);
               }}
@@ -822,7 +903,9 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  persistPendingPayment(null);
                   setPendingOrder(null);
+                  setPendingMeta(null);
                   setOrderStatus("pending");
                   setPaymentError(null);
                 }}
