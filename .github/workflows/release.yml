@@ -247,6 +247,93 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Notify Discord release channel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          CURRENT_TAG: ${{ needs.build-veil-srv.outputs.tag }}
+          CURRENT_BUILD: ${{ needs.build-veil-srv.outputs.build }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK:-}" ]; then
+            echo "DISCORD_RELEASE_WEBHOOK secret is not set; skipping Discord notification."
+            exit 0
+          fi
+          gh api "repos/${REPO}/releases/tags/${CURRENT_TAG}" > release_meta.json
+          node - <<'EOF'
+          const fs = require("fs");
+          const rel = JSON.parse(fs.readFileSync("release_meta.json", "utf8"));
+          const tag = process.env.CURRENT_TAG || rel.tag_name || "";
+          const build = process.env.CURRENT_BUILD || "";
+          const htmlUrl = rel.html_url || `https://github.com/${process.env.REPO}/releases/tag/${tag}`;
+          const rawBody = String(rel.body || "");
+
+          // Extract the "Что нового в этом релизе" section cleanly (fallback to full body)
+          let notes = rawBody;
+          const m = rawBody.match(/####\s*Что нового[^\r\n]*\r?\n([\s\S]*?)(?=\r?\n####\s|$)/i);
+          if (m && m[1] && m[1].trim()) {
+            notes = m[1].trim();
+          }
+          if (notes.length > 3200) {
+            notes = notes.slice(0, 3190).trimEnd() + "\n…";
+          }
+
+          const fmtMb = (bytes) =>
+            typeof bytes === "number" && bytes > 0 ? ` (${(bytes / (1024 * 1024)).toFixed(1)} МБ)` : "";
+
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          const winSetup = assets.find((a) => /setup\.exe$/i.test(a.name || ""));
+          const winPortable = assets.find((a) => /^neuroveil\.exe$/i.test(a.name || ""));
+          const androidApk = assets.find((a) => /\.apk$/i.test(a.name || ""));
+
+          const dlLines = [];
+          if (winSetup) {
+            dlLines.push(`🪟 **[Windows Установщик (x64)](${winSetup.browser_download_url})**${fmtMb(winSetup.size)}`);
+          }
+          if (winPortable) {
+            dlLines.push(`📦 **[Windows Portable (NeuroVeil.exe)](${winPortable.browser_download_url})**${fmtMb(winPortable.size)}`);
+          }
+          if (androidApk) {
+            dlLines.push(`🤖 **[Android APK (ARM64)](${androidApk.browser_download_url})**${fmtMb(androidApk.size)}`);
+          }
+          dlLines.push(`🔗 [Открыть релиз на GitHub](${htmlUrl}) • [Сайт neuroveil.net](https://neuroveil.net)`);
+
+          const payload = {
+            username: "NeuroVeil Releases",
+            avatar_url: "https://neuroveil.net/assets/app-icon.png",
+            embeds: [
+              {
+                color: 0xf59e0b,
+                author: {
+                  name: "NeuroVeil VPN • Новое обновление",
+                  url: "https://neuroveil.net",
+                  icon_url: "https://neuroveil.net/assets/app-icon.png"
+                },
+                title: `🚀 Вышел NeuroVeil VPN ${tag}${build ? ` (Build ${build})` : ""}`,
+                url: htmlUrl,
+                description: notes || "Доступна новая версия клиента NeuroVeil VPN.",
+                fields: [
+                  {
+                    name: "📥 Скачать обновление",
+                    value: dlLines.join("\n"),
+                    inline: false
+                  }
+                ],
+                thumbnail: {
+                  url: "https://neuroveil.net/assets/app-icon.png"
+                },
+                footer: {
+                  text: "NeuroVeil VPN • MoDiE Software"
+                },
+                timestamp: new Date().toISOString()
+              }
+            ]
+          };
+          fs.writeFileSync("discord_payload.json", JSON.stringify(payload), "utf8");
+          EOF
+          curl -fsS -X POST -H "Content-Type: application/json" -d @discord_payload.json "$DISCORD_WEBHOOK" || echo "Discord webhook delivery warning (non-fatal)"
+
       - name: Cleanup old GitHub releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
