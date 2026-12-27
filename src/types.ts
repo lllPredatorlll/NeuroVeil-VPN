@@ -767,6 +767,8 @@ export interface PremiumPaymentStatusResult {
   order_id: string;
   premium?: PremiumSubscriptionState | null;
   raw_sub_key?: string | null;
+  customer_email?: string | null;
+  email_sent?: boolean | null;
   error?: string | null;
 }
 

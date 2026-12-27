@@ -4244,9 +4244,10 @@ fn hot_reload_or_restart_singbox(
 
     // Detect structural config changes that sing-box cannot reload via fsnotify alone
     let has_direct_override = |r: &RoutingConfig| -> bool {
-        r.split_tunneling
-            && (r.direct_domains.iter().any(|d| !d.trim().is_empty())
-                || r.direct_ips.iter().any(|ip| !ip.trim().is_empty()))
+        r.bypass_ru
+            || (r.split_tunneling
+                && (r.direct_domains.iter().any(|d| !d.trim().is_empty())
+                    || r.direct_ips.iter().any(|ip| !ip.trim().is_empty())))
     };
     let has_proxy_override = |r: &RoutingConfig| -> bool {
         r.split_tunneling
@@ -4264,6 +4265,7 @@ fn hot_reload_or_restart_singbox(
         || old_routing.local_mixed_port != routing_snapshot.local_mixed_port
         || old_routing.clash_api_port != routing_snapshot.clash_api_port
         || old_routing.bypass_lan != routing_snapshot.bypass_lan
+        || old_routing.bypass_ru != routing_snapshot.bypass_ru
         || old_routing.direct_ips != routing_snapshot.direct_ips
         || old_routing.split_tunneling != routing_snapshot.split_tunneling
         || old_routing.default_outbound != routing_snapshot.default_outbound
@@ -5432,6 +5434,57 @@ async fn apply_routing_preset(
     .map_err(|e| format!("Task join error: {}", e))??;
     let _ = app.emit("state-updated", ());
     Ok(res)
+}
+
+#[tauri::command]
+async fn update_ru_rulesets(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<String, String> {
+    use tauri::Emitter;
+    let msg = tauri::async_runtime::spawn_blocking(singbox::update_ru_rulesets_from_remote)
+        .await
+        .map_err(|e| format!("Task join error: {}", e))??;
+
+    // If VPN is currently running with bypass_ru active, reload sing-box so fresh .srs files take effect
+    let reload_ctx = {
+        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+        #[cfg(target_os = "android")]
+        let running = rt.android_connected || rt.android_connecting;
+        #[cfg(not(target_os = "android"))]
+        let running = is_vpn_running(&rt);
+        if running && rt.persistent.routing.bypass_ru {
+            let pid = rt
+                .active_profile_id
+                .clone()
+                .or_else(|| rt.persistent.selected_profile_id.clone());
+            let prof = pid.and_then(|id| {
+                rt.persistent
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .or_else(|| rt.persistent.premium.profiles.iter().find(|p| p.id == id))
+                    .cloned()
+            });
+            prof.map(|p| (p, rt.persistent.routing.clone()))
+        } else {
+            None
+        }
+    };
+
+    if let Some((prof, routing_snap)) = reload_ctx {
+        let mut fake_old = routing_snap.clone();
+        fake_old.bypass_ru = false; // Force structural reload of sing-box to re-read .srs from disk
+        let state_clone = state.inner().clone();
+        let log_line = msg.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            hot_reload_or_restart_singbox(&state_clone, &prof, &routing_snap, &fake_old, log_line)
+        })
+        .await;
+        let _ = app.emit("state-updated", ());
+    }
+
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -6905,6 +6958,36 @@ async fn scan_qr_code_and_import(
         let Some(qr_text) = scanned else {
             return Ok(Vec::new());
         };
+
+        // Check if the scanned QR code is a NeuroVeil Premium subscription key
+        // (`neuroveil-premium://NV-PREM-...` or raw `NV-PREM-...`)
+        let qr_trimmed = qr_text.trim();
+        let lower_qr = qr_trimmed.to_ascii_lowercase();
+        let premium_qr_key: Option<String> = if lower_qr.starts_with("neuroveil-premium://") {
+            let k = qr_trimmed["neuroveil-premium://".len()..]
+                .trim()
+                .trim_matches('/')
+                .to_uppercase();
+            if !k.is_empty() { Some(k) } else { None }
+        } else if qr_trimmed.to_uppercase().starts_with("NV-PREM-")
+            && !qr_trimmed.chars().any(|c| c.is_whitespace())
+        {
+            Some(qr_trimmed.to_uppercase())
+        } else {
+            None
+        };
+
+        if let Some(prem_key) = premium_qr_key {
+            let activated = premium_activate(app.clone(), None, prem_key, None, state).await?;
+            let _ = app.emit(
+                "premium-qr-activated",
+                serde_json::json!({
+                    "plan_name": activated.plan_name,
+                    "key_masked": activated.key_masked,
+                }),
+            );
+            return Ok(Vec::new());
+        }
 
         let mut imported = parse_multi_profiles_input(&qr_text).map_err(|err| {
             let preview: String = qr_text.chars().take(60).collect();
@@ -13465,21 +13548,73 @@ fn expire_active_trial_in_memory(rt: &mut RuntimeState) -> Option<AppHandle> {
     stop_app
 }
 
+fn compute_live_days_left(expires_ts: i64, now_ts: i64) -> u32 {
+    if expires_ts > now_ts {
+        ((expires_ts - now_ts + 86_399) / 86_400) as u32
+    } else {
+        0
+    }
+}
+
 fn build_redacted_premium_with_live_remaining(rt: &RuntimeState) -> PremiumSubscriptionState {
     let mut out = rt.persistent.premium.redacted_for_ui();
     if out.device_id.trim().is_empty() || out.device_id.starts_with("nvdev_") {
         out.device_id = compute_hardware_identity().0;
     }
-    if let Some(deadline) = rt.trial_monotonic_deadline {
-        let now_inst = Instant::now();
-        let rem = deadline.saturating_duration_since(now_inst).as_secs();
-        for entry in &mut out.subscriptions {
-            if entry.is_trial && entry.status == "active" {
+    let now_ts = chrono::Utc::now().timestamp();
+    let mono_trial_rem = rt
+        .trial_monotonic_deadline
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs());
+
+    for entry in &mut out.subscriptions {
+        if entry.status == "active" {
+            if entry.is_trial {
+                if let Some(rem) = mono_trial_rem {
+                    entry.remaining_sec = rem;
+                } else if entry.expires_ts > 0 {
+                    entry.remaining_sec = (entry.expires_ts - now_ts).max(0) as u64;
+                }
+                entry.days_left = if entry.expires_ts > 0 {
+                    compute_live_days_left(entry.expires_ts, now_ts)
+                } else if entry.remaining_sec > 0 {
+                    1
+                } else {
+                    0
+                };
+            } else if entry.expires_ts > 0 {
+                let rem = (entry.expires_ts - now_ts).max(0) as u64;
                 entry.remaining_sec = rem;
+                entry.days_left = compute_live_days_left(entry.expires_ts, now_ts);
+                if rem == 0 {
+                    entry.status = "expired".to_string();
+                }
             }
         }
-        if out.is_trial && out.status == "active" {
+    }
+
+    if let Some(best_active) = out
+        .subscriptions
+        .iter()
+        .filter(|e| e.status == "active")
+        .max_by_key(|e| (if !e.is_trial { 1u8 } else { 0u8 }, e.expires_ts))
+    {
+        out.status = "active".to_string();
+        out.expires_ts = best_active.expires_ts;
+        out.days_left = best_active.days_left;
+        out.remaining_sec = best_active.remaining_sec;
+        out.is_trial = best_active.is_trial;
+    } else if out.status == "active" {
+        if out.is_trial {
+            if let Some(rem) = mono_trial_rem {
+                out.remaining_sec = rem;
+            }
+        } else if out.expires_ts > 0 {
+            let rem = (out.expires_ts - now_ts).max(0) as u64;
             out.remaining_sec = rem;
+            out.days_left = compute_live_days_left(out.expires_ts, now_ts);
+            if rem == 0 {
+                out.status = "expired".to_string();
+            }
         }
     }
     out
@@ -14388,12 +14523,66 @@ async fn premium_order_and_activate(
 }
 
 #[tauri::command]
+fn premium_get_subscription_qr_uri(
+    subscription_id: Option<String>,
+    state: State<'_, SharedState>,
+) -> Result<String, String> {
+    let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+    let target_id = subscription_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let found_entry = if let Some(tid) = target_id {
+        rt.persistent
+            .premium
+            .subscriptions
+            .iter()
+            .find(|e| e.id == tid || e.key_masked == tid)
+    } else {
+        rt.persistent
+            .premium
+            .subscriptions
+            .iter()
+            .find(|e| !e.is_trial && e.status == "active" && !e.subscription_key.trim().is_empty())
+            .or_else(|| {
+                rt.persistent
+                    .premium
+                    .subscriptions
+                    .iter()
+                    .find(|e| !e.is_trial && !e.subscription_key.trim().is_empty())
+            })
+    };
+
+    let (raw_key, is_trial) = if let Some(e) = found_entry {
+        (e.subscription_key.trim().to_uppercase(), e.is_trial)
+    } else {
+        (
+            rt.persistent.premium.subscription_key.trim().to_uppercase(),
+            rt.persistent.premium.is_trial,
+        )
+    };
+
+    if is_trial || raw_key.starts_with("NV-FREE-") {
+        return Err(
+            "Пробная подписка привязана к одному устройству — QR-код доступен для платных подписок."
+                .to_string(),
+        );
+    }
+    if raw_key.is_empty() {
+        return Err("Ключ подписки не найден на этом устройстве.".to_string());
+    }
+    Ok(format!("neuroveil-premium://{}", raw_key))
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn premium_create_payment(
     api_url: Option<String>,
     plan_id: String,
     server_id: String,
     protocols: Vec<String>,
+    email: Option<String>,
     state: State<'_, SharedState>,
 ) -> Result<PremiumPaymentOrder, String> {
     let preferred_url = {
@@ -14440,10 +14629,16 @@ async fn premium_create_payment(
         rt.persistent.premium.device_id.clone()
     };
 
+    let clean_email = email
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
     let body = serde_json::json!({
         "plan_id": clean_plan_id,
         "server_id": clean_server_id,
         "protocols": clean_protocols,
+        "email": clean_email.unwrap_or_default(),
         "device_id": device_id,
         "device_name": dev_name,
         "platform": premium_client_platform_tag(),
@@ -14584,6 +14779,13 @@ async fn premium_check_payment(
             .map(|s| s.trim().to_uppercase())
             .filter(|s| !s.is_empty());
 
+        let customer_email = val
+            .get("customer_email")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let email_sent = val.get("email_sent").and_then(|v| v.as_bool());
+
         let redacted = {
             let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
             upsert_premium_subscription_from_payload(
@@ -14602,6 +14804,8 @@ async fn premium_check_payment(
             order_id: clean_order_id,
             premium: Some(redacted),
             raw_sub_key: raw_key,
+            customer_email,
+            email_sent,
             error: None,
         });
     }
@@ -14611,6 +14815,8 @@ async fn premium_check_payment(
         order_id: clean_order_id,
         premium: None,
         raw_sub_key: None,
+        customer_email: None,
+        email_sent: None,
         error: None,
     })
 }
@@ -15284,6 +15490,7 @@ pub fn run() {
             delete_routing_preset,
             apply_routing_preset,
             apply_routing_on_the_fly,
+            update_ru_rulesets,
             check_app_update,
             download_and_install_update,
             get_app_update_progress,
@@ -15303,6 +15510,7 @@ pub fn run() {
             premium_fetch_plans,
             premium_fetch_catalog,
             premium_order_and_activate,
+            premium_get_subscription_qr_uri,
             premium_create_payment,
             premium_check_payment,
             premium_check_trial_status,

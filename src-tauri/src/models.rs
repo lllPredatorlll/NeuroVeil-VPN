@@ -1787,6 +1787,10 @@ pub struct PremiumPaymentStatusResult {
     pub order_id: String,
     pub premium: Option<PremiumSubscriptionState>,
     pub raw_sub_key: Option<String>,
+    #[serde(default)]
+    pub customer_email: Option<String>,
+    #[serde(default)]
+    pub email_sent: Option<bool>,
     pub error: Option<String>,
 }
 

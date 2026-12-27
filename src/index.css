@@ -1700,7 +1700,7 @@ body[data-tour-active="true"] .animate-tab-enter {
 /* Sidebar edge pull-tab flag — matches sidebar surface seamlessly, expands rightward from divider */
 .nv-sidebar-flag {
   background-color: var(--bg-sidebar);
-  border-color: var(--color-accent-border);
+  border-color: var(--border-card);
   color: #a1a1aa;
   box-shadow: 3px 0 10px -6px rgba(0, 0, 0, 0.65);
 }
@@ -1726,7 +1726,7 @@ body[data-tour-active="true"] .animate-tab-enter {
 
 [data-theme-mode="light"] .nv-sidebar-flag {
   background-color: var(--bg-sidebar) !important;
-  border-color: var(--color-accent-border) !important;
+  border-color: var(--border-card) !important;
   color: #64748b !important;
   box-shadow: 3px 0 10px -6px rgba(15, 23, 42, 0.14) !important;
 }

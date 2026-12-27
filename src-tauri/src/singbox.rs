@@ -868,6 +868,125 @@ pub fn get_rules_direct_ip_path() -> PathBuf {
     get_app_data_dir().join("rules_direct_ip.json")
 }
 
+const EMBEDDED_GEOIP_RU_SRS: &[u8] = include_bytes!("../resources/rulesets/geoip-ru.srs");
+const EMBEDDED_GEOSITE_RU_SRS: &[u8] = include_bytes!("../resources/rulesets/geosite-ru.srs");
+
+pub fn get_geoip_ru_srs_path() -> PathBuf {
+    get_app_data_dir().join("geoip-ru.srs")
+}
+
+pub fn get_geosite_ru_srs_path() -> PathBuf {
+    get_app_data_dir().join("geosite-ru.srs")
+}
+
+pub fn is_valid_srs_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && bytes.len() <= 8 * 1024 * 1024 && &bytes[0..3] == b"SRS"
+}
+
+fn write_binary_atomic(path: &std::path::Path, data: &[u8], label: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("Не удалось создать временный {}: {}", label, e))?;
+        f.write_all(data)
+            .map_err(|e| format!("Не удалось записать {}: {}", label, e))?;
+        let _ = f.sync_all();
+    }
+    if let Err(e) = replace_file_atomic(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Не удалось атомарно сохранить {}: {}", label, e));
+    }
+    Ok(())
+}
+
+/// Ensures valid `geoip-ru.srs` and `geosite-ru.srs` binary rule-sets exist on disk.
+/// Extracts embedded copies on first launch (works 100% offline on Windows & Android).
+pub fn ensure_ru_rulesets_on_disk() -> Result<(PathBuf, PathBuf), String> {
+    let geoip_path = get_geoip_ru_srs_path();
+    let geosite_path = get_geosite_ru_srs_path();
+
+    let geoip_ok = std::fs::read(&geoip_path)
+        .map(|b| is_valid_srs_bytes(&b))
+        .unwrap_or(false);
+    if !geoip_ok {
+        write_binary_atomic(&geoip_path, EMBEDDED_GEOIP_RU_SRS, "geoip-ru.srs")?;
+    }
+
+    let geosite_ok = std::fs::read(&geosite_path)
+        .map(|b| is_valid_srs_bytes(&b))
+        .unwrap_or(false);
+    if !geosite_ok {
+        write_binary_atomic(&geosite_path, EMBEDDED_GEOSITE_RU_SRS, "geosite-ru.srs")?;
+    }
+
+    Ok((geoip_path, geosite_path))
+}
+
+/// Downloads fresh official `geoip-ru.srs` and `geosite-category-ru.srs` from GitHub SagerNet rule-sets.
+pub fn update_ru_rulesets_from_remote() -> Result<String, String> {
+    use std::io::Read;
+    let fetch_srs = |urls: &[&str], label: &str| -> Result<Vec<u8>, String> {
+        let mut last_err = String::new();
+        for url in urls {
+            let resp = ureq::get(url)
+                .set("User-Agent", "NeuroVeil-VPN")
+                .timeout(std::time::Duration::from_secs(15))
+                .call();
+            match resp {
+                Ok(r) if r.status() == 200 => {
+                    let mut buf = Vec::new();
+                    if r.into_reader()
+                        .take(8 * 1024 * 1024 + 1)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                        && is_valid_srs_bytes(&buf)
+                    {
+                        return Ok(buf);
+                    }
+                    last_err = format!("{}: некорректный формат SRS", label);
+                }
+                Ok(r) => {
+                    last_err = format!("{}: HTTP {}", label, r.status());
+                }
+                Err(e) => {
+                    last_err = format!("{}: {}", label, e);
+                }
+            }
+        }
+        Err(last_err)
+    };
+
+    let geoip_bytes = fetch_srs(
+        &[
+            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-ru.srs",
+            "https://cdn.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-ru.srs",
+        ],
+        "geoip-ru.srs",
+    )?;
+    let geosite_bytes = fetch_srs(
+        &[
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ru.srs",
+            "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ru.srs",
+        ],
+        "geosite-ru.srs",
+    )?;
+
+    let geoip_path = get_geoip_ru_srs_path();
+    let geosite_path = get_geosite_ru_srs_path();
+    write_binary_atomic(&geoip_path, &geoip_bytes, "geoip-ru.srs")?;
+    write_binary_atomic(&geosite_path, &geosite_bytes, "geosite-ru.srs")?;
+
+    Ok(format!(
+        "База РФ обновлена: geoip-ru ({} КБ) + geosite-ru ({} КБ)",
+        (geoip_bytes.len() + 512) / 1024,
+        (geosite_bytes.len() + 512) / 1024
+    ))
+}
+
 pub fn build_process_ruleset_content(processes: &[String], is_proxy: bool) -> Value {
     let mut rules: Vec<Value> = Vec::new();
     let outbound_tag = if is_proxy { "proxy" } else { "direct" };
@@ -1535,6 +1654,9 @@ pub fn generate_singbox_config_with_port(
 }
 
 pub fn desktop_routing_needs_sniff(routing: &RoutingConfig) -> bool {
+    if routing.bypass_ru {
+        return true;
+    }
     if !routing.split_tunneling {
         return false;
     }
@@ -2151,6 +2273,12 @@ pub fn generate_singbox_config_with_bridge(
         // to proxy_processes routes 100% of its traffic consistently instead of splitting .ru/.su domains direct
         // and raw server IPs through VPN.
         let _ = write_routing_rulesets(routing);
+        let ru_rulesets_paths = if routing.bypass_ru {
+            ensure_ru_rulesets_on_disk().ok()
+        } else {
+            None
+        };
+        let has_ru_bypass = ru_rulesets_paths.is_some();
         let direct_proc_path_str = get_rules_direct_proc_path().to_string_lossy().to_string();
         let proxy_proc_path_str = get_rules_proxy_proc_path().to_string_lossy().to_string();
         let proxy_proc_ip_path_str = get_rules_proxy_proc_ip_path().to_string_lossy().to_string();
@@ -2171,12 +2299,12 @@ pub fn generate_singbox_config_with_bridge(
             routing.mode != "winpkfilter" && routing.split_tunneling && final_target == "proxy";
 
         // Fast-path process rules when no conflicting domain/IP override exists;
-        // when the user configured exceptions (e.g. `.ru` direct inside proxied `chrome.exe`,
+        // when the user configured exceptions (e.g. `.ru` direct or `bypass_ru` inside proxied `chrome.exe`,
         // or `youtube.com` proxy inside direct `chrome.exe`), evaluate sniff + domain/IP rules
         // BEFORE the opposite process rule so exceptions always work as expected!
         let defer_direct_proc_for_proxy_override = all_vpn_mode && has_proxy_domain_or_ip;
         let defer_proxy_proc_for_direct_override =
-            (whitelist_mode || routing.mode == "winpkfilter") && has_direct_domain_or_ip;
+            (whitelist_mode || routing.mode == "winpkfilter") && (has_direct_domain_or_ip || has_ru_bypass);
 
         if !defer_direct_proc_for_proxy_override {
             route_rules.push(json!({
@@ -2273,9 +2401,27 @@ pub fn generate_singbox_config_with_bridge(
                 "rule_set": "direct-ip-rules",
                 "outbound": "direct"
             }));
+            if has_ru_bypass {
+                route_rules.push(json!({
+                    "rule_set": "geosite-ru",
+                    "outbound": "direct"
+                }));
+                if routing.mode == "system_proxy" {
+                    route_rules.push(json!({
+                        "inbound": ["mixed-in"],
+                        "action": "resolve",
+                        "strategy": if routing.block_ipv6 && !outer_is_ipv6 { "ipv4_only" } else { "prefer_ipv4" }
+                    }));
+                }
+                route_rules.push(json!({
+                    "rule_set": "geoip-ru",
+                    "outbound": "direct"
+                }));
+            }
         } else {
             // In "Only selected via VPN (+ Direct exceptions)" & WinpkFilter:
-            // explicit direct domain/IP exceptions run BEFORE proxy process/domain rules
+            // explicit direct domain/IP exceptions and explicit force-VPN domain/IP overrides run BEFORE
+            // automatic RU bypass (`geosite-ru` + `geoip-ru`), which runs BEFORE proxied-app catch-all.
             route_rules.push(json!({
                 "rule_set": "direct-rules",
                 "outbound": "direct"
@@ -2284,6 +2430,31 @@ pub fn generate_singbox_config_with_bridge(
                 "rule_set": "direct-ip-rules",
                 "outbound": "direct"
             }));
+            route_rules.push(json!({
+                "rule_set": "proxy-rules",
+                "outbound": "proxy"
+            }));
+            route_rules.push(json!({
+                "rule_set": "proxy-ip-rules",
+                "outbound": "proxy"
+            }));
+            if has_ru_bypass {
+                route_rules.push(json!({
+                    "rule_set": "geosite-ru",
+                    "outbound": "direct"
+                }));
+                if routing.mode == "system_proxy" {
+                    route_rules.push(json!({
+                        "inbound": ["mixed-in"],
+                        "action": "resolve",
+                        "strategy": if routing.block_ipv6 && !outer_is_ipv6 { "ipv4_only" } else { "prefer_ipv4" }
+                    }));
+                }
+                route_rules.push(json!({
+                    "rule_set": "geoip-ru",
+                    "outbound": "direct"
+                }));
+            }
             if defer_proxy_proc_for_direct_override {
                 route_rules.push(json!({
                     "rule_set": "proxy-proc-rules",
@@ -2294,17 +2465,9 @@ pub fn generate_singbox_config_with_bridge(
                     "outbound": "proxy"
                 }));
             }
-            route_rules.push(json!({
-                "rule_set": "proxy-rules",
-                "outbound": "proxy"
-            }));
-            route_rules.push(json!({
-                "rule_set": "proxy-ip-rules",
-                "outbound": "proxy"
-            }));
         }
 
-        // DNS rules reference ONLY the IP-free rulesets (never *-ip-rules), preventing sing-box 1.14
+        // DNS rules reference ONLY the IP-free rulesets (never *-ip-rules or geoip-ru), preventing sing-box 1.14
         // from activating legacy address filtering and rejecting unrelated DNS responses.
         if all_vpn_mode {
             dns_rules.push(json!({
@@ -2319,6 +2482,12 @@ pub fn generate_singbox_config_with_bridge(
                 "rule_set": "direct-rules",
                 "server": "dns-direct"
             }));
+            if has_ru_bypass {
+                dns_rules.push(json!({
+                    "rule_set": "geosite-ru",
+                    "server": "dns-direct"
+                }));
+            }
             dns_rules.push(json!({
                 "rule_set": "proxy-proc-rules",
                 "server": "dns-remote"
@@ -2333,11 +2502,17 @@ pub fn generate_singbox_config_with_bridge(
                 "server": "dns-direct"
             }));
             dns_rules.push(json!({
-                "rule_set": "proxy-proc-rules",
+                "rule_set": "proxy-rules",
                 "server": "dns-remote"
             }));
+            if has_ru_bypass {
+                dns_rules.push(json!({
+                    "rule_set": "geosite-ru",
+                    "server": "dns-direct"
+                }));
+            }
             dns_rules.push(json!({
-                "rule_set": "proxy-rules",
+                "rule_set": "proxy-proc-rules",
                 "server": "dns-remote"
             }));
         }
@@ -2349,53 +2524,65 @@ pub fn generate_singbox_config_with_bridge(
             "default": final_target
         }));
 
-        route_obj.insert(
-            "rule_set".to_string(),
-            json!([
-                {
-                    "tag": "direct-proc-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": direct_proc_path_str
-                },
-                {
-                    "tag": "proxy-proc-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": proxy_proc_path_str
-                },
-                {
-                    "tag": "proxy-proc-ip-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": proxy_proc_ip_path_str
-                },
-                {
-                    "tag": "direct-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": direct_path_str
-                },
-                {
-                    "tag": "direct-ip-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": direct_ip_path_str
-                },
-                {
-                    "tag": "proxy-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": proxy_path_str
-                },
-                {
-                    "tag": "proxy-ip-rules",
-                    "type": "local",
-                    "format": "source",
-                    "path": proxy_ip_path_str
-                }
-            ]),
-        );
+        let mut desktop_rule_sets = vec![
+            json!({
+                "tag": "direct-proc-rules",
+                "type": "local",
+                "format": "source",
+                "path": direct_proc_path_str
+            }),
+            json!({
+                "tag": "proxy-proc-rules",
+                "type": "local",
+                "format": "source",
+                "path": proxy_proc_path_str
+            }),
+            json!({
+                "tag": "proxy-proc-ip-rules",
+                "type": "local",
+                "format": "source",
+                "path": proxy_proc_ip_path_str
+            }),
+            json!({
+                "tag": "direct-rules",
+                "type": "local",
+                "format": "source",
+                "path": direct_path_str
+            }),
+            json!({
+                "tag": "direct-ip-rules",
+                "type": "local",
+                "format": "source",
+                "path": direct_ip_path_str
+            }),
+            json!({
+                "tag": "proxy-rules",
+                "type": "local",
+                "format": "source",
+                "path": proxy_path_str
+            }),
+            json!({
+                "tag": "proxy-ip-rules",
+                "type": "local",
+                "format": "source",
+                "path": proxy_ip_path_str
+            }),
+        ];
+        if let Some((geoip_path, geosite_path)) = ru_rulesets_paths {
+            desktop_rule_sets.push(json!({
+                "tag": "geosite-ru",
+                "type": "local",
+                "format": "binary",
+                "path": geosite_path.to_string_lossy().to_string()
+            }));
+            desktop_rule_sets.push(json!({
+                "tag": "geoip-ru",
+                "type": "local",
+                "format": "binary",
+                "path": geoip_path.to_string_lossy().to_string()
+            }));
+        }
+        route_obj.insert("rule_set".to_string(), json!(desktop_rule_sets));
         route_obj.insert("rules".to_string(), json!(route_rules));
         route_obj.insert("final".to_string(), json!("default-outbound"));
         route_obj.insert("auto_detect_interface".to_string(), json!(true));
@@ -2613,9 +2800,57 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             }
         }
 
+        let android_ru_rulesets = if routing.bypass_ru {
+            ensure_ru_rulesets_on_disk().ok()
+        } else {
+            None
+        };
+
+        if let Some((ref _geoip_path, ref _geosite_path)) = android_ru_rulesets {
+            if let Some(dns_rules) = obj
+                .get_mut("dns")
+                .and_then(|d| d.get_mut("rules"))
+                .and_then(|r| r.as_array_mut())
+            {
+                // Route Russian domains to local Android DNS (after explicit proxy_domains if any,
+                // before package_name -> dns-remote catch-all)
+                let insert_pos = dns_rules
+                    .iter()
+                    .position(|r| r.get("package_name").is_some() && r.get("server").and_then(|v| v.as_str()) == Some("dns-remote"))
+                    .unwrap_or(dns_rules.len());
+                dns_rules.insert(
+                    insert_pos,
+                    json!({
+                        "rule_set": "geosite-ru",
+                        "server": "dns-direct"
+                    }),
+                );
+            }
+        }
+
         if let Some(route) = obj.get_mut("route").and_then(|v| v.as_object_mut()) {
             route.insert("override_android_vpn".to_string(), json!(true));
             route.insert("auto_detect_interface".to_string(), json!(true));
+
+            if let Some((ref geoip_path, ref geosite_path)) = android_ru_rulesets {
+                route.insert(
+                    "rule_set".to_string(),
+                    json!([
+                        {
+                            "tag": "geosite-ru",
+                            "type": "local",
+                            "format": "binary",
+                            "path": geosite_path.to_string_lossy().to_string()
+                        },
+                        {
+                            "tag": "geoip-ru",
+                            "type": "local",
+                            "format": "binary",
+                            "path": geoip_path.to_string_lossy().to_string()
+                        }
+                    ]),
+                );
+            }
 
             if let Some(rules) = route.get_mut("rules").and_then(|v| v.as_array_mut()) {
                 // Dedicated local SOCKS/HTTP mixed inbound always routes via proxy for in-app speedtest/tunnel fallback
@@ -2627,7 +2862,7 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                     }),
                 );
 
-                // Place package_name rules right after protocol/hijack-dns/sniff so they take precedence over domain rules
+                // Place direct package_name rules right after protocol/hijack-dns/sniff
                 let pkg_insert_idx = rules
                     .iter()
                     .position(|r| r.get("protocol").and_then(|p| p.as_str()) == Some("dns"))
@@ -2643,14 +2878,27 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                         }),
                     );
                 }
+
+                // Append automatic RU bypass (`geosite-ru` + `geoip-ru`) AFTER explicit proxy/direct
+                // domain & IP rules so user overrides keep priority, and BEFORE proxied-app catch-all.
+                if android_ru_rulesets.is_some() {
+                    rules.push(json!({
+                        "rule_set": "geosite-ru",
+                        "outbound": "direct"
+                    }));
+                    rules.push(json!({
+                        "rule_set": "geoip-ru",
+                        "outbound": "direct"
+                    }));
+                }
+
                 if android_whitelist_hybrid {
-                    rules.insert(
-                        pkg_insert_idx.min(rules.len()),
-                        json!({
-                            "package_name": proxy_pkgs.clone(),
-                            "outbound": "proxy"
-                        }),
-                    );
+                    // Place proxy_pkgs after explicit direct/proxy domain & RU-bypass rules so
+                    // Russian sites inside a proxied browser still bypass VPN cleanly.
+                    rules.push(json!({
+                        "package_name": proxy_pkgs.clone(),
+                        "outbound": "proxy"
+                    }));
                 }
             }
         }
@@ -7470,15 +7718,18 @@ PersistentKeepalive = 25
                     .iter()
                     .find(|e| e.get("tag").and_then(|v| v.as_str()) == Some(rs_tag))
                     .expect("DNS rule_set tag must be declared in route.rule_set");
-                let path = rs_entry["path"].as_str().unwrap();
-                let raw = std::fs::read_to_string(path).unwrap();
-                assert!(
-                    !raw.contains("\"ip_cidr\""),
-                    "DNS-referenced ruleset {} ({}) must not contain ip_cidr:\n{}",
-                    rs_tag,
-                    path,
-                    raw
-                );
+                assert_ne!(rs_tag, "geoip-ru", "geoip-ru must never be used in dns.rules");
+                if rs_entry.get("format").and_then(|v| v.as_str()) != Some("binary") {
+                    let path = rs_entry["path"].as_str().unwrap();
+                    let raw = std::fs::read_to_string(path).unwrap();
+                    assert!(
+                        !raw.contains("\"ip_cidr\""),
+                        "DNS-referenced ruleset {} ({}) must not contain ip_cidr:\n{}",
+                        rs_tag,
+                        path,
+                        raw
+                    );
+                }
             }
         }
 

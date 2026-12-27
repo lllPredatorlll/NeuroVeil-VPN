@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import QRCode from "qrcode";
 import {
   Activity,
   AlertTriangle,
@@ -14,12 +15,15 @@ import {
   Key,
   Lock,
   LogOut,
+  Mail,
   Plus,
   Power,
+  QrCode,
   RefreshCw,
   Server,
   ShieldCheck,
   Sparkles,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -160,10 +164,12 @@ interface PremiumTabProps {
   status: VpnStatus;
   routing: RoutingConfig;
   isLightTheme: boolean;
+  isMobilePlatform?: boolean;
   onPremiumUpdated: (next: PremiumSubscriptionState) => void;
   onStatusUpdated: (next: VpnStatus) => void;
   onDisconnect: () => Promise<void>;
   onOpenBuyModal: () => void;
+  onScanQr?: () => void;
   showNotice: (type: "success" | "error" | "info", text: string) => void;
 }
 
@@ -270,6 +276,7 @@ interface SavedPendingPayment {
   devices: number;
   locationLabel: string;
   protocolsLabel: string;
+  email?: string;
 }
 
 function loadSavedPendingPayment(): SavedPendingPayment | null {
@@ -320,6 +327,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
   // Online payment (Lava.ru) state — restored from localStorage if user closed popup or returned from bank app
   const initialSavedPayment = useMemo(() => loadSavedPendingPayment(), []);
+  const [customerEmail, setCustomerEmail] = useState<string>(initialSavedPayment?.email || "");
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [pendingOrder, setPendingOrder] = useState<PremiumPaymentOrder | null>(
@@ -329,12 +337,14 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     devices: number;
     locationLabel: string;
     protocolsLabel: string;
+    email?: string;
   } | null>(
     initialSavedPayment
       ? {
           devices: initialSavedPayment.devices,
           locationLabel: initialSavedPayment.locationLabel,
           protocolsLabel: initialSavedPayment.protocolsLabel,
+          email: initialSavedPayment.email,
         }
       : null
   );
@@ -342,6 +352,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [paidKey, setPaidKey] = useState<string | null>(null);
+  const [paidQrDataUrl, setPaidQrDataUrl] = useState<string>("");
   const [copiedPaidKey, setCopiedPaidKey] = useState(false);
   const [paidSummary, setPaidSummary] = useState<{
     planName: string;
@@ -349,8 +360,33 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     locationLabel: string;
     protocolsLabel: string;
     amountRub: number;
+    email?: string;
+    emailSent?: boolean;
   } | null>(null);
   const checkingPaymentRef = useRef(false);
+
+  useEffect(() => {
+    if (!paidKey) {
+      setPaidQrDataUrl("");
+      return;
+    }
+    let cancelled = false;
+    const uri = `neuroveil-premium://${paidKey}`;
+    QRCode.toDataURL(uri, {
+      width: 220,
+      margin: 2,
+      color: { dark: "#0f172a", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (!cancelled) setPaidQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setPaidQrDataUrl("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paidKey]);
 
   const syncedPlans: PremiumPlan[] = useMemo(() => {
     if (premium.plans && premium.plans.length > 0) {
@@ -560,6 +596,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
             pendingMeta?.protocolsLabel ||
             effectiveSelectedProtocols.map((p) => getCompactProtocolName(p)).join(", "),
           amountRub: order.amount_rub,
+          email: (res.customer_email || pendingMeta?.email || customerEmail.trim() || "").trim() || undefined,
+          emailSent: Boolean(res.email_sent),
         });
         setPendingOrder(null);
         setPendingMeta(null);
@@ -604,6 +642,11 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
   const handleStartPayment = async () => {
     if (!activeBuyPlan || !activeBuyLocation || effectiveSelectedProtocols.length === 0) return;
+    const trimmedEmail = customerEmail.trim().toLowerCase();
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmedEmail)) {
+      setPaymentError("Укажите корректный адрес электронной почты (например, name@example.com)");
+      return;
+    }
     setCreatingOrder(true);
     setPaymentError(null);
     try {
@@ -612,6 +655,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         planId: activeBuyPlan.id,
         serverId: activeBuyLocation.id,
         protocols: effectiveSelectedProtocols,
+        email: trimmedEmail || null,
       });
       if (!buyPopupMountedRef.current) return;
       const meta = {
@@ -620,6 +664,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""
         }`,
         protocolsLabel: effectiveSelectedProtocols.map((p) => getCompactProtocolName(p)).join(", "),
+        email: trimmedEmail || undefined,
       };
       persistPendingPayment({ order, ...meta });
       setPendingMeta(meta);
@@ -726,10 +771,41 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               <div className="p-2.5 rounded-xl bg-black/30 border border-white/10 font-mono text-[12px] font-bold text-emerald-300 text-center tracking-wider select-all break-all">
                 {paidKey}
               </div>
+              {paidQrDataUrl && (
+                <div className="pt-1 flex flex-col items-center gap-2">
+                  <div className="p-2.5 rounded-xl bg-white shadow-md">
+                    <img
+                      src={paidQrDataUrl}
+                      alt="QR-код подписки NeuroVeil Premium"
+                      className="w-40 h-40 block"
+                    />
+                  </div>
+                  <div className="text-[10px] text-slate-400 text-center leading-snug">
+                    Отсканируйте QR-код на смартфоне или другом устройстве для быстрого подключения
+                  </div>
+                </div>
+              )}
               <div className="text-[10.5px] text-slate-400 leading-snug">
                 Сохраните этот ключ — с его помощью вы сможете активировать подписку на других
                 ваших устройствах (в пределах лимита тарифа) или восстановить доступ.
               </div>
+            </div>
+          )}
+
+          {paidSummary.email && (
+            <div className="p-2.5 px-3 rounded-xl bg-cyan-500/10 border border-cyan-400/30 flex items-start gap-2 text-[11px] text-cyan-200 leading-snug">
+              <Mail className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
+              <span>
+                {paidSummary.emailSent ? (
+                  <>
+                    Дубликат ключа подписки отправлен на <b>{paidSummary.email}</b>.
+                  </>
+                ) : (
+                  <>
+                    Почта <b>{paidSummary.email}</b> привязана к заказу для дубликата ключа.
+                  </>
+                )}
+              </span>
             </div>
           )}
 
@@ -801,7 +877,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
             <div className="text-[11px] text-slate-300 leading-relaxed">
               {isTerminal
                 ? "Срок действия счёта истёк или платёж был отменён. Вы можете вернуться и оформить новый счёт."
-                : "Завершите оплату на странице Lava в браузере (СБП, банковская карта РФ и другие методы). Как только оплата пройдёт, подписка активируется здесь автоматически."}
+                : "Завершите оплату на странице Lava в браузере. На данный момент доступна оплата через кошелёк Lava — СБП и банковские карты скоро появятся. После оплаты подписка активируется автоматически."}
             </div>
           </div>
 
@@ -836,6 +912,12 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               <span className="text-slate-400">Номер заказа:</span>
               <span className="font-mono text-[10.5px] text-slate-300">{pendingOrder.order_id}</span>
             </div>
+            {pendingMeta?.email && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">Почта (дубликат):</span>
+                <span className="font-semibold text-cyan-200 truncate">{pendingMeta.email}</span>
+              </div>
+            )}
           </div>
 
           {!isTerminal && (
@@ -884,21 +966,6 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
         <div className="px-4 py-3 border-t border-white/10 space-y-2 shrink-0">
           {isTerminal ? (
-            <button
-              type="button"
-              onClick={() => {
-                persistPendingPayment(null);
-                setPendingOrder(null);
-                setPendingMeta(null);
-                setOrderStatus("pending");
-                setPaymentError(null);
-              }}
-              className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 hover:brightness-110 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Создать новый счёт</span>
-            </button>
-          ) : (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -908,22 +975,69 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                   setPendingMeta(null);
                   setOrderStatus("pending");
                   setPaymentError(null);
+                  onClose();
                 }}
-                className="px-3.5 py-2.5 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 cursor-pointer flex items-center gap-1"
+                className="px-3.5 py-2.5 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 cursor-pointer"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Назад</span>
+                Отмена
               </button>
               <button
                 type="button"
-                disabled={checkingPayment}
-                onClick={() => void checkPendingPayment(pendingOrder, true)}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:brightness-110 disabled:opacity-60 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
+                onClick={() => {
+                  persistPendingPayment(null);
+                  setPendingOrder(null);
+                  setPendingMeta(null);
+                  setOrderStatus("pending");
+                  setPaymentError(null);
+                }}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 hover:brightness-110 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin" : ""}`} />
-                <span>{checkingPayment ? "Проверяем..." : "Я оплатил — проверить"}</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Создать новый счёт</span>
               </button>
             </div>
+          ) : (
+            <>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    persistPendingPayment(null);
+                    setPendingOrder(null);
+                    setPendingMeta(null);
+                    setOrderStatus("pending");
+                    setPaymentError(null);
+                    onClose();
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={checkingPayment}
+                  onClick={() => void checkPendingPayment(pendingOrder, true)}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 hover:brightness-110 disabled:opacity-60 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin" : ""}`} />
+                  <span>{checkingPayment ? "Проверяем..." : "Я оплатил — проверить"}</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  persistPendingPayment(null);
+                  setPendingOrder(null);
+                  setPendingMeta(null);
+                  setOrderStatus("pending");
+                  setPaymentError(null);
+                }}
+                className="w-full py-1 text-[11px] font-medium text-slate-400 hover:text-slate-200 flex items-center justify-center gap-1 cursor-pointer transition"
+              >
+                <ArrowLeft className="w-3 h-3" />
+                <span>Изменить тариф или локацию</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -947,6 +1061,21 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               <b className="text-emerald-300">Veil Hybrid / Obscure</b>
             </div>
           </div>
+        </div>
+
+        {/* Payment Methods Notice */}
+        <div
+          className={`p-2.5 px-3 rounded-xl border flex items-start gap-2 text-[11px] leading-snug ${
+            isLightTheme
+              ? "bg-amber-500/12 border-amber-500/35 text-amber-950"
+              : "bg-amber-500/10 border-amber-400/30 text-amber-200"
+          }`}
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            На данный момент доступна оплата через <b>Lava</b>. Оплата по <b>СБП</b> и{" "}
+            <b>банковским картам</b> скоро появится.
+          </span>
         </div>
 
         {/* 1. Tariff selection + Dynamic Device Tier Switcher */}
@@ -1245,6 +1374,36 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
           </div>
         </div>
 
+        {/* 4. Customer Email for duplicate subscription key */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="nv-premium-buy-email"
+              className="text-[11px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>4. Электронная почта</span>
+            </label>
+            <span className="text-[10px] text-slate-400 font-medium">для дубликата ключа</span>
+          </div>
+          <input
+            id="nv-premium-buy-email"
+            type="email"
+            value={customerEmail}
+            onChange={(e) => {
+              setCustomerEmail(e.target.value);
+              if (paymentError) setPaymentError(null);
+            }}
+            placeholder="name@example.com"
+            autoComplete="email"
+            className="w-full px-3 py-2.5 rounded-xl nv-stats-strip border border-white/10 focus:border-cyan-400/60 text-xs text-white placeholder-slate-500 focus:outline-none select-text transition"
+          />
+          <div className="text-[10.5px] text-slate-400 leading-snug">
+            После оплаты на эту почту автоматически придёт копия ключа подписки, чтобы вы могли
+            легко перенести её на другие устройства.
+          </div>
+        </div>
+
         {/* Order Summary */}
         <div className="p-3 rounded-xl nv-stats-strip space-y-1.5 text-[11px]">
           <div className="flex items-center justify-between gap-2">
@@ -1274,6 +1433,12 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                 {countryCodeToFlag(activeBuyLocation.country_code)} {activeBuyLocation.name}
                 {activeBuyLocation.city ? ` • ${activeBuyLocation.city}` : ""}
               </span>
+            </div>
+          )}
+          {customerEmail.trim() && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Почта (дубликат):</span>
+              <span className="font-semibold text-cyan-200 truncate">{customerEmail.trim()}</span>
             </div>
           )}
         </div>
@@ -1333,7 +1498,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         </div>
         <div className="text-center text-[10px] font-medium text-slate-400">
           {paymentsAvailable
-            ? "Откроется безопасная страница оплаты Lava (СБП, карты РФ). Активация автоматическая."
+            ? "Сейчас доступна оплата через Lava (СБП и банковские карты скоро). Активация автоматическая."
             : "Платёжный шлюз ещё настраивается на сервере — скоро оплата станет доступна."}
         </div>
       </div>
@@ -1356,10 +1521,12 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   status,
   routing,
   isLightTheme,
+  isMobilePlatform = false,
   onPremiumUpdated,
   onStatusUpdated,
   onDisconnect,
   onOpenBuyModal,
+  onScanQr,
   showNotice,
 }) => {
   const [keyInput, setKeyInput] = useState("");
@@ -1370,12 +1537,49 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   const [busySubId, setBusySubId] = useState<string | null>(null);
   const [connectingProfileId, setConnectingProfileId] = useState<string | null>(null);
   const [copiedClientIdFor, setCopiedClientIdFor] = useState<string | null>(null);
+  const [qrBusySubId, setQrBusySubId] = useState<string | null>(null);
+  const [qrModalSub, setQrModalSub] = useState<{
+    planName: string;
+    keyMasked: string;
+    devicesLabel: string;
+    qrDataUrl: string;
+  } | null>(null);
   const [selectedProtoFilter, setSelectedProtoFilter] = useState<string>("all");
   const [selectedServerProtoMap, setSelectedServerProtoMap] = useState<Record<string, string>>({});
+  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
 
   const isActive = premium.status === "active";
 
-  // Silently sync latest tariff cards, announcement & anti-reinstall Free Trial status sequentially
+  const computeLiveDaysLeft = (expiresTs: number | undefined, fallbackDays: number): number => {
+    if (expiresTs && expiresTs > 0) {
+      return expiresTs > nowSec
+        ? Math.max(0, Math.floor((expiresTs - nowSec + 86399) / 86400))
+        : 0;
+    }
+    return fallbackDays || 0;
+  };
+
+  useEffect(() => {
+    const tick = () => setNowSec(Math.floor(Date.now() / 1000));
+    const timer = window.setInterval(tick, 60_000);
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, []);
+
+  const handleOpenBuyWithNotice = () => {
+    showNotice(
+      "info",
+      "На данный момент доступна оплата через Lava. СБП и банковские карты скоро появятся."
+    );
+    onOpenBuyModal();
+  };
+
+  // Silently sync latest tariff cards, active subscriptions & anti-reinstall Free Trial status sequentially
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -1393,6 +1597,21 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
         if (!cancelled) onPremiumUpdated(freshTrial);
       } catch {
         // ignore offline trial status check
+      }
+      if (cancelled) return;
+      const hasSubs =
+        isActive ||
+        Boolean(premium.key_masked) ||
+        (premium.subscriptions && premium.subscriptions.length > 0);
+      if (hasSubs) {
+        try {
+          const freshSynced = await invoke<PremiumSubscriptionState>("premium_sync", {
+            subscriptionId: null,
+          });
+          if (!cancelled) onPremiumUpdated(freshSynced);
+        } catch {
+          // ignore offline sync error
+        }
       }
     })();
     return () => {
@@ -1609,6 +1828,46 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!qrModalSub) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setQrModalSub(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [qrModalSub]);
+
+  const handleShowSubscriptionQr = async (
+    sub: PremiumSubscriptionEntry,
+    isLegacySub: boolean
+  ) => {
+    if (sub.is_trial) {
+      showNotice("info", "QR-код доступен только для платных подписок NeuroVeil Premium");
+      return;
+    }
+    setQrBusySubId(sub.id);
+    try {
+      const uri = await invoke<string>("premium_get_subscription_qr_uri", {
+        subscriptionId: isLegacySub ? null : sub.id,
+      });
+      const qrDataUrl = await QRCode.toDataURL(uri, {
+        width: 260,
+        margin: 2,
+        color: { dark: "#0f172a", light: "#ffffff" },
+      });
+      setQrModalSub({
+        planName: sub.plan_name || "NeuroVeil Premium",
+        keyMasked: sub.key_masked || "NV-PREM-••••",
+        devicesLabel: `${sub.used_devices} / ${sub.max_devices || 1}`,
+        qrDataUrl,
+      });
+    } catch (err: any) {
+      showNotice("error", String(err));
+    } finally {
+      setQrBusySubId(null);
+    }
+  };
+
   const handleCopyClientId = async (clientId: string, subId: string) => {
     if (!clientId) return;
     try {
@@ -1789,6 +2048,22 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      {!sub.is_trial && (
+                        <button
+                          type="button"
+                          disabled={busyAction !== "idle" || qrBusySubId === sub.id}
+                          onClick={() => void handleShowSubscriptionQr(sub, isLegacySub)}
+                          className="h-6 px-2 rounded-lg nv-tonal-btn text-[10px] font-semibold text-amber-300 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title="Показать QR-код подписки для подключения другого устройства"
+                        >
+                          {qrBusySubId === sub.id ? (
+                            <RefreshCw className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <QrCode className="w-3 h-3" />
+                          )}
+                          <span>QR</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={busyAction !== "idle"}
@@ -1829,7 +2104,9 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                         <>
                           <span className="text-slate-400">До: </span>
                           <b className="text-emerald-300">{formatExpiryDate(sub.expires_at)}</b>{" "}
-                          <span className="text-slate-400 text-[10px]">({sub.days_left} д.)</span>
+                          <span className="text-slate-400 text-[10px]">
+                            ({computeLiveDaysLeft(sub.expires_ts, sub.days_left)} д.)
+                          </span>
                         </>
                       )}
                     </div>
@@ -1958,7 +2235,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={onOpenBuyModal}
+                onClick={handleOpenBuyWithNotice}
                 className="px-3.5 py-2 rounded-xl bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/40 text-xs font-bold text-amber-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition shrink-0"
               >
                 <Crown className="w-3.5 h-3.5" />
@@ -2010,6 +2287,18 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                 {busyAction === "activating" ? "Проверка ключа..." : "Активировать ключ"}
               </span>
             </button>
+            {isMobilePlatform && onScanQr && (
+              <button
+                type="button"
+                disabled={busyAction !== "idle"}
+                onClick={onScanQr}
+                className="px-4 py-2.5 rounded-xl nv-tonal-btn text-xs font-bold text-amber-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap transition"
+                title="Активировать подписку по QR-коду с другого устройства"
+              >
+                <QrCode className="w-4 h-4" />
+                <span>Сканировать QR</span>
+              </button>
+            )}
           </div>
           <p className="text-[10.5px] text-slate-400 leading-relaxed">
             После активации это устройство привяжется к подписке, а ваш премиум-протокол автоматически появится в общем списке ключей.
@@ -2260,13 +2549,87 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
 
         <button
           type="button"
-          onClick={onOpenBuyModal}
+          onClick={handleOpenBuyWithNotice}
           className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 via-yellow-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20 transition"
         >
           <Crown className="w-4 h-4 text-slate-950" />
           <span>{isActive ? "Оформить или продлить подписку" : "Купить подписку"}</span>
         </button>
       </div>
+
+      {/* Premium Subscription QR Modal */}
+      {qrModalSub && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setQrModalSub(null)}
+        >
+          <div
+            className={`w-full max-w-sm rounded-2xl border shadow-2xl overflow-hidden ${
+              isLightTheme
+                ? "bg-white border-slate-200 text-slate-900"
+                : "bg-[#0d121f] border-amber-400/30 text-white"
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-amber-500/18 text-amber-400 flex items-center justify-center shrink-0">
+                  <QrCode className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold truncate">QR-код подписки</div>
+                  <div className="text-[10.5px] text-slate-400 truncate">{qrModalSub.planName}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQrModalSub(null)}
+                className="w-7 h-7 rounded-lg nv-tonal-btn flex items-center justify-center text-slate-400 hover:text-white cursor-pointer shrink-0"
+                title="Закрыть"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 flex flex-col items-center gap-3.5 text-center">
+              <div className="p-3 rounded-2xl bg-white shadow-lg border border-slate-200/80">
+                <img
+                  src={qrModalSub.qrDataUrl}
+                  alt="QR-код подписки NeuroVeil Premium"
+                  className="w-52 h-52 block"
+                />
+              </div>
+
+              <div className="w-full p-2.5 rounded-xl nv-stats-strip text-[11px] space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Ключ:</span>
+                  <span className="font-mono font-bold text-amber-300">
+                    {qrModalSub.keyMasked}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400">Устройства:</span>
+                  <span className="font-semibold text-cyan-300">{qrModalSub.devicesLabel}</span>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Откройте NeuroVeil VPN на смартфоне или другом устройстве и отсканируйте этот
+                QR-код (кнопка QR в списке ключей или во вкладке Premium), чтобы подключить
+                подписку автоматически.
+              </p>
+
+              <button
+                type="button"
+                onClick={() => setQrModalSub(null)}
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:brightness-110 text-xs font-extrabold text-slate-950 cursor-pointer transition"
+              >
+                Готово
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -299,14 +299,14 @@ export default function App() {
   };
 
   const restoreRoutingDraftToLiveRef = useRef<() => void>(() => {});
-  const closePopupWindow = async () => {
+  const closePopupWindow = async (skipDraftRestore = false) => {
     if (deferredMobileRoutingReloadRef.current) {
       deferredMobileRoutingReloadRef.current = false;
       await syncRoutingRef.current(buildCurrentRoutingObjectRef.current(), false);
     }
     if (isMobilePlatformRef.current) {
       const closing = mobilePopupStackRef.current[mobilePopupStackRef.current.length - 1];
-      if (closing?.mode === "routing_rules") {
+      if (closing?.mode === "routing_rules" && !skipDraftRestore) {
         restoreRoutingDraftToLiveRef.current();
       }
       const nextStack = mobilePopupStackRef.current.slice(0, -1);
@@ -1131,8 +1131,9 @@ export default function App() {
   );
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
-  const [reconnectingBusy, setReconnectingBusy] = useState(false);
   const [reconnectCooldown, setReconnectCooldown] = useState(false);
+  const [clockNowSec, setClockNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const lastAutoPremiumSyncMsRef = useRef<number>(0);
   const connectAttemptGenRef = useRef(0);
   const [downloadingCore, setDownloadingCore] = useState(false);
   const [uriInput, setUriInput] = useState("");
@@ -1166,6 +1167,10 @@ export default function App() {
   const [proxyIpsText, setProxyIpsText] = useState("");
   const [directProcessesList, setDirectProcessesList] = useState<string[]>([]);
   const [proxyProcessesList, setProxyProcessesList] = useState<string[]>([]);
+  const directProcessesListRef = useRef<string[]>(directProcessesList);
+  directProcessesListRef.current = directProcessesList;
+  const proxyProcessesListRef = useRef<string[]>(proxyProcessesList);
+  proxyProcessesListRef.current = proxyProcessesList;
   const [manualDirectProcInput, setManualDirectProcInput] = useState("");
   const [manualProxyProcInput, setManualProxyProcInput] = useState("");
 
@@ -1200,6 +1205,7 @@ export default function App() {
   const presetNameInputRef = useRef<HTMLInputElement | null>(null);
   const loadedPresetDraftKeyRef = useRef<string | null>(null);
   const [isApplyingPreset, setIsApplyingPreset] = useState(false);
+  const [updatingRuRulesets, setUpdatingRuRulesets] = useState(false);
 
   // Backup & Factory Reset state
   const [backupBusy, setBackupBusy] = useState<"idle" | "export" | "import">("idle");
@@ -1785,6 +1791,31 @@ export default function App() {
     );
   };
 
+  const handleToggleBypassRu = async () => {
+    const nextVal = !(routing.bypass_ru ?? true);
+    const nextRouting = buildCurrentRoutingObject({ bypass_ru: nextVal });
+    await syncAndApplyRoutingImmediately(nextRouting);
+    showNotice(
+      "success",
+      nextVal
+        ? "Российские сайты и IP (geoip-ru + geosite-ru) идут напрямую мимо VPN"
+        : "Автообход российских сайтов и IP отключён"
+    );
+  };
+
+  const handleUpdateRuRulesets = async () => {
+    if (updatingRuRulesets) return;
+    setUpdatingRuRulesets(true);
+    try {
+      const msg = await invoke<string>("update_ru_rulesets");
+      showNotice("success", msg);
+    } catch (err: any) {
+      showNotice("error", `Не удалось обновить базу РФ: ${String(err)}`);
+    } finally {
+      setUpdatingRuRulesets(false);
+    }
+  };
+
   const handleUpdateTunSetting = async (
     patch: Partial<Pick<RoutingConfig, "tun_stack" | "tun_mtu" | "udp_timeout_secs">>,
     noticeMsg: string
@@ -1939,9 +1970,14 @@ export default function App() {
           setRoutingProfileId(initialPid);
         }
         const initialRouting: RoutingConfig = appState.routing;
-        const shouldSkipRoutingOverwrite =
+        const hasRoutingEditorOpen =
           curParams.mode === "routing_rules" ||
-          (curParams.mode === "processes" && routingLoadedForPidRef.current === initialPid);
+          (isMobilePlatformRef.current &&
+            mobilePopupStackRef.current.some((e) => e.mode === "routing_rules"));
+        const shouldSkipRoutingOverwrite =
+          hasRoutingEditorOpen ||
+          (curParams.mode === "processes" &&
+            (isMobilePlatformRef.current || routingLoadedForPidRef.current === initialPid));
         if (!shouldSkipRoutingOverwrite) {
           if (curParams.mode === "processes") {
             routingLoadedForPidRef.current = initialPid || "__default__";
@@ -1953,7 +1989,7 @@ export default function App() {
           setProxyIpsText((initialRouting.proxy_ips || []).join("\n"));
           setDirectProcessesList(initialRouting.direct_processes || []);
           setProxyProcessesList(initialRouting.proxy_processes || []);
-        } else if (curParams.mode === "routing_rules") {
+        } else if (hasRoutingEditorOpen) {
           setRouting(initialRouting);
         }
 
@@ -2258,6 +2294,20 @@ export default function App() {
       }
     });
 
+    const unlistenPremiumQrPromise = listen<{ plan_name?: string; key_masked?: string }>(
+      "premium-qr-activated",
+      (event) => {
+        if (cancelled) return;
+        void init(false);
+        if (popupParamsRef.current.mode === "key") {
+          void closePopupWindow();
+        }
+        setActiveTab("premium");
+        const planLabel = event.payload?.plan_name ? ` «${event.payload.plan_name}»` : "";
+        showNotice("success", `Подписка NeuroVeil Premium${planLabel} активирована по QR-коду!`);
+      }
+    );
+
     const refreshBatteryOptStatus = () => {
       if (cancelled || !isMobilePlatformRef.current) return;
       invoke<boolean>("is_battery_optimization_ignored")
@@ -2297,6 +2347,7 @@ export default function App() {
       unlistenPopupParamsPromise.then((u) => u()).catch(() => {});
       unlistenProcessPickedPromise.then((u) => u()).catch(() => {});
       unlistenConfirmCleanPromise.then((u) => u()).catch(() => {});
+      unlistenPremiumQrPromise.then((u) => u()).catch(() => {});
     };
   }, []);
 
@@ -2629,8 +2680,16 @@ export default function App() {
 
   // Initialize preset draft state when opening the routing_rules preset editor modal
   useEffect(() => {
+    const hasRoutingRulesInMobileStack =
+      isMobilePlatformRef.current &&
+      mobilePopupStackRef.current.some((e) => e.mode === "routing_rules");
     if (popupParams.mode !== "routing_rules") {
-      loadedPresetDraftKeyRef.current = null;
+      // On Android, opening the "processes" picker pushes on top of "routing_rules" in mobilePopupStack.
+      // Keep `loadedPresetDraftKeyRef` intact while "routing_rules" stays on the stack so returning
+      // from the app picker does NOT re-initialize and wipe the user's selected apps!
+      if (!hasRoutingRulesInMobileStack) {
+        loadedPresetDraftKeyRef.current = null;
+      }
       return;
     }
     const rawSub = popupParams.submode || "proxy";
@@ -2665,6 +2724,82 @@ export default function App() {
       setDirectIpsText("");
     }
   }, [popupParams.mode, popupParams.submode, routingPresets]);
+
+  // Live subscription days counter tick + silent background Premium sync (main window only)
+  const hasAnyPremiumSub =
+    premiumState.status === "active" ||
+    Boolean(premiumState.key_masked) ||
+    (premiumState.subscriptions || []).length > 0;
+
+  useEffect(() => {
+    const tick = () => setClockNowSec(Math.floor(Date.now() / 1000));
+    const timer = window.setInterval(tick, 60_000);
+    window.addEventListener("focus", tick);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasAnyPremiumSub) return;
+    if (!isMobilePlatformRef.current && initialDesktopPopupModeRef.current) return;
+    let cancelled = false;
+    const silentSync = async (minGapMs: number) => {
+      const nowMs = Date.now();
+      if (nowMs - lastAutoPremiumSyncMsRef.current < minGapMs) return;
+      lastAutoPremiumSyncMsRef.current = nowMs;
+      try {
+        const fresh = await invoke<PremiumSubscriptionState>("premium_sync", {
+          subscriptionId: null,
+        });
+        if (!cancelled) setPremiumState(fresh);
+      } catch {
+        // ignore offline sync errors
+      }
+    };
+    void silentSync(0);
+    const intervalId = window.setInterval(() => {
+      void silentSync(14 * 60 * 1000);
+    }, 15 * 60 * 1000);
+    const onWake = () => {
+      if (!document.hidden) void silentSync(5 * 60 * 1000);
+    };
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, [hasAnyPremiumSub]);
+
+  const livePremiumDaysLeft = useMemo(() => {
+    const subs = premiumState.subscriptions || [];
+    const activeSubs = subs.filter((s) => s.status === "active");
+    if (activeSubs.length > 0) {
+      let best = 0;
+      for (const s of activeSubs) {
+        const d =
+          s.expires_ts && s.expires_ts > 0
+            ? s.expires_ts > clockNowSec
+              ? Math.max(0, Math.floor((s.expires_ts - clockNowSec + 86399) / 86400))
+              : 0
+            : s.days_left || 0;
+        if (d > best) best = d;
+      }
+      return best;
+    }
+    if (premiumState.expires_ts && premiumState.expires_ts > 0) {
+      return premiumState.expires_ts > clockNowSec
+        ? Math.max(0, Math.floor((premiumState.expires_ts - clockNowSec + 86399) / 86400))
+        : 0;
+    }
+    return premiumState.days_left || 0;
+  }, [premiumState, clockNowSec]);
 
   // Profiles display logic:
   // Convert active Premium subscription profiles (safe redacted metadata) into main list entries
@@ -3102,7 +3237,6 @@ export default function App() {
       const wasConnected = status.connected;
       connectAttemptGenRef.current += 1;
       setConnecting(false);
-      setReconnectingBusy(false);
       setDisconnecting(true);
       try {
         setReconnectCooldown(true);
@@ -3193,69 +3327,6 @@ export default function App() {
     } finally {
       if (connectAttemptGenRef.current === myGen) {
         setConnecting(false);
-      }
-    }
-  };
-
-  const handleReconnect = async () => {
-    if (disconnecting || reconnectingBusy || reconnectCooldown) return;
-    const targetId = status.active_profile_id || selectedProfile?.id;
-    if (!targetId) return;
-    const myGen = ++connectAttemptGenRef.current;
-    setConnecting(false);
-    setReconnectingBusy(true);
-    try {
-      const isPremTarget = (premiumState.safe_profiles || []).some((p) => p.id === targetId);
-      const st = isPremTarget
-        ? await invoke<VpnStatus>("premium_connect", {
-            profileId: targetId,
-            mode: routing.mode,
-            splitTunneling: routing.split_tunneling,
-          })
-        : await invoke<VpnStatus>("reconnect_vpn", {
-            profileId: targetId,
-            mode: routing.mode,
-            splitTunneling: routing.split_tunneling,
-          });
-      if (connectAttemptGenRef.current !== myGen) return;
-      applyStatusUpdate(st);
-      const portNote = st.active_listen_port
-        ? `ListenPort: ${st.active_listen_port}`
-        : st.active_port
-        ? `Порт: ${st.active_port}`
-        : "";
-      if (!st.connected) {
-        if (st.is_connecting) {
-          showNotice(
-            "info",
-            `Переподключение ${st.active_profile_name || ""}${portNote ? ` (${portNote})` : ""}...`
-          );
-        } else {
-          showNotice("error", `Не удалось переподключить ${st.active_profile_name || ""}`);
-        }
-      } else if (st.active_listen_port) {
-        showNotice(
-          st.is_handshaking ? "info" : "success",
-          `Переподключено • Новый порт прослушивания (ListenPort): ${st.active_listen_port}`
-        );
-      } else if (portNote) {
-        showNotice(
-          st.is_handshaking ? "info" : "success",
-          `Переподключено • Новый порт: ${st.active_port}`
-        );
-      } else {
-        showNotice(
-          st.is_handshaking ? "info" : "success",
-          `Туннель ${st.active_profile_name || ""} переподключен!`
-        );
-      }
-    } catch (err: any) {
-      if (connectAttemptGenRef.current === myGen) {
-        showNotice("error", String(err));
-      }
-    } finally {
-      if (connectAttemptGenRef.current === myGen) {
-        setReconnectingBusy(false);
       }
     }
   };
@@ -5280,19 +5351,23 @@ export default function App() {
   ) => {
     const trimmed = value.trim();
     if (!trimmed) return;
+    const curProxy = proxyProcessesListRef.current;
+    const curDirect = directProcessesListRef.current;
     const nextProxy =
       target === "proxy"
-        ? proxyProcessesList.includes(trimmed)
-          ? proxyProcessesList
-          : [...proxyProcessesList, trimmed]
-        : proxyProcessesList.filter((x) => x !== trimmed);
+        ? curProxy.includes(trimmed)
+          ? curProxy
+          : [...curProxy, trimmed]
+        : curProxy.filter((x) => x !== trimmed);
     const nextDirect =
       target === "direct"
-        ? directProcessesList.includes(trimmed)
-          ? directProcessesList
-          : [...directProcessesList, trimmed]
-        : directProcessesList.filter((x) => x !== trimmed);
+        ? curDirect.includes(trimmed)
+          ? curDirect
+          : [...curDirect, trimmed]
+        : curDirect.filter((x) => x !== trimmed);
 
+    proxyProcessesListRef.current = nextProxy;
+    directProcessesListRef.current = nextDirect;
     setProxyProcessesList(nextProxy);
     setDirectProcessesList(nextDirect);
     // Inside preset editor popup (or mobile processes picker opened FROM routing_rules), keep changes as draft until Save
@@ -5325,15 +5400,19 @@ export default function App() {
     value: string,
     deferVpnReload = false
   ) => {
+    const curProxy = proxyProcessesListRef.current;
+    const curDirect = directProcessesListRef.current;
     const nextProxy =
       target === "proxy"
-        ? proxyProcessesList.filter((x) => x !== value)
-        : proxyProcessesList;
+        ? curProxy.filter((x) => x !== value)
+        : curProxy;
     const nextDirect =
       target === "direct"
-        ? directProcessesList.filter((x) => x !== value)
-        : directProcessesList;
+        ? curDirect.filter((x) => x !== value)
+        : curDirect;
 
+    proxyProcessesListRef.current = nextProxy;
+    directProcessesListRef.current = nextDirect;
     setProxyProcessesList(nextProxy);
     setDirectProcessesList(nextDirect);
     const parentMobileMode =
@@ -5587,7 +5666,7 @@ export default function App() {
           ? `⚡ Предустановка «${savedPreset.name}» сохранена и применена на лету!`
           : `Предустановка «${savedPreset.name}» сохранена`
       );
-      await closePopupWindow();
+      await closePopupWindow(true);
     } catch (err: any) {
       showNotice("error", `Ошибка сохранения предустановки: ${String(err)}`);
     } finally {
@@ -13391,7 +13470,7 @@ export default function App() {
       {!isMobilePlatform && (
         <aside
           style={{
-            borderRightColor: "var(--color-accent-border)",
+            borderRightColor: "var(--border-card)",
           }}
           className="relative flex-1 min-w-[60px] max-w-[180px] pl-[9px] pr-[8px] bg-[#0d1322] border-r flex flex-col justify-between pt-[18px] pb-2.5 select-none z-30"
         >
@@ -13416,7 +13495,7 @@ export default function App() {
             <div className="flex flex-col items-stretch w-full">
               {/* Vertical Navigation Column (Logo = Home + 6 sections) */}
               <nav className="relative flex flex-col items-stretch gap-1.5 w-full">
-                {/* Seamless Sliding & Resizing Active Tab Connector (opaque collapsed mode only; acrylic uses frosted pill) */}
+                {/* Unified Sliding & Resizing Active Tab Pill (same acrylic-style pill across all themes) */}
                 {!sidebarMounted &&
                   (() => {
                     const navOrder = [
@@ -13445,55 +13524,45 @@ export default function App() {
                         />
                       );
                     }
-                    const svgW = isHome ? 58 : 54;
-                    const svgH = isHome ? 94 : 76;
-                    // Extend fill 4px right past the 1px aside border to prevent subpixel DPI hairline bleed-through
-                    const fillPath = isHome
-                      ? "M62 0H57.5A18 18 0 0 1 39.5 18H20.5A20 20 0 0 0 0.5 38V56A20 20 0 0 0 20.5 76H39.5A18 18 0 0 1 57.5 94H62V0Z"
-                      : "M58 0H53.5A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76H58V0Z";
-                    const strokePath = isHome
-                      ? "M57.5 0A18 18 0 0 1 39.5 18H20.5A20 20 0 0 0 0.5 38V56A20 20 0 0 0 20.5 76H39.5A18 18 0 0 1 57.5 94"
-                      : "M53.5 0A18.5 18.5 0 0 1 35 18.5H18.5A18 18 0 0 0 0.5 36.5V39.5A18 18 0 0 0 18.5 57.5H35A18.5 18.5 0 0 1 53.5 76";
                     const homeIsLive = status.connected || status.is_connecting;
                     const homeProtoMeta = getProtocolMeta(
                       status.active_protocol || selectedProfile?.protocol || ""
                     );
-                    const cutoutStroke =
-                      isHome && homeIsLive ? homeProtoMeta.border : "var(--color-accent-border)";
+                    const pillSurfaceStyle: React.CSSProperties =
+                      isHome && homeIsLive
+                        ? {
+                            background: homeProtoMeta.gradient || homeProtoMeta.bg,
+                            borderColor: homeProtoMeta.border,
+                            boxShadow: `0 0 14px ${homeProtoMeta.accent}33, inset 0 1px 0 ${homeProtoMeta.accent}22`,
+                          }
+                        : activeTab === "premium"
+                        ? {
+                            backgroundColor: "rgba(245, 158, 11, 0.14)",
+                            borderColor: isLightTheme
+                              ? "rgba(217, 119, 6, 0.40)"
+                              : "rgba(251, 191, 36, 0.35)",
+                            boxShadow: isLightTheme
+                              ? "inset 0 1px 0 rgba(255, 255, 255, 0.72)"
+                              : "inset 0 1px 0 rgba(255, 255, 255, 0.12)",
+                          }
+                        : {
+                            backgroundColor: "var(--color-accent-bg)",
+                            borderColor: "var(--color-accent-border)",
+                            boxShadow: isLightTheme
+                              ? "inset 0 1px 0 rgba(255, 255, 255, 0.75)"
+                              : "inset 0 1px 0 rgba(255, 255, 255, 0.16)",
+                          };
                     return (
                       <div
                         style={{
                           transform: `translateY(${topOffset}px)`,
                           height: isHome ? "58px" : "40px",
-                          left: isHome ? "-8px" : "-4px",
                           transition:
-                            "transform 340ms cubic-bezier(0.22, 1, 0.36, 1), height 280ms cubic-bezier(0.22, 1, 0.36, 1), left 280ms cubic-bezier(0.22, 1, 0.36, 1)",
+                            "transform 300ms cubic-bezier(0.22, 1, 0.36, 1), height 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease, border-color 200ms ease",
+                          ...pillSurfaceStyle,
                         }}
-                        className="pointer-events-none absolute top-0 -right-[10px] z-0"
-                      >
-                        <svg
-                          style={{
-                            height: `${svgH}px`,
-                            filter:
-                              isHome && homeIsLive
-                                ? `drop-shadow(0 0 6px ${homeProtoMeta.accent}66)`
-                                : undefined,
-                            transition: "filter 240ms ease",
-                          }}
-                          className="pointer-events-none absolute -top-[18px] left-0 w-full overflow-visible"
-                          viewBox={`0 0 ${svgW} ${svgH}`}
-                          fill="none"
-                          shapeRendering="geometricPrecision"
-                        >
-                          <path d={fillPath} fill="var(--bg-app)" />
-                          <path
-                            d={strokePath}
-                            stroke={cutoutStroke}
-                            strokeWidth="1"
-                            strokeLinecap="butt"
-                          />
-                        </svg>
-                      </div>
+                        className="pointer-events-none absolute top-0 -left-1 -right-1 rounded-xl border z-0"
+                      />
                     );
                   })()}
 
@@ -13657,7 +13726,7 @@ export default function App() {
                   }
                   title={
                     premiumState.status === "active"
-                      ? `Премиум (${premiumState.plan_name || "Активен"} • ${premiumState.days_left} дн.)`
+                      ? `Премиум (${premiumState.plan_name || "Активен"} • ${livePremiumDaysLeft} дн.)`
                       : "Премиум подписка"
                   }
                   className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${
@@ -13689,7 +13758,7 @@ export default function App() {
                       </span>
                       {premiumState.status === "active" && (
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 shrink-0">
-                          {premiumState.days_left}
+                          {livePremiumDaysLeft}
                           {language === "en" ? "d" : "д"}
                         </span>
                       )}
@@ -14402,15 +14471,12 @@ export default function App() {
                 : null;
               const powerTheme = powerProtoMeta ? getProtocolPowerTheme(powerProtoMeta) : null;
               const isConnectingBg = !status.connected && Boolean(status.is_connecting);
-              const effectiveConnecting =
-                connecting || reconnectingBusy || isConnectingBg;
+              const effectiveConnecting = connecting || isConnectingBg;
               const isHandshaking = status.connected && Boolean(status.is_handshaking);
               const isWarmStage =
                 isHandshaking ||
                 isConnectingBg ||
-                ((connecting || reconnectingBusy) &&
-                  !status.connected &&
-                  !reconnectCooldown);
+                (connecting && !status.connected && !reconnectCooldown);
 
               const buttonStyle: React.CSSProperties | undefined = isWarmStage
                 ? undefined
@@ -14580,42 +14646,6 @@ export default function App() {
                     </span>
                   )}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={handleReconnect}
-                  disabled={
-                    (!status.connected && !connecting && !Boolean(status.is_connecting)) ||
-                    disconnecting ||
-                    reconnectingBusy ||
-                    reconnectCooldown
-                  }
-                  title={
-                    status.connected || connecting || Boolean(status.is_connecting)
-                      ? `Переподключить и сменить порт${
-                          status.active_listen_port || status.active_port
-                            ? ` (текущий: ${status.active_listen_port || status.active_port})`
-                            : ""
-                        }`
-                      : "Переподключение доступно при активном соединении"
-                  }
-                  className="nv-tonal-btn w-[68px] shrink-0 rounded-xl flex flex-col items-center justify-center gap-1 text-slate-200 hover:text-cyan-300 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition px-1"
-                >
-                  <RotateCcw
-                    className={`w-5 h-5 text-cyan-400 shrink-0 ${
-                      reconnectingBusy ? "animate-spin" : ""
-                    }`}
-                  />
-                  {status.active_listen_port || status.active_port ? (
-                    <span className="text-[9.5px] font-mono text-slate-400 leading-none truncate max-w-full">
-                      :{status.active_listen_port || status.active_port}
-                    </span>
-                  ) : (
-                    <span className="text-[9px] font-semibold text-slate-400 leading-none">
-                      {language === "en" ? "Retry" : "Сброс"}
-                    </span>
-                  )}
-                </button>
                 </div>
               );
             })()}
@@ -14733,7 +14763,7 @@ export default function App() {
               })()}
 
             {/* Live Hydra v2 Telemetry Pill */}
-            {(status.connected || Boolean(status.is_connecting) || connecting || reconnectingBusy) &&
+            {(status.connected || Boolean(status.is_connecting) || connecting) &&
               status.enigma_rotor_info && (
                 <div className="px-3 py-1.5 rounded-xl bg-sky-500/[0.10] flex items-center justify-between gap-2 text-[10.5px] font-mono text-sky-200">
                   <span className="flex items-center gap-2 min-w-0">
@@ -14747,7 +14777,7 @@ export default function App() {
               )}
 
             {/* Live Veil / Obscure Transport Telemetry Pill */}
-            {(status.connected || Boolean(status.is_connecting) || connecting || reconnectingBusy) &&
+            {(status.connected || Boolean(status.is_connecting) || connecting) &&
               status.veil_transport_info && (() => {
                 const isObscureActive = (status.active_protocol || "").toLowerCase() === "obscure";
                 return (
@@ -15110,6 +15140,8 @@ export default function App() {
             status={status}
             routing={routing}
             isLightTheme={isLightTheme}
+            isMobilePlatform={isMobilePlatform}
+            onScanQr={() => void handleScanQrCode()}
             onPremiumUpdated={(next) => {
               setPremiumState(next);
               if (next.status === "active" && (next.safe_profiles || []).length > 0) {
@@ -15933,6 +15965,65 @@ export default function App() {
                         IP: <b className="text-white">{directIpCount}</b>
                       </span>
                     </div>
+                  </div>
+                </div>
+
+                {/* Автоматическая база сайтов и IP РФ мимо VPN (geoip-ru + geosite-ru) */}
+                <div className="p-2.5 px-3 rounded-xl nv-key-row flex items-center justify-between gap-2.5">
+                  <div
+                    onClick={() => void handleToggleBypassRu()}
+                    className="min-w-0 flex-1 cursor-pointer pr-1"
+                  >
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11.5px] font-bold text-white">
+                        Сайты и IP РФ мимо VPN
+                      </span>
+                      <span
+                        className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-md ${
+                          (routing.bypass_ru ?? true)
+                            ? "bg-emerald-500/18 text-emerald-300"
+                            : "nv-vps-chip text-slate-400"
+                        }`}
+                      >
+                        geoip-ru + geosite-ru
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                      Российские сайты (включая .com/.net вроде ixbt.com, habr.com, vk.com) и IP РФ открываются напрямую
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={updatingRuRulesets}
+                      onClick={() => void handleUpdateRuRulesets()}
+                      title="Скачать свежую базу geoip-ru.srs и geosite-ru.srs"
+                      className="px-2 py-1 rounded-lg nv-tonal-btn text-[10px] font-semibold text-slate-300 hover:text-white disabled:opacity-50 flex items-center gap-1 cursor-pointer transition"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${updatingRuRulesets ? "animate-spin" : ""}`}
+                      />
+                      <span className="hidden sm:inline">
+                        {updatingRuRulesets ? "Обнов..." : "База"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={routing.bypass_ru ?? true}
+                      onClick={() => void handleToggleBypassRu()}
+                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center cursor-pointer ${
+                        (routing.bypass_ru ?? true)
+                          ? "theme-toggle-on"
+                          : "nv-toggle-track"
+                      }`}
+                    >
+                      <div
+                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
+                          (routing.bypass_ru ?? true) ? "translate-x-4" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
                   </div>
                 </div>
 
