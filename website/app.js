@@ -3,8 +3,9 @@
   const GITHUB_LATEST_API = "https://api.github.com/repos/lllPredatorlll/NeuroVeil-VPN/releases/latest";
 
   let currentLang = "ru";
-  let activePreviewKey = "gaming";
+  let activeNeuralKey = "gaming";
   let activeBillingMonths = 1;
+  let pricingInitialized = false;
 
   const billingPresets = {
     1: {
@@ -28,7 +29,7 @@
     return `${Math.round(amount).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₽`;
   }
 
-  function renderPricing(months) {
+  function renderPricing(months, animate = false) {
     const preset = billingPresets[months] || billingPresets[1];
     activeBillingMonths = months;
 
@@ -48,7 +49,14 @@
       const oldEl = card.querySelector("[data-price-old]");
       const perEl = card.querySelector("[data-price-period]");
 
-      if (valEl) valEl.textContent = formatRub(discounted);
+      if (valEl) {
+        valEl.textContent = formatRub(discounted);
+        if (animate) {
+          valEl.classList.remove("price-pop");
+          void valEl.offsetWidth;
+          valEl.classList.add("price-pop");
+        }
+      }
       if (oldEl) {
         if (preset.discountPct > 0) {
           oldEl.textContent = formatRub(full);
@@ -72,106 +80,117 @@
       btn.addEventListener("click", () => {
         const months = Number(btn.getAttribute("data-billing-months"));
         if (billingPresets[months]) {
-          renderPricing(months);
+          renderPricing(months, true);
         }
       });
     });
 
-    renderPricing(activeBillingMonths);
+    renderPricing(activeBillingMonths, false);
+    pricingInitialized = true;
   }
 
-  const previewPresets = {
+  const neuralNodesData = {
     gaming: {
       ru: {
-        name: "Игры и Discord",
-        transport: "Discord и браузер через VPN • игры идут напрямую",
-        ping: "+0 мс",
-        pingLabel: "к пингу игр",
-        mode: "По программам",
-        shield: "Включена",
-        facade: "Напрямую"
+        kicker: "Split Tunneling • WinpkFilter",
+        title: "Игры без роста пинга",
+        metric: "+0 мс",
+        desc: "Направляйте через VPN только браузер или Discord, а онлайн-игры, банки и локальные сервисы оставьте напрямую."
       },
       en: {
-        name: "Gaming & Discord",
-        transport: "Discord & browser via VPN • games stay direct",
-        ping: "+0 ms",
-        pingLabel: "game ping",
-        mode: "Per-App",
-        shield: "Active",
-        facade: "Direct"
+        kicker: "Split Tunneling • WinpkFilter",
+        title: "Zero Ping Penalty in Games",
+        metric: "+0 ms",
+        desc: "Send only your browser or Discord through the VPN while keeping online games, banking, and local services direct."
       },
-      border: "rgba(16, 185, 129, 0.30)",
-      glow: "radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.16), rgba(14, 165, 233, 0.04) 65%, transparent)",
-      accent: "#34d399"
+      accent: "#fbbf24",
+      border: "rgba(245, 158, 11, 0.42)",
+      bg: "radial-gradient(circle at 12% 0%, rgba(245, 158, 11, 0.18), rgba(18, 16, 22, 0.76) 65%)"
     },
-    streaming: {
+    protocols: {
       ru: {
-        name: "Видео и браузер",
-        transport: "Высокая скорость для 4K-видео и сайтов",
-        ping: "28 мс",
-        pingLabel: "отклик",
-        mode: "Умный выбор",
-        shield: "TLS 1.3",
-        facade: "Авто"
+        kicker: "Veil Hybrid • Obscure • Reality",
+        title: "8 современных протоколов",
+        metric: "QUIC / H3",
+        desc: "Поддержка собственных протоколов Veil Hybrid и Obscure вместе с VLESS Reality, Hysteria 2 и AmneziaWG для стабильной связи."
       },
       en: {
-        name: "Video & Browsing",
-        transport: "High speed for 4K streaming and everyday web",
-        ping: "28 ms",
-        pingLabel: "latency",
-        mode: "Smart Auto",
-        shield: "TLS 1.3",
-        facade: "Auto"
+        kicker: "Veil Hybrid • Obscure • Reality",
+        title: "8 Modern Protocols",
+        metric: "QUIC / H3",
+        desc: "Native Veil Hybrid and Obscure protocols alongside VLESS Reality, Hysteria 2, and AmneziaWG for fast, resilient connections."
       },
-      border: "rgba(14, 165, 233, 0.30)",
-      glow: "radial-gradient(circle at 50% 0%, rgba(14, 165, 233, 0.17), rgba(139, 92, 246, 0.04) 65%, transparent)",
-      accent: "#38bdf8"
+      accent: "#fde68a",
+      border: "rgba(253, 230, 138, 0.38)",
+      bg: "radial-gradient(circle at 12% 0%, rgba(253, 230, 138, 0.16), rgba(18, 16, 22, 0.76) 65%)"
     },
-    strict: {
+    hotreload: {
       ru: {
-        name: "Публичный Wi-Fi и мобильные сети",
-        transport: "Усиленное шифрование и защита трафика в открытых точках доступа",
-        ping: "34 мс",
-        pingLabel: "отклик",
-        mode: "Защищённый",
-        shield: "Усиленный",
-        facade: "HTTPS"
+        kicker: "Динамическая маршрутизация",
+        title: "Правила меняются на лету",
+        metric: "0 разрывов",
+        desc: "Добавляйте программы, папки и домены в список VPN или исключения без переподключения — звонки и загрузки не прерываются."
       },
       en: {
-        name: "Public Wi-Fi & Mobile",
-        transport: "Enhanced encryption and traffic protection on public hotspots",
-        ping: "34 ms",
-        pingLabel: "latency",
-        mode: "Protected",
-        shield: "Enhanced",
-        facade: "HTTPS"
+        kicker: "Dynamic Routing Engine",
+        title: "Instant Rule Updates",
+        metric: "Zero Drops",
+        desc: "Add apps, folders, or domains to your VPN or bypass lists on the fly without reconnecting — calls and streams stay alive."
       },
-      border: "rgba(139, 92, 246, 0.32)",
-      glow: "radial-gradient(circle at 50% 0%, rgba(139, 92, 246, 0.17), rgba(14, 165, 233, 0.04) 65%, transparent)",
-      accent: "#c4b5fd"
+      accent: "#fdba74",
+      border: "rgba(251, 146, 60, 0.4)",
+      bg: "radial-gradient(circle at 12% 0%, rgba(251, 146, 60, 0.17), rgba(18, 16, 22, 0.76) 65%)"
     },
-    full: {
+    privacy: {
       ru: {
-        name: "Защита всего устройства",
-        transport: "Весь трафик зашифрован • местные сервисы работают без сбоев",
-        ping: "31 мс",
-        pingLabel: "отклик",
-        mode: "Вся система",
-        shield: "Kill Switch",
-        facade: "Без утечек"
+        kicker: "Приватность • Windows DPAPI",
+        title: "Строгая политика No-Logs",
+        metric: "No-Logs",
+        desc: "История посещений не собирается и не передаётся. Локальные ключи защищены системным шифрованием, а код клиента открыт на GitHub."
       },
       en: {
-        name: "Full Device Shield",
-        transport: "All traffic encrypted • local services stay accessible",
-        ping: "31 ms",
-        pingLabel: "latency",
-        mode: "System-Wide",
-        shield: "Kill Switch",
-        facade: "No Leaks"
+        kicker: "Privacy • Windows DPAPI",
+        title: "Strict No-Logs Architecture",
+        metric: "No-Logs",
+        desc: "Browsing history is never collected or stored. Local secrets use OS-level encryption and the client source is open on GitHub."
       },
-      border: "rgba(245, 158, 11, 0.30)",
-      glow: "radial-gradient(circle at 50% 0%, rgba(245, 158, 11, 0.15), rgba(16, 185, 129, 0.04) 65%, transparent)",
-      accent: "#fbbf24"
+      accent: "#f5cba7",
+      border: "rgba(232, 168, 124, 0.42)",
+      bg: "radial-gradient(circle at 12% 0%, rgba(232, 168, 124, 0.18), rgba(18, 16, 22, 0.76) 65%)"
+    },
+    vps: {
+      ru: {
+        kicker: "Встроенный SSH-деплой",
+        title: "Собственный VPS в 1 клик",
+        metric: "60 сек",
+        desc: "Поднимите личный VPN-сервер на любом Linux VPS прямо из клиента: автоустановка протоколов, UFW, мониторинг и управление ключами."
+      },
+      en: {
+        kicker: "Built-In SSH Deployer",
+        title: "1-Click Personal VPS",
+        metric: "60 sec",
+        desc: "Deploy your own Linux VPS directly inside the app with automated protocol setup, UFW firewall, live monitoring, and key management."
+      },
+      accent: "#fbbf24",
+      border: "rgba(245, 158, 11, 0.44)",
+      bg: "radial-gradient(circle at 12% 0%, rgba(245, 158, 11, 0.19), rgba(18, 16, 22, 0.76) 65%)"
+    },
+    cross: {
+      ru: {
+        kicker: "Windows 10/11 • Android",
+        title: "Единый клиент и QR-перенос",
+        metric: "QR Sync",
+        desc: "Подключайте компьютер и смартфон в один клик. Переносите профили и подписку на Android мгновенным сканированием QR-кода."
+      },
+      en: {
+        kicker: "Windows 10/11 • Android",
+        title: "Cross-Platform + QR Sync",
+        metric: "QR Sync",
+        desc: "Connect your PC and phone in one click. Transfer profiles and subscriptions to Android instantly with a built-in QR code."
+      },
+      accent: "#fde68a",
+      border: "rgba(253, 230, 138, 0.4)",
+      bg: "radial-gradient(circle at 12% 0%, rgba(253, 230, 138, 0.16), rgba(18, 16, 22, 0.76) 65%)"
     }
   };
 
@@ -184,35 +203,39 @@
     return browser.startsWith("ru") || browser.startsWith("uk") || browser.startsWith("be") ? "ru" : "en";
   }
 
-  function renderPreview(key) {
-    const preset = previewPresets[key];
-    if (!preset) return;
-    activePreviewKey = key;
+  function renderNeuralReadout(key, animate = false) {
+    const info = neuralNodesData[key];
+    if (!info) return;
+    activeNeuralKey = key;
 
-    const copy = preset[currentLang] || preset.ru;
-    const box = document.getElementById("previewBox");
-    const elName = document.getElementById("previewProtoName");
-    const elTransport = document.getElementById("previewProtoTransport");
-    const elPing = document.getElementById("previewPing");
-    const elPingLabel = document.getElementById("previewPingLabel");
-    const elMode = document.getElementById("previewMode");
-    const elShield = document.getElementById("previewShield");
-    const elFacade = document.getElementById("previewFacade");
+    const copy = info[currentLang] || info.ru;
+    const readout = document.getElementById("neuralReadout");
+    const elKicker = document.getElementById("neuralKicker");
+    const elTitle = document.getElementById("neuralTitle");
+    const elMetric = document.getElementById("neuralMetric");
+    const elDesc = document.getElementById("neuralDesc");
 
-    if (elName) elName.textContent = copy.name;
-    if (elTransport) elTransport.textContent = copy.transport;
-    if (elPing) {
-      elPing.textContent = copy.ping;
-      elPing.style.color = preset.accent;
+    if (elKicker) elKicker.textContent = copy.kicker;
+    if (elTitle) elTitle.textContent = copy.title;
+    if (elMetric) {
+      elMetric.textContent = copy.metric;
+      elMetric.style.color = info.accent;
     }
-    if (elPingLabel) elPingLabel.textContent = copy.pingLabel;
-    if (elMode) elMode.textContent = copy.mode;
-    if (elShield) elShield.textContent = copy.shield;
-    if (elFacade) elFacade.textContent = copy.facade;
-    if (box) {
-      box.style.borderColor = preset.border;
-      box.style.background = preset.glow;
+    if (elDesc) elDesc.textContent = copy.desc;
+
+    if (readout) {
+      readout.style.borderColor = info.border;
+      readout.style.background = info.bg;
+      if (animate) {
+        readout.classList.remove("is-updating");
+        void readout.offsetWidth;
+        readout.classList.add("is-updating");
+      }
     }
+
+    document.querySelectorAll("[data-neural-node]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-neural-node") === key);
+    });
   }
 
   function applyLang(lang) {
@@ -255,13 +278,22 @@
       terms: {
         ru: "Условия использования, оферта и возврат — NeuroVeil VPN",
         en: "Terms of Service, Public Offer & Refund Policy — NeuroVeil VPN"
+      },
+      "payment-success": {
+        ru: "Оплата прошла успешно — NeuroVeil VPN",
+        en: "Payment Successful — NeuroVeil VPN"
+      },
+      "payment-fail": {
+        ru: "Оплата не завершена — NeuroVeil VPN",
+        en: "Payment Not Completed — NeuroVeil VPN"
       }
     };
     const titlePair = titles[page] || titles.home;
     document.title = titlePair[lang] || titlePair.ru;
 
-    renderPreview(activePreviewKey);
-    renderPricing(activeBillingMonths);
+    renderNeuralReadout(activeNeuralKey, false);
+    renderPricing(activeBillingMonths, pricingInitialized);
+    updateScrollRailLabels();
   }
 
   function initLangSwitch() {
@@ -292,22 +324,793 @@
     });
   }
 
-  function initProtocolPreview() {
-    const tabs = document.querySelectorAll("[data-preview]");
-    if (!tabs.length) return;
+  function initHeaderScroll() {
+    const header = document.querySelector(".site-header");
+    if (!header) return;
+    const onScroll = () => {
+      header.classList.toggle("scrolled", window.scrollY > 12);
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+  }
 
-    tabs.forEach((tab) => {
-      tab.addEventListener("click", () => {
-        const key = tab.getAttribute("data-preview");
-        if (!previewPresets[key]) return;
+  function initNeuralShowcase() {
+    const stage = document.getElementById("neuralStage");
+    const canvas = document.getElementById("neuralCanvas");
+    const coreEl = document.getElementById("neuralCore");
+    const nodeEls = Array.from(document.querySelectorAll("[data-neural-node]"));
+    if (!stage || !canvas || !nodeEls.length) return;
 
-        tabs.forEach((t) => t.classList.remove("active"));
-        tab.classList.add("active");
-        renderPreview(key);
+    const reduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const nodeKeys = nodeEls.map((el) => el.getAttribute("data-neural-node") || "");
+    const ctx = canvas.getContext("2d");
+
+    let width = 0;
+    let height = 0;
+    let dpr = 1;
+    let visible = true;
+    let userHovered = false;
+    let rafId = 0;
+    let autoTimer = 0;
+
+    // Background decorative micro-neurons & traveling synaptic pulses
+    let bgNeurons = [];
+    let pulses = [];
+
+    function getNodePositions() {
+      const core = { x: width / 2, y: height / 2 };
+      const orbOffsetY = width < 420 ? -9 : -11;
+      const nodes = nodeEls.map((el) => {
+        const nx = parseFloat(el.style.getPropertyValue("--nx")) || 50;
+        const ny = parseFloat(el.style.getPropertyValue("--ny")) || 50;
+        return {
+          key: el.getAttribute("data-neural-node") || "",
+          x: (nx / 100) * width,
+          y: (ny / 100) * height + orbOffsetY
+        };
+      });
+      return { core, nodes };
+    }
+
+    function spawnBurst(fromKey) {
+      if (reduced) return;
+      const { core, nodes } = getNodePositions();
+      const src = nodes.find((n) => n.key === fromKey);
+      if (!src) return;
+
+      // Fire signal from active node -> core along exact axon curve, then ripple outward
+      pulses.push({
+        ax: src.x,
+        ay: src.y,
+        bx: core.x,
+        by: core.y,
+        t: 0,
+        dir: 1,
+        speed: 0.028,
+        bright: true
+      });
+      nodes.forEach((n) => {
+        if (n.key === fromKey) return;
+        const dist = Math.hypot(n.x - src.x, n.y - src.y);
+        if (dist < width * 0.65) {
+          pulses.push({
+            ax: src.x,
+            ay: src.y,
+            bx: n.x,
+            by: n.y,
+            t: -0.08 * Math.random(),
+            dir: 1,
+            speed: 0.02 + Math.random() * 0.01,
+            bright: true
+          });
+        }
+        pulses.push({
+          ax: n.x,
+          ay: n.y,
+          bx: core.x,
+          by: core.y,
+          t: 1 + 0.35 + Math.random() * 0.15,
+          dir: -1,
+          speed: 0.022 + Math.random() * 0.008,
+          bright: false
+        });
+      });
+      if (pulses.length > 42) pulses = pulses.slice(-42);
+    }
+
+    function activateNode(key, triggerBurst = true) {
+      if (!neuralNodesData[key]) return;
+      const changed = key !== activeNeuralKey;
+      renderNeuralReadout(key, changed);
+      if (triggerBurst) spawnBurst(key);
+    }
+
+    nodeEls.forEach((btn) => {
+      const key = btn.getAttribute("data-neural-node");
+      if (!key) return;
+
+      btn.addEventListener("mouseenter", () => {
+        userHovered = true;
+        activateNode(key, true);
+      });
+      btn.addEventListener("focus", () => {
+        userHovered = true;
+        activateNode(key, true);
+      });
+      btn.addEventListener("click", () => {
+        userHovered = true;
+        activateNode(key, true);
       });
     });
 
-    renderPreview(activePreviewKey);
+    stage.addEventListener("mouseleave", () => {
+      userHovered = false;
+    });
+
+    renderNeuralReadout(activeNeuralKey, false);
+
+    if (!reduced) {
+      autoTimer = window.setInterval(() => {
+        if (userHovered || document.hidden || !visible) return;
+        const idx = nodeKeys.indexOf(activeNeuralKey);
+        const nextKey = nodeKeys[(idx + 1) % nodeKeys.length];
+        if (nextKey) activateNode(nextKey, true);
+      }, 4600);
+    }
+
+    if (!ctx) return;
+
+    function resize() {
+      const rect = stage.getBoundingClientRect();
+      width = Math.max(260, Math.floor(rect.width));
+      height = Math.max(240, Math.floor(rect.height));
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      bgNeurons = Array.from({ length: 16 }, (_, i) => {
+        const angle = (i / 16) * Math.PI * 2 + Math.random() * 0.4;
+        const radX = width * (0.22 + Math.random() * 0.24);
+        const radY = height * (0.2 + Math.random() * 0.26);
+        return {
+          x: width / 2 + Math.cos(angle) * radX,
+          y: height / 2 + Math.sin(angle) * radY,
+          vx: (Math.random() - 0.5) * 0.24,
+          vy: (Math.random() - 0.5) * 0.2,
+          r: 1.4 + Math.random() * 1.4,
+          phase: Math.random() * Math.PI * 2
+        };
+      });
+    }
+
+    function drawCurve(ax, ay, bx, by, cx, cy, strokeStyle, lineWidth) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(cx, cy, bx, by);
+      ctx.stroke();
+    }
+
+    let frameTick = 0;
+    function draw() {
+      if (!visible || document.hidden) {
+        rafId = 0;
+        return;
+      }
+      frameTick += 1;
+      ctx.clearRect(0, 0, width, height);
+
+      const { core, nodes } = getNodePositions();
+
+      // 1. Update & draw subtle background neural web
+      for (let i = 0; i < bgNeurons.length; i++) {
+        const b = bgNeurons[i];
+        if (!reduced) {
+          b.x += b.vx;
+          b.y += b.vy;
+          if (b.x < 12 || b.x > width - 12) b.vx *= -1;
+          if (b.y < 12 || b.y > height - 12) b.vy *= -1;
+        }
+        for (let j = i + 1; j < bgNeurons.length; j++) {
+          const c = bgNeurons[j];
+          const d = Math.hypot(b.x - c.x, b.y - c.y);
+          if (d < 110) {
+            ctx.strokeStyle = `rgba(245, 185, 66, ${((1 - d / 110) * 0.12).toFixed(3)})`;
+            ctx.lineWidth = 0.7;
+            ctx.beginPath();
+            ctx.moveTo(b.x, b.y);
+            ctx.lineTo(c.x, c.y);
+            ctx.stroke();
+          }
+        }
+        const glow = 0.28 + 0.22 * Math.sin(frameTick * 0.03 + b.phase);
+        ctx.fillStyle = `rgba(253, 230, 138, ${glow.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 2. Neighbor-to-neighbor axons between key neurons
+      const activeIdx = nodes.findIndex((n) => n.key === activeNeuralKey);
+      const ringOrder = [0, 1, 3, 5, 4, 2];
+      for (let r = 0; r < ringOrder.length; r++) {
+        const a = nodes[ringOrder[r]];
+        const b = nodes[ringOrder[(r + 1) % ringOrder.length]];
+        if (!a || !b) continue;
+        const isLit = a.key === activeNeuralKey || b.key === activeNeuralKey;
+        const midX = (a.x + b.x) / 2 + (core.x - (a.x + b.x) / 2) * 0.12;
+        const midY = (a.y + b.y) / 2 + (core.y - (a.y + b.y) / 2) * 0.12;
+        drawCurve(
+          a.x,
+          a.y,
+          b.x,
+          b.y,
+          midX,
+          midY,
+          isLit ? "rgba(251, 191, 36, 0.42)" : "rgba(245, 158, 11, 0.14)",
+          isLit ? 1.4 : 0.85
+        );
+      }
+
+      // 3. Primary curved axons connecting every feature neuron to NeuroVeil Core
+      nodes.forEach((n, idx) => {
+        const isActive = idx === activeIdx;
+        const dx = core.x - n.x;
+        const dy = core.y - n.y;
+        const cx = (n.x + core.x) / 2 - dy * 0.1;
+        const cy = (n.y + core.y) / 2 + dx * 0.1;
+
+        if (isActive) {
+          const grad = ctx.createLinearGradient(n.x, n.y, core.x, core.y);
+          grad.addColorStop(0, "rgba(254, 243, 199, 0.92)");
+          grad.addColorStop(0.5, "rgba(245, 158, 11, 0.78)");
+          grad.addColorStop(1, "rgba(253, 230, 138, 0.85)");
+          drawCurve(n.x, n.y, core.x, core.y, cx, cy, grad, 2.2);
+        } else {
+          drawCurve(n.x, n.y, core.x, core.y, cx, cy, "rgba(245, 185, 66, 0.22)", 1.05);
+        }
+      });
+
+      // 4. Spawn gentle ambient synaptic impulses continuously
+      if (!reduced && frameTick % 24 === 0 && nodes.length) {
+        const pick = nodes[Math.floor(Math.random() * nodes.length)];
+        const toCore = Math.random() > 0.45;
+        pulses.push({
+          ax: pick.x,
+          ay: pick.y,
+          bx: core.x,
+          by: core.y,
+          t: toCore ? 0 : 1,
+          dir: toCore ? 1 : -1,
+          speed: 0.014 + Math.random() * 0.01,
+          bright: pick.key === activeNeuralKey
+        });
+      }
+
+      // 5. Render traveling golden synaptic sparks along exact Bezier axons
+      const nextPulses = [];
+      for (let i = 0; i < pulses.length; i++) {
+        const p = pulses[i];
+        p.t += p.speed * p.dir;
+        if ((p.dir > 0 && p.t >= 1) || (p.dir < 0 && p.t <= 0)) continue;
+        nextPulses.push(p);
+        if (p.t < 0 || p.t > 1) continue;
+
+        const dx = p.bx - p.ax;
+        const dy = p.by - p.ay;
+        const cx = (p.ax + p.bx) / 2 - dy * 0.1;
+        const cy = (p.ay + p.by) / 2 + dx * 0.1;
+        const omt = 1 - p.t;
+        const px = omt * omt * p.ax + 2 * omt * p.t * cx + p.t * p.t * p.bx;
+        const py = omt * omt * p.ay + 2 * omt * p.t * cy + p.t * p.t * p.by;
+
+        const r = p.bright ? 4.2 : 2.8;
+        const halo = ctx.createRadialGradient(px, py, 0, px, py, r * 3.2);
+        halo.addColorStop(0, p.bright ? "rgba(255, 251, 235, 0.98)" : "rgba(253, 230, 138, 0.85)");
+        halo.addColorStop(0.35, p.bright ? "rgba(245, 158, 11, 0.75)" : "rgba(245, 158, 11, 0.45)");
+        halo.addColorStop(1, "rgba(245, 158, 11, 0)");
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(px, py, r * 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      pulses = nextPulses;
+
+      if (!reduced) {
+        rafId = window.requestAnimationFrame(draw);
+      }
+    }
+
+    function startLoop() {
+      if (reduced) {
+        draw();
+        return;
+      }
+      if (!rafId && visible && !document.hidden) {
+        rafId = window.requestAnimationFrame(draw);
+      }
+    }
+
+    resize();
+    startLoop();
+    spawnBurst(activeNeuralKey);
+
+    let resizeTimer = 0;
+    window.addEventListener("resize", () => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resize();
+        if (reduced) draw();
+      }, 140);
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) startLoop();
+    });
+
+    if (typeof IntersectionObserver !== "undefined") {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          visible = Boolean(entries[0]?.isIntersecting);
+          if (visible) startLoop();
+        },
+        { threshold: 0.05 }
+      );
+      obs.observe(stage);
+    }
+
+    window.addEventListener("beforeunload", () => {
+      if (autoTimer) window.clearInterval(autoTimer);
+    });
+  }
+
+  function initHeroCanvas() {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+    const host = document.querySelector(".hero") || document.querySelector(".doc-hero");
+    if (!host) return;
+
+    const canvas = document.createElement("canvas");
+    canvas.className = "hero-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    host.insertBefore(canvas, host.firstChild);
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const isCompact = host.classList.contains("doc-hero");
+    let width = 0;
+    let height = 0;
+    let dpr = 1;
+    let particles = [];
+    let rafId = 0;
+    let visible = true;
+    const mouse = { x: -9999, y: -9999, active: false };
+
+    function resize() {
+      const rect = host.getBoundingClientRect();
+      width = Math.max(320, Math.floor(rect.width));
+      height = Math.max(220, Math.floor(rect.height));
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const targetCount = Math.min(
+        isCompact ? 34 : 58,
+        Math.max(18, Math.floor((width * height) / (isCompact ? 16000 : 14500)))
+      );
+      particles = Array.from({ length: targetCount }, () => ({
+        x: Math.random() * width,
+        y: Math.random() * height,
+        vx: (Math.random() - 0.5) * 0.34,
+        vy: (Math.random() - 0.5) * 0.28,
+        r: 1.1 + Math.random() * 1.9,
+        alpha: 0.28 + Math.random() * 0.52,
+        warm: Math.random() > 0.35
+      }));
+    }
+
+    function step() {
+      if (!visible || document.hidden) {
+        rafId = 0;
+        return;
+      }
+      ctx.clearRect(0, 0, width, height);
+
+      const maxDist = isCompact ? 115 : 140;
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
+        if (mouse.active) {
+          const dx = mouse.x - p.x;
+          const dy = mouse.y - p.y;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < 26000 && distSq > 4) {
+            const force = (1 - Math.sqrt(distSq) / 162) * 0.018;
+            p.vx += (dx / Math.sqrt(distSq)) * force;
+            p.vy += (dy / Math.sqrt(distSq)) * force;
+          }
+        }
+
+        p.vx *= 0.992;
+        p.vy *= 0.992;
+        const speed = Math.hypot(p.vx, p.vy);
+        if (speed < 0.08) {
+          p.vx += (Math.random() - 0.5) * 0.04;
+          p.vy += (Math.random() - 0.5) * 0.04;
+        } else if (speed > 0.75) {
+          p.vx = (p.vx / speed) * 0.75;
+          p.vy = (p.vy / speed) * 0.75;
+        }
+
+        p.x += p.vx;
+        p.y += p.vy;
+
+        if (p.x < -10) p.x = width + 10;
+        if (p.x > width + 10) p.x = -10;
+        if (p.y < -10) p.y = height + 10;
+        if (p.y > height + 10) p.y = -10;
+
+        for (let j = i + 1; j < particles.length; j++) {
+          const q = particles[j];
+          const dx = p.x - q.x;
+          const dy = p.y - q.y;
+          const d = Math.hypot(dx, dy);
+          if (d < maxDist) {
+            const lineAlpha = (1 - d / maxDist) * 0.16;
+            ctx.strokeStyle = `rgba(245, 185, 66, ${lineAlpha.toFixed(3)})`;
+            ctx.lineWidth = 0.85;
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y);
+            ctx.lineTo(q.x, q.y);
+            ctx.stroke();
+          }
+        }
+
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fillStyle = p.warm
+          ? `rgba(251, 191, 36, ${p.alpha.toFixed(2)})`
+          : `rgba(254, 243, 199, ${(p.alpha * 0.85).toFixed(2)})`;
+        ctx.fill();
+      }
+
+      rafId = window.requestAnimationFrame(step);
+    }
+
+    function startLoop() {
+      if (!rafId && visible && !document.hidden) {
+        rafId = window.requestAnimationFrame(step);
+      }
+    }
+
+    resize();
+    startLoop();
+
+    let resizeTimer = 0;
+    window.addEventListener("resize", () => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(resize, 160);
+    });
+
+    host.addEventListener("mousemove", (e) => {
+      const rect = host.getBoundingClientRect();
+      mouse.x = e.clientX - rect.left;
+      mouse.y = e.clientY - rect.top;
+      mouse.active = true;
+    });
+
+    host.addEventListener("mouseleave", () => {
+      mouse.active = false;
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) startLoop();
+    });
+
+    if (typeof IntersectionObserver !== "undefined") {
+      const obs = new IntersectionObserver(
+        (entries) => {
+          visible = Boolean(entries[0]?.isIntersecting);
+          if (visible) startLoop();
+        },
+        { threshold: 0.02 }
+      );
+      obs.observe(host);
+    }
+  }
+
+  function initInteractiveCards() {
+    const reduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const finePointer =
+      window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+
+    const cardSelector =
+      ".card, .price-card, .metric-card, .hub-card, .step-card, .benefit-item, .dl-card";
+    const cards = document.querySelectorAll(cardSelector);
+
+    cards.forEach((el) => {
+      el.classList.add("nv-spotlight");
+      if (!finePointer || reduced) return;
+
+      el.addEventListener("mousemove", (e) => {
+        const rect = el.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        el.style.setProperty("--mx", `${x.toFixed(1)}px`);
+        el.style.setProperty("--my", `${y.toFixed(1)}px`);
+
+        const rx = ((y / rect.height) - 0.5) * -5.2;
+        const ry = ((x / rect.width) - 0.5) * 5.2;
+        el.style.transform = `perspective(900px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg) translateY(-3px)`;
+      });
+
+      el.addEventListener("mouseleave", () => {
+        el.style.transform = "";
+      });
+    });
+  }
+
+  const scrollRailLabels = {
+    top: { ru: "Главная", en: "Top" },
+    features: { ru: "Преимущества", en: "Features" },
+    "how-it-works": { ru: "Как начать", en: "How It Works" },
+    pricing: { ru: "Тарифы", en: "Pricing" },
+    download: { ru: "Скачать", en: "Download" }
+  };
+
+  function updateScrollRailLabels() {
+    document.querySelectorAll("[data-rail-target]").forEach((btn) => {
+      const id = btn.getAttribute("data-rail-target") || "top";
+      const labelEl = btn.querySelector(".scroll-rail-label");
+      const dict = scrollRailLabels[id];
+      if (labelEl && dict) {
+        labelEl.textContent = dict[currentLang] || dict.ru;
+      }
+    });
+    const cueText = document.querySelector("[data-scroll-cue-text]");
+    if (cueText) {
+      cueText.textContent = currentLang === "en" ? "Scroll to explore" : "Листайте вниз";
+    }
+  }
+
+  function initScrollExperience() {
+    const reduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const isHome = (document.body.getAttribute("data-page") || "") === "home";
+
+    // 1. Top golden reading progress bar
+    const progressWrap = document.createElement("div");
+    progressWrap.className = "scroll-progress";
+    progressWrap.setAttribute("aria-hidden", "true");
+    const progressBar = document.createElement("div");
+    progressBar.className = "scroll-progress-bar";
+    progressWrap.appendChild(progressBar);
+    document.body.appendChild(progressWrap);
+
+    // 2. Hero scroll-cue pill on homepage
+    let scrollCue = null;
+    const heroEl = isHome ? document.querySelector(".hero") : null;
+    const heroGrid = heroEl ? heroEl.querySelector(".hero-grid") : null;
+    if (heroEl && !reduced) {
+      const cueWrap = document.createElement("div");
+      cueWrap.className = "scroll-cue-wrap";
+      scrollCue = document.createElement("button");
+      scrollCue.type = "button";
+      scrollCue.className = "scroll-cue";
+      scrollCue.innerHTML =
+        '<span class="scroll-mouse" aria-hidden="true"></span><span data-scroll-cue-text>Листайте вниз</span>';
+      scrollCue.addEventListener("click", () => {
+        const next = document.getElementById("features") || document.querySelector(".metrics-strip");
+        if (next) next.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      cueWrap.appendChild(scrollCue);
+      heroEl.appendChild(cueWrap);
+    }
+
+    // 3. Right-side interactive section navigation rail on homepage
+    const railSections = [];
+    if (isHome) {
+      const rail = document.createElement("nav");
+      rail.className = "scroll-rail";
+      rail.setAttribute("aria-label", "Section navigation");
+
+      const candidates = [
+        { id: "top", el: heroEl },
+        { id: "features", el: document.getElementById("features") },
+        { id: "how-it-works", el: document.getElementById("how-it-works") },
+        { id: "pricing", el: document.getElementById("pricing") },
+        { id: "download", el: document.getElementById("download") }
+      ].filter((item) => Boolean(item.el));
+
+      candidates.forEach((item, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = idx === 0 ? "scroll-rail-btn is-active" : "scroll-rail-btn";
+        btn.setAttribute("data-rail-target", item.id);
+        const dict = scrollRailLabels[item.id] || { ru: item.id, en: item.id };
+        btn.setAttribute("aria-label", dict.ru);
+        btn.innerHTML = `<span class="scroll-rail-label">${dict[currentLang] || dict.ru}</span><span class="scroll-rail-dot"></span>`;
+        btn.addEventListener("click", () => {
+          if (item.id === "top") {
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          } else if (item.el) {
+            item.el.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        });
+        rail.appendChild(btn);
+        railSections.push({ id: item.id, el: item.el, btn });
+      });
+
+      if (railSections.length >= 2) {
+        document.body.appendChild(rail);
+      }
+    }
+
+    updateScrollRailLabels();
+
+    // 4. Band golden beam divider reveal
+    const bands = document.querySelectorAll("section.band");
+    if (bands.length && typeof IntersectionObserver !== "undefined" && !reduced) {
+      const bandObs = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("band-visible");
+              bandObs.unobserve(entry.target);
+            }
+          });
+        },
+        { threshold: 0.06, rootMargin: "0px 0px -40px 0px" }
+      );
+      bands.forEach((b) => bandObs.observe(b));
+    } else {
+      bands.forEach((b) => b.classList.add("band-visible"));
+    }
+
+    // 5. Smooth RAF scroll handler: progress bar, aura parallax, hero depth & active rail dot
+    let ticking = false;
+    function updateOnScroll() {
+      ticking = false;
+      const y = window.scrollY || window.pageYOffset || 0;
+      const docHeight = Math.max(
+        1,
+        document.documentElement.scrollHeight - window.innerHeight
+      );
+      const pct = Math.max(0, Math.min(1, y / docHeight));
+      progressBar.style.transform = `scaleX(${pct.toFixed(4)})`;
+
+      if (scrollCue) {
+        scrollCue.classList.toggle("is-hidden", y > 80);
+      }
+
+      if (!reduced) {
+        // Subtle parallax shift for ambient gold aura
+        const auraShift = Math.min(180, y * 0.14);
+        document.body.style.setProperty("--aura-shift", `${auraShift.toFixed(1)}px`);
+
+        // Subtle cinematic hero depth glide as user scrolls past top
+        if (heroGrid && window.innerWidth > 980) {
+          const heroFade = Math.max(0, Math.min(1, y / 560));
+          const heroY = heroFade * 36;
+          const heroOpacity = 1 - heroFade * 0.42;
+          heroGrid.style.transform = heroFade > 0.002 ? `translate3d(0, ${heroY.toFixed(1)}px, 0)` : "";
+          heroGrid.style.opacity = heroFade > 0.002 ? heroOpacity.toFixed(3) : "";
+        } else if (heroGrid) {
+          heroGrid.style.transform = "";
+          heroGrid.style.opacity = "";
+        }
+      }
+
+      if (railSections.length) {
+        const probe = y + window.innerHeight * 0.36;
+        let currentId = railSections[0].id;
+        for (let i = 0; i < railSections.length; i++) {
+          const s = railSections[i];
+          const top = s.id === "top" ? 0 : s.el.getBoundingClientRect().top + y;
+          if (probe >= top - 40) currentId = s.id;
+        }
+        railSections.forEach((s) => {
+          s.btn.classList.toggle("is-active", s.id === currentId);
+        });
+      }
+    }
+
+    const requestTick = () => {
+      if (!ticking) {
+        ticking = true;
+        window.requestAnimationFrame(updateOnScroll);
+      }
+    };
+
+    updateOnScroll();
+    window.addEventListener("scroll", requestTick, { passive: true });
+    window.addEventListener("resize", requestTick, { passive: true });
+  }
+
+  function initScrollReveal() {
+    const reduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced || typeof IntersectionObserver === "undefined") return;
+
+    const targets = document.querySelectorAll(
+      ".section-head, .metric-card, .card, .step-card, .hub-card, .benefit-item, .price-card, .dl-card, .callout, .doc-section"
+    );
+    if (!targets.length) return;
+
+    const groupCounters = new WeakMap();
+    targets.forEach((el) => {
+      const parent = el.parentElement;
+      const idx = parent ? (groupCounters.get(parent) || 0) : 0;
+      if (parent) groupCounters.set(parent, idx + 1);
+      el.classList.add("nv-reveal");
+      el.style.setProperty("--reveal-delay", `${Math.min(idx, 5) * 90}ms`);
+    });
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("is-visible");
+            observer.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.08, rootMargin: "0px 0px -42px 0px" }
+    );
+
+    targets.forEach((el) => observer.observe(el));
+  }
+
+  function initMetricCounters() {
+    const reduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced || typeof IntersectionObserver === "undefined") return;
+
+    const counterEls = document.querySelectorAll(".metric-val");
+    if (!counterEls.length) return;
+
+    const animateNumeric = (el) => {
+      const text = (el.textContent || "").trim();
+      const match = /^(\d+)$/.exec(text);
+      if (!match) return;
+      const target = Number(match[1]);
+      if (!Number.isFinite(target) || target <= 1 || target > 10000) return;
+
+      const start = performance.now();
+      const duration = 850;
+      const tick = (now) => {
+        const progress = Math.min(1, (now - start) / duration);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        el.textContent = String(Math.round(target * eased));
+        if (progress < 1) {
+          window.requestAnimationFrame(tick);
+        } else {
+          el.textContent = String(target);
+        }
+      };
+      el.textContent = "0";
+      window.requestAnimationFrame(tick);
+    };
+
+    const obs = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            animateNumeric(entry.target);
+            obs.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.3 }
+    );
+
+    counterEls.forEach((el) => obs.observe(el));
   }
 
   function formatBytes(bytes) {
@@ -377,8 +1180,14 @@
   document.addEventListener("DOMContentLoaded", () => {
     initLangSwitch();
     initMobileMenu();
-    initProtocolPreview();
+    initHeaderScroll();
+    initNeuralShowcase();
     initPricingToggle();
+    initHeroCanvas();
+    initInteractiveCards();
+    initScrollExperience();
+    initScrollReveal();
+    initMetricCounters();
     initLatestRelease();
   });
 })();
