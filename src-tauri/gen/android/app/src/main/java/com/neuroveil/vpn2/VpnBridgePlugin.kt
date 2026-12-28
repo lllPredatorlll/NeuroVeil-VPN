@@ -127,7 +127,8 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
     ) {
         val appCtx = activity.applicationContext
         bgExecutor.execute {
-            VpnStateProvider.prepareStart(appCtx, configJson, profileName, profileId, protocol)
+            NeuroVeilVpnService.persistLastError(appCtx, null)
+            val prepared = VpnStateProvider.prepareStart(appCtx, configJson, profileName, profileId, protocol)
             val intent = Intent(appCtx, NeuroVeilVpnService::class.java).apply {
                 action = NeuroVeilVpnService.ACTION_START
                 putExtra(NeuroVeilVpnService.EXTRA_CONFIG_JSON, configJson)
@@ -136,6 +137,7 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 putExtra(NeuroVeilVpnService.EXTRA_PROTOCOL, protocol)
                 putExtra(NeuroVeilVpnService.EXTRA_FROM_TILE, false)
             }
+            val startTriggeredAt = System.currentTimeMillis()
             try {
                 ContextCompat.startForegroundService(activity, intent)
             } catch (e: Throwable) {
@@ -144,12 +146,13 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 return@execute
             }
 
-            // Briefly await immediate startup failure or instant connection (~700ms max)
-            // so the UI transitions cleanly to cancelable `connecting` state instead of freezing.
-            val deadline = System.currentTimeMillis() + 700L
+            // Briefly await immediate startup failure or instant connection (~1400ms max)
+            // so cold-starting `:vpn` (especially after an APK update) has time to enter onStartCommand.
+            val deadline = startTriggeredAt + 1400L
             while (System.currentTimeMillis() < deadline) {
                 val snap = VpnStateProvider.queryStatus(appCtx, drainLogs = false)
-                val err = snap.lastError
+                val err = snap.lastError?.takeIf { it.isNotBlank() }
+                    ?: NeuroVeilVpnService.readPersistedLastError(appCtx)
                 if (!err.isNullOrBlank()) {
                     invoke.reject(err)
                     return@execute
@@ -165,9 +168,12 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
                     })
                     return@execute
                 }
-                if (!snap.connecting && !snap.connected) {
+                val elapsed = System.currentTimeMillis() - startTriggeredAt
+                // If `:vpn` is still cold-starting (IPC failed or prepareStart didn't land yet),
+                // keep waiting up to 1000ms for onStartCommand() instead of aborting after 60ms.
+                if (!snap.connecting && !snap.connected && ((prepared && !snap.ipcFailed) || elapsed >= 1000L)) {
                     try {
-                        Thread.sleep(60L)
+                        Thread.sleep(90L)
                     } catch (_: InterruptedException) {}
                     val recheck = VpnStateProvider.queryStatus(appCtx, drainLogs = false)
                     if (recheck.connected && !recheck.connecting) {
@@ -182,25 +188,34 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
                         return@execute
                     }
                     if (!recheck.connecting) {
-                        invoke.reject(
-                            recheck.lastError?.takeIf { it.isNotBlank() }
-                                ?: "Не удалось запустить VPN-туннель (служба остановилась)"
-                        )
+                        val detailedErr = recheck.lastError?.takeIf { it.isNotBlank() }
+                            ?: NeuroVeilVpnService.readPersistedLastError(appCtx)
+                            ?: if (recheck.ipcFailed) {
+                                "Нет ответа от VPN-службы (:vpn IPC: ${recheck.ipcError ?: "timeout"})"
+                            } else {
+                                "Не удалось запустить VPN-туннель (служба остановилась)"
+                            }
+                        invoke.reject(detailedErr)
                         return@execute
                     }
                 }
                 try {
-                    Thread.sleep(45L)
+                    Thread.sleep(50L)
                 } catch (_: InterruptedException) {
                     break
                 }
             }
             val finalSnap = VpnStateProvider.queryStatus(appCtx, drainLogs = false)
-            val finalErr = finalSnap.lastError
+            val finalErr = finalSnap.lastError?.takeIf { it.isNotBlank() }
+                ?: NeuroVeilVpnService.readPersistedLastError(appCtx)
             if (!finalErr.isNullOrBlank()) {
                 invoke.reject(finalErr)
             } else if (!finalSnap.connected && !finalSnap.connecting) {
-                invoke.reject("Не удалось запустить VPN-туннель")
+                if (finalSnap.ipcFailed) {
+                    invoke.reject("Нет ответа от VPN-службы (:vpn IPC: ${finalSnap.ipcError ?: "timeout"})")
+                } else {
+                    invoke.reject("Не удалось запустить VPN-туннель (служба остановилась)")
+                }
             } else {
                 invoke.resolve(JSObject().apply {
                     put("ok", true)
@@ -573,14 +588,20 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
     fun installApk(invoke: Invoke) {
         val args = invoke.parseArgs(InstallApkArgs::class.java)
         val path = args.apkPath.trim()
-        val (status, message) = AppUpdateService.launchApkInstaller(activity, path, activity)
-        if (status == "error") {
-            invoke.reject(message)
-        } else {
-            invoke.resolve(JSObject().apply {
-                put("status", status)
-                put("message", message)
-            })
+        val appCtx = activity.applicationContext
+        bgExecutor.execute {
+            runCatching { VpnStateProvider.stopBeforeUpdate(appCtx) }
+            activity.runOnUiThread {
+                val (status, message) = AppUpdateService.launchApkInstaller(activity, path, activity)
+                if (status == "error") {
+                    invoke.reject(message)
+                } else {
+                    invoke.resolve(JSObject().apply {
+                        put("status", status)
+                        put("message", message)
+                    })
+                }
+            }
         }
     }
 

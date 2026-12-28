@@ -2777,30 +2777,6 @@ export default function App() {
     };
   }, [hasAnyPremiumSub]);
 
-  const livePremiumDaysLeft = useMemo(() => {
-    const subs = premiumState.subscriptions || [];
-    const activeSubs = subs.filter((s) => s.status === "active");
-    if (activeSubs.length > 0) {
-      let best = 0;
-      for (const s of activeSubs) {
-        const d =
-          s.expires_ts && s.expires_ts > 0
-            ? s.expires_ts > clockNowSec
-              ? Math.max(0, Math.floor((s.expires_ts - clockNowSec + 86399) / 86400))
-              : 0
-            : s.days_left || 0;
-        if (d > best) best = d;
-      }
-      return best;
-    }
-    if (premiumState.expires_ts && premiumState.expires_ts > 0) {
-      return premiumState.expires_ts > clockNowSec
-        ? Math.max(0, Math.floor((premiumState.expires_ts - clockNowSec + 86399) / 86400))
-        : 0;
-    }
-    return premiumState.days_left || 0;
-  }, [premiumState, clockNowSec]);
-
   // Profiles display logic:
   // Convert active Premium subscription profiles (safe redacted metadata) into main list entries
   const premiumDisplayProfiles: VpnProfile[] = useMemo(() => {
@@ -2865,6 +2841,58 @@ export default function App() {
     visibleDashboardProfiles[0] ||
     allSelectableProfiles[0] ||
     null;
+
+  const activePremiumSubForMenu = useMemo(() => {
+    const subs = premiumState.subscriptions || [];
+    const activeSubs = subs.filter((s) => s.status === "active");
+    if (activeSubs.length === 0) return null;
+
+    const findSubByProfileId = (pid?: string | null) => {
+      if (!pid) return null;
+      return (
+        activeSubs.find(
+          (s) =>
+            (s.safe_profiles || []).some((sp) => sp.id === pid) ||
+            (s.id && pid.startsWith(`${s.id}_`))
+        ) || null
+      );
+    };
+
+    const bySelected = findSubByProfileId(selectedProfile?.id || selectedProfileId);
+    if (bySelected) return bySelected;
+
+    if (status.connected || status.is_connecting) {
+      const byConnected = findSubByProfileId(status.active_profile_id);
+      if (byConnected) return byConnected;
+    }
+
+    let best = activeSubs[0];
+    for (const s of activeSubs) {
+      if ((s.expires_ts || 0) > (best.expires_ts || 0)) best = s;
+    }
+    return best;
+  }, [
+    premiumState.subscriptions,
+    selectedProfile?.id,
+    selectedProfileId,
+    status.connected,
+    status.is_connecting,
+    status.active_profile_id,
+  ]);
+
+  const livePremiumDaysLeft = useMemo(() => {
+    const computeDays = (expiresTs: number | undefined, fallbackDays: number) =>
+      expiresTs && expiresTs > 0
+        ? expiresTs > clockNowSec
+          ? Math.max(0, Math.floor((expiresTs - clockNowSec + 86399) / 86400))
+          : 0
+        : fallbackDays || 0;
+
+    if (activePremiumSubForMenu) {
+      return computeDays(activePremiumSubForMenu.expires_ts, activePremiumSubForMenu.days_left);
+    }
+    return computeDays(premiumState.expires_ts, premiumState.days_left);
+  }, [activePremiumSubForMenu, premiumState.expires_ts, premiumState.days_left, clockNowSec]);
 
   const hasTunnelsOrVps =
     visibleDashboardProfiles.length > 0 ||
@@ -13726,7 +13754,7 @@ export default function App() {
                   }
                   title={
                     premiumState.status === "active"
-                      ? `Премиум (${premiumState.plan_name || "Активен"} • ${livePremiumDaysLeft} дн.)`
+                      ? `Премиум (${activePremiumSubForMenu?.plan_name || premiumState.plan_name || "Активен"} • ${livePremiumDaysLeft} дн.)`
                       : "Премиум подписка"
                   }
                   className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${

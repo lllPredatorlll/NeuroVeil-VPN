@@ -34,7 +34,8 @@ class VpnStateProvider : ContentProvider() {
         val socksPort: Int = 0,
         val localGwPort: Int = 0,
         val veilTransportInfo: String? = null,
-        val ipcFailed: Boolean = false
+        val ipcFailed: Boolean = false,
+        val ipcError: String? = null
     )
 
     companion object {
@@ -75,18 +76,24 @@ class VpnStateProvider : ContentProvider() {
             arg: String?,
             extras: Bundle?,
             timeoutMs: Long
-        ): Bundle? {
+        ): Pair<Bundle?, String?> {
             val appCtx = context.applicationContext
-            val future = ipcExecutor.submit<Bundle?> {
-                runCatching {
-                    appCtx.contentResolver.call(authorityUri(appCtx), method, arg, extras)
-                }.getOrNull()
+            val future = ipcExecutor.submit<Pair<Bundle?, String?>> {
+                try {
+                    val b = appCtx.contentResolver.call(authorityUri(appCtx), method, arg, extras)
+                    if (b == null) null to "empty IPC bundle ($method)" else b to null
+                } catch (t: Throwable) {
+                    null to (t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
+                }
             }
             return try {
                 future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (_: Throwable) {
+            } catch (t: java.util.concurrent.TimeoutException) {
                 future.cancel(true)
-                null
+                null to "timeout ${timeoutMs}ms ($method)"
+            } catch (t: Throwable) {
+                future.cancel(true)
+                null to (t.cause?.message ?: t.message ?: t.javaClass.simpleName)
             }
         }
 
@@ -94,13 +101,16 @@ class VpnStateProvider : ContentProvider() {
             Uri.parse("content://${context.packageName}.vpnstate")
 
         fun queryStatus(context: Context, drainLogs: Boolean): StatusSnapshot {
-            val res = callWithTimeout(
+            val (res, err) = callWithTimeout(
                 context,
                 METHOD_GET_STATUS,
                 if (drainLogs) ARG_DRAIN else ARG_PEEK,
                 null,
                 3500L
-            ) ?: return StatusSnapshot(ipcFailed = true)
+            )
+            if (res == null) {
+                return StatusSnapshot(ipcFailed = true, ipcError = err)
+            }
 
             return StatusSnapshot(
                 connected = res.getBoolean(KEY_CONNECTED, false),
@@ -131,18 +141,28 @@ class VpnStateProvider : ContentProvider() {
             profileName: String,
             profileId: String,
             protocol: String
-        ) {
+        ): Boolean {
             val extras = Bundle().apply {
                 putString(KEY_CONFIG_JSON, configJson)
                 putString(KEY_PROFILE_NAME, profileName)
                 putString(KEY_PROFILE_ID, profileId)
                 putString(KEY_PROTOCOL, protocol)
             }
-            callWithTimeout(context, METHOD_PREPARE_START, null, extras, 2000L)
+            val (first, _) = callWithTimeout(context, METHOD_PREPARE_START, null, extras, 3500L)
+            if (first != null) return true
+            val (second, _) = callWithTimeout(context, METHOD_PREPARE_START, null, extras, 2500L)
+            return second != null
         }
 
         fun stopAndWait(context: Context) {
             callWithTimeout(context, METHOD_STOP_WAIT, null, null, 3500L)
+        }
+
+        fun stopBeforeUpdate(context: Context) {
+            val snap = queryStatus(context, drainLogs = false)
+            if (snap.connected || snap.connecting) {
+                callWithTimeout(context, METHOD_STOP_WAIT, null, null, 2500L)
+            }
         }
 
         fun syncTileProfile(

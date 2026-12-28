@@ -96,6 +96,8 @@ class NeuroVeilVpnService : VpnService() {
         private const val KEY_LAST_PROTOCOL = "last_protocol"
         private const val KEY_KEEP_ALIVE = "vpn_keep_alive"
         private const val KEY_LAST_FROM_TILE = "vpn_last_from_tile"
+        private const val KEY_LAST_VERSION_CODE = "last_app_version_code"
+        private const val LAST_ERROR_FILE_NAME = "vpn_last_error.txt"
 
         private const val LEGACY_CHANNEL_ID = "neuroveil_vpn_channel"
         private const val LEGACY_CHANNEL_ID_V2 = "neuroveil_vpn_silent_v2"
@@ -138,6 +140,33 @@ class NeuroVeilVpnService : VpnService() {
         @Volatile
         private var activeInstance: NeuroVeilVpnService? = null
 
+        fun persistLastError(context: Context, message: String?) {
+            runCatching {
+                val file = File(context.applicationContext.filesDir, LAST_ERROR_FILE_NAME)
+                val clean = message?.trim().orEmpty()
+                if (clean.isEmpty()) {
+                    if (file.exists()) file.delete()
+                } else {
+                    file.writeText(clean, Charsets.UTF_8)
+                }
+            }
+        }
+
+        fun readPersistedLastError(context: Context): String? {
+            return runCatching {
+                val file = File(context.applicationContext.filesDir, LAST_ERROR_FILE_NAME)
+                if (!file.exists()) return@runCatching null
+                file.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+
+        private fun recordLastError(context: Context, message: String) {
+            val clean = message.trim()
+            if (clean.isEmpty()) return
+            lastError = clean
+            persistLastError(context, clean)
+        }
+
         fun preparePendingStart(
             context: Context,
             configJson: String,
@@ -147,6 +176,7 @@ class NeuroVeilVpnService : VpnService() {
         ) {
             startGeneration.incrementAndGet()
             lastError = null
+            persistLastError(context, null)
             isRunning = false
             isConnecting = true
             tunnelRxConfirmed = false
@@ -321,9 +351,55 @@ class NeuroVeilVpnService : VpnService() {
             }
         }
 
+        private fun cleanStaleLibboxState(context: Context) {
+            runCatching {
+                val appCtx = context.applicationContext
+                val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val prevVersion = prefs.getInt(KEY_LAST_VERSION_CODE, -1)
+                val curVersion = BuildConfig.VERSION_CODE
+                val baseDir = File(appCtx.filesDir, "singbox")
+                val workDir = File(baseDir, "work")
+                val tempDir = File(appCtx.cacheDir, "singbox_tmp")
+
+                val isUpgradeFromLegacy = prevVersion == -1 && (baseDir.exists() || prefs.contains(KEY_LAST_CONFIG_JSON))
+                if ((prevVersion != -1 && prevVersion != curVersion) || isUpgradeFromLegacy) {
+                    appendLog("[Android VPN] Обнаружено обновление приложения ($prevVersion -> $curVersion) — сброс кэша ядра libbox.")
+                    if (baseDir.exists()) {
+                        baseDir.deleteRecursively()
+                    }
+                    if (tempDir.exists()) {
+                        tempDir.deleteRecursively()
+                    }
+                    prefs.edit()
+                        .putInt(KEY_LAST_VERSION_CODE, curVersion)
+                        .putBoolean(KEY_KEEP_ALIVE, false)
+                        .commit()
+                } else {
+                    if (prevVersion == -1) {
+                        prefs.edit().putInt(KEY_LAST_VERSION_CODE, curVersion).apply()
+                    }
+                    // Always remove orphaned Unix domain sockets / temp artifacts before libbox.setup()
+                    // in case a previous `:vpn` process was SIGKILLed mid-tunnel.
+                    listOf(baseDir, workDir).forEach { dir ->
+                        if (dir.exists() && dir.isDirectory) {
+                            dir.listFiles()?.forEach { f ->
+                                if (f.name.endsWith(".sock") || f.name == "command.sock" || f.name == "libbox.sock") {
+                                    runCatching { f.delete() }
+                                }
+                            }
+                        }
+                    }
+                    if (tempDir.exists() && tempDir.isDirectory) {
+                        tempDir.listFiles()?.forEach { f -> runCatching { f.deleteRecursively() } }
+                    }
+                }
+            }
+        }
+
         fun ensureLibboxSetup(context: Context) {
             if (libboxInitialized.compareAndSet(false, true)) {
                 try {
+                    cleanStaleLibboxState(context)
                     val baseDir = File(context.filesDir, "singbox")
                     val workDir = File(baseDir, "work")
                     val tempDir = File(context.cacheDir, "singbox_tmp")
@@ -354,8 +430,12 @@ class NeuroVeilVpnService : VpnService() {
 
         fun getLibboxVersionSafe(context: Context): String {
             cachedLibboxVersion?.let { return it }
+            // Never load 84MB libbox.so synchronously on the Binder IPC thread (VpnStateProvider);
+            // wait until startOrReloadCore has initialized libbox on coreExecutor.
+            if (!libboxInitialized.get()) {
+                return "libbox Android"
+            }
             return try {
-                ensureLibboxSetup(context)
                 val ver = "sing-box ${Libbox.version()} (Android libbox)"
                 cachedLibboxVersion = ver
                 ver
@@ -831,6 +911,8 @@ class NeuroVeilVpnService : VpnService() {
         currentProfileName = profileName
         if (profileId != null) currentProfileId = profileId
         if (protocol != null) currentProtocol = protocol
+        lastError = null
+        persistLastError(applicationContext, null)
         isRunning = false
         isConnecting = true
         tunnelRxConfirmed = false
@@ -839,12 +921,12 @@ class NeuroVeilVpnService : VpnService() {
             startForegroundCompat(buildNotification("NeuroVeil VPN", profileName))
         } catch (e: Throwable) {
             setKeepAlive(applicationContext, false)
+            if (intent != null) {
+                recordLastError(applicationContext, "Не удалось запустить фоновый VPN-сервис: ${e.message}")
+            }
             isConnecting = false
             isRunning = false
             tunnelRxConfirmed = false
-            if (intent != null) {
-                lastError = "Не удалось запустить фоновый VPN-сервис: ${e.message}"
-            }
             appendLog("[NeuroVeil Android] Ошибка startForeground (restart=${intent == null}): ${e.message}")
             NeuroVeilTileService.requestSync(applicationContext)
             stopSelf()
@@ -862,10 +944,10 @@ class NeuroVeilVpnService : VpnService() {
             }
         } catch (e: Throwable) {
             setKeepAlive(applicationContext, false)
+            recordLastError(applicationContext, "Ошибка очереди запуска VPN: ${e.message}")
             isConnecting = false
             isRunning = false
             tunnelRxConfirmed = false
-            lastError = "Ошибка очереди запуска VPN: ${e.message}"
             stopForegroundCompat()
             NeuroVeilTileService.requestSync(applicationContext)
             stopSelf()
@@ -882,6 +964,12 @@ class NeuroVeilVpnService : VpnService() {
 
     override fun onRevoke() {
         setKeepAlive(applicationContext, false)
+        if (isConnecting || isRunning) {
+            recordLastError(
+                applicationContext,
+                "Разрешение VPN было отозвано системой Android (повторите подключение или подтвердите VPN-профиль)"
+            )
+        }
         appendLog("[Android VPN] Разрешение VPN отозвано системой.")
         stopNowSync(2000L)
         super.onRevoke()
@@ -891,6 +979,12 @@ class NeuroVeilVpnService : VpnService() {
         val wasActiveInstance = (activeInstance === this)
         if (wasActiveInstance) {
             activeInstance = null
+            if (isConnecting && lastError.isNullOrBlank()) {
+                recordLastError(
+                    applicationContext,
+                    "Служба VPN была остановлена системой Android во время подключения"
+                )
+            }
             if (
                 isRunning ||
                 isConnecting ||
@@ -1113,8 +1207,10 @@ class NeuroVeilVpnService : VpnService() {
                 activeConfigJson = configJson
                 activeEffectiveConfigJson = effectiveJson
                 activeLocalSocksPort = effectivePort
-                isConnecting = false
+                persistLastError(applicationContext, null)
+                // Set isRunning=true BEFORE isConnecting=false so status polls never observe an empty gap.
                 isRunning = true
+                isConnecting = false
 
                 if (commandClient == null) {
                     startCommandClient()
@@ -1125,12 +1221,14 @@ class NeuroVeilVpnService : VpnService() {
                 NeuroVeilTileService.requestSync(applicationContext)
                 appendLog("[NeuroVeil Android] Подключён профиль: $profileName (${dtTotal} мс)")
             } catch (e: Throwable) {
-                val errMsg = e.message ?: e.toString()
+                val errMsg = e.message?.takeIf { it.isNotBlank() } ?: e.toString()
                 appendLog("[NeuroVeil Android] Ошибка запуска ядра: $errMsg")
+                if (myStartGen == startGeneration.get()) {
+                    recordLastError(applicationContext, errMsg)
+                }
                 cleanupCoreSyncLocked()
                 if (myStartGen == startGeneration.get()) {
                     setKeepAlive(applicationContext, false)
-                    lastError = errMsg
                     isConnecting = false
                     isRunning = false
                     tunnelRxConfirmed = false

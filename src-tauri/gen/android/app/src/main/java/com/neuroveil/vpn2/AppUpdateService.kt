@@ -357,6 +357,18 @@ class AppUpdateService : Service() {
 
             return try {
                 cancelReadyNotification(ctx)
+                // Gracefully stop active VPN before Android replaces the APK in-place so the OS
+                // never SIGKILLs `:vpn` mid-tunnel leaving stale sockets/TUN state behind.
+                if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+                    runCatching { VpnStateProvider.stopBeforeUpdate(ctx) }
+                } else {
+                    runCatching {
+                        val stopIntent = Intent(ctx.applicationContext, NeuroVeilVpnService::class.java).apply {
+                            action = NeuroVeilVpnService.ACTION_STOP
+                        }
+                        ctx.applicationContext.startService(stopIntent)
+                    }
+                }
                 val contentUri = FileProvider.getUriForFile(
                     ctx,
                     "${ctx.packageName}.fileprovider",
@@ -950,7 +962,9 @@ class AppUpdateService : Service() {
         val screenInteractive = pm?.isInteractive ?: true
 
         if (MainActivity.isActivityInForeground && screenInteractive) {
-            // App is visible on unlocked screen: launch system installer automatically!
+            // App is visible on unlocked screen: cleanly stop any active VPN on this worker thread
+            // before opening the Android package installer so `:vpn` is never SIGKILLed mid-tunnel.
+            runCatching { VpnStateProvider.stopBeforeUpdate(applicationContext) }
             if (pendingAutoInstallConsumed.compareAndSet(false, true)) {
                 val (status, _) = MainActivity.launchPendingInstallerOnUiThread(apkPath)
                 if (status != "installing") {
