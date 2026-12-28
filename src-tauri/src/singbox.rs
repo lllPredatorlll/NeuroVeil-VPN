@@ -987,6 +987,27 @@ pub fn update_ru_rulesets_from_remote() -> Result<String, String> {
     ))
 }
 
+/// Ensures offline embedded RU rule-sets exist on disk and silently refreshes them
+/// from upstream if either `.srs` file is older than `max_age_secs`.
+pub fn refresh_ru_rulesets_if_stale(max_age_secs: u64) -> Option<String> {
+    let _ = ensure_ru_rulesets_on_disk();
+    let now = std::time::SystemTime::now();
+    let is_stale = |path: &std::path::Path| -> bool {
+        match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(mtime) => now
+                .duration_since(mtime)
+                .map(|age| age.as_secs() >= max_age_secs)
+                .unwrap_or(false),
+            Err(_) => true,
+        }
+    };
+    if is_stale(&get_geoip_ru_srs_path()) || is_stale(&get_geosite_ru_srs_path()) {
+        update_ru_rulesets_from_remote().ok()
+    } else {
+        None
+    }
+}
+
 pub fn build_process_ruleset_content(processes: &[String], is_proxy: bool) -> Value {
     let mut rules: Vec<Value> = Vec::new();
     let outbound_tag = if is_proxy { "proxy" } else { "direct" };
@@ -2101,6 +2122,16 @@ pub fn generate_singbox_config_with_bridge(
         }));
     }
 
+    if !for_mobile && routing.mode == "winpkfilter" {
+        // In WinpkFilter mode, LAN-addressed router DNS (e.g. 192.168.1.1:53) is forwarded
+        // into sing-box for matched apps/domains; hijack DNS BEFORE `ip_is_private -> direct`
+        // so dns-remote/dns-direct rules apply instead of leaking straight out.
+        route_rules.push(json!({
+            "port": 53,
+            "action": "hijack-dns"
+        }));
+    }
+
     if routing.bypass_lan {
         route_rules.push(json!({
             "ip_is_private": true,
@@ -2334,7 +2365,8 @@ pub fn generate_singbox_config_with_bridge(
         // In whitelist mode (default_outbound == "direct"), do NOT hijack arbitrary external
         // port-53 DNS servers used by non-tunneled apps (ISP, corporate, game resolvers).
         // System/browser DNS sent to TUN gateway 172.19.0.2:53 is still hijacked above.
-        if !whitelist_mode {
+        // (In WinpkFilter mode, port-53 hijack-dns was already emitted before `ip_is_private`.)
+        if !whitelist_mode && routing.mode != "winpkfilter" {
             route_rules.push(json!({
                 "port": 53,
                 "action": "hijack-dns"
@@ -2773,13 +2805,20 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
             && !proxy_pkgs.is_empty()
             && !android_pure_include_pkg;
 
-        if routing.split_tunneling {
-            if let Some(dns_rules) = obj
-                .get_mut("dns")
-                .and_then(|d| d.get_mut("rules"))
-                .and_then(|r| r.as_array_mut())
-            {
-                if !direct_pkgs.is_empty() {
+        let android_ru_rulesets = if routing.bypass_ru {
+            ensure_ru_rulesets_on_disk().ok()
+        } else {
+            None
+        };
+
+        if let Some(dns_obj) = obj.get_mut("dns").and_then(|d| d.as_object_mut()) {
+            // In pure Android app-whitelist mode (`include_package`), only selected apps enter TUN,
+            // so their default DNS must resolve via `dns-remote` (while `geosite-ru` still uses `dns-direct`).
+            if android_pure_include_pkg {
+                dns_obj.insert("final".to_string(), json!("dns-remote"));
+            }
+            if let Some(dns_rules) = dns_obj.get_mut("rules").and_then(|r| r.as_array_mut()) {
+                if routing.split_tunneling && !direct_pkgs.is_empty() {
                     dns_rules.insert(
                         0,
                         json!({
@@ -2788,49 +2827,30 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                         }),
                     );
                 }
-                if android_whitelist_hybrid {
-                    dns_rules.insert(
-                        0,
-                        json!({
-                            "package_name": proxy_pkgs.clone(),
-                            "server": "dns-remote"
-                        }),
-                    );
-                }
-            }
-        }
-
-        let android_ru_rulesets = if routing.bypass_ru {
-            ensure_ru_rulesets_on_disk().ok()
-        } else {
-            None
-        };
-
-        if let Some((ref _geoip_path, ref _geosite_path)) = android_ru_rulesets {
-            if let Some(dns_rules) = obj
-                .get_mut("dns")
-                .and_then(|d| d.get_mut("rules"))
-                .and_then(|r| r.as_array_mut())
-            {
-                // Route Russian domains to local Android DNS (after explicit proxy_domains if any,
-                // before package_name -> dns-remote catch-all)
-                let insert_pos = dns_rules
-                    .iter()
-                    .position(|r| r.get("package_name").is_some() && r.get("server").and_then(|v| v.as_str()) == Some("dns-remote"))
-                    .unwrap_or(dns_rules.len());
-                dns_rules.insert(
-                    insert_pos,
-                    json!({
+                // Route Russian domains to local Android DNS AFTER explicit proxy_domains / direct_domains
+                // and BEFORE the hybrid `package_name(proxy_pkgs) -> dns-remote` catch-all.
+                if android_ru_rulesets.is_some() {
+                    dns_rules.push(json!({
                         "rule_set": "geosite-ru",
                         "server": "dns-direct"
-                    }),
-                );
+                    }));
+                }
+                if android_whitelist_hybrid {
+                    dns_rules.push(json!({
+                        "package_name": proxy_pkgs.clone(),
+                        "server": "dns-remote"
+                    }));
+                }
             }
         }
 
         if let Some(route) = obj.get_mut("route").and_then(|v| v.as_object_mut()) {
             route.insert("override_android_vpn".to_string(), json!(true));
             route.insert("auto_detect_interface".to_string(), json!(true));
+            if android_pure_include_pkg {
+                // Only `include_package` apps enter TUN, so default route inside TUN must be `proxy`.
+                route.insert("final".to_string(), json!("proxy"));
+            }
 
             if let Some((ref geoip_path, ref geosite_path)) = android_ru_rulesets {
                 route.insert(

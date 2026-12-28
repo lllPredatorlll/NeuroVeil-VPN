@@ -7,12 +7,14 @@ on:
       - master
     paths-ignore:
       - "website/**"
-    tags:
-      - "v*"
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-veil-srv:
@@ -209,6 +211,8 @@ jobs:
     name: Create or Update Release
     runs-on: ubuntu-latest
     needs: [build-veil-srv, build-android, build-windows]
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -227,8 +231,10 @@ jobs:
             ### NeuroVeil VPN ${{ needs.build-veil-srv.outputs.tag }} (Build ${{ needs.build-veil-srv.outputs.build }})
 
             #### Что нового в этом релизе
-            - **Новое оформление плиток NeuroVeil Premium**: плитки премиум-подписок на Главной странице и в списке ключей переведены в фирменный тёмно-золотой стиль с золотой рамкой, а выбранная подписка отчётливо выделяется ярким золотым градиентом и акцентом слева (обычные конфиги сохранили цвета своих протоколов).
-            - **SEO-оптимизация сайта `neuroveil.net`**: все внутренние ссылки переведены на чистые канонические URL без `.html` для устранения лишних редиректов в Google Search Console.
+            - **Встроенная маршрутизация российских сайтов и IP**: базы `geoip-ru.srs` и `geosite-ru.srs` теперь работают полностью автоматически внутри клиента и тихо обновляются в фоне без лишних переключателей в интерфейсе.
+            - **Исправления Android и раздельного туннелирования**: исправлен режим белого списка приложений (`include_package`) и порядок DNS-правил, добавлена поддержка Premium-профилей в плитке быстрых настроек, усилена безопасность встроенного установщика обновлений (`FileProvider` + HTTPS-редиректы) и очистка состояния `libbox` при обновлении.
+            - **Улучшения WinpkFilter и стабильности ПК-клиента**: устранена утечка DNS на локальный роутер (`UDP/53`) и улучшена обработка закрытия TCP NAT-сессий, добавлено отслеживание разрыва UDP-канала, защита от гонок переключения профилей и корректная остановка туннеля при завершении сеанса Windows.
+            - **Усиление безопасности протоколов Veil, Obscure и Hydra v2**: добавлена replay-защита и потокобезопасное управление сессиями в сервере Hydra v2, строгая проверка TLS-сертификатов в клиенте, H2/QUIC-таймауты, мгновенный отзыв отозванных клиентских PSK на активных QUIC-соединениях и устойчивость `iptables-restore` на VPS.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`

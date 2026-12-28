@@ -846,6 +846,7 @@ class NeuroVeilVpnService : VpnService() {
         super.onCreate()
         activeInstance = this
         connectivityManager = getSystemService(ConnectivityManager::class.java)
+        cleanStaleLibboxState(applicationContext)
         ensureNotificationChannel()
     }
 

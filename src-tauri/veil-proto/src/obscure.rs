@@ -179,10 +179,14 @@ pub(crate) async fn h2_send_all(
     }
     while !data.is_empty() {
         send.reserve_capacity(data.len().min(65535));
-        let cap = poll_fn(|cx| send.poll_capacity(cx))
-            .await
-            .ok_or_else(|| "h2 send stream closed while waiting for capacity".to_string())?
-            .map_err(|e| format!("h2 poll_capacity error: {}", e))?;
+        let cap = tokio::time::timeout(
+            Duration::from_secs(20),
+            poll_fn(|cx| send.poll_capacity(cx)),
+        )
+        .await
+        .map_err(|_| "h2 send write timeout (stalled peer window)".to_string())?
+        .ok_or_else(|| "h2 send stream closed while waiting for capacity".to_string())?
+        .map_err(|e| format!("h2 poll_capacity error: {}", e))?;
         if cap == 0 {
             continue;
         }

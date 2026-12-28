@@ -473,7 +473,9 @@ impl VeilHybridTransport {
                     return;
                 }
                 let mut guard = self.quic_session.lock().await;
-                if self.stop_flag.load(Ordering::Relaxed) {
+                if self.stop_flag.load(Ordering::Relaxed)
+                    || guard.as_ref().is_some_and(|s| s.conn.close_reason().is_none())
+                {
                     return;
                 }
                 *guard = Some(session);

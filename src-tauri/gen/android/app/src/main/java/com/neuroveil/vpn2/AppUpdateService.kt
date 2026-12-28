@@ -330,6 +330,15 @@ class AppUpdateService : Service() {
                 return Pair("error", "Путь к APK-файлу пуст")
             }
             val apkFile = File(trimmed)
+            val canonicalUpdatesDir = runCatching { getUpdatesDir(context).canonicalPath }.getOrNull()
+            val canonicalApkPath = runCatching { apkFile.canonicalPath }.getOrNull()
+            if (
+                canonicalUpdatesDir.isNullOrBlank() ||
+                canonicalApkPath.isNullOrBlank() ||
+                !canonicalApkPath.startsWith(canonicalUpdatesDir + File.separator)
+            ) {
+                return Pair("error", "Недопустимый путь к APK-файлу обновления")
+            }
             if (!isValidApkFile(apkFile)) {
                 return Pair("error", "Скачанный APK-файл повреждён или не найден")
             }
@@ -600,6 +609,9 @@ class AppUpdateService : Service() {
 
         for (hop in 0..MAX_REDIRECTS) {
             val urlObj = URL(currentUrl)
+            if (!urlObj.protocol.equals("https", ignoreCase = true)) {
+                throw IllegalStateException("Загрузка обновления разрешена только по HTTPS")
+            }
             val conn = (urlObj.openConnection(proxy) as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS

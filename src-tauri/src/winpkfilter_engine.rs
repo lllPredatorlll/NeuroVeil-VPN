@@ -100,6 +100,7 @@ struct TcpNatEntry {
     orig_dst_ip: Ipv4Addr,
     orig_dst_port: u16,
     last_seen: Instant,
+    closing_at: Option<Instant>,
 }
 
 struct NatTable {
@@ -122,15 +123,21 @@ impl NatTable {
     }
 
     fn gc_if_needed(&mut self) {
-        if self.last_gc.elapsed() < Duration::from_secs(30) {
+        if self.last_gc.elapsed() < Duration::from_secs(5) {
             return;
         }
         self.last_gc = Instant::now();
         let cutoff = Duration::from_secs(180);
+        let close_grace = Duration::from_secs(8);
         let expired: Vec<u16> = self
             .by_nat
             .iter()
-            .filter(|(_, e)| e.last_seen.elapsed() > cutoff)
+            .filter(|(_, e)| {
+                e.last_seen.elapsed() > cutoff
+                    || e.closing_at
+                        .map(|t| t.elapsed() >= close_grace)
+                        .unwrap_or(false)
+            })
             .map(|(&p, _)| p)
             .collect();
         for p in expired {
@@ -151,10 +158,19 @@ impl NatTable {
         self.gc_if_needed();
         let key = (app_ip, app_port, orig_dst_ip, orig_dst_port);
         if let Some(&nat_port) = self.by_app.get(&key) {
-            if let Some(e) = self.by_nat.get_mut(&nat_port) {
-                e.last_seen = Instant::now();
+            let is_closing = self
+                .by_nat
+                .get(&nat_port)
+                .and_then(|e| e.closing_at)
+                .is_some();
+            if is_closing {
+                self.remove_by_nat(nat_port);
+            } else {
+                if let Some(e) = self.by_nat.get_mut(&nat_port) {
+                    e.last_seen = Instant::now();
+                }
+                return Some(nat_port);
             }
-            return Some(nat_port);
         }
         let span = (NAT_PORT_END - NAT_PORT_START) as usize;
         for _ in 0..span {
@@ -177,6 +193,7 @@ impl NatTable {
                         orig_dst_ip,
                         orig_dst_port,
                         last_seen: Instant::now(),
+                        closing_at: None,
                     },
                 );
                 return Some(candidate);
@@ -213,9 +230,11 @@ impl NatTable {
         }
     }
 
-    fn remove_by_nat_if_conn(&mut self, nat_port: u16, conn_id: u64) {
-        if self.by_nat.get(&nat_port).is_some_and(|e| e.conn_id == conn_id) {
-            self.remove_by_nat(nat_port);
+    fn mark_closing_if_conn(&mut self, nat_port: u16, conn_id: u64) {
+        if let Some(e) = self.by_nat.get_mut(&nat_port) {
+            if e.conn_id == conn_id && e.closing_at.is_none() {
+                e.closing_at = Some(Instant::now());
+            }
         }
     }
 }
@@ -956,7 +975,7 @@ pub fn start_native_engine(
                                 impl Drop for NatEvictGuard {
                                     fn drop(&mut self) {
                                         if let Ok(mut t) = self.nat.lock() {
-                                            t.remove_by_nat_if_conn(self.nat_port, self.conn_id);
+                                            t.mark_closing_if_conn(self.nat_port, self.conn_id);
                                         }
                                     }
                                 }
@@ -1159,6 +1178,7 @@ pub fn start_native_engine(
                                 let _ = udp_sock.connect(relay_target).await;
 
                                 let mut recv_buf = vec![0u8; 2048];
+                                let mut ctrl_eof_buf = [0u8; 16];
                                 let mut frame_buf = [0u8; MAX_ETHER_FRAME];
                                 let mut last_activity = Instant::now();
                                 let mut idle_check = tokio::time::interval(Duration::from_secs(2));
@@ -1166,6 +1186,11 @@ pub fn start_native_engine(
 
                                 loop {
                                     tokio::select! {
+                                        ctrl_res = tokio::io::AsyncReadExt::read(&mut ctrl, &mut ctrl_eof_buf) => {
+                                            if matches!(ctrl_res, Ok(0) | Err(_)) {
+                                                break;
+                                            }
+                                        }
                                         out = s_rx.recv() => {
                                             let Some((dst_ip, dst_port, payload)) = out else { break; };
                                             last_activity = Instant::now();
@@ -1300,14 +1325,19 @@ pub fn start_native_engine(
                             buf.ibuffer[ip_start + 19],
                         );
 
-                        if is_lan_or_special_v4(dst_ip, bypass_lan)
+                        let l4 = ip_start + ihl;
+                        let is_udp_dns = proto == IP_PROTO_UDP
+                            && pkt_len >= l4 + 8
+                            && u16::from_be_bytes([buf.ibuffer[l4 + 2], buf.ibuffer[l4 + 3]]) == 53;
+
+                        // Exempt LAN router DNS (UDP/53 to RFC1918) from `bypass_lan` so proxied apps
+                        // and `proxy_domains` do not leak DNS straight to the local router/ISP.
+                        if is_lan_or_special_v4(dst_ip, bypass_lan && !is_udp_dns)
                             || exclude_server_ip_set.contains(&dst_ip)
                         {
                             driver.send_to_adapter(ad_handle, &mut buf);
                             continue;
                         }
-
-                        let l4 = ip_start + ihl;
 
                         if proto == IP_PROTO_TCP && pkt_len >= l4 + 20 {
                             let src_port = u16::from_be_bytes([buf.ibuffer[l4], buf.ibuffer[l4 + 1]]);
@@ -1341,7 +1371,7 @@ pub fn start_native_engine(
                                         continue;
                                     }
                                 }
-                                driver.send_to_adapter(ad_handle, &mut buf);
+                                // Never leak unmatched hairpin packets from our local TCP relay onto the physical NIC.
                                 continue;
                             }
 

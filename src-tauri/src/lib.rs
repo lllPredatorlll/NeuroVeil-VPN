@@ -973,6 +973,8 @@ fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
             }
         }
         unprotect_premium_state_from_disk(&mut state.premium);
+        // Российские сайты и IP мимо VPN — встроенная внутренняя функция клиента
+        state.routing.bypass_ru = true;
         for p in &mut state.profiles {
             p.uri = build_profile_uri(p);
         }
@@ -2475,8 +2477,15 @@ fn sync_android_tile_from_state(rt: &RuntimeState) {
             .as_deref()
             .or(rt.active_profile_id.as_deref());
         let profile = target_id
-            .and_then(|pid| rt.persistent.profiles.iter().find(|p| p.id == pid))
+            .and_then(|pid| {
+                rt.persistent
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .or_else(|| rt.persistent.premium.profiles.iter().find(|p| p.id == pid))
+            })
             .or_else(|| rt.persistent.profiles.first())
+            .or_else(|| rt.persistent.premium.profiles.first())
             .cloned();
 
         let payload = if let Some(prof) = profile {
@@ -5434,57 +5443,6 @@ async fn apply_routing_preset(
     .map_err(|e| format!("Task join error: {}", e))??;
     let _ = app.emit("state-updated", ());
     Ok(res)
-}
-
-#[tauri::command]
-async fn update_ru_rulesets(
-    app: AppHandle,
-    state: State<'_, SharedState>,
-) -> Result<String, String> {
-    use tauri::Emitter;
-    let msg = tauri::async_runtime::spawn_blocking(singbox::update_ru_rulesets_from_remote)
-        .await
-        .map_err(|e| format!("Task join error: {}", e))??;
-
-    // If VPN is currently running with bypass_ru active, reload sing-box so fresh .srs files take effect
-    let reload_ctx = {
-        let rt = state.lock().map_err(|_| "Lock error".to_string())?;
-        #[cfg(target_os = "android")]
-        let running = rt.android_connected || rt.android_connecting;
-        #[cfg(not(target_os = "android"))]
-        let running = is_vpn_running(&rt);
-        if running && rt.persistent.routing.bypass_ru {
-            let pid = rt
-                .active_profile_id
-                .clone()
-                .or_else(|| rt.persistent.selected_profile_id.clone());
-            let prof = pid.and_then(|id| {
-                rt.persistent
-                    .profiles
-                    .iter()
-                    .find(|p| p.id == id)
-                    .or_else(|| rt.persistent.premium.profiles.iter().find(|p| p.id == id))
-                    .cloned()
-            });
-            prof.map(|p| (p, rt.persistent.routing.clone()))
-        } else {
-            None
-        }
-    };
-
-    if let Some((prof, routing_snap)) = reload_ctx {
-        let mut fake_old = routing_snap.clone();
-        fake_old.bypass_ru = false; // Force structural reload of sing-box to re-read .srs from disk
-        let state_clone = state.inner().clone();
-        let log_line = msg.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            hot_reload_or_restart_singbox(&state_clone, &prof, &routing_snap, &fake_old, log_line)
-        })
-        .await;
-        let _ = app.emit("state-updated", ());
-    }
-
-    Ok(msg)
 }
 
 #[tauri::command]
@@ -11052,6 +11010,32 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
     }
     unprotect_premium_state_from_disk(&mut restored_state.premium);
+    models::normalize_routing_config(&mut restored_state.routing);
+    for p in &mut restored_state.profiles {
+        p.uri = build_profile_uri(p);
+    }
+    restored_state
+        .profiles
+        .retain(|p| p.pinned_on_pc != Some(false) && p.protocol != "enigma");
+    restored_state
+        .premium
+        .profiles
+        .retain(|p| p.protocol != "enigma");
+    if let Some(ref sel_id) = restored_state.selected_profile_id {
+        let exists = restored_state.profiles.iter().any(|p| &p.id == sel_id)
+            || restored_state
+                .premium
+                .profiles
+                .iter()
+                .any(|p| &p.id == sel_id);
+        if !exists {
+            restored_state.selected_profile_id = restored_state
+                .profiles
+                .first()
+                .or_else(|| restored_state.premium.profiles.first())
+                .map(|p| p.id.clone());
+        }
+    }
 
     let autostart_flag = restored_state.autostart;
     let start_min_flag = restored_state.start_minimized;
@@ -14993,6 +14977,21 @@ pub fn run() {
         }));
         app.manage(shared_state.clone());
 
+        // Внутренняя база сайтов и IP РФ (geoip-ru + geosite-ru):
+        // сразу гарантируем наличие оффлайн-копий на диске и тихо обновляем в фоне раз в 7 дней.
+        {
+            let _ = singbox::ensure_ru_rulesets_on_disk();
+            let ru_state = shared_state.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(20));
+                if let Some(msg) = singbox::refresh_ru_rulesets_if_stale(7 * 24 * 3600) {
+                    if let Ok(mut rt) = ru_state.lock() {
+                        push_log(&mut rt.logs, format!("[Маршрутизация] {}", msg));
+                    }
+                }
+            });
+        }
+
         // Background monotonic Free Trial expiration watchdog (immune to OS clock rollback)
         {
             let wd_state = shared_state.clone();
@@ -15490,7 +15489,6 @@ pub fn run() {
             delete_routing_preset,
             apply_routing_preset,
             apply_routing_on_the_fly,
-            update_ru_rulesets,
             check_app_update,
             download_and_install_update,
             get_app_update_progress,
@@ -15523,8 +15521,20 @@ pub fn run() {
             set_pending_qr_profile,
             take_pending_qr_profile
         ])
-        .run(tauri::generate_context!())
-        .expect("Ошибка запуска Tauri-приложения NeuroVeil VPN");
+        .build(tauri::generate_context!())
+        .expect("Ошибка сборки Tauri-приложения NeuroVeil VPN")
+        .run(|app_handle, event| {
+            #[cfg(not(target_os = "android"))]
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<SharedState>() {
+                    if let Ok(mut rt) = state.lock() {
+                        stop_singbox_internal(&mut rt);
+                    }
+                }
+            }
+            #[cfg(target_os = "android")]
+            let _ = (app_handle, event);
+        });
 }
 
 #[cfg(test)]

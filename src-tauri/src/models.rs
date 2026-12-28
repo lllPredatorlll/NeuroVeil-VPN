@@ -309,6 +309,7 @@ fn default_udp_timeout_secs() -> u32 {
 pub struct RoutingConfig {
     pub mode: String, // "tun" | "system_proxy" | "winpkfilter"
     pub split_tunneling: bool,
+    #[serde(default = "default_true")]
     pub bypass_ru: bool,
     pub bypass_lan: bool,
     #[serde(default = "default_outbound_val")]
@@ -392,6 +393,8 @@ pub fn normalize_routing_list(items: &[String]) -> Vec<String> {
 }
 
 pub fn normalize_routing_config(cfg: &mut RoutingConfig) {
+    // Российские сайты и IP мимо VPN — встроенная внутренняя функция клиента
+    cfg.bypass_ru = true;
     cfg.direct_domains = normalize_routing_list(&cfg.direct_domains);
     cfg.proxy_domains = normalize_routing_list(&cfg.proxy_domains);
     cfg.direct_ips = normalize_routing_list(&cfg.direct_ips);

@@ -869,8 +869,10 @@
       const id = btn.getAttribute("data-rail-target") || "top";
       const labelEl = btn.querySelector(".scroll-rail-label");
       const dict = scrollRailLabels[id];
-      if (labelEl && dict) {
-        labelEl.textContent = dict[currentLang] || dict.ru;
+      if (dict) {
+        const text = dict[currentLang] || dict.ru;
+        if (labelEl) labelEl.textContent = text;
+        btn.setAttribute("aria-label", text);
       }
     });
     const cueText = document.querySelector("[data-scroll-cue-text]");

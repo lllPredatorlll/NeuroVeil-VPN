@@ -190,7 +190,7 @@ pub struct NdisDriver {
     handle: *mut c_void,
     shared_handle: std::sync::Arc<std::sync::RwLock<usize>>,
     active_adapters: Vec<usize>,
-    events: Vec<*mut c_void>,
+    events: Vec<(usize, *mut c_void)>,
 }
 
 // SAFETY: The Win32 driver handle & event handles are thread-safe kernel objects
@@ -437,7 +437,7 @@ impl NdisDriver {
             }
             return Err(format!("IOCTL_NDISRD_SET_PACKET_EVENT завершился ошибкой (код: {}).", err));
         }
-        self.events.push(ev);
+        self.events.push((adapter_handle, ev));
         Ok(ev as usize)
     }
 
@@ -625,9 +625,11 @@ impl NdisTxHandle {
 #[cfg(target_os = "windows")]
 impl Drop for NdisDriver {
     fn drop(&mut self) {
-        // Deregister packet events in ndisrd.sys before closing event handles
-        if !self.handle.is_null() {
-            for &adapter_handle in &self.active_adapters {
+        self.reset_all_modes();
+        // Deregister packet events in ndisrd.sys for every attached adapter before closing handles,
+        // even if `reset_all_modes()` already drained `active_adapters` or init failed partway.
+        for (adapter_handle, ev) in self.events.drain(..) {
+            if !self.handle.is_null() {
                 let req = AdapterEvent {
                     adapter_handle,
                     event_handle: 0,
@@ -646,9 +648,6 @@ impl Drop for NdisDriver {
                     );
                 }
             }
-        }
-        self.reset_all_modes();
-        for ev in self.events.drain(..) {
             if !ev.is_null() {
                 unsafe {
                     win32::CloseHandle(ev);

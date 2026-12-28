@@ -263,6 +263,7 @@ export default function App() {
   const mobilePopupStackRef = useRef<
     { mode: string; profileId: string | null; submode: string | null }[]
   >([]);
+  const suppressNextPopStateRef = useRef(false);
 
   const openPopupWindow = async (
     mode: string,
@@ -318,6 +319,14 @@ export default function App() {
           ? nextStack[nextStack.length - 1]
           : { mode: null, profileId: null, submode: null };
       setPopupParams(top);
+      try {
+        if (window.history.state && window.history.state.neuroveilPopup) {
+          suppressNextPopStateRef.current = true;
+          window.history.back();
+        }
+      } catch {
+        suppressNextPopStateRef.current = false;
+      }
       return;
     }
     await invoke("app_close");
@@ -1205,7 +1214,6 @@ export default function App() {
   const presetNameInputRef = useRef<HTMLInputElement | null>(null);
   const loadedPresetDraftKeyRef = useRef<string | null>(null);
   const [isApplyingPreset, setIsApplyingPreset] = useState(false);
-  const [updatingRuRulesets, setUpdatingRuRulesets] = useState(false);
 
   // Backup & Factory Reset state
   const [backupBusy, setBackupBusy] = useState<"idle" | "export" | "import">("idle");
@@ -1414,6 +1422,8 @@ export default function App() {
         localStorage.removeItem("aegis_lang");
         localStorage.removeItem("neuroveil_sidebar_expanded");
         localStorage.removeItem("neuroveil_welcome_seen_v1");
+        localStorage.removeItem("nv_pending_payment_order_v1");
+        localStorage.removeItem("neuroveil_qr_profile");
         await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
       } catch {}
 
@@ -1789,31 +1799,6 @@ export default function App() {
       { tls_fragment: nextVal },
       nextVal ? "TLS фрагментация включена" : "TLS фрагментация отключена"
     );
-  };
-
-  const handleToggleBypassRu = async () => {
-    const nextVal = !(routing.bypass_ru ?? true);
-    const nextRouting = buildCurrentRoutingObject({ bypass_ru: nextVal });
-    await syncAndApplyRoutingImmediately(nextRouting);
-    showNotice(
-      "success",
-      nextVal
-        ? "Российские сайты и IP (geoip-ru + geosite-ru) идут напрямую мимо VPN"
-        : "Автообход российских сайтов и IP отключён"
-    );
-  };
-
-  const handleUpdateRuRulesets = async () => {
-    if (updatingRuRulesets) return;
-    setUpdatingRuRulesets(true);
-    try {
-      const msg = await invoke<string>("update_ru_rulesets");
-      showNotice("success", msg);
-    } catch (err: any) {
-      showNotice("error", `Не удалось обновить базу РФ: ${String(err)}`);
-    } finally {
-      setUpdatingRuRulesets(false);
-    }
   };
 
   const handleUpdateTunSetting = async (
@@ -2210,6 +2195,10 @@ export default function App() {
 
     const handlePopState = () => {
       if (!isMobilePlatformRef.current) return;
+      if (suppressNextPopStateRef.current) {
+        suppressNextPopStateRef.current = false;
+        return;
+      }
       if (deferredMobileRoutingReloadRef.current) {
         deferredMobileRoutingReloadRef.current = false;
         void syncRoutingRef.current(buildCurrentRoutingObjectRef.current(), false);
@@ -2894,6 +2883,19 @@ export default function App() {
     return computeDays(premiumState.expires_ts, premiumState.days_left);
   }, [activePremiumSubForMenu, premiumState.expires_ts, premiumState.days_left, clockNowSec]);
 
+  const livePremiumBadgeText = useMemo(() => {
+    if (activePremiumSubForMenu?.is_trial) {
+      const remSec = Math.max(0, (activePremiumSubForMenu.expires_ts || 0) - clockNowSec);
+      const hrs = Math.floor(remSec / 3600);
+      const mins = Math.max(1, Math.ceil((remSec % 3600) / 60));
+      if (hrs > 0) {
+        return language === "en" ? `${hrs}h` : `${hrs}ч`;
+      }
+      return language === "en" ? `${mins}m` : `${mins}м`;
+    }
+    return `${livePremiumDaysLeft}${language === "en" ? "d" : "д"}`;
+  }, [activePremiumSubForMenu, clockNowSec, livePremiumDaysLeft, language]);
+
   const hasTunnelsOrVps =
     visibleDashboardProfiles.length > 0 ||
     Boolean(vpsCreds.host && vpsCreds.host.trim().length > 0) ||
@@ -2995,11 +2997,16 @@ export default function App() {
     if (
       status.connected &&
       !connecting &&
+      !disconnecting &&
+      !reconnectCooldown &&
+      !toggleBusyRef.current &&
       status.active_profile_id !== profileId
     ) {
       if (target && !validateProfileBeforeConnect(target)) {
         return;
       }
+      toggleBusyRef.current = true;
+      const attemptGen = ++connectAttemptGenRef.current;
       setConnecting(true);
       try {
         const isPremTarget = Boolean(
@@ -3018,6 +3025,9 @@ export default function App() {
               splitTunneling: routing.split_tunneling,
               preserveListenPort: true,
             });
+        if (attemptGen !== connectAttemptGenRef.current) {
+          return;
+        }
         applyStatusUpdate(st);
         if (!st.connected) {
           if (st.is_connecting) {
@@ -3034,9 +3044,14 @@ export default function App() {
           );
         }
       } catch (err: any) {
-        showNotice("error", String(err));
+        if (attemptGen === connectAttemptGenRef.current) {
+          showNotice("error", String(err));
+        }
       } finally {
-        setConnecting(false);
+        if (attemptGen === connectAttemptGenRef.current) {
+          setConnecting(false);
+        }
+        toggleBusyRef.current = false;
       }
     }
   };
@@ -3204,9 +3219,8 @@ export default function App() {
       setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
       if (status.connected && selectedProfile) {
         const activePid = status.active_profile_id || selectedProfile.id;
-        const isPremActive = Boolean(
-          selectedProfile.is_premium ||
-            (premiumState.safe_profiles || []).some((p) => p.id === activePid)
+        const isPremActive = (premiumState.safe_profiles || []).some(
+          (p) => p.id === activePid
         );
         const st = isPremActive
           ? await invoke<VpnStatus>("premium_connect", {
@@ -13754,7 +13768,7 @@ export default function App() {
                   }
                   title={
                     premiumState.status === "active"
-                      ? `Премиум (${activePremiumSubForMenu?.plan_name || premiumState.plan_name || "Активен"} • ${livePremiumDaysLeft} дн.)`
+                      ? `Премиум (${activePremiumSubForMenu?.plan_name || premiumState.plan_name || "Активен"} • ${livePremiumBadgeText})`
                       : "Премиум подписка"
                   }
                   className={`relative z-10 w-full h-10 rounded-xl border border-transparent flex items-center transition-[background-color,color] duration-200 cursor-pointer ${
@@ -13786,8 +13800,7 @@ export default function App() {
                       </span>
                       {premiumState.status === "active" && (
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 shrink-0">
-                          {livePremiumDaysLeft}
-                          {language === "en" ? "d" : "д"}
+                          {livePremiumBadgeText}
                         </span>
                       )}
                     </span>
@@ -16000,65 +16013,6 @@ export default function App() {
                         IP: <b className="text-white">{directIpCount}</b>
                       </span>
                     </div>
-                  </div>
-                </div>
-
-                {/* Автоматическая база сайтов и IP РФ мимо VPN (geoip-ru + geosite-ru) */}
-                <div className="p-2.5 px-3 rounded-xl nv-key-row flex items-center justify-between gap-2.5">
-                  <div
-                    onClick={() => void handleToggleBypassRu()}
-                    className="min-w-0 flex-1 cursor-pointer pr-1"
-                  >
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[11.5px] font-bold text-white">
-                        Сайты и IP РФ мимо VPN
-                      </span>
-                      <span
-                        className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded-md ${
-                          (routing.bypass_ru ?? true)
-                            ? "bg-emerald-500/18 text-emerald-300"
-                            : "nv-vps-chip text-slate-400"
-                        }`}
-                      >
-                        geoip-ru + geosite-ru
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      Российские сайты (включая .com/.net вроде ixbt.com, habr.com, vk.com) и IP РФ открываются напрямую
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={updatingRuRulesets}
-                      onClick={() => void handleUpdateRuRulesets()}
-                      title="Скачать свежую базу geoip-ru.srs и geosite-ru.srs"
-                      className="px-2 py-1 rounded-lg nv-tonal-btn text-[10px] font-semibold text-slate-300 hover:text-white disabled:opacity-50 flex items-center gap-1 cursor-pointer transition"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${updatingRuRulesets ? "animate-spin" : ""}`}
-                      />
-                      <span className="hidden sm:inline">
-                        {updatingRuRulesets ? "Обнов..." : "База"}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={routing.bypass_ru ?? true}
-                      onClick={() => void handleToggleBypassRu()}
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center cursor-pointer ${
-                        (routing.bypass_ru ?? true)
-                          ? "theme-toggle-on"
-                          : "nv-toggle-track"
-                      }`}
-                    >
-                      <div
-                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                          (routing.bypass_ru ?? true) ? "translate-x-4" : "translate-x-0"
-                        }`}
-                      />
-                    </button>
                   </div>
                 </div>
 
@@ -18341,7 +18295,9 @@ export default function App() {
                       activeTab === "dashboard" ? "scale-[1.18]" : "scale-100"
                     } ${mobPulsing ? "animate-pulse" : ""}`}
                   />
-                  <span className="text-[8.5px] leading-none truncate max-w-full">Главная</span>
+                  <span className="text-[8.5px] leading-none truncate max-w-full">
+                    {language === "en" ? "Home" : "Главная"}
+                  </span>
                 </button>
               );
             })()}
@@ -18368,7 +18324,9 @@ export default function App() {
                   <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-amber-400 shadow-[0_0_5px_#fbbf24]" />
                 )}
               </div>
-              <span className="text-[8.5px] leading-none truncate max-w-full">Премиум</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">
+                {language === "en" ? "Premium" : "Премиум"}
+              </span>
             </button>
 
             <button
@@ -18432,7 +18390,9 @@ export default function App() {
                     <span className="absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-cyan-400 shadow-[0_0_5px_#22d3ee]" />
                   )}
               </div>
-              <span className="text-[8.5px] leading-none truncate max-w-full">Обход</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">
+                {language === "en" ? "Split" : "Обход"}
+              </span>
             </button>
 
             <button
@@ -18472,7 +18432,9 @@ export default function App() {
                   activeTab === "settings" ? "scale-[1.18]" : "scale-100"
                 }`}
               />
-              <span className="text-[8.5px] leading-none truncate max-w-full">Опции</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">
+                {language === "en" ? "Options" : "Опции"}
+              </span>
             </button>
 
             <button
@@ -18496,7 +18458,9 @@ export default function App() {
                   activeTab === "about" ? "scale-[1.18]" : "scale-100"
                 }`}
               />
-              <span className="text-[8.5px] leading-none truncate max-w-full">О нас</span>
+              <span className="text-[8.5px] leading-none truncate max-w-full">
+                {language === "en" ? "About" : "О нас"}
+              </span>
             </button>
           </nav>
         )}

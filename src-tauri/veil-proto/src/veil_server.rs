@@ -529,7 +529,7 @@ impl ServerShared {
 
 const MAX_SPLIT_SESSIONS: usize = 256;
 const MAX_SPLIT_PENDING_CHUNKS: usize = 64;
-const MAX_SPLIT_PENDING_BYTES: usize = 384 * 1024; // Strictly < FrameDecoder 512 KiB cap
+const MAX_SPLIT_PENDING_BYTES: usize = 224 * 1024; // 256 KiB POST + 224 KiB pending = 480 KiB < 512 KiB FrameDecoder cap
 const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
 const DNS_CACHE_MAX_ENTRIES: usize = 1024;
 
@@ -1281,7 +1281,9 @@ pub async fn start_veil_server(cfg: VeilServerConfig) -> Result<RunningVeilServe
                 let sh = q_shared.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Ok(conn) = incoming.await {
+                    if let Ok(Ok(conn)) =
+                        tokio::time::timeout(Duration::from_secs(10), incoming).await
+                    {
                         handle_quic_connection(conn, sh).await;
                     }
                 });
@@ -1716,13 +1718,48 @@ async fn handle_h2_connection(
         _ => return,
     };
 
-    while let Some(stream_res) = conn.accept().await {
+    struct ActiveStreamGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ActiveStreamGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    let active_streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut seen_any_stream = false;
+
+    loop {
+        // Guard against unauthenticated H2 idle Slowloris:
+        // - 10s deadline before the first request arrives
+        // - 60s idle deadline whenever zero streams are active
+        // - no premature idle cut while active tunnel streams are running (they have own timeouts)
+        let next_stream = if !seen_any_stream {
+            match tokio::time::timeout(Duration::from_secs(10), conn.accept()).await {
+                Ok(opt) => opt,
+                Err(_) => break,
+            }
+        } else if active_streams.load(Ordering::Relaxed) == 0 {
+            match tokio::time::timeout(Duration::from_secs(60), conn.accept()).await {
+                Ok(opt) => opt,
+                Err(_) => break,
+            }
+        } else {
+            conn.accept().await
+        };
+
+        let Some(stream_res) = next_stream else {
+            break;
+        };
         let (req, respond) = match stream_res {
             Ok(pair) => pair,
             Err(_) => break,
         };
+        seen_any_stream = true;
+        active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard(active_streams.clone());
         let sh = shared.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             handle_h2_request(req, respond, sh).await;
         });
     }
@@ -2317,16 +2354,15 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
     }
 
     let active_secrets = shared.secrets.all_secrets();
-    if shared
+    let Ok((_, matched_secret)) = shared
         .replay
-        .verify_token_multi(&active_secrets, &[MODE_VEIL_QUIC], &token)
-        .is_err()
-    {
-        let _ = auth_send.write_all(&[STATUS_ERR]).await;
-        let _ = auth_send.finish();
+        .verify_token_multi_with_secret(&active_secrets, &[MODE_VEIL_QUIC], &token)
+    else {
+        // Do NOT emit raw STATUS_ERR (0x01) to unauthenticated ALPN h3 probers (active-probing oracle);
+        // close cleanly with HTTP/3 NO_ERROR (0x0100).
         conn.close(0x0100u32.into(), b"h3");
         return;
-    }
+    };
 
     if auth_send.write_all(&[STATUS_OK]).await.is_err() {
         return;
@@ -2399,16 +2435,33 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
         }
     });
 
-    // 3. Accept multiplexed bidirectional TCP & overflow UDP streams
-    while let Ok((q_send, q_recv)) = conn.accept_bi().await {
-        let sh = shared.clone();
-        let c = conn.clone();
-        let s = sockets.clone();
-        let u = uni_overflow.clone();
-        let ft = flow_tasks.clone();
-        tokio::spawn(async move {
-            handle_quic_tcp_stream(q_send, q_recv, c, s, u, ft, sh).await;
-        });
+    // 3. Accept multiplexed bidirectional TCP & overflow UDP streams, while enforcing live PSK revocation
+    let mut revoke_tick = tokio::time::interval(Duration::from_secs(10));
+    revoke_tick.tick().await;
+    loop {
+        tokio::select! {
+            _ = revoke_tick.tick() => {
+                if !shared.secrets.is_valid_secret(&matched_secret) {
+                    conn.close(0x0100u32.into(), b"revoked");
+                    break;
+                }
+            }
+            bi = conn.accept_bi() => {
+                let Ok((q_send, q_recv)) = bi else { break; };
+                if !shared.secrets.is_valid_secret(&matched_secret) {
+                    conn.close(0x0100u32.into(), b"revoked");
+                    break;
+                }
+                let sh = shared.clone();
+                let c = conn.clone();
+                let s = sockets.clone();
+                let u = uni_overflow.clone();
+                let ft = flow_tasks.clone();
+                tokio::spawn(async move {
+                    handle_quic_tcp_stream(q_send, q_recv, c, s, u, ft, sh).await;
+                });
+            }
+        }
     }
     dgram_task.abort();
 }

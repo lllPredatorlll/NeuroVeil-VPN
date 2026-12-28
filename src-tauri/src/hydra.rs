@@ -2,9 +2,7 @@ use crate::enigma::{EnigmaKeybook, EnigmaTelemetry};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
+use rustls::pki_types::ServerName;
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{
@@ -69,46 +67,6 @@ impl HydraTunnelHandle {
 
     pub fn snapshot(&self) -> Option<EnigmaTelemetry> {
         self.telemetry.lock().ok().map(|t| t.clone())
-    }
-}
-
-#[derive(Debug)]
-struct PermissiveServerCertVerifier {
-    algs: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl ServerCertVerifier for PermissiveServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algs.supported_schemes()
     }
 }
 
@@ -313,6 +271,9 @@ fn resolve_hydra_target(cfg: &HydraConfig) -> Result<ResolvedTarget, String> {
             let parsed = url::Url::parse(trimmed)
                 .map_err(|e| format!("Некорректный URL ретранслятора Hydra: {}", e))?;
             let use_tls = parsed.scheme().eq_ignore_ascii_case("https");
+            if !use_tls {
+                return Err("Ретранслятор Hydra должен использовать HTTPS (http:// запрещён)".to_string());
+            }
             let raw_host = parsed
                 .host_str()
                 .ok_or_else(|| "В URL ретранслятора не указан хост".to_string())?;
@@ -388,43 +349,25 @@ fn build_tls_connector(
     enable_sni: bool,
     use_webpki: bool,
     cert_sha256: Option<&str>,
-) -> TlsConnector {
+) -> Result<TlsConnector, String> {
     let pin = cert_sha256.map(str::trim).filter(|s| !s.is_empty());
     let mut cfg = if use_webpki {
-        veil_proto::veil_core::build_webpki_client_tls_config(&[b"http/1.1"])
-            .expect("rustls WebPKI config")
+        veil_proto::veil_core::build_webpki_client_tls_config(&[b"http/1.1"])?
     } else if let Some(p) = pin {
+        // Fail closed on invalid SHA-256 certificate pin (never silently fall back to permissive TLS)
         veil_proto::veil_core::build_client_tls_config_with_sni(
             &[b"http/1.1"],
             Some(p),
             enable_sni,
-        )
-        .unwrap_or_else(|_| {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let algs = provider.signature_verification_algorithms;
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("rustls protocol versions")
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier { algs }))
-                .with_no_client_auth()
-        })
+        )?
     } else {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let algs = provider.signature_verification_algorithms;
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("rustls protocol versions")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PermissiveServerCertVerifier { algs }))
-            .with_no_client_auth()
+        // Without an explicit SHA-256 pin, strictly enforce Mozilla WebPKI root validation
+        veil_proto::veil_core::build_webpki_client_tls_config(&[b"http/1.1"])?
     };
-    cfg.enable_sni = enable_sni || use_webpki;
+    cfg.enable_sni = enable_sni || use_webpki || pin.is_none();
     cfg.resumption = rustls::client::Resumption::in_memory_sessions(512);
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    TlsConnector::from(Arc::new(cfg))
+    Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
 const TLS_MODE_AUTO: u8 = 0;
@@ -440,19 +383,21 @@ struct HydraTlsDialer {
 }
 
 impl HydraTlsDialer {
-    fn new(force_sni: bool, cert_sha256: Option<&str>) -> Self {
-        Self {
-            // Domain HTTPS relays (force_sni == true) verify against Mozilla WebPKI roots;
+    fn new(force_sni: bool, cert_sha256: Option<&str>) -> Result<Self, String> {
+        let has_pin = cert_sha256.map(str::trim).is_some_and(|s| !s.is_empty());
+        let require_sni = force_sni || !has_pin;
+        Ok(Self {
+            // Domain HTTPS relays and unpinned servers verify against Mozilla WebPKI roots;
             // direct connections with cert_sha256 verify the pinned SHA-256 fingerprint strictly.
-            conn_sni: build_tls_connector(true, force_sni, cert_sha256),
-            conn_no_sni: build_tls_connector(false, false, cert_sha256),
-            mode: Arc::new(std::sync::atomic::AtomicU8::new(if force_sni {
+            conn_sni: build_tls_connector(true, require_sni, cert_sha256)?,
+            conn_no_sni: build_tls_connector(false, !has_pin, cert_sha256)?,
+            mode: Arc::new(std::sync::atomic::AtomicU8::new(if require_sni {
                 TLS_MODE_WITH_SNI
             } else {
                 TLS_MODE_AUTO
             })),
             consec_fails: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        }
+        })
     }
 
     async fn dial_tls_mode(
@@ -1260,6 +1205,7 @@ pub fn start_hydra_client_tunnel(
         }
     ));
 
+    let dialer = HydraTlsDialer::new(target.force_sni, cfg.cert_sha256.as_deref())?;
     let stop_clone = stop_flag.clone();
     let tel_clone = telemetry.clone();
     let mf_ok_clone = microflows_completed.clone();
@@ -1287,7 +1233,6 @@ pub fn start_hydra_client_tunnel(
                 let tx_notify = Arc::new(Notify::new());
                 let burst_notify = Arc::new(Notify::new());
                 let prewarm_need = Arc::new(Notify::new());
-                let dialer = HydraTlsDialer::new(target.force_sni, cfg.cert_sha256.as_deref());
                 let keybook = Arc::new(keybook);
                 let start_instant = Instant::now();
                 let last_traffic_ms = Arc::new(AtomicU64::new(0));

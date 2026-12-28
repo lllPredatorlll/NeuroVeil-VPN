@@ -561,9 +561,14 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   };
 
   const paymentsAvailable = premium.payments_enabled !== false;
+  const activeOrderIdRef = useRef<string | null>(pendingOrder?.order_id ?? null);
+  useEffect(() => {
+    activeOrderIdRef.current = pendingOrder?.order_id ?? null;
+  }, [pendingOrder]);
 
   const checkPendingPayment = async (order: PremiumPaymentOrder, manual = false) => {
     if (checkingPaymentRef.current) return;
+    if (activeOrderIdRef.current !== order.order_id) return;
     checkingPaymentRef.current = true;
     if (manual && buyPopupMountedRef.current) {
       setCheckingPayment(true);
@@ -575,8 +580,9 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         orderId: order.order_id,
         orderSecret: order.order_secret,
       });
-      if (!buyPopupMountedRef.current) return;
+      if (!buyPopupMountedRef.current || activeOrderIdRef.current !== order.order_id) return;
       if (res.status === "paid") {
+        activeOrderIdRef.current = null;
         persistPendingPayment(null);
         if (res.premium) {
           onPremiumUpdated(res.premium);
@@ -1002,6 +1008,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    activeOrderIdRef.current = null;
                     persistPendingPayment(null);
                     setPendingOrder(null);
                     setPendingMeta(null);
@@ -1026,6 +1033,7 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  activeOrderIdRef.current = null;
                   persistPendingPayment(null);
                   setPendingOrder(null);
                   setPendingMeta(null);

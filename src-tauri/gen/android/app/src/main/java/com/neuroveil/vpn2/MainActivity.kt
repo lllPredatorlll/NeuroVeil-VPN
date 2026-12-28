@@ -70,9 +70,7 @@ class MainActivity : TauriActivity() {
     // immediately open the Android package installer when the user returns to the app!
     val readyApk = AppUpdateService.consumeReadyApkForAutoInstall(this)
     if (!readyApk.isNullOrBlank()) {
-      window?.decorView?.post {
-        runCatching { AppUpdateService.launchApkInstaller(this, readyApk, this) }
-      }
+      launchInstallerAfterVpnStop(readyApk)
     }
   }
 
@@ -88,19 +86,29 @@ class MainActivity : TauriActivity() {
     super.onDestroy()
   }
 
+  private fun launchInstallerAfterVpnStop(apkPath: String) {
+    val appCtx = applicationContext
+    Thread {
+      runCatching { VpnStateProvider.stopBeforeUpdate(appCtx) }
+      runOnUiThread {
+        if (!isFinishing && !isDestroyed) {
+          runCatching { AppUpdateService.launchApkInstaller(this, apkPath, this) }
+        }
+      }
+    }.start()
+  }
+
   private fun handleUpdateInstallIntent(intent: Intent?) {
     if (intent == null) return
     val shouldInstall = intent.getBooleanExtra(AppUpdateService.EXTRA_TRIGGER_UPDATE_INSTALL, false)
     if (!shouldInstall) return
-    val apkPath = intent.getStringExtra(AppUpdateService.EXTRA_APK_PATH)
-      ?.trim()
-      .orEmpty()
-      .ifEmpty { AppUpdateService.getSnapshot().apkPath }
+    // Security: ignore untrusted external EXTRA_APK_PATH from exported Activity intents;
+    // only install the verified APK path tracked internally by AppUpdateService.
+    val apkPath = AppUpdateService.getSnapshot().apkPath.trim()
     intent.removeExtra(AppUpdateService.EXTRA_TRIGGER_UPDATE_INSTALL)
+    intent.removeExtra(AppUpdateService.EXTRA_APK_PATH)
     if (apkPath.isNotEmpty()) {
-      window?.decorView?.post {
-        runCatching { AppUpdateService.launchApkInstaller(this, apkPath, this) }
-      }
+      launchInstallerAfterVpnStop(apkPath)
     }
   }
 }

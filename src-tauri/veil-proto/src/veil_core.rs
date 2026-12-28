@@ -578,13 +578,15 @@ impl ClientSecretStore {
 }
 
 pub struct ReplayCache {
-    // Time-bucketed by 30s auth slot for O(1) expiration without O(N) Mutex scans
-    buckets: Mutex<BTreeMap<u64, HashSet<[u8; 16]>>>,
+    // Time-bucketed by 30s auth slot for O(1) expiration without O(N) Mutex scans.
+    // Per-secret counters prevent a single compromised client PSK from saturating the global cache.
+    buckets: Mutex<BTreeMap<u64, (HashSet<[u8; 16]>, HashMap<[u8; 8], usize>)>>,
     total_entries: AtomicU64,
 }
 
 impl ReplayCache {
     const MAX_TOTAL_ENTRIES: u64 = 250_000;
+    const MAX_ENTRIES_PER_SECRET_SLOT: usize = 20_000;
 
     pub fn new() -> Self {
         Self {
@@ -612,6 +614,18 @@ impl ReplayCache {
         allowed_modes: &[u8],
         token: &[u8],
     ) -> Result<u8, &'static str> {
+        self.verify_token_multi_with_secret(secrets, allowed_modes, token)
+            .map(|(mode, _)| mode)
+    }
+
+    /// Same as `verify_token_multi`, additionally returning the exact `[u8; 32]` secret that matched
+    /// so long-lived QUIC connections can enforce live PSK revocation.
+    pub fn verify_token_multi_with_secret(
+        &self,
+        secrets: &[[u8; 32]],
+        allowed_modes: &[u8],
+        token: &[u8],
+    ) -> Result<(u8, [u8; 32]), &'static str> {
         if token.len() != AUTH_TOKEN_LEN {
             return Err("invalid token length");
         }
@@ -624,19 +638,21 @@ impl ReplayCache {
         nonce.copy_from_slice(&token[8..24]);
         let recv_mac = &token[24..48];
 
-        let mut matched_mode = None;
+        let mut matched: Option<(u8, [u8; 32])> = None;
         for secret in secrets {
             for &m in allowed_modes {
                 let expected = compute_auth_mac(secret, m, slot, &nonce);
-                if constant_time_eq(&expected, recv_mac) && matched_mode.is_none() {
-                    matched_mode = Some(m);
+                if constant_time_eq(&expected, recv_mac) && matched.is_none() {
+                    matched = Some((m, *secret));
                 }
             }
-            if matched_mode.is_some() {
+            if matched.is_some() {
                 break;
             }
         }
-        let mode = matched_mode.ok_or("bad hmac")?;
+        let (mode, matched_secret) = matched.ok_or("bad hmac")?;
+        let mut sec_fp = [0u8; 8];
+        sec_fp.copy_from_slice(&matched_secret[0..8]);
 
         let min_valid_slot = now_slot.saturating_sub(AUTH_MAX_DRIFT_SLOTS + 1);
         let mut guard = self.buckets.lock().map_err(|_| "lock poisoned")?;
@@ -646,26 +662,31 @@ impl ReplayCache {
             .map(|(k, _)| *k)
             .collect();
         for k in expired_keys {
-            if let Some(set) = guard.remove(&k) {
+            if let Some((set, _)) = guard.remove(&k) {
                 self.total_entries
                     .fetch_sub(set.len() as u64, Ordering::Relaxed);
             }
         }
 
-        if let Some(bucket) = guard.get(&slot) {
+        if let Some((bucket, per_sec)) = guard.get(&slot) {
             if bucket.contains(&nonce) {
                 return Err("replayed nonce");
+            }
+            if per_sec.get(&sec_fp).copied().unwrap_or(0) >= Self::MAX_ENTRIES_PER_SECRET_SLOT {
+                return Err("per-secret replay quota exceeded");
             }
         }
         if self.total_entries.load(Ordering::Relaxed) >= Self::MAX_TOTAL_ENTRIES {
             return Err("replay cache saturated");
         }
-        let inserted = guard.entry(slot).or_default().insert(nonce);
+        let (bucket, per_sec) = guard.entry(slot).or_default();
+        let inserted = bucket.insert(nonce);
         if !inserted {
             return Err("replayed nonce");
         }
+        *per_sec.entry(sec_fp).or_insert(0) += 1;
         self.total_entries.fetch_add(1, Ordering::Relaxed);
-        Ok(mode)
+        Ok((mode, matched_secret))
     }
 
     pub fn verify_header_value(
@@ -889,9 +910,13 @@ impl TargetAddr {
             TargetAddr::Ipv4(ip, port) => Ok(SocketAddr::new(IpAddr::V4(*ip), *port)),
             TargetAddr::Ipv6(ip, port) => Ok(SocketAddr::new(IpAddr::V6(*ip), *port)),
             TargetAddr::Domain(host, port) => {
-                let mut addrs = tokio::net::lookup_host((host.as_str(), *port))
-                    .await
-                    .map_err(|e| format!("DNS resolve failed for {}:{}: {}", host, port, e))?;
+                let mut addrs = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::lookup_host((host.as_str(), *port)),
+                )
+                .await
+                .map_err(|_| format!("DNS resolve timeout for {}:{}", host, port))?
+                .map_err(|e| format!("DNS resolve failed for {}:{}: {}", host, port, e))?;
                 addrs
                     .next()
                     .ok_or_else(|| format!("DNS returned no addresses for {}:{}", host, port))

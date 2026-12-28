@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.4.14"
-description = "NeuroVeil VPN Client 2.4.14 by MoDiE Software (cross-platform Windows & Android VPN client with Obsidian & Gold Premium tiles, distinct selected Premium highlight, reliable Android in-place updates & per-key Premium days counter)"
+version = "2.4.15"
+description = "NeuroVeil VPN Client 2.4.15 by MoDiE Software (cross-platform Windows & Android VPN client with built-in automatic Russian sites/IPs direct routing, hardened Veil/Obscure/Hydra protocols, Android split-tunneling & WinpkFilter DNS/NAT stability fixes)"
 authors = ["vlad"]
 edition = "2021"
 

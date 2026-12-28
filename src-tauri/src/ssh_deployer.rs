@@ -310,7 +310,14 @@ fn sanitize_safe_facade_url(raw: Option<&str>) -> Option<String> {
         return None;
     }
     let s = parsed.as_str().trim_end_matches('/').to_string();
-    if s.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '\\')) {
+    if s.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '\\' | '(' | ')' | '<' | '>' | '%'
+            )
+    }) {
         return None;
     }
     Some(s)
@@ -584,8 +591,8 @@ fn build_iptables_persist_cmd() -> &'static str {
     firewall-cmd --reload >/dev/null 2>&1 || true
 fi
 mkdir -p /etc/iptables
-iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
-ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+iptables-save 2>/dev/null | grep -Ev -- '--match-set neuroveil_(ru|allow)' > /etc/iptables/rules.v4 2>/dev/null || true
+ip6tables-save 2>/dev/null | grep -Ev -- '--match-set neuroveil_(ru|allow)' > /etc/iptables/rules.v6 2>/dev/null || true
 if command -v netfilter-persistent >/dev/null 2>&1; then
     netfilter-persistent save >/dev/null 2>&1 || true
 elif command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
@@ -768,6 +775,17 @@ pub fn reset_vps_host_key(host: &str, port: u16) -> Result<bool, String> {
     let lock = SSH_KNOWN_HOSTS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let key_id = normalize_host_key_id(host, port);
+    let path = known_hosts_path();
+    if path.exists() {
+        let raw = std::fs::read_to_string(&path).unwrap_or_default();
+        if !raw.trim().is_empty()
+            && serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw).is_err()
+        {
+            // Corrupted ssh_known_hosts.json: rewrite clean empty map so TOFU can recover
+            save_known_hosts(&std::collections::BTreeMap::new());
+            return Ok(true);
+        }
+    }
     let mut map = load_known_hosts();
     let removed = map.remove(&key_id).is_some();
     if removed {

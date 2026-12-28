@@ -388,9 +388,9 @@ static void poly1305_aead_tag(const uint8_t key[32], const uint8_t nonce[12],
 }
 
 static int ct_memcmp(const uint8_t *a, const uint8_t *b, size_t n) {
-    uint8_t diff = 0;
-    for (size_t i = 0; i < n; i++) diff |= a[i] ^ b[i];
-    return diff;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return (int)diff;
 }
 
 static void aead_encrypt(const uint8_t key[32], const uint8_t nonce[12],
@@ -516,6 +516,7 @@ typedef struct {
 
 typedef struct {
     int in_use;
+    int refcount;
     uint64_t session_id;
     int wg_fd;
     time_t last_seen;
@@ -527,6 +528,62 @@ typedef struct {
     size_t q_tail;
     size_t q_count;
 } hydra_session_t;
+
+/* Thread-safe replay protection table for (matched_slot, req_nonce[8]) */
+#define HYDRA_REPLAY_CAP 16384
+typedef struct {
+    uint64_t slot;
+    uint8_t nonce[8];
+    uint8_t used;
+} hydra_replay_entry_t;
+
+static hydra_replay_entry_t g_replay_table[HYDRA_REPLAY_CAP];
+static pthread_mutex_t g_replay_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int hydra_replay_check_and_insert(uint64_t slot, const uint8_t req_nonce[8], uint64_t now_secs) {
+    uint64_t cur_slot = now_secs / HYDRA_TIME_SLOT;
+    uint64_t min_valid = (cur_slot > 5) ? (cur_slot - 5) : 0;
+
+    uint64_t h = slot * 11400714819323198485ULL;
+    for (int i = 0; i < 8; i++) {
+        h ^= ((uint64_t)req_nonce[i] << ((i & 7) * 8));
+        h *= 1099511628211ULL;
+    }
+    size_t start = (size_t)(h & (HYDRA_REPLAY_CAP - 1));
+
+    pthread_mutex_lock(&g_replay_lock);
+    size_t free_idx = (size_t)-1;
+    for (size_t probe = 0; probe < 64; probe++) {
+        size_t idx = (start + probe) & (HYDRA_REPLAY_CAP - 1);
+        hydra_replay_entry_t *e = &g_replay_table[idx];
+        if (e->used && e->slot < min_valid) {
+            e->used = 0;
+        }
+        if (e->used) {
+            if (e->slot == slot && memcmp(e->nonce, req_nonce, 8) == 0) {
+                pthread_mutex_unlock(&g_replay_lock);
+                return -1; /* Replay detected */
+            }
+        } else if (free_idx == (size_t)-1) {
+            free_idx = idx;
+        }
+    }
+    if (free_idx == (size_t)-1) {
+        /* Evict primary slot on heavy load rather than allowing replay */
+        free_idx = start;
+    }
+    g_replay_table[free_idx].slot = slot;
+    memcpy(g_replay_table[free_idx].nonce, req_nonce, 8);
+    g_replay_table[free_idx].used = 1;
+    pthread_mutex_unlock(&g_replay_lock);
+    return 0;
+}
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static hydra_session_t g_sessions[MAX_SESSIONS];
 static pthread_mutex_t g_sessions_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -572,6 +629,7 @@ static hydra_session_t *get_or_create_session(uint64_t sid) {
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (g_sessions[i].in_use && g_sessions[i].session_id == sid) {
             g_sessions[i].last_seen = now;
+            g_sessions[i].refcount++;
             pthread_mutex_unlock(&g_sessions_lock);
             return &g_sessions[i];
         }
@@ -579,23 +637,22 @@ static hydra_session_t *get_or_create_session(uint64_t sid) {
 
     int slot = -1;
     int oldest = -1;
-    time_t oldest_ts = now;
+    time_t oldest_ts = now + 1;
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (!g_sessions[i].in_use) { slot = i; break; }
-        if (g_sessions[i].last_seen < oldest_ts) {
+        /* Never evict a slot currently referenced by an active request thread */
+        if (g_sessions[i].refcount == 0 && g_sessions[i].last_seen < oldest_ts) {
             oldest_ts = g_sessions[i].last_seen;
             oldest = i;
         }
     }
-    if (slot < 0) slot = (oldest >= 0) ? oldest : 0;
-
-    hydra_session_t *s = &g_sessions[slot];
-    if (s->in_use && s->wg_fd >= 0) {
-        epoll_ctl(g_wg_epoll_fd, EPOLL_CTL_DEL, s->wg_fd, NULL);
-        close(s->wg_fd);
-        s->wg_fd = -1;
+    if (slot < 0) slot = oldest;
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_sessions_lock);
+        return NULL;
     }
 
+    hydra_session_t *s = &g_sessions[slot];
     int wg_fd = create_wg_socket();
     if (wg_fd < 0) {
         pthread_mutex_unlock(&g_sessions_lock);
@@ -603,6 +660,11 @@ static hydra_session_t *get_or_create_session(uint64_t sid) {
     }
 
     pthread_mutex_lock(&s->q_lock);
+    if (s->in_use && s->wg_fd >= 0) {
+        epoll_ctl(g_wg_epoll_fd, EPOLL_CTL_DEL, s->wg_fd, NULL);
+        close(s->wg_fd);
+        s->wg_fd = -1;
+    }
     s->session_id = sid;
     s->wg_fd = wg_fd;
     s->last_seen = now;
@@ -610,6 +672,7 @@ static hydra_session_t *get_or_create_session(uint64_t sid) {
     s->q_tail = 0;
     s->q_count = 0;
     s->in_use = 1;
+    s->refcount = 1;
     pthread_mutex_unlock(&s->q_lock);
 
     struct epoll_event ev;
@@ -620,6 +683,15 @@ static hydra_session_t *get_or_create_session(uint64_t sid) {
 
     pthread_mutex_unlock(&g_sessions_lock);
     return s;
+}
+
+static void release_session(hydra_session_t *s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_sessions_lock);
+    if (s->refcount > 0) {
+        s->refcount--;
+    }
+    pthread_mutex_unlock(&g_sessions_lock);
 }
 
 static void *wg_reader_thread(void *arg) {
@@ -634,28 +706,30 @@ static void *wg_reader_thread(void *arg) {
             uint32_t idx = events[i].data.u32;
             if (idx >= MAX_SESSIONS) continue;
             hydra_session_t *s = &g_sessions[idx];
-            if (!s->in_use) continue;
 
             for (;;) {
-                int fd = s->wg_fd;
-                if (fd < 0) break;
-                ssize_t n = recv(fd, buf, sizeof(buf), 0);
-                if (n <= 0) break;
-
+                /* Hold q_lock across non-blocking recv() so slot eviction can never close/reassign wg_fd underneath */
                 pthread_mutex_lock(&s->q_lock);
-                if (s->in_use) {
-                    if (s->q_count >= RX_QUEUE_CAP) {
-                        /* Drop oldest packet to keep latency low */
-                        s->q_head = (s->q_head + 1) % RX_QUEUE_CAP;
-                        s->q_count--;
-                    }
-                    wg_pkt_slot_t *dst = &s->rx_q[s->q_tail];
-                    dst->len = (uint16_t)n;
-                    memcpy(dst->data, buf, (size_t)n);
-                    s->q_tail = (s->q_tail + 1) % RX_QUEUE_CAP;
-                    s->q_count++;
-                    pthread_cond_signal(&s->q_cond);
+                if (!s->in_use || s->wg_fd < 0) {
+                    pthread_mutex_unlock(&s->q_lock);
+                    break;
                 }
+                ssize_t n = recv(s->wg_fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (n <= 0) {
+                    pthread_mutex_unlock(&s->q_lock);
+                    break;
+                }
+                if (s->q_count >= RX_QUEUE_CAP) {
+                    /* Drop oldest packet to keep latency low */
+                    s->q_head = (s->q_head + 1) % RX_QUEUE_CAP;
+                    s->q_count--;
+                }
+                wg_pkt_slot_t *dst = &s->rx_q[s->q_tail];
+                dst->len = (uint16_t)n;
+                memcpy(dst->data, buf, (size_t)n);
+                s->q_tail = (s->q_tail + 1) % RX_QUEUE_CAP;
+                s->q_count++;
+                pthread_cond_signal(&s->q_cond);
                 pthread_mutex_unlock(&s->q_lock);
             }
         }
@@ -818,9 +892,14 @@ static void *handle_client_thread(void *arg) {
     int conn_reqs = 0;
 
     while (g_running) {
+        uint64_t hdr_deadline = mono_ms() + 8000ULL;
         hdr_buf[hdr_len] = '\0';
         char *hdr_end = (hdr_len > 0) ? strstr(hdr_buf, "\r\n\r\n") : NULL;
         while (!hdr_end && hdr_len < MAX_HTTP_HDR) {
+            if (mono_ms() > hdr_deadline) {
+                hdr_end = NULL;
+                break;
+            }
             int r = SSL_read(ssl, hdr_buf + hdr_len, (int)(MAX_HTTP_HDR - hdr_len));
             if (r <= 0) break;
             hdr_len += (size_t)r;
@@ -857,14 +936,16 @@ static void *handle_client_thread(void *arg) {
             break;
         }
 
-        /* Extract and validate _nv_sid cookie */
+        /* Extract and validate _nv_sid cookie + enforce replay protection (prevents S2C nonce reuse & replay probing) */
         char sid_hex[80];
         int sid_hex_len = extract_cookie_param(hdr_buf, "_nv_sid", sid_hex, sizeof(sid_hex));
         uint8_t token[32];
         uint64_t session_id = 0, matched_slot = 0;
+        uint64_t now_secs = (uint64_t)time(NULL);
         if (sid_hex_len != 64 ||
             parse_hex_bytes(sid_hex, token, 32) != 0 ||
-            hydra_verify_token(token, (uint64_t)time(NULL), &session_id, &matched_slot) != 0) {
+            hydra_verify_token(token, now_secs, &session_id, &matched_slot) != 0 ||
+            hydra_replay_check_and_insert(matched_slot, token + 8, now_secs) != 0) {
             send_decoy_response(ssl, req_path);
             break;
         }
@@ -885,16 +966,18 @@ static void *handle_client_thread(void *arg) {
         int client_ka = parse_want_keep_alive(hdr_buf);
         hdr_buf[hdr_total] = saved_ch;
 
-        /* Read remaining HTTP body */
+        /* Read remaining HTTP body (with total wall-clock Slowloris deadline) */
         uint8_t *body = NULL;
         size_t already = hdr_len - hdr_total;
         if (content_len > 0) {
+            uint64_t body_deadline = mono_ms() + 15000ULL;
             body = (uint8_t *)malloc((size_t)content_len);
             if (!body) break;
             size_t copy_n = (already > (size_t)content_len) ? (size_t)content_len : already;
             if (copy_n > 0) memcpy(body, hdr_buf + hdr_total, copy_n);
             size_t got = copy_n;
             while (got < (size_t)content_len) {
+                if (mono_ms() > body_deadline) break;
                 int r = SSL_read(ssl, body + got, (int)((size_t)content_len - got));
                 if (r <= 0) break;
                 got += (size_t)r;
@@ -935,10 +1018,11 @@ static void *handle_client_thread(void *arg) {
                         uint16_t plen = load16_be(pt + pos);
                         pos += 2;
                         if (plen == 0 || plen > MAX_WG_PKT || pos + plen > (size_t)pt_len) break;
-                        int wg_fd = sess->wg_fd;
-                        if (wg_fd >= 0) {
-                            (void)send(wg_fd, pt + pos, plen, MSG_DONTWAIT);
+                        pthread_mutex_lock(&sess->q_lock);
+                        if (sess->in_use && sess->session_id == session_id && sess->wg_fd >= 0) {
+                            (void)send(sess->wg_fd, pt + pos, plen, MSG_DONTWAIT);
                         }
+                        pthread_mutex_unlock(&sess->q_lock);
                         pos += plen;
                     }
                 }
@@ -948,6 +1032,7 @@ static void *handle_client_thread(void *arg) {
             body = NULL;
             if (!auth_ok) {
                 /* AEAD tampering: answer with decoy and abort */
+                release_session(sess);
                 send_decoy_response(ssl, req_path);
                 break;
             }
@@ -960,6 +1045,7 @@ static void *handle_client_thread(void *arg) {
         uint8_t *resp_pt = (uint8_t *)malloc(max_plain + 128);
         uint8_t *resp_ct = (uint8_t *)malloc(max_plain + 128 + HYDRA_TAG_LEN);
         if (!resp_pt || !resp_ct) {
+            release_session(sess);
             free(resp_pt);
             free(resp_ct);
             break;
@@ -970,7 +1056,7 @@ static void *handle_client_thread(void *arg) {
         uint8_t has_more = 0;
 
         pthread_mutex_lock(&sess->q_lock);
-        if (sess->q_count == 0 && wait_ms > 0 && g_running) {
+        if (sess->session_id == session_id && sess->q_count == 0 && wait_ms > 0 && g_running) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             long add_ns = (long)wait_ms * 1000000L;
@@ -980,7 +1066,7 @@ static void *handle_client_thread(void *arg) {
                 ts.tv_sec++;
                 ts.tv_nsec -= 1000000000L;
             }
-            while (sess->q_count == 0 && g_running) {
+            while (sess->session_id == session_id && sess->q_count == 0 && g_running) {
                 int rc = pthread_cond_timedwait(&sess->q_cond, &sess->q_lock, &ts);
                 if (rc == ETIMEDOUT) break;
                 if (rc != 0 && rc != EINTR) break;
@@ -988,7 +1074,7 @@ static void *handle_client_thread(void *arg) {
         }
 
         /* Brief 2ms coalescing wait ONLY when single large packet (>240B) arrived; never delay pings/ACKs */
-        if (sess->q_count == 1 && wait_ms > 0 && sess->rx_q[sess->q_head].len >= 240) {
+        if (sess->session_id == session_id && sess->q_count == 1 && wait_ms > 0 && sess->rx_q[sess->q_head].len >= 240) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_nsec += 2000000L;
@@ -999,13 +1085,19 @@ static void *handle_client_thread(void *arg) {
             pthread_cond_timedwait(&sess->q_cond, &sess->q_lock, &ts);
         }
 
-        while (sess->q_count > 0 && out_cnt < 64) {
+        while (sess->session_id == session_id && sess->q_count > 0 && out_cnt < 64) {
             wg_pkt_slot_t *pkt = &sess->rx_q[sess->q_head];
             size_t need = 2 + (size_t)pkt->len;
             if (out_cnt > 0 && pos + need > max_plain) {
                 break;
             }
             if (pos + need > max_plain + 64) {
+                if (out_cnt == 0) {
+                    /* Drop unsendably oversized head packet instead of deadlocking rx_q forever */
+                    sess->q_head = (sess->q_head + 1) % RX_QUEUE_CAP;
+                    sess->q_count--;
+                    continue;
+                }
                 break;
             }
             store16_be(resp_pt + pos, pkt->len);
@@ -1016,8 +1108,9 @@ static void *handle_client_thread(void *arg) {
             sess->q_count--;
             out_cnt++;
         }
-        if (sess->q_count > 0) has_more = 1;
+        if (sess->session_id == session_id && sess->q_count > 0) has_more = 1;
         pthread_mutex_unlock(&sess->q_lock);
+        release_session(sess);
 
         /* Random small padding from keybook corpus (8..40 bytes) to obscure frame sizes */
         uint8_t pad_len = (uint8_t)(8 + (token[15] % 33));

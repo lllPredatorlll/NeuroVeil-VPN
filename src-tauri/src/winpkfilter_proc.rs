@@ -335,7 +335,7 @@ impl ProcessSocketMapper {
             .get(&(ip_be, local_port))
             .copied()
             .or_else(|| self.tcp_by_port.get(&local_port).copied());
-        if pid.is_none() {
+        if pid.is_none() && self.last_tcp_refresh.elapsed() >= Duration::from_millis(15) {
             self.refresh_tcp_table();
             pid = self
                 .tcp_by_ip_port
@@ -360,7 +360,7 @@ impl ProcessSocketMapper {
             .copied()
             .or_else(|| self.udp_by_ip_port.get(&(0, local_port)).copied())
             .or_else(|| self.udp_by_port.get(&local_port).copied());
-        if pid.is_none() {
+        if pid.is_none() && self.last_udp_refresh.elapsed() >= Duration::from_millis(15) {
             self.refresh_udp_table();
             pid = self
                 .udp_by_ip_port
