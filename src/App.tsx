@@ -14994,7 +14994,7 @@ export default function App() {
                       key={p.id}
                       onClick={() => handleQuickSwitchProfile(p.id)}
                       style={
-                        isCurrentSelected
+                        !isPrem && isCurrentSelected
                           ? {
                               borderColor: selectedBorderColor,
                               background: selectedBg,
@@ -15002,23 +15002,28 @@ export default function App() {
                                 ? `0 2px 10px -2px ${protoMeta.accent}35`
                                 : `0 0 14px ${protoMeta.accent}38`,
                             }
-                          : isPrem
-                          ? {
-                              borderColor: isLightTheme
-                                ? lightProto?.border || protoMeta.border
-                                : protoMeta.border,
-                              background: isLightTheme
-                                ? lightProto?.bg || protoMeta.bg
-                                : `linear-gradient(135deg, ${protoMeta.bg} 0%, rgba(11, 16, 29, 0.94) 100%)`,
-                            }
                           : undefined
                       }
                       className={`relative overflow-hidden px-2.5 py-2 rounded-xl cursor-pointer transition flex items-center justify-between gap-2 group ${
-                        isCurrentSelected || isPrem
+                        isPrem
+                          ? isCurrentSelected
+                            ? "nv-tile-selected"
+                            : "nv-tile-premium"
+                          : isCurrentSelected
                           ? "border hover:brightness-110"
                           : "nv-tunnel-row"
                       }`}
                     >
+                      {isPrem && isCurrentSelected && (
+                        <span
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full ${
+                            isLightTheme
+                              ? "bg-gradient-to-b from-amber-400 via-amber-500 to-amber-600 shadow-[0_0_8px_rgba(217,119,6,0.55)]"
+                              : "bg-gradient-to-b from-yellow-200 via-amber-400 to-amber-600 shadow-[0_0_10px_rgba(251,191,36,0.85)]"
+                          }`}
+                        />
+                      )}
                       {isPrem && (
                         <svg
                           className="absolute top-0 right-0 w-6 h-6 pointer-events-none z-10"
@@ -15462,29 +15467,31 @@ export default function App() {
                     <div
                       key={prof.id}
                       style={
-                        isSelected
+                        !isPrem && isSelected
                           ? {
                               borderColor: protoMeta.accent,
                               boxShadow: `0 0 14px -4px ${protoMeta.accent}55`,
-                              ...(isPrem
-                                ? {
-                                    background: isLightTheme
-                                      ? protoMeta.bg
-                                      : `linear-gradient(135deg, ${protoMeta.bg} 0%, rgba(12, 16, 26, 0.94) 100%)`,
-                                  }
-                                : {}),
-                            }
-                          : isPrem
-                          ? {
-                              borderColor: protoMeta.border,
-                              background: isLightTheme
-                                ? protoMeta.bg
-                                : `linear-gradient(135deg, ${protoMeta.bg} 0%, rgba(10, 14, 22, 0.92) 100%)`,
                             }
                           : undefined
                       }
-                      className="relative overflow-hidden p-3 rounded-xl nv-key-row flex flex-col gap-2"
+                      className={`relative overflow-hidden p-3 rounded-xl flex flex-col gap-2 ${
+                        isPrem
+                          ? isSelected
+                            ? "nv-tile-selected"
+                            : "nv-tile-premium"
+                          : "nv-key-row"
+                      }`}
                     >
+                      {isPrem && isSelected && (
+                        <span
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full ${
+                            isLightTheme
+                              ? "bg-gradient-to-b from-amber-400 via-amber-500 to-amber-600 shadow-[0_0_8px_rgba(217,119,6,0.55)]"
+                              : "bg-gradient-to-b from-yellow-200 via-amber-400 to-amber-600 shadow-[0_0_10px_rgba(251,191,36,0.85)]"
+                          }`}
+                        />
+                      )}
                       {isPrem && (
                         <svg
                           className="absolute top-0 right-0 w-7 h-7 pointer-events-none z-10"

@@ -20,6 +20,8 @@ admin-client/
 /admin-client/
 premium-api-worker/
 /premium-api-worker/
+discord-ticket-worker/
+/discord-ticket-worker/
 .wrangler/
 .dev.vars
 AGENTS.md
