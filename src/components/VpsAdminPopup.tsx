@@ -31,6 +31,7 @@ export interface VpsAdminPopupProps {
   handleExportJson: (profile: VpnProfile) => Promise<void>;
   handleExportMultiJson: (items: VpnProfile[], groupName: string) => Promise<void>;
   handleExportMultiZip: (items: VpnProfile[], groupName: string) => Promise<void>;
+  handleFormatVpsFromAdmin: (alsoRemoveLocalProfiles: boolean) => Promise<boolean>;
   handleGenerateSshKey: (options?: { applyToCreds?: boolean; switchAuthMode?: boolean; enableDeployInstall?: boolean; }) => Promise<void>;
   handleImportSshKeyFile: (file: File | null, options?: { applyToCreds?: boolean; switchAuthMode?: boolean; }) => Promise<void>;
   handleInstallSshKeyToVps: (mode: "generated" | "custom_pub") => Promise<void>;
@@ -149,6 +150,7 @@ export interface VpsAdminPopupProps {
   vpsSshSecurityWarnings: string[];
   vpsUfwBusy: boolean;
   vpsUfwEnabled: boolean;
+  vpsFormatting: boolean;
 }
 
 export const VpsAdminPopup: React.FC<VpsAdminPopupProps> = React.memo(({
@@ -178,6 +180,7 @@ export const VpsAdminPopup: React.FC<VpsAdminPopupProps> = React.memo(({
   handleExportJson,
   handleExportMultiJson,
   handleExportMultiZip,
+  handleFormatVpsFromAdmin,
   handleGenerateSshKey,
   handleImportSshKeyFile,
   handleInstallSshKeyToVps,
@@ -296,7 +299,18 @@ export const VpsAdminPopup: React.FC<VpsAdminPopupProps> = React.memo(({
   vpsSshSecurityWarnings,
   vpsUfwBusy,
   vpsUfwEnabled,
+  vpsFormatting,
 }) => {
+  const [showFormatVpsPanel, setShowFormatVpsPanel] = React.useState(false);
+  const [formatVpsConfirmed, setFormatVpsConfirmed] = React.useState(false);
+  const [formatVpsRemoveLocal, setFormatVpsRemoveLocal] = React.useState(false);
+
+  React.useEffect(() => {
+    setShowFormatVpsPanel(false);
+    setFormatVpsConfirmed(false);
+    setFormatVpsRemoveLocal(false);
+  }, [isVpsAdmin, vpsCreds.host]);
+
   return (
           (!isVpsAdmin ? (
             <div className="flex-1 overflow-y-auto px-4 pb-4 pt-1 space-y-3.5 custom-scrollbar min-w-0 w-full">
@@ -846,6 +860,51 @@ export const VpsAdminPopup: React.FC<VpsAdminPopupProps> = React.memo(({
                           )}
                         </button>
 
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleVpsQemuAgent()}
+                          disabled={vpsQemuAgentBusy || vpsQemuAgentActive === null}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 ${
+                            vpsQemuAgentActive === null
+                              ? "cursor-default"
+                              : "cursor-pointer"
+                          } ${
+                            vpsQemuAgentActive === false
+                              ? "is-on"
+                              : vpsQemuAgentActive === true
+                                ? "is-danger"
+                                : ""
+                          }`}
+                          title={
+                            vpsQemuAgentActive === true
+                              ? "qemu-guest-agent активен — панель хостера может выполнять команды и добавлять SSH-ключи. Нажмите, чтобы остановить и замаскировать службу."
+                              : vpsQemuAgentActive === false
+                                ? "qemu-guest-agent остановлен и замаскирован (guest-exec заблокирован). Нажмите, чтобы включить обратно."
+                                : "qemu-guest-agent не установлен на этом VPS."
+                          }
+                        >
+                          {vpsQemuAgentActive === true ? (
+                            <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${isLightTheme ? "text-rose-600" : "text-rose-400"} ${vpsQemuAgentBusy ? "animate-pulse" : ""}`} />
+                          ) : (
+                            <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${vpsQemuAgentBusy ? "animate-pulse" : ""}`} />
+                          )}
+                          <span>
+                            {vpsQemuAgentBusy
+                              ? "QEMU..."
+                              : vpsQemuAgentActive === true
+                                ? "QEMU-агент: ВКЛ"
+                                : vpsQemuAgentActive === false
+                                  ? "QEMU-агент: ВЫКЛ"
+                                  : "QEMU-агент: нет"}
+                          </span>
+                          {!vpsQemuAgentBusy && vpsQemuAgentActive === false && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          )}
+                          {!vpsQemuAgentBusy && vpsQemuAgentActive === true && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
+                          )}
+                        </button>
+
                         <span className="hidden sm:inline-block w-px h-4 bg-white/10 mx-1" />
 
                         <button
@@ -908,10 +967,122 @@ export const VpsAdminPopup: React.FC<VpsAdminPopupProps> = React.memo(({
                           <Terminal className="w-3.5 h-3.5 shrink-0" />
                           <span>Консоль</span>
                         </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowFormatVpsPanel((v) => {
+                              const next = !v;
+                              if (!next) {
+                                setFormatVpsConfirmed(false);
+                              }
+                              return next;
+                            });
+                          }}
+                          disabled={vpsFormatting}
+                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                            showFormatVpsPanel ? "is-danger-active" : "is-danger"
+                          }`}
+                          title="Форматировать VPS до состояния нового (удалить все контейнеры VPN, ключи, правила фаервола и службы NeuroVeil)"
+                        >
+                          <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${vpsFormatting ? "animate-spin" : ""}`} />
+                          <span>{vpsFormatting ? "Сброс VPS..." : "Сбросить VPS"}</span>
+                        </button>
                       </div>
                     </div>
                   );
                 })()}
+
+                {/* Inline VPS Factory Format Confirmation Panel */}
+                {showFormatVpsPanel && (
+                  <div className="p-3.5 rounded-2xl nv-vps-danger-panel space-y-3 shrink-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <div className={`w-8 h-8 rounded-xl border flex items-center justify-center shrink-0 mt-0.5 ${isLightTheme ? "bg-rose-100 border-rose-300" : "bg-rose-500/20 border-rose-500/40"}`}>
+                          <ShieldAlert className={`w-4 h-4 ${isLightTheme ? "text-rose-600" : "text-rose-400"}`} />
+                        </div>
+                        <div className="min-w-0">
+                          <div className={`text-xs font-bold ${isLightTheme ? "text-rose-900" : "text-rose-200"}`}>
+                            Форматирование VPS до состояния нового ({vpsCreds.host || "VPS"})
+                          </div>
+                          <div className={`text-[11px] mt-0.5 leading-snug ${isLightTheme ? "text-rose-950/85" : "text-rose-100/80"}`}>
+                            Будут полностью удалены все контейнеры и ключи NeuroVeil, <b>sing-box</b>, <b>Veil / Obscure / Hydra</b>, правила портов NeuroVeil (<b>UFW</b>, <b>ipset/iptables</b>), фильтр трафика, <b>Анти-слип</b>, конфиги и логи.
+                          </div>
+                          <div className={`text-[10.5px] mt-1 ${isLightTheme ? "text-emerald-700 font-medium" : "text-emerald-300/90"}`}>
+                            SSH-доступ (порт, пароль и SSH-ключи), пользовательские службы и ОС сохраняются — сервер сразу готов к чистому деплою.
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={vpsFormatting}
+                        onClick={() => {
+                          setShowFormatVpsPanel(false);
+                          setFormatVpsConfirmed(false);
+                        }}
+                        className={`text-xs px-2 py-0.5 rounded-lg cursor-pointer disabled:opacity-50 shrink-0 ${isLightTheme ? "text-rose-700 hover:text-rose-950 bg-rose-200/70" : "text-slate-400 hover:text-white bg-slate-800/80"}`}
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    <div className={`space-y-2 pt-1.5 border-t ${isLightTheme ? "border-rose-300/70" : "border-rose-500/20"}`}>
+                      <label className={`flex items-start gap-2 text-[11px] cursor-pointer select-none ${isLightTheme ? "text-slate-800" : "text-slate-200"}`}>
+                        <input
+                          type="checkbox"
+                          checked={formatVpsRemoveLocal}
+                          disabled={vpsFormatting}
+                          onChange={(e) => setFormatVpsRemoveLocal(e.target.checked)}
+                          className="mt-0.5 accent-rose-500"
+                        />
+                        <span>Также удалить локальные профили этого VPS из списка клиента</span>
+                      </label>
+
+                      <label className={`flex items-start gap-2 text-[11px] font-semibold cursor-pointer select-none ${isLightTheme ? "text-rose-900" : "text-rose-200"}`}>
+                        <input
+                          type="checkbox"
+                          checked={formatVpsConfirmed}
+                          disabled={vpsFormatting}
+                          onChange={(e) => setFormatVpsConfirmed(e.target.checked)}
+                          className="mt-0.5 accent-rose-500"
+                        />
+                        <span>
+                          Подтверждаю полное удаление всех VPN-контейнеров, ключей и настроек на сервере{" "}
+                          <code className={`font-mono ${isLightTheme ? "text-rose-700" : "text-rose-300"}`}>{vpsCreds.host || "VPS"}</code>
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={vpsFormatting}
+                        onClick={() => {
+                          setShowFormatVpsPanel(false);
+                          setFormatVpsConfirmed(false);
+                        }}
+                        className={`px-3.5 py-1.5 rounded-xl disabled:opacity-50 text-xs font-semibold cursor-pointer transition ${isLightTheme ? "bg-slate-200 hover:bg-slate-300 text-slate-800" : "bg-slate-800 hover:bg-slate-700 text-slate-200"}`}
+                      >
+                        Отмена
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!formatVpsConfirmed || vpsFormatting}
+                        onClick={async () => {
+                          const ok = await handleFormatVpsFromAdmin(formatVpsRemoveLocal);
+                          if (ok) {
+                            setFormatVpsConfirmed(false);
+                            setShowFormatVpsPanel(false);
+                          }
+                        }}
+                        className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-bold text-white shadow-md shadow-rose-600/25 flex items-center gap-1.5 cursor-pointer transition keep-white"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{vpsFormatting ? "Форматирование..." : "Форматировать VPS"}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Inline VPS SSH Console Panel */}
                 {showVpsConsolePanel && (

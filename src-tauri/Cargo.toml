@@ -1,7 +1,7 @@
 [package]
 name = "neuroveil-vpn-v2"
-version = "2.5.0"
-description = "NeuroVeil VPN Client 2.5.0 by MoDiE Software (cross-platform Windows & Android VPN client with WinpkFilter background socket mapper & IPv6 leak shield, Veil/Obscure non-blocking UDP DNS, fail-closed Android SHA-256 updater, preset export/dedup, one-click support diagnostics & code-split UI)"
+version = "2.5.1"
+description = "NeuroVeil VPN Client 2.5.1 by MoDiE Software (cross-platform Windows & Android VPN client with flicker-free modals, WinpkFilter hot-reload & IPv6 leak shield, full Punycode/subdomain routing presets, VPS factory reset & QEMU-agent toggle)"
 authors = ["vlad"]
 edition = "2021"
 

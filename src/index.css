@@ -863,6 +863,37 @@ input[type="checkbox"]:disabled {
   color: var(--color-accent, #67e8f9);
 }
 
+.nv-vps-tool-btn.is-danger {
+  background-color: rgba(244, 63, 94, 0.12);
+  color: #fda4af;
+}
+
+.nv-vps-tool-btn.is-danger:hover:not(:disabled) {
+  background-color: rgba(244, 63, 94, 0.22);
+  color: #ffe4e6;
+}
+
+.nv-vps-tool-btn.is-danger-active {
+  background-color: rgba(244, 63, 94, 0.24);
+  color: #ffe4e6;
+  box-shadow: inset 0 0 0 1px rgba(244, 63, 94, 0.48);
+}
+
+.nv-vps-tool-btn.is-danger-active:hover:not(:disabled) {
+  background-color: rgba(244, 63, 94, 0.30);
+  color: #ffffff;
+}
+
+.nv-vps-danger-panel {
+  background-color: rgba(28, 12, 18, 0.94);
+  border: 1px solid rgba(244, 63, 94, 0.42);
+}
+
+[data-theme="crystal_acrylic"] .nv-vps-danger-panel {
+  background-color: rgba(36, 12, 20, 0.72) !important;
+  border-color: rgba(244, 63, 94, 0.42) !important;
+}
+
 .nv-key-row {
   background-color: rgba(255, 255, 255, 0.032);
   border: 1px solid transparent;
@@ -910,6 +941,11 @@ input[type="checkbox"]:disabled {
   color: #047857 !important;
 }
 
+[data-theme-mode="light"] .nv-vps-tool-btn.is-on:hover:not(:disabled) {
+  background-color: rgba(16, 185, 129, 0.22) !important;
+  color: #065f46 !important;
+}
+
 [data-theme-mode="light"] .nv-vps-tool-btn.is-warn {
   background-color: rgba(245, 158, 11, 0.14) !important;
   color: #b45309 !important;
@@ -918,6 +954,32 @@ input[type="checkbox"]:disabled {
 [data-theme-mode="light"] .nv-vps-tool-btn.is-open {
   background-color: var(--color-accent-bg) !important;
   color: var(--color-accent) !important;
+}
+
+[data-theme-mode="light"] .nv-vps-tool-btn.is-danger {
+  background-color: rgba(225, 29, 72, 0.10) !important;
+  color: #be123c !important;
+}
+
+[data-theme-mode="light"] .nv-vps-tool-btn.is-danger:hover:not(:disabled) {
+  background-color: rgba(225, 29, 72, 0.18) !important;
+  color: #9f1239 !important;
+}
+
+[data-theme-mode="light"] .nv-vps-tool-btn.is-danger-active {
+  background-color: rgba(225, 29, 72, 0.18) !important;
+  color: #9f1239 !important;
+  box-shadow: inset 0 0 0 1px rgba(225, 29, 72, 0.42) !important;
+}
+
+[data-theme-mode="light"] .nv-vps-tool-btn.is-danger-active:hover:not(:disabled) {
+  background-color: rgba(225, 29, 72, 0.24) !important;
+  color: #881337 !important;
+}
+
+[data-theme-mode="light"] .nv-vps-danger-panel {
+  background-color: #fff1f2 !important;
+  border-color: rgba(225, 29, 72, 0.34) !important;
 }
 
 [data-theme-mode="light"] .nv-key-row {

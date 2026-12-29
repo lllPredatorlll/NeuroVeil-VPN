@@ -3,6 +3,7 @@ import React from "react";
 interface LazyErrorBoundaryProps {
   children: React.ReactNode;
   resetKey?: string | number | null;
+  onError?: () => void;
 }
 
 interface LazyErrorBoundaryState {
@@ -20,6 +21,10 @@ export class LazyErrorBoundary extends React.Component<
 
   static getDerivedStateFromError(): LazyErrorBoundaryState {
     return { hasError: true };
+  }
+
+  componentDidCatch() {
+    this.props.onError?.();
   }
 
   componentDidUpdate(prevProps: LazyErrorBoundaryProps) {

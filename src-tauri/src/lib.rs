@@ -126,6 +126,8 @@ struct RuntimeState {
     clash_api_secret: String,
     /// Transient in-memory slot for QR popup profile handoff (avoids writing raw keys to localStorage).
     pending_qr_profile: Option<VpnProfile>,
+    pending_qr_gen: u64,
+    pending_qr_window_gen: u64,
 }
 
 fn generate_session_hex_secret() -> String {
@@ -149,6 +151,7 @@ fn set_pending_qr_profile(
     state: State<'_, SharedState>,
 ) -> Result<(), String> {
     let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
+    rt.pending_qr_gen = rt.pending_qr_gen.wrapping_add(1);
     rt.pending_qr_profile = Some(profile);
     Ok(())
 }
@@ -157,8 +160,11 @@ fn set_pending_qr_profile(
 fn take_pending_qr_profile(
     state: State<'_, SharedState>,
 ) -> Result<Option<VpnProfile>, String> {
-    let mut rt = state.lock().map_err(|_| "Lock error".to_string())?;
-    Ok(rt.pending_qr_profile.take())
+    let rt = state.lock().map_err(|_| "Lock error".to_string())?;
+    // Non-destructive read so React StrictMode double-mount or concurrent `profiles` hydration
+    // never drops the pending VPS QR profile before `loadQrForProfile` completes.
+    // Cleared when `popup_qr` closes or overwritten on the next `set_pending_qr_profile`.
+    Ok(rt.pending_qr_profile.clone())
 }
 
 fn is_vpn_running(rt: &RuntimeState) -> bool {
@@ -5796,6 +5802,8 @@ pub fn run() {
             trial_monotonic_deadline: None,
             clash_api_secret: generate_session_hex_secret(),
             pending_qr_profile: None,
+            pending_qr_gen: 0,
+            pending_qr_window_gen: 0,
         }));
         app.manage(shared_state.clone());
 
@@ -6147,6 +6155,16 @@ pub fn run() {
     {
         builder = builder.on_window_event(move |window, event| {
             if window.label() != "main" {
+                if matches!(event, tauri::WindowEvent::Destroyed) {
+                    clear_popup_reveal_state(window.label());
+                    if window.label() == "popup_qr" {
+                        if let Ok(mut rt) = window.app_handle().state::<SharedState>().lock() {
+                            if rt.pending_qr_gen == rt.pending_qr_window_gen {
+                                rt.pending_qr_profile = None;
+                            }
+                        }
+                    }
+                }
                 return;
             }
             let close_state = window.app_handle().state::<SharedState>();
@@ -6301,6 +6319,7 @@ pub fn run() {
             desktop_window::emit_window_event,
             desktop_window::set_window_scale,
             desktop_window::set_window_bg_color,
+            desktop_window::show_popup_window_ready,
             desktop_window::set_sidebar_expanded,
             backup::save_system_settings,
             backup::export_backup_file,

@@ -210,9 +210,49 @@ pub(crate) fn compute_main_window_scale(window: &tauri::WebviewWindow, user_scal
     (k, sw, sh)
 }
 
+// Packed theme backdrop state:
+// bit 31 (0x8000_0000) = initialized via set_window_bg_color,
+// bit 24 (0x0100_0000) = acrylic enabled,
+// bits 0..23           = RGB background color.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) static MAIN_ACRYLIC_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static MAIN_THEME_BG_PACKED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x0009_0D16);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn current_theme_bg() -> (bool, tauri::window::Color) {
+    let packed = MAIN_THEME_BG_PACKED.load(std::sync::atomic::Ordering::SeqCst);
+    let acrylic = (packed & 0x0100_0000) != 0;
+    let color = if acrylic {
+        tauri::window::Color(0, 0, 0, 0)
+    } else {
+        tauri::window::Color(
+            ((packed >> 16) & 0xFF) as u8,
+            ((packed >> 8) & 0xFF) as u8,
+            (packed & 0xFF) as u8,
+            255,
+        )
+    };
+    (acrylic, color)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static POPUP_REVEAL_GEN_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn popup_reveal_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, bool)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u64, bool)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn clear_popup_reveal_state(label: &str) {
+    if let Ok(mut map) = popup_reveal_map().lock() {
+        map.remove(label);
+    }
+}
 
 #[cfg(target_os = "windows")]
 unsafe fn set_window_composition_acrylic(hwnd: isize, enabled: bool, gradient_abgr: u32) {
@@ -351,12 +391,8 @@ pub(crate) fn apply_acrylic_backdrop(window: &tauri::WebviewWindow, enabled: boo
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn apply_scaled_main_window_size(window: &tauri::WebviewWindow, user_scale: f64) {
     let _ = window.set_maximizable(false);
-    let acrylic = MAIN_ACRYLIC_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
-    if acrylic {
-        let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-    } else {
-        let _ = window.set_background_color(Some(tauri::window::Color(9, 13, 22, 255)));
-    }
+    let (acrylic, bg_color) = current_theme_bg();
+    let _ = window.set_background_color(Some(bg_color));
     let (k, sw, _sh) = compute_main_window_scale(window, user_scale);
     let expanded = MAIN_SIDEBAR_EXPANDED.load(std::sync::atomic::Ordering::SeqCst);
     let base_w = if expanded {
@@ -472,7 +508,11 @@ pub(crate) fn set_window_bg_color(
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let use_acrylic = acrylic.unwrap_or(false);
-        MAIN_ACRYLIC_ENABLED.store(use_acrylic, std::sync::atomic::Ordering::SeqCst);
+        let rgb = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        let sig = 0x8000_0000u32 | (if use_acrylic { 0x0100_0000u32 } else { 0 }) | rgb;
+        if MAIN_THEME_BG_PACKED.swap(sig, std::sync::atomic::Ordering::SeqCst) == sig {
+            return Ok(());
+        }
         let bg = if use_acrylic {
             tauri::window::Color(0, 0, 0, 0)
         } else {
@@ -488,6 +528,40 @@ pub(crate) fn set_window_bg_color(
         let _ = (app, r, g, b, acrylic);
     }
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn show_popup_window_ready(window: tauri::WebviewWindow) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let label = window.label();
+        if label == "main" {
+            return;
+        }
+        let should_reveal = popup_reveal_map()
+            .lock()
+            .ok()
+            .and_then(|mut map| {
+                let entry = map.get_mut(label)?;
+                if entry.1 {
+                    Some(false)
+                } else {
+                    entry.1 = true;
+                    Some(true)
+                }
+            })
+            .unwrap_or(false);
+        if !should_reveal {
+            return;
+        }
+        if !window.is_visible().unwrap_or(false) {
+            let _ = window.show();
+            apply_frameless_dark_border(&window);
+        }
+        let _ = window.set_focus();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = window;
 }
 
 #[tauri::command]
@@ -666,6 +740,14 @@ pub(crate) fn app_close(window: tauri::WebviewWindow, app: tauri::AppHandle, sta
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if window.label() != "main" {
+            if window.label() == "popup_qr" {
+                if let Ok(mut rt) = state.lock() {
+                    if rt.pending_qr_gen == rt.pending_qr_window_gen {
+                        rt.pending_qr_profile = None;
+                    }
+                }
+            }
+            clear_popup_reveal_state(window.label());
             let _ = window.close();
             return;
         }
@@ -769,6 +851,17 @@ pub(crate) async fn open_popup_window(
         };
 
         let label = format!("popup_{}", mode);
+        let qr_gen_for_open = if mode == "qr" {
+            state
+                .lock()
+                .map(|mut rt| {
+                    rt.pending_qr_window_gen = rt.pending_qr_gen;
+                    rt.pending_qr_gen
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
         if let Some(existing) = app.get_webview_window(&label) {
             let _ = app.emit_to(
                 &label,
@@ -779,28 +872,22 @@ pub(crate) async fn open_popup_window(
                     "submode": submode,
                 }),
             );
-            if mode == "routing_rules" {
-                let (k, sw, sh) = compute_screen_scale_factor(&existing);
-                let max_k_w = (sw * 0.92) / width;
-                let max_k_h = (sh * 0.86) / height;
-                let popup_k = (k * user_scale).min(max_k_w).min(max_k_h).clamp(0.58, 1.35);
-                let _ = existing.set_title(title);
-                let _ = existing.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
-                    width: min_w,
-                    height: min_h,
-                })));
-                let _ = existing.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                    width: (width * popup_k).round(),
-                    height: (height * popup_k).round(),
-                }));
-                let _ = existing.set_zoom(popup_k);
-                let _ = existing.center();
+            let already_revealed = popup_reveal_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&label).map(|e| e.1))
+                .unwrap_or(true);
+            if already_revealed {
+                if let Ok(true) = existing.is_minimized() {
+                    let _ = existing.unminimize();
+                }
+                if !existing.is_visible().unwrap_or(false) && mode != "vps_admin" {
+                    let _ = existing.show();
+                }
+                if existing.is_visible().unwrap_or(false) {
+                    let _ = existing.set_focus();
+                }
             }
-            let _ = existing.show();
-            if let Ok(true) = existing.is_minimized() {
-                let _ = existing.unminimize();
-            }
-            let _ = existing.set_focus();
             return Ok(());
         }
 
@@ -816,42 +903,89 @@ pub(crate) async fn open_popup_window(
             }
         }
 
-        let keep_on_top = !matches!(mode.as_str(), "vps" | "vps_admin" | "routing_rules");
-        let url = tauri::WebviewUrl::App(query.into());
-        let win = tauri::WebviewWindowBuilder::new(&app, &label, url)
-            .title(title)
-            .inner_size(width, height)
-            .min_inner_size(min_w, min_h)
-            .resizable(true)
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(keep_on_top)
-            .center()
-            .focused(true)
-            .build()
-            .map_err(|e| format!("Не удалось открыть окно: {}", e))?;
-
-        let use_acrylic = MAIN_ACRYLIC_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
-        apply_acrylic_backdrop(&win, use_acrylic);
-        if use_acrylic {
-            let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
-        } else {
-            let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 255)));
-        }
-
-        let (k, sw, sh) = compute_screen_scale_factor(&win);
+        // Compute final scaled popup dimensions BEFORE creating the window so it never flashes
+        // at unscaled size or jumps position on screen.
+        let (k, sw, sh) = app
+            .get_webview_window("main")
+            .map(|m| compute_screen_scale_factor(&m))
+            .unwrap_or((1.0, 1920.0, 1080.0));
         let max_k_w = (sw * 0.92) / width;
         let max_k_h = (sh * 0.86) / height;
         let popup_k = (k * user_scale).min(max_k_w).min(max_k_h).clamp(0.58, 1.35);
-        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: (width * popup_k).round(),
-            height: (height * popup_k).round(),
-        }));
+        let scaled_w = (width * popup_k).round();
+        let scaled_h = (height * popup_k).round();
+        let scaled_min_w = (min_w * popup_k).round();
+        let scaled_min_h = (min_h * popup_k).round();
+
+        let my_gen = POPUP_REVEAL_GEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut map) = popup_reveal_map().lock() {
+            map.insert(label.clone(), (my_gen, false));
+        }
+
+        let keep_on_top = !matches!(mode.as_str(), "vps" | "vps_admin" | "routing_rules");
+        let url = tauri::WebviewUrl::App(query.into());
+        let win = match tauri::WebviewWindowBuilder::new(&app, &label, url)
+            .title(title)
+            .inner_size(scaled_w, scaled_h)
+            .min_inner_size(scaled_min_w, scaled_min_h)
+            .resizable(true)
+            .decorations(false)
+            .transparent(true)
+            .visible(false)
+            .always_on_top(keep_on_top)
+            .center()
+            .focused(false)
+            .build()
+        {
+            Ok(w) => w,
+            Err(e) => {
+                clear_popup_reveal_state(&label);
+                if mode == "qr" {
+                    if let Ok(mut rt) = state.lock() {
+                        if rt.pending_qr_gen == qr_gen_for_open {
+                            rt.pending_qr_profile = None;
+                        }
+                    }
+                }
+                return Err(format!("Не удалось открыть окно: {}", e));
+            }
+        };
+
+        let (use_acrylic, bg) = current_theme_bg();
+        apply_acrylic_backdrop(&win, use_acrylic);
+        let _ = win.set_background_color(Some(bg));
         let _ = win.set_zoom(popup_k);
-        let _ = win.center();
-        let _ = win.show();
         apply_frameless_dark_border(&win);
-        let _ = win.set_focus();
+
+        // React calls `show_popup_window_ready` right after the lazy popup mounts & paints.
+        // Keep a generation-checked 450ms safety fallback so a slow WebView2 boot never leaves
+        // the window hidden, while never interfering with `set_vps_admin_window_mode` or reopens.
+        let app_fallback = app.clone();
+        let label_fallback = label.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            let should_reveal = popup_reveal_map()
+                .lock()
+                .ok()
+                .map(|mut m| match m.get_mut(&label_fallback) {
+                    Some(entry) if entry.0 == my_gen && !entry.1 => {
+                        entry.1 = true;
+                        true
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !should_reveal {
+                return;
+            }
+            if let Some(w) = app_fallback.get_webview_window(&label_fallback) {
+                if !w.is_visible().unwrap_or(true) {
+                    let _ = w.show();
+                    apply_frameless_dark_border(&w);
+                    let _ = w.set_focus();
+                }
+            }
+        });
         Ok(())
     }
 }
@@ -873,6 +1007,12 @@ pub(crate) async fn set_vps_admin_window_mode(
         let Some(win) = app.get_webview_window("popup_vps_admin") else {
             return Ok(());
         };
+        // Mark `popup_vps_admin` as managed so the 450ms initial-open fallback never reveals it mid-transition.
+        if let Ok(mut map) = popup_reveal_map().lock() {
+            if let Some(entry) = map.get_mut("popup_vps_admin") {
+                entry.1 = true;
+            }
+        }
 
         if visible == Some(true) {
             let _ = win.show();

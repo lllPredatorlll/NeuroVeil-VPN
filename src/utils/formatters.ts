@@ -126,13 +126,20 @@ export function parseIntOrFallback(raw: string, fallback: number): number {
 export function parseRoutingListText(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const part of raw.split(/[\n\r,;]+/)) {
-    const clean = part.trim();
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(clean);
+  for (const line of raw.split(/[\r\n]+/)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.startsWith("#")) continue;
+    // Strip inline `# ...` comments preceded by whitespace/comma/semicolon (preserving URL fragments)
+    const commentMatch = trimmedLine.search(/[\s,;]#/);
+    const uncommented = commentMatch >= 0 ? trimmedLine.slice(0, commentMatch) : trimmedLine;
+    for (const part of uncommented.split(/[,;\s]+/)) {
+      const clean = part.trim();
+      if (!clean || clean.startsWith("#")) continue;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(clean);
+      }
     }
   }
   return out;

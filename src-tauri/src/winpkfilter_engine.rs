@@ -961,7 +961,12 @@ pub fn start_native_engine(
                             if !d.contains('.') {
                                 continue;
                             }
-                            for candidate in [d.clone(), format!("www.{}", d)] {
+                            let candidates: Vec<String> = if d.starts_with("www.") {
+                                vec![d.clone()]
+                            } else {
+                                vec![d.clone(), format!("www.{}", d)]
+                            };
+                            for candidate in candidates {
                                 let v4s = resolve_ipv4_via_socks5(socks_port, &candidate).await;
                                 if !v4s.is_empty() {
                                     tset.record_dns_ips(&v4s, bypass_lan);
@@ -976,7 +981,12 @@ pub fn start_native_engine(
                             if !d.contains('.') {
                                 continue;
                             }
-                            for candidate in [d.clone(), format!("www.{}", d)] {
+                            let candidates: Vec<String> = if d.starts_with("www.") {
+                                vec![d.clone()]
+                            } else {
+                                vec![d.clone(), format!("www.{}", d)]
+                            };
+                            for candidate in candidates {
                                 if let Ok(Ok(addrs)) = tokio::time::timeout(
                                     Duration::from_secs(3),
                                     tokio::net::lookup_host((candidate.as_str(), 443)),
@@ -1354,13 +1364,18 @@ pub fn start_native_engine(
                 .collect();
 
             while !stop_for_thread.load(Ordering::Relaxed) {
-                let _signaled = NdisDriver::wait_events(&raw_events, 100);
+                let _signaled = NdisDriver::wait_events(&raw_events, 25);
                 if stop_for_thread.load(Ordering::Relaxed) {
                     break;
                 }
                 for &(ad_handle, ev_usize) in &event_ptrs_usize {
+                    if stop_for_thread.load(Ordering::Relaxed) {
+                        break;
+                    }
                     NdisDriver::reset_event(ev_usize);
-                    while driver.read_packet(ad_handle, &mut buf) {
+                    while !stop_for_thread.load(Ordering::Relaxed)
+                        && driver.read_packet(ad_handle, &mut buf)
+                    {
                         let pkt_len = buf.length as usize;
                         if buf.device_flags != PACKET_FLAG_ON_SEND
                             || !(ETH_HEADER_LEN + 20..=MAX_ETHER_FRAME).contains(&pkt_len)
@@ -1665,7 +1680,7 @@ pub fn start_native_engine(
             }
             tcp_task.abort();
             udp_task.abort();
-            rt.shutdown_timeout(Duration::from_millis(500));
+            rt.shutdown_timeout(Duration::from_millis(150));
             drop(driver);
         })
         .map_err(|e| format!("Не удалось создать поток WinpkFilter: {}", e))?;

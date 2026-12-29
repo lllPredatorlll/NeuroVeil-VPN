@@ -157,6 +157,28 @@ import {
 } from "./utils/protocols";
 import { ProtocolBadge } from "./components/ProtocolBadge";
 
+/** Signals Rust to reveal a hidden desktop popup window only after its (lazy) content has mounted & painted. */
+function PopupReadySignal({ enabled }: { enabled: boolean }) {
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!cancelled) {
+          void invoke("show_popup_window_ready").catch(() => {});
+        }
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+    };
+  }, [enabled]);
+  return null;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<
     "dashboard" | "premium" | "vps" | "profiles" | "routing" | "settings" | "about"
@@ -245,12 +267,14 @@ export default function App() {
     mode: string | null;
     profileId: string | null;
     submode: string | null;
+    nonce?: number;
   }>(() => {
     const sp = new URLSearchParams(window.location.search);
     return {
       mode: sp.get("popup"),
       profileId: sp.get("profileId"),
       submode: sp.get("submode"),
+      nonce: 0,
     };
   });
   const initialDesktopPopupModeRef = useRef<string | null>(
@@ -262,6 +286,7 @@ export default function App() {
     popupParamsRef.current = popupParams;
   }, [popupParams]);
   const loadedQrKeyRef = useRef<string | null>(null);
+  const qrLoadGenRef = useRef(0);
   const loadedEditKeyRef = useRef<string | null>(null);
   const routingLoadedForPidRef = useRef<string | null>(null);
 
@@ -272,7 +297,7 @@ export default function App() {
   const [batteryOptIgnored, setBatteryOptIgnored] = useState<boolean>(true);
   const [batteryBannerDismissed, setBatteryBannerDismissed] = useState<boolean>(false);
   const mobilePopupStackRef = useRef<
-    { mode: string; profileId: string | null; submode: string | null }[]
+    { mode: string; profileId: string | null; submode: string | null; nonce?: number }[]
   >([]);
   const suppressNextPopStateRef = useRef(false);
 
@@ -284,6 +309,11 @@ export default function App() {
     if (isMobilePlatformRef.current) {
       loadedQrKeyRef.current = null;
       loadedEditKeyRef.current = null;
+      if (mode === "qr") {
+        qrLoadGenRef.current += 1;
+        setQrModalProfile(null);
+        setQrDataUrl("");
+      }
       if (mode === "routing_rules") {
         routingLoadedForPidRef.current = null;
         loadedPresetDraftKeyRef.current = null;
@@ -292,6 +322,7 @@ export default function App() {
         mode,
         profileId: profileId ?? null,
         submode: submode ?? null,
+        nonce: Date.now(),
       };
       mobilePopupStackRef.current = [...mobilePopupStackRef.current, entry];
       setPopupParams(entry);
@@ -320,6 +351,11 @@ export default function App() {
       const closing = mobilePopupStackRef.current[mobilePopupStackRef.current.length - 1];
       if (closing?.mode === "routing_rules" && !skipDraftRestore) {
         restoreRoutingDraftToLiveRef.current();
+      }
+      if (closing?.mode === "qr") {
+        qrLoadGenRef.current += 1;
+        setQrModalProfile(null);
+        setQrDataUrl("");
       }
       const nextStack = mobilePopupStackRef.current.slice(0, -1);
       mobilePopupStackRef.current = nextStack;
@@ -419,7 +455,7 @@ export default function App() {
   }, [isMobilePlatform]);
 
   useEffect(() => {
-    if (isMobilePlatform) return;
+    if (isMobilePlatform || initialDesktopPopupModeRef.current) return;
     const isAcrylic = Boolean(currentTheme?.isAcrylic);
     const hex = (currentTheme?.vars?.bgApp || "#090d16").trim();
     const m = /^#([0-9a-f]{6})$/i.exec(hex);
@@ -851,6 +887,7 @@ export default function App() {
   const [vpsSshAuthorizedKeys, setVpsSshAuthorizedKeys] = useState<VpsSshKeyInfo[]>([]);
   const [vpsQemuAgentActive, setVpsQemuAgentActive] = useState<boolean | null>(null);
   const [vpsQemuAgentBusy, setVpsQemuAgentBusy] = useState(false);
+  const [vpsFormatting, setVpsFormatting] = useState(false);
   const [vpsSshRecentLogins, setVpsSshRecentLogins] = useState<VpsSshLoginEntry[]>([]);
   const [vpsSshSecurityWarnings, setVpsSshSecurityWarnings] = useState<string[]>([]);
   const [keyVerifyBusy, setKeyVerifyBusy] = useState(false);
@@ -1202,6 +1239,7 @@ export default function App() {
   const [presetDraftName, setPresetDraftName] = useState("");
   const [presetNameError, setPresetNameError] = useState(false);
   const [savingPresetDraft, setSavingPresetDraft] = useState(false);
+  const savingPresetDraftRef = useRef(false);
   const presetNameInputRef = useRef<HTMLInputElement | null>(null);
   const loadedPresetDraftKeyRef = useRef<string | null>(null);
   const [isApplyingPreset, setIsApplyingPreset] = useState(false);
@@ -1688,13 +1726,15 @@ export default function App() {
       setProfiles(updatedList);
       showNotice("success", `Конфигурация «${updatedProfile.name}» успешно сохранена!`);
 
-      // If active profile was updated while connected, restart with updated parameters without rotating ListenPort
-      if (status.connected && status.active_profile_id === updatedProfile.id) {
+      // If active profile was updated while connected, restart with updated parameters without rotating ListenPort.
+      // Always fetch live status since desktop `popup_edit` does not run a 1s status poll.
+      const liveStatus = await invoke<VpnStatus>("get_vpn_status").catch(() => status);
+      if (liveStatus.connected && liveStatus.active_profile_id === updatedProfile.id) {
         showNotice("info", "Переподключение туннеля с новыми параметрами...");
         const st = await invoke<VpnStatus>("connect_vpn", {
           profileId: updatedProfile.id,
-          mode: routing.mode,
-          splitTunneling: routing.split_tunneling,
+          mode: liveStatus.mode || routing.mode,
+          splitTunneling: liveStatus.split_tunneling ?? routing.split_tunneling,
           preserveListenPort: true,
         });
         applyStatusUpdate(st);
@@ -2143,9 +2183,16 @@ export default function App() {
         isPolling = false;
       }
     };
+    const deskPopup = initialDesktopPopupModeRef.current;
+    const needsLiveStatusPolling =
+      !deskPopup ||
+      deskPopup === "logs" ||
+      deskPopup === "speedtest" ||
+      deskPopup === "vps" ||
+      deskPopup === "vps_admin";
     let statusInterval: ReturnType<typeof setInterval> | null = null;
     const startStatusPolling = () => {
-      if (statusInterval !== null || cancelled) return;
+      if (!needsLiveStatusPolling || statusInterval !== null || cancelled) return;
       statusInterval = setInterval(() => {
         void pollStatusOnce();
       }, 1000);
@@ -2156,10 +2203,11 @@ export default function App() {
         statusInterval = null;
       }
     };
-    if (!document.hidden) {
+    if (!document.hidden && needsLiveStatusPolling) {
       startStatusPolling();
     }
     const handleVisibilityPoll = () => {
+      if (!needsLiveStatusPolling) return;
       if (document.hidden) {
         stopStatusPolling();
       } else {
@@ -2195,6 +2243,9 @@ export default function App() {
           restoreRoutingDraftToLiveRef.current();
         }
         if (closing?.mode === "qr") {
+          qrLoadGenRef.current += 1;
+          setQrModalProfile(null);
+          setQrDataUrl("");
           try {
             localStorage.removeItem("neuroveil_qr_profile");
           } catch {}
@@ -2228,7 +2279,11 @@ export default function App() {
     );
 
     const unlistenStatePromise = listen("state-updated", () => {
-      if (!cancelled) void init(false);
+      if (cancelled) return;
+      if (popupParamsRef.current.mode === "routing_rules" && savingPresetDraftRef.current) {
+        return;
+      }
+      void init(false);
     });
 
     const unlistenPopupParamsPromise = listen<{
@@ -2242,12 +2297,24 @@ export default function App() {
         if (!ownMode) return;
         if (event.payload.mode && event.payload.mode !== ownMode) return;
       }
+      const nextMode = event.payload.mode || popupParamsRef.current.mode;
+      const nextSubmode = event.payload.submode ?? null;
       loadedQrKeyRef.current = null;
       loadedEditKeyRef.current = null;
+      if (nextMode === "qr") {
+        qrLoadGenRef.current += 1;
+        setQrModalProfile(null);
+        setQrDataUrl("");
+      }
+      if (nextMode === "routing_rules" && nextSubmode !== popupParamsRef.current.submode) {
+        routingLoadedForPidRef.current = null;
+        loadedPresetDraftKeyRef.current = null;
+      }
       setPopupParams((prev) => ({
         mode: event.payload.mode || prev.mode,
         profileId: event.payload.profileId ?? null,
-        submode: event.payload.submode ?? null,
+        submode: nextSubmode,
+        nonce: (prev.nonce || 0) + 1,
       }));
     });
 
@@ -2395,23 +2462,29 @@ export default function App() {
   }, [isMobilePlatform, popupParams.mode, status.connected]);
 
   useEffect(() => {
-    vpsLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (vpsLogs.length === 0) return;
+    const endEl = vpsLogEndRef.current;
+    const container = endEl?.parentElement;
+    if (container) {
+      container.scrollTop = container.scrollHeight;
+    }
   }, [vpsLogs]);
 
   useEffect(() => {
     if (popupParams.mode !== "qr") return;
-    const key = popupParams.profileId || "__first__";
+    const key = `${popupParams.profileId || "__first__"}:${popupParams.nonce || 0}`;
     if (loadedQrKeyRef.current === key) return;
     let cancelled = false;
     (async () => {
-      let target: VpnProfile | undefined = profiles.find((p) => p.id === popupParams.profileId);
-      if (!target) {
-        try {
-          const pending = await invoke<VpnProfile | null>("take_pending_qr_profile");
-          if (pending && (!popupParams.profileId || pending.id === popupParams.profileId)) {
-            target = pending;
-          }
-        } catch {}
+      let target: VpnProfile | undefined;
+      try {
+        const pending = await invoke<VpnProfile | null>("take_pending_qr_profile");
+        if (pending && (!popupParams.profileId || pending.id === popupParams.profileId)) {
+          target = pending;
+        }
+      } catch {}
+      if (!target && popupParams.profileId) {
+        target = profiles.find((p) => p.id === popupParams.profileId);
       }
       if (!target && profiles.length > 0 && !popupParams.profileId) {
         target = profiles[0];
@@ -2424,19 +2497,19 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [popupParams.mode, popupParams.profileId, profiles]);
+  }, [popupParams.mode, popupParams.profileId, popupParams.nonce, profiles]);
 
   useEffect(() => {
     if (popupParams.mode !== "edit" || profiles.length === 0) return;
     const sub = popupParams.submode === "text" ? "text" : "visual";
-    const key = `${popupParams.profileId || "__first__"}:${sub}`;
+    const key = `${popupParams.profileId || "__first__"}:${sub}:${popupParams.nonce || 0}`;
     if (loadedEditKeyRef.current === key) return;
     const target = profiles.find((p) => p.id === popupParams.profileId) || profiles[0];
     if (target) {
       loadedEditKeyRef.current = key;
       void loadEditProfile(target, sub);
     }
-  }, [popupParams.mode, popupParams.profileId, popupParams.submode, profiles]);
+  }, [popupParams.mode, popupParams.profileId, popupParams.submode, popupParams.nonce, profiles]);
 
   useEffect(() => {
     if (popupParams.mode !== "processes") return;
@@ -3124,7 +3197,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!isMobilePlatform && routing.mode === "winpkfilter") {
+    if (!isMobilePlatform && !initialDesktopPopupModeRef.current && routing.mode === "winpkfilter") {
       void checkWinpkFilterStatus(true);
     }
   }, [isMobilePlatform, routing.mode]);
@@ -3595,6 +3668,106 @@ export default function App() {
   const handleCleanVpsRef = useRef(handleCleanVps);
   handleCleanVpsRef.current = handleCleanVps;
 
+  const handleFormatVpsFromAdmin = async (alsoRemoveLocalProfiles: boolean): Promise<boolean> => {
+    if (!vpsCreds.host.trim() || !hasVpsSshAuth(vpsCreds)) {
+      showNotice("error", "Укажите IP-адрес сервера и пароль или SSH-ключ");
+      return false;
+    }
+    setVpsFormatting(true);
+    setVpsLiveMonitor(false);
+    void invoke("stop_vps_live_traffic_cmd").catch(() => {});
+    try {
+      const normSrv = (v?: string | null) =>
+        (v || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+      const stateSnap = await invoke<AppPersistentState>("get_app_state").catch(() => null);
+      const currentProfiles = stateSnap?.profiles ?? profiles;
+      const vpsContainerIds = new Set(
+        vpsContainers.map((c) => c.id).filter(Boolean)
+      );
+      const hostCandidates = new Set(
+        [
+          vpsCreds.host,
+          vpsDetectedIpv4,
+          vpsDetectedIpv6,
+          ...syncedServerProfiles.map((p) => p.server),
+        ]
+          .map((v) => normSrv(v))
+          .filter(Boolean)
+      );
+      const isProfileOnThisVps = (p: VpnProfile) =>
+        (p.container_id ? vpsContainerIds.has(p.container_id) : false) ||
+        hostCandidates.has(normSrv(p.server));
+
+      // Disconnect active VPN first if either the active profile or Bridge entry hop runs on this VPS
+      // so SSH cleanup & post-format refresh never route through a tunnel being torn down.
+      try {
+        const liveSt = await invoke<VpnStatus>("get_vpn_status");
+        if (liveSt.connected) {
+          const activeIds = [liveSt.active_profile_id, liveSt.bridge_entry_profile_id].filter(
+            (id): id is string => Boolean(id)
+          );
+          const usesThisVps = activeIds.some((id) => {
+            const prof = currentProfiles.find((p) => p.id === id);
+            return prof ? isProfileOnThisVps(prof) : false;
+          });
+          if (usesThisVps) {
+            const disconnectedSt = await invoke<VpnStatus>("disconnect_vpn");
+            applyStatusUpdate(disconnectedSt);
+          }
+        }
+      } catch {}
+
+      await invoke<string>("clean_vps_server", { creds: vpsCreds });
+
+      let removedLocalCount = 0;
+      if (alsoRemoveLocalProfiles) {
+        const toDelete = currentProfiles.filter(
+          (p) => !p.is_premium && isProfileOnThisVps(p)
+        );
+        for (const prof of toDelete) {
+          try {
+            await invoke("delete_profile", { id: prof.id });
+            removedLocalCount += 1;
+          } catch {}
+        }
+        if (removedLocalCount > 0) {
+          const fresh = await invoke<AppPersistentState>("get_app_state");
+          setProfiles(fresh.profiles);
+          if (fresh.selected_profile_id !== undefined) {
+            setSelectedProfileId(fresh.selected_profile_id || "");
+          }
+        }
+      }
+
+      setVpsContainers([]);
+      setSelectedAdminContainerId("");
+      setSyncedServerProfiles([]);
+      setVpsMultiGroups([]);
+      setLastCreatedKeys(null);
+      setVpsFilterStatus(null);
+      setVpsFilterCheckResult(null);
+      setConfirmDeleteContainerId(null);
+      setExpandedMultiGroupIds([]);
+      setVpsUfwEnabled(false);
+      setVpsAntiSleepEnabled(false);
+      setVpsBlockRuEnabled(false);
+      setVpsAdminView("containers");
+      await handleLoginVpsAdmin(true);
+      showNotice(
+        "success",
+        removedLocalCount > 0
+          ? `VPS отформатирован до состояния нового! Также удалено локальных профилей: ${removedLocalCount}.`
+          : "VPS отформатирован до состояния нового — все VPN-контейнеры, ключи и правила удалены."
+      );
+      return true;
+    } catch (err: any) {
+      showNotice("error", `Ошибка форматирования VPS: ${String(err)}`);
+      return false;
+    } finally {
+      setVpsFormatting(false);
+    }
+  };
+
   const handleVerifyKeyInput = async (raw?: string): Promise<ProfileKeyVerificationResult | null> => {
     const candidate = (raw ?? uriInput).trim();
     if (!candidate) {
@@ -4022,6 +4195,7 @@ export default function App() {
   };
 
   const loadQrForProfile = async (profile: VpnProfile) => {
+    const myGen = ++qrLoadGenRef.current;
     try {
       let qrPayload = profile.uri;
       if (qrPayload.length > 2200 && /(?:[?&])(?:keybook|enigma_keybook|kb)=/i.test(qrPayload)) {
@@ -4044,9 +4218,13 @@ export default function App() {
           light: "#ffffff",
         },
       });
+      if (qrLoadGenRef.current !== myGen) return;
       setQrDataUrl(dataUrl);
       setQrModalProfile(profile);
     } catch (err: any) {
+      if (qrLoadGenRef.current !== myGen) return;
+      setQrModalProfile(null);
+      setQrDataUrl("");
       showNotice("error", `Ошибка генерации QR-кода: ${String(err)}`);
     }
   };
@@ -5206,7 +5384,10 @@ export default function App() {
     } finally {
       setVpsConsoleBusy(false);
       setTimeout(() => {
-        vpsConsoleEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        const container = vpsConsoleEndRef.current?.parentElement;
+        if (container) {
+          container.scrollTop = container.scrollHeight;
+        }
       }, 40);
     }
   };
@@ -5637,6 +5818,7 @@ export default function App() {
     }
 
     setPresetNameError(false);
+    savingPresetDraftRef.current = true;
     setSavingPresetDraft(true);
 
     // targetList === "proxy" means "Только выбранное через VPN" (default_outbound = "direct")
@@ -5701,6 +5883,7 @@ export default function App() {
     } catch (err: any) {
       showNotice("error", `Ошибка сохранения предустановки: ${String(err)}`);
     } finally {
+      savingPresetDraftRef.current = false;
       setSavingPresetDraft(false);
     }
   };
@@ -7375,7 +7558,10 @@ export default function App() {
 
         {/* POPUP 4: ЖУРНАЛ ЯДРА SING-BOX */}
         {popupMode === "logs" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <LogsPopup
               status={status}
@@ -7383,13 +7569,17 @@ export default function App() {
               onExportCoreLogs={handleExportCoreLogs}
               onClose={() => void closePopupWindow()}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
 
         {/* POPUP 4B: ТЕСТ СОЕДИНЕНИЯ, СКОРОСТЬ И ДИАГНОСТИКА */}
         {popupMode === "speedtest" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <SpeedtestPopup
               status={status}
@@ -7417,13 +7607,17 @@ export default function App() {
               handleCopyTelemetryComparison={handleCopyTelemetryComparison}
               closePopupWindow={() => closePopupWindow()}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
 
         {/* POPUP 5: QR-КОД И ПОДКЛЮЧЕНИЕ СМАРТФОНА */}
         {popupMode === "qr" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <QrPopup
               qrModalProfile={qrModalProfile}
@@ -7436,13 +7630,17 @@ export default function App() {
               onExportJson={handleExportJson}
               onClose={() => void closePopupWindow()}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
 
         {/* POPUP 6: РЕДАКТИРОВАНИЕ КОНФИГУРАЦИИ */}
         {popupMode === "edit" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <EditProfilePopup
               closePopupWindow={closePopupWindow}
@@ -7463,13 +7661,17 @@ export default function App() {
               setRawTextFormat={setRawTextFormat}
               showNotice={showNotice}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
 
         {/* POPUP 7: РАСШИРЕННАЯ НАСТРОЙКА ПРАВИЛ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ (ДВОЙНОЕ ОКНО ДЛЯ ОБОИХ РЕЖИМОВ) */}
         {popupMode === "routing_rules" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <RoutingRulesPopup
               addProcessItem={addProcessItem}
@@ -7507,6 +7709,7 @@ export default function App() {
               setProxyIpsText={setProxyIpsText}
               setProxyProcessesList={setProxyProcessesList}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
@@ -7715,7 +7918,10 @@ export default function App() {
 
         {/* POPUP 11: УПРАВЛЕНИЕ VPS (СНАЧАЛА КОМПАКТНОЕ ОКНО ВХОДА, ЗАТЕМ ОКНО УПРАВЛЕНИЯ) */}
         {popupMode === "vps_admin" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <VpsAdminPopup
               adminLoginLoading={adminLoginLoading}
@@ -7744,6 +7950,7 @@ export default function App() {
               handleExportJson={handleExportJson}
               handleExportMultiJson={handleExportMultiJson}
               handleExportMultiZip={handleExportMultiZip}
+              handleFormatVpsFromAdmin={handleFormatVpsFromAdmin}
               handleGenerateSshKey={handleGenerateSshKey}
               handleImportSshKeyFile={handleImportSshKeyFile}
               handleInstallSshKeyToVps={handleInstallSshKeyToVps}
@@ -7862,14 +8069,19 @@ export default function App() {
               vpsSshSecurityWarnings={vpsSshSecurityWarnings}
               vpsUfwBusy={vpsUfwBusy}
               vpsUfwEnabled={vpsUfwEnabled}
+              vpsFormatting={vpsFormatting}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
 
         {/* POPUP 12: ОФОРМЛЕНИЕ ПОДПИСКИ PREMIUM */}
         {popupMode === "premium_buy" && (
-          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <LazyErrorBoundary
+            resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}|${popupParams.nonce ?? 0}`}
+            onError={!overlayMode ? () => void invoke("show_popup_window_ready").catch(() => {}) : undefined}
+          >
           <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
             <PremiumBuyPopup
               premium={premiumState}
@@ -7879,9 +8091,16 @@ export default function App() {
               }}
               onClose={() => void closePopupWindow()}
             />
+            <PopupReadySignal enabled={!overlayMode} />
           </Suspense>
           </LazyErrorBoundary>
         )}
+
+        {!overlayMode &&
+          (popupMode === "key" ||
+            popupMode === "vps" ||
+            popupMode === "processes" ||
+            popupMode === "confirm_clean") && <PopupReadySignal enabled />}
 
       </div>
     );

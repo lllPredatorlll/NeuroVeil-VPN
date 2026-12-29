@@ -375,17 +375,51 @@ pub struct RoutingPreset {
 
 /// Splits domain/IP entries on commas, semicolons, or newlines, trims whitespace,
 /// and removes empty or duplicate entries (case-insensitive).
+fn parse_canonical_ip(raw: &str) -> Option<std::net::IpAddr> {
+    if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        match inner.parse::<std::net::IpAddr>() {
+            Ok(ip @ std::net::IpAddr::V6(_)) => Some(ip),
+            _ => None,
+        }
+    } else if raw.contains('[') || raw.contains(']') {
+        None
+    } else {
+        raw.parse::<std::net::IpAddr>().ok()
+    }
+}
+
+fn normalize_ip_or_cidr(s: &str) -> Option<String> {
+    if let Some((ip_part, prefix_part)) = s.split_once('/') {
+        let ip = parse_canonical_ip(ip_part)?;
+        let prefix = prefix_part.parse::<u8>().ok()?;
+        let valid_prefix = match ip {
+            std::net::IpAddr::V4(_) => prefix <= 32,
+            std::net::IpAddr::V6(_) => prefix <= 128,
+        };
+        if !valid_prefix {
+            return None;
+        }
+        Some(format!("{}/{}", ip, prefix))
+    } else {
+        parse_canonical_ip(s).map(|ip| ip.to_string())
+    }
+}
+
 pub fn normalize_routing_list(items: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for raw in items {
-        for part in raw.split([',', ';', '\n', '\r']) {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if seen.insert(trimmed.to_lowercase()) {
-                out.push(trimmed.to_string());
+        for line in raw.split(['\n', '\r']) {
+            // Strip inline `#` comments before whitespace tokenization so annotated lists never break sing-box ip_cidr
+            let uncommented = line.split_once('#').map(|(a, _)| a).unwrap_or(line);
+            for part in uncommented.split([',', ';', ' ', '\t']) {
+                let trimmed = part.trim().trim_matches('"').trim();
+                let Some(canonical) = normalize_ip_or_cidr(trimmed) else {
+                    continue;
+                };
+                if seen.insert(canonical.clone()) {
+                    out.push(canonical);
+                }
             }
         }
     }
@@ -417,87 +451,103 @@ pub fn normalize_process_list(items: &[String]) -> Vec<String> {
     out
 }
 
-/// Normalizes domain suffixes (strips http(s)://, credentials, paths, fragments, ports, wildcard `*.`),
-/// rejects raw IPv4/IPv6/CIDR literals, deduplicates (including `.tld` vs `tld`), and eliminates
-/// redundant subdomains already covered by a shorter parent suffix in the same list.
+/// Normalizes domain suffixes (strips `#` comments, http(s)://, credentials, paths, fragments, ports, wildcard `*.`),
+/// converts IDN / Cyrillic domains (e.g. `.рф`, `*.рф`, `https://сайт.рф`) to ASCII Punycode via `url::Host::parse`,
+/// rejects raw IPv4/IPv6/CIDR literals, and deduplicates exact entries (including `.tld` vs `tld`)
+/// while preserving explicit subdomains (required for WinpkFilter DNS IP seeding).
 pub fn normalize_domain_list(items: &[String]) -> Vec<String> {
     let mut cleaned_list: Vec<String> = Vec::new();
     let mut seen_bare = std::collections::HashSet::new();
 
     for raw in items {
-        for part in raw.split([',', ';', '\n', '\r']) {
-            let mut s = part.trim().trim_matches('"').trim().to_ascii_lowercase();
-            if s.is_empty() {
+        for line in raw.split(['\n', '\r']) {
+            // Strip line comments (`# ...` at start of line or after whitespace) without cutting URL fragments mid-token
+            let trimmed_line = line.trim();
+            if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
                 continue;
             }
-            // Reject raw IPv4/IPv6/CIDR literals before stripping `/` or `:`
-            let ip_candidate = s
-                .split_once('/')
-                .map(|(a, _)| a)
-                .unwrap_or(s.as_str())
-                .trim_matches(|c| c == '[' || c == ']');
-            if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
-                continue;
-            }
-            if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
-                s = rest.to_string();
-            }
-            if let Some((before_hash, _)) = s.split_once('#') {
-                s = before_hash.to_string();
-            }
-            if let Some((host, _)) = s.split_once('/') {
-                s = host.to_string();
-            }
-            if let Some((host, _)) = s.split_once('?') {
-                s = host.to_string();
-            }
-            if let Some((_, after_at)) = s.rsplit_once('@') {
-                s = after_at.to_string();
-            }
-            if let Some((host, _)) = s.split_once(':') {
-                s = host.to_string();
-            }
-            if let Some(rest) = s.strip_prefix("*.") {
-                s = rest.to_string();
-            }
-            // Strip trailing dots first, then preserve explicit TLD dot-prefix like ".ru" / ".xn--p1ai"
-            let trimmed_end = s.trim_end_matches('.');
-            let bare = trimmed_end.trim_start_matches('.');
-            if bare.is_empty()
-                || bare.contains(' ')
-                || bare.parse::<std::net::IpAddr>().is_ok()
-                || !bare
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
-            {
-                continue;
-            }
-            let final_dom = if trimmed_end.starts_with('.') && !bare.contains('.') {
-                format!(".{}", bare)
-            } else {
-                bare.to_string()
-            };
-            if seen_bare.insert(bare.to_string()) {
-                cleaned_list.push(final_dom);
+            let uncommented = trimmed_line
+                .match_indices('#')
+                .find(|&(idx, _)| {
+                    idx > 0
+                        && matches!(
+                            trimmed_line.as_bytes()[idx - 1],
+                            b' ' | b'\t' | b',' | b';'
+                        )
+                })
+                .map(|(idx, _)| &trimmed_line[..idx])
+                .unwrap_or(trimmed_line);
+            for part in uncommented.split([',', ';', ' ', '\t']) {
+                let mut s = part.trim().trim_matches('"').trim().to_lowercase();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                // Reject raw IPv4/IPv6/CIDR literals before stripping `/` or `:`
+                let ip_candidate = s
+                    .split_once('/')
+                    .map(|(a, _)| a)
+                    .unwrap_or(s.as_str())
+                    .trim_matches(|c| c == '[' || c == ']');
+                if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+                    s = rest.to_string();
+                }
+                if let Some((before_hash, _)) = s.split_once('#') {
+                    s = before_hash.to_string();
+                }
+                if let Some((host, _)) = s.split_once('/') {
+                    s = host.to_string();
+                }
+                if let Some((host, _)) = s.split_once('?') {
+                    s = host.to_string();
+                }
+                if let Some((_, after_at)) = s.rsplit_once('@') {
+                    s = after_at.to_string();
+                }
+                if let Some((host, _)) = s.split_once(':') {
+                    s = host.to_string();
+                }
+                if let Some(rest) = s.strip_prefix("*.") {
+                    s = rest.to_string();
+                }
+                // Strip trailing dots first, then preserve explicit TLD dot-prefix like ".ru" / ".xn--p1ai"
+                let trimmed_end = s.trim_end_matches('.');
+                let had_leading_dot = trimmed_end.starts_with('.');
+                let bare_raw = trimmed_end.trim_start_matches('.');
+                if bare_raw.is_empty() || bare_raw.contains(' ') {
+                    continue;
+                }
+                let bare = if bare_raw.is_ascii() {
+                    bare_raw.to_string()
+                } else {
+                    match url::Host::parse(bare_raw) {
+                        Ok(url::Host::Domain(ascii_dom)) => ascii_dom,
+                        _ => continue,
+                    }
+                };
+                if bare.is_empty()
+                    || bare.parse::<std::net::IpAddr>().is_ok()
+                    || !bare
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+                {
+                    continue;
+                }
+                let final_dom = if had_leading_dot && !bare.contains('.') {
+                    format!(".{}", bare)
+                } else {
+                    bare.clone()
+                };
+                if seen_bare.insert(bare) {
+                    cleaned_list.push(final_dom);
+                }
             }
         }
     }
 
-    // Remove redundant subdomains covered by an existing parent suffix (e.g. www.youtube.com when youtube.com is present)
     cleaned_list
-        .into_iter()
-        .filter(|dom| {
-            let bare = dom.trim_start_matches('.');
-            let mut rest = bare;
-            while let Some((_, parent)) = rest.split_once('.') {
-                if seen_bare.contains(parent) {
-                    return false;
-                }
-                rest = parent;
-            }
-            true
-        })
-        .collect()
 }
 
 /// Smart deduplication for a routing preset. Returns how many redundant/duplicate entries were removed.

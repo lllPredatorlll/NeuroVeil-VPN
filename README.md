@@ -8,7 +8,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-2.5.0-f59e0b?style=flat-square" alt="Version 2.5.0" />
+    <img src="https://img.shields.io/badge/version-2.5.1-f59e0b?style=flat-square" alt="Version 2.5.1" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android%20ARM64-10b981?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%2B%20Rust%20%2B%20React-f97316?style=flat-square" alt="Tech Stack" />
     <img src="https://img.shields.io/badge/core-sing--box%20%2B%20veil--proto-8b5cf6?style=flat-square" alt="Core" />

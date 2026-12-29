@@ -4755,13 +4755,16 @@ pub async fn clean_vps(app: &AppHandle, creds: &VpsCredentials) -> Result<String
 
     let clean_cmd = format!(
         r#"
+# Collect NeuroVeil container & sing-box ports for targeted UFW cleanup before removing files
+NV_UFW_PORTS=$(grep -hoE '"(port|vless_port|hy2_port|tuic_port|ss_port|awg_port|wg_port|veil_port|obscure_port|hydra_port|shadowtls_port|vless_ws_port|listen_port|external_port|enigma_port)"[[:space:]]*:[[:space:]]*[0-9]+' /etc/sing-box/config.json /opt/neuroveil/containers/*/meta.json /opt/neuroveil/containers/*/config.json /opt/neuroveil/containers/*/enigma.json /opt/neuroveil/containers/*/hydra.json /opt/neuroveil/containers/*/veil.json /opt/neuroveil/containers/*/obscure.json 2>/dev/null | grep -oE '[0-9]+$' | sort -u || true)
+
 if command -v docker >/dev/null 2>&1; then
     NV_CIDS=$(docker ps -aq --filter "name=neuroveil-" 2>/dev/null || true)
     if [ -n "$NV_CIDS" ]; then
         docker rm -f $NV_CIDS >/dev/null 2>&1 || true
     fi
 fi
-for unit in /etc/systemd/system/neuroveil-*.service; do
+for unit in /etc/systemd/system/neuroveil-*.service /etc/systemd/system/neuroveil-*.timer; do
     if [ -f "$unit" ]; then
         uname=$(basename "$unit")
         systemctl stop "$uname" >/dev/null 2>&1 || true
@@ -4769,22 +4772,25 @@ for unit in /etc/systemd/system/neuroveil-*.service; do
         rm -f "$unit"
     fi
 done
-for pf in /opt/neuroveil/containers/*/enigma.pid /etc/sing-box/enigma.pid /opt/neuroveil/containers/*/hydra.pid /etc/sing-box/hydra.pid; do
+for pf in /opt/neuroveil/containers/*/enigma.pid /etc/sing-box/enigma.pid /opt/neuroveil/containers/*/hydra.pid /etc/sing-box/hydra.pid /var/run/neuroveil-antisleep.pid; do
     if [ -f "$pf" ]; then
         kill "$(cat "$pf" 2>/dev/null)" >/dev/null 2>&1 || true
     fi
 done
-rm -rf /opt/neuroveil/containers
+rm -rf /opt/neuroveil/containers /etc/neuroveil
 
 systemctl stop sing-box >/dev/null 2>&1 || true
 systemctl disable sing-box >/dev/null 2>&1 || true
+HAD_NV_IPTABLES=0
+if [ -f /etc/systemd/system/neuroveil-iptables.service ]; then
+    HAD_NV_IPTABLES=1
+fi
 systemctl disable neuroveil-iptables >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/sing-box.service
 rm -f /etc/systemd/system/neuroveil-iptables.service
-rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
-rm -f /etc/systemd/system/ssh.socket.d/neuroveil-ports.conf
-systemctl daemon-reload >/dev/null 2>&1 || true
-systemctl restart ssh.socket >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || true
+if [ "$HAD_NV_IPTABLES" = "1" ] && ! command -v netfilter-persistent >/dev/null 2>&1; then
+    rm -f /etc/iptables/rules.v4 /etc/iptables/rules.v6
+fi
 rm -rf /etc/sing-box
 rm -f /usr/local/bin/sing-box
 rm -f /usr/local/bin/neuroveil-enigma-srv
@@ -4800,10 +4806,11 @@ for svc in /etc/systemd/system/neuroveil-veil-*.service /etc/systemd/system/neur
     systemctl disable "$bn" >/dev/null 2>&1 || true
     rm -f "$svc"
 done
-pkill -f neuroveil-veil-srv >/dev/null 2>&1 || true
+pkill -f '/usr/local/bin/[n]euroveil-veil-srv' >/dev/null 2>&1 || true
 rm -f /usr/local/bin/neuroveil-veil-srv
 rm -rf /usr/local/src/neuroveil-veil-proto
-rm -f /var/log/neuroveil-veil-*.log /var/log/neuroveil-obscure-*.log
+rm -f /etc/letsencrypt/renewal-hooks/deploy/neuroveil-veil-reload.sh
+rm -f /var/log/neuroveil-*.log /var/log/sing-box*.log
 rm -f /usr/local/bin/neuroveil-antisleep.sh
 rm -f /var/run/neuroveil-antisleep.pid
 if [ -x /usr/local/bin/neuroveil-block-ru.sh ]; then
@@ -4811,24 +4818,40 @@ if [ -x /usr/local/bin/neuroveil-block-ru.sh ]; then
 fi
 rm -f /usr/local/bin/neuroveil-block-ru.sh
 rm -f /etc/systemd/system/neuroveil-block-ru.service
-rm -f /etc/cron.d/neuroveil-block-ru
-rm -f /opt/neuroveil/block_ru.enabled /opt/neuroveil/geoip-ru.srs /opt/neuroveil/ru-ipv4.zone /opt/neuroveil/ru-ipv6.zone /opt/neuroveil/traffic-filter.json /opt/neuroveil/allow-ips.list /opt/neuroveil/allow-domains.list /opt/neuroveil/custom-block-ips.list /opt/neuroveil/custom-block-domains.list
-rm -f /etc/sysctl.d/99-neuroveil-vpn.conf
-rm -f /etc/sysctl.d/99-neuroveil-antisleep.conf
-rm -f /etc/sysctl.d/99-aegis-vpn.conf
-rm -f /etc/ssh/sshd_config.d/99-neuroveil*.conf
-rm -f /etc/ssh/sshd_config.d/99-aegis*.conf
-systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
+rm -f /etc/cron.d/neuroveil-*
+rm -rf /opt/neuroveil
+rm -f /etc/sysctl.d/99-neuroveil*.conf
+rm -f /etc/sysctl.d/99-aegis*.conf
+HAD_SSH_DROPIN=0
+for f in /etc/ssh/sshd_config.d/99-neuroveil*.conf /etc/ssh/sshd_config.d/99-aegis*.conf; do
+    if [ -f "$f" ]; then
+        HAD_SSH_DROPIN=1
+        rm -f "$f"
+    fi
+done
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl reset-failed >/dev/null 2>&1 || true
+sysctl --system >/dev/null 2>&1 || true
+if [ "$HAD_SSH_DROPIN" = "1" ]; then
+    systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
+fi
 
 if command -v ufw >/dev/null 2>&1; then
-    ufw delete allow {vless_port}/tcp >/dev/null 2>&1 || true
-    ufw delete allow {hy2_port}/udp >/dev/null 2>&1 || true
-    ufw delete allow {tuic_port}/udp >/dev/null 2>&1 || true
+    NV_SSH_PORT="{ssh_port}"
+    for p in {vless_port} {hy2_port} {tuic_port} $NV_UFW_PORTS; do
+        [ -n "$p" ] && [ "$p" -ge 1 ] 2>/dev/null && [ "$p" -le 65535 ] 2>/dev/null || continue
+        [ "$p" = "22" ] || [ "$p" = "$NV_SSH_PORT" ] && continue
+        ufw delete allow "$p/tcp" >/dev/null 2>&1 || true
+        ufw delete allow "$p/udp" >/dev/null 2>&1 || true
+    done
+    ufw delete allow 20000:65000/udp >/dev/null 2>&1 || true
 fi
 # Remove only NeuroVeil-specific IPv4/IPv6 firewall/NAT rules (preserve host/Docker/fail2ban rules)
 for sname in neuroveil_ru neuroveil_allow; do
     while iptables -D OUTPUT -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do :; done
     while iptables -D FORWARD -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp-admin-prohibited 2>/dev/null; do :; done
+    while iptables -D OUTPUT -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D FORWARD -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
     while iptables -D OUTPUT -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
     while iptables -D FORWARD -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
     ipset destroy "$sname" >/dev/null 2>&1 || true
@@ -4836,6 +4859,8 @@ done
 for sname in neuroveil_ru6 neuroveil_allow6; do
     while ip6tables -D OUTPUT -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done
     while ip6tables -D FORWARD -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null; do :; done
+    while ip6tables -D OUTPUT -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
+    while ip6tables -D FORWARD -m conntrack --ctstate NEW -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
     while ip6tables -D OUTPUT -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
     while ip6tables -D FORWARD -m set --match-set "$sname" dst -j ACCEPT 2>/dev/null; do :; done
     ipset destroy "$sname" >/dev/null 2>&1 || true
@@ -4847,8 +4872,12 @@ for tbl in iptables ip6tables; do
         done
     fi
 done
+if command -v netfilter-persistent >/dev/null 2>&1; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+fi
 echo "CLEAN_OK"
 "#,
+        ssh_port = creds.ssh_port,
         vless_port = creds.vless_port,
         hy2_port = creds.hy2_port,
         tuic_port = creds.tuic_port
