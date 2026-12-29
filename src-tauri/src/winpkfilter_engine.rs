@@ -11,7 +11,7 @@
 //!   reply datagrams synthesized into valid Ethernet+IPv4+UDP frames and injected via `send_to_mstcp`.
 
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -21,6 +21,7 @@ use crate::winpkfilter_drv::MAX_ETHER_FRAME;
 
 const ETH_HEADER_LEN: usize = 14;
 const ETH_TYPE_IPV4: u16 = 0x0800;
+const ETH_TYPE_IPV6: u16 = 0x86DD;
 const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 const NAT_PORT_START: u16 = 49152;
@@ -90,6 +91,70 @@ pub fn is_lan_or_special_v4(ip: Ipv4Addr, bypass_lan: bool) -> bool {
         }
     }
     false
+}
+
+pub fn is_lan_or_special_v6(ip: Ipv6Addr, bypass_lan: bool) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    let segs = ip.segments();
+    // Link-local fe80::/10
+    if (segs[0] & 0xFFC0) == 0xFE80 {
+        return true;
+    }
+    // Unique local fc00::/7 when bypass_lan is enabled
+    if bypass_lan && (segs[0] & 0xFE00) == 0xFC00 {
+        return true;
+    }
+    false
+}
+
+/// Walks standard IPv6 extension headers (Hop-by-Hop, Routing, Fragment, Destination Options)
+/// to locate the transport protocol (TCP/UDP) and its offset inside `frame`.
+fn parse_ipv6_transport(frame: &[u8]) -> Option<(Ipv6Addr, Ipv6Addr, u8, usize)> {
+    if frame.len() < ETH_HEADER_LEN + 40 {
+        return None;
+    }
+    let ip = ETH_HEADER_LEN;
+    if (frame[ip] >> 4) != 6 {
+        return None;
+    }
+    let mut next_hdr = frame[ip + 6];
+    let mut src_oct = [0u8; 16];
+    let mut dst_oct = [0u8; 16];
+    src_oct.copy_from_slice(&frame[ip + 8..ip + 24]);
+    dst_oct.copy_from_slice(&frame[ip + 24..ip + 40]);
+    let mut offset = ip + 40;
+    for _ in 0..4 {
+        match next_hdr {
+            0 | 43 | 60 => {
+                // Hop-by-Hop, Routing, Destination Options: length = (hdr_ext_len + 1) * 8
+                if offset + 2 > frame.len() {
+                    return None;
+                }
+                next_hdr = frame[offset];
+                let ext_len = ((frame[offset + 1] as usize) + 1) * 8;
+                offset = offset.checked_add(ext_len)?;
+                if offset > frame.len() {
+                    return None;
+                }
+            }
+            44 => {
+                // Fragment header: fixed 8 bytes; non-first fragments (frag_offset != 0) carry no L4 header
+                if offset + 8 > frame.len() {
+                    return None;
+                }
+                let frag_off = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]) & 0xFFF8;
+                if frag_off != 0 {
+                    return None;
+                }
+                next_hdr = frame[offset];
+                offset += 8;
+            }
+            _ => break,
+        }
+    }
+    Some((Ipv6Addr::from(src_oct), Ipv6Addr::from(dst_oct), next_hdr, offset))
 }
 
 #[derive(Clone, Debug)]
@@ -738,6 +803,7 @@ pub fn start_native_engine(
     _direct_ips: &[String],
     _socks_port: u16,
     _bypass_lan: bool,
+    _block_ipv6: bool,
     _tcp_only: bool,
     _proxy_all: bool,
     _exclude_server_ips: &[Ipv4Addr],
@@ -756,6 +822,7 @@ pub fn start_native_engine(
     direct_ips: &[String],
     socks_port: u16,
     bypass_lan: bool,
+    block_ipv6: bool,
     tcp_only: bool,
     proxy_all: bool,
     exclude_server_ips: &[Ipv4Addr],
@@ -1178,6 +1245,7 @@ pub fn start_native_engine(
                                 let _ = udp_sock.connect(relay_target).await;
 
                                 let mut recv_buf = vec![0u8; 2048];
+                                let mut send_buf = Vec::with_capacity(1500);
                                 let mut ctrl_eof_buf = [0u8; 16];
                                 let mut frame_buf = [0u8; MAX_ETHER_FRAME];
                                 let mut last_activity = Instant::now();
@@ -1194,12 +1262,12 @@ pub fn start_native_engine(
                                         out = s_rx.recv() => {
                                             let Some((dst_ip, dst_port, payload)) = out else { break; };
                                             last_activity = Instant::now();
-                                            let mut pkt = Vec::with_capacity(10 + payload.len());
-                                            pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-                                            pkt.extend_from_slice(&dst_ip.octets());
-                                            pkt.extend_from_slice(&dst_port.to_be_bytes());
-                                            pkt.extend_from_slice(&payload);
-                                            let _ = udp_sock.send(&pkt).await;
+                                            send_buf.clear();
+                                            send_buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                                            send_buf.extend_from_slice(&dst_ip.octets());
+                                            send_buf.extend_from_slice(&dst_port.to_be_bytes());
+                                            send_buf.extend_from_slice(&payload);
+                                            let _ = udp_sock.send(&send_buf).await;
                                         }
                                         inc = udp_sock.recv(&mut recv_buf) => {
                                             let Ok(n) = inc else { break; };
@@ -1273,8 +1341,12 @@ pub fn start_native_engine(
             });
 
             // Packet capture & rewrite loop (runs on dedicated OS thread for minimal latency)
-            let mut proc_mapper = ProcessSocketMapper::new(&proxy_procs_owned, true);
-            let mut direct_proc_mapper = ProcessSocketMapper::new(&direct_procs_owned, true);
+            let proc_mapper = ProcessSocketMapper::new(
+                &proxy_procs_owned,
+                &direct_procs_owned,
+                true,
+                block_ipv6,
+            );
             let mut buf = IntermediateBuffer::default();
             let raw_events: Vec<usize> = event_ptrs_usize
                 .iter()
@@ -1298,6 +1370,53 @@ pub fn start_native_engine(
                         }
 
                         let eth_type = u16::from_be_bytes([buf.ibuffer[12], buf.ibuffer[13]]);
+                        if eth_type == ETH_TYPE_IPV6 {
+                            // IPv6 leak protection in WinpkFilter mode:
+                            // Drop outbound public IPv6 TCP/UDP from proxied apps when `block_ipv6` is enabled
+                            // so Happy Eyeballs falls back immediately to IPv4 through WinpkFilter -> VPN.
+                            if block_ipv6 {
+                                if let Some((src_v6, dst_v6, l4_proto, l4_off)) =
+                                    parse_ipv6_transport(&buf.ibuffer[..pkt_len])
+                                {
+                                    if !is_lan_or_special_v6(dst_v6, bypass_lan)
+                                        && (l4_proto == IP_PROTO_TCP || l4_proto == IP_PROTO_UDP)
+                                        && pkt_len >= l4_off + 4
+                                    {
+                                        let src_port = u16::from_be_bytes([
+                                            buf.ibuffer[l4_off],
+                                            buf.ibuffer[l4_off + 1],
+                                        ]);
+                                        let dst_port = u16::from_be_bytes([
+                                            buf.ibuffer[l4_off + 2],
+                                            buf.ibuffer[l4_off + 3],
+                                        ]);
+                                        let verdict = if l4_proto == IP_PROTO_TCP {
+                                            let is_v6_syn = pkt_len >= l4_off + 14
+                                                && (buf.ibuffer[l4_off + 13] & 0x02) != 0
+                                                && (buf.ibuffer[l4_off + 13] & 0x10) == 0;
+                                            proc_mapper.classify_tcp6(src_v6, src_port, is_v6_syn)
+                                        } else {
+                                            proc_mapper.classify_udp6(
+                                                src_v6,
+                                                src_port,
+                                                dst_port == 53,
+                                            )
+                                        };
+                                        if !verdict.is_direct {
+                                            let match_proc = verdict.is_proxy;
+                                            let match_all_v6 =
+                                                proxy_all && !match_proc && !verdict.is_vpn_core;
+                                            if match_proc || match_all_v6 {
+                                                // Drop IPv6 leak packet silently
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            driver.send_to_adapter(ad_handle, &mut buf);
+                            continue;
+                        }
                         if eth_type != ETH_TYPE_IPV4 {
                             driver.send_to_adapter(ad_handle, &mut buf);
                             continue;
@@ -1400,32 +1519,27 @@ pub fn start_native_engine(
                                 continue;
                             }
 
-                            // Explicit Direct exceptions (process or IP/domain) bypass VPN at wire speed
+                            // Direction 3: New SYN — single unified process lookup evaluates
+                            // Direct exceptions, Proxy app rules, Proxy domain/IP rules, and Proxy-All.
                             if is_syn {
-                                let match_direct_proc = !direct_proc_mapper.is_empty()
-                                    && direct_proc_mapper.matches_tcp(src_ip, src_port);
-                                let match_direct_target = !match_direct_proc
+                                let verdict = proc_mapper.classify_tcp4(src_ip, src_port);
+                                let match_direct_target = !verdict.is_direct
                                     && direct_targets_for_thread.has_ip_or_domain_rules()
                                     && direct_targets_for_thread.matches_ip(dst_ip);
-                                if match_direct_proc || match_direct_target {
+                                if verdict.is_direct || match_direct_target {
                                     driver.send_to_adapter(ad_handle, &mut buf);
                                     continue;
                                 }
-                            }
 
-                            // Direction 3: New SYN from a matched app process, matching proxy_domains/proxy_ips,
-                            // or any non-core app when `proxy_all` ("Весь трафик через VPN") is active.
-                            if is_syn {
-                                let match_by_proc =
-                                    !proc_mapper.is_empty() && proc_mapper.matches_tcp(src_ip, src_port);
+                                let match_by_proc = verdict.is_proxy;
                                 let match_by_target = !match_by_proc
                                     && targets_for_thread.has_ip_or_domain_rules()
                                     && targets_for_thread.matches_ip(dst_ip)
-                                    && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
+                                    && !verdict.is_vpn_core;
                                 let match_all = proxy_all
                                     && !match_by_proc
                                     && !match_by_target
-                                    && !proc_mapper.is_vpn_core_tcp(src_ip, src_port);
+                                    && !verdict.is_vpn_core;
                                 if match_by_proc || match_by_target || match_all {
                                     let new_nat = nat_table
                                         .lock()
@@ -1468,9 +1582,11 @@ pub fn start_native_engine(
                             if udp_len >= 8 && l4 + udp_len <= pkt_len {
                                 let payload_slice = &buf.ibuffer[l4 + 8..l4 + udp_len];
 
+                                // Single unified non-blocking lookup (DNS port 53 allows brief miss wait to prevent ISP leak)
+                                let verdict = proc_mapper.classify_udp4(src_ip, src_port, dst_port == 53);
+
                                 // Explicit Direct exceptions (process, direct DNS, or direct IP/domain) bypass VPN
-                                let match_direct_proc = !direct_proc_mapper.is_empty()
-                                    && direct_proc_mapper.matches_udp(src_ip, src_port);
+                                let match_direct_proc = verdict.is_direct;
                                 let match_direct_dns = !match_direct_proc
                                     && dst_port == 53
                                     && direct_targets_for_thread.has_domains()
@@ -1491,8 +1607,7 @@ pub fn start_native_engine(
                                     continue;
                                 }
 
-                                let match_by_proc = !proc_mapper.is_empty()
-                                    && proc_mapper.matches_udp(src_ip, src_port);
+                                let match_by_proc = verdict.is_proxy;
                                 let match_by_dns = !match_by_proc
                                     && dst_port == 53
                                     && targets_for_thread.has_domains()
@@ -1504,17 +1619,17 @@ pub fn start_native_engine(
                                             )
                                         })
                                         .unwrap_or(false)
-                                    && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
+                                    && !verdict.is_vpn_core;
                                 let match_by_target = !match_by_proc
                                     && !match_by_dns
                                     && targets_for_thread.has_ip_or_domain_rules()
                                     && targets_for_thread.matches_ip(dst_ip)
-                                    && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
+                                    && !verdict.is_vpn_core;
                                 let match_all = proxy_all
                                     && !match_by_proc
                                     && !match_by_dns
                                     && !match_by_target
-                                    && !proc_mapper.is_vpn_core_udp(src_ip, src_port);
+                                    && !verdict.is_vpn_core;
                                 if match_by_proc || match_by_dns || match_by_target || match_all {
                                     let mut gw_mac = [0u8; 6];
                                     let mut app_mac = [0u8; 6];

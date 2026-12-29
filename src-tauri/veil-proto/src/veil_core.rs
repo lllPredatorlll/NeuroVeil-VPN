@@ -444,6 +444,7 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
 #[derive(Debug)]
 struct SecretStoreCache {
     extras: Vec<[u8; 32]>,
+    all_snapshot: Arc<Vec<[u8; 32]>>,
     mtimes: Vec<Option<(SystemTime, u64)>>,
     last_checked: Instant,
 }
@@ -456,10 +457,18 @@ pub struct ClientSecretStore {
     primary: [u8; 32],
     clients_files: Vec<String>,
     cache: std::sync::RwLock<SecretStoreCache>,
+    refresh_in_flight: AtomicBool,
 }
 
 impl ClientSecretStore {
     const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+    fn build_snapshot(primary: [u8; 32], extras: &[[u8; 32]]) -> Arc<Vec<[u8; 32]>> {
+        let mut all = Vec::with_capacity(1 + extras.len());
+        all.push(primary);
+        all.extend_from_slice(extras);
+        Arc::new(all)
+    }
 
     pub fn new(primary: [u8; 32], clients_files: Vec<String>) -> Self {
         let cleaned: Vec<String> = clients_files
@@ -469,14 +478,17 @@ impl ClientSecretStore {
             .collect();
         let mtimes = Self::stat_files(&cleaned);
         let extras = Self::load_files(&cleaned, &primary);
+        let all_snapshot = Self::build_snapshot(primary, &extras);
         Self {
             primary,
             clients_files: cleaned,
             cache: std::sync::RwLock::new(SecretStoreCache {
                 extras,
+                all_snapshot,
                 mtimes,
                 last_checked: Instant::now(),
             }),
+            refresh_in_flight: AtomicBool::new(false),
         }
     }
 
@@ -517,9 +529,11 @@ impl ClientSecretStore {
         }
         let mtimes = Self::stat_files(&self.clients_files);
         let extras = Self::load_files(&self.clients_files, &self.primary);
+        let snap = Self::build_snapshot(self.primary, &extras);
         if let Ok(mut guard) = self.cache.write() {
             guard.mtimes = mtimes;
             guard.extras = extras;
+            guard.all_snapshot = snap;
             guard.last_checked = Instant::now();
         }
     }
@@ -528,22 +542,73 @@ impl ClientSecretStore {
         if self.clients_files.is_empty() {
             return;
         }
-        if let Ok(guard) = self.cache.read() {
-            if guard.last_checked.elapsed() < Self::REFRESH_INTERVAL {
-                return;
+        let prev_mtimes = match self.cache.read() {
+            Ok(guard) => {
+                if guard.last_checked.elapsed() < Self::REFRESH_INTERVAL {
+                    return;
+                }
+                guard.mtimes.clone()
             }
-        }
+            Err(_) => return,
+        };
+        // Perform all filesystem metadata/read I/O strictly OUTSIDE `self.cache.write()`
+        // so hot-path `SalamanderUdpSocket::poll_recv` readers never block on disk I/O.
+        let cur_mtimes = Self::stat_files(&self.clients_files);
+        let reloaded = if cur_mtimes != prev_mtimes {
+            let extras = Self::load_files(&self.clients_files, &self.primary);
+            let snap = Self::build_snapshot(self.primary, &extras);
+            Some((extras, snap))
+        } else {
+            None
+        };
         if let Ok(mut guard) = self.cache.write() {
-            if guard.last_checked.elapsed() < Self::REFRESH_INTERVAL {
-                return;
-            }
             guard.last_checked = Instant::now();
-            let cur_mtimes = Self::stat_files(&self.clients_files);
-            if cur_mtimes != guard.mtimes {
-                guard.extras = Self::load_files(&self.clients_files, &self.primary);
+            if let Some((extras, snap)) = reloaded {
+                guard.extras = extras;
+                guard.all_snapshot = snap;
                 guard.mtimes = cur_mtimes;
             }
         }
+    }
+
+    /// Non-blocking snapshot for hot-path packet I/O (`SalamanderUdpSocket::poll_recv`):
+    /// returns a cheap cloned `Arc` (zero per-packet `Vec` allocation) and offloads stale
+    /// filesystem reloads to `tokio::task::spawn_blocking`.
+    pub fn all_secrets_arc_nonblocking(self: &Arc<Self>) -> Arc<Vec<[u8; 32]>> {
+        if !self.clients_files.is_empty() {
+            let needs_check = self
+                .cache
+                .read()
+                .map(|g| g.last_checked.elapsed() >= Self::REFRESH_INTERVAL)
+                .unwrap_or(false);
+            if needs_check
+                && self
+                    .refresh_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let store = Arc::clone(self);
+                let run_refresh = move || {
+                    struct ResetFlag<'a>(&'a AtomicBool);
+                    impl Drop for ResetFlag<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = ResetFlag(&store.refresh_in_flight);
+                    store.refresh_if_needed();
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(run_refresh);
+                } else {
+                    run_refresh();
+                }
+            }
+        }
+        self.cache
+            .read()
+            .map(|g| Arc::clone(&g.all_snapshot))
+            .unwrap_or_else(|_| Arc::new(vec![self.primary]))
     }
 
     /// Returns `[primary, client_psk_1, client_psk_2, ...]`.
@@ -553,10 +618,7 @@ impl ClientSecretStore {
         }
         self.refresh_if_needed();
         if let Ok(guard) = self.cache.read() {
-            let mut all = Vec::with_capacity(1 + guard.extras.len());
-            all.push(self.primary);
-            all.extend_from_slice(&guard.extras);
-            return all;
+            return (*guard.all_snapshot).clone();
         }
         vec![self.primary]
     }
@@ -1409,10 +1471,45 @@ pub fn build_webpki_client_tls_config(alpn: &[&[u8]]) -> Result<ClientConfig, St
 }
 
 #[derive(Debug)]
-struct ReloadableCertResolver {
+struct ReloadableCertInner {
     cert_path: String,
     key_path: String,
     state: std::sync::RwLock<(Arc<CertifiedKey>, Option<(SystemTime, SystemTime)>, Instant)>,
+    refresh_in_flight: AtomicBool,
+}
+
+impl ReloadableCertInner {
+    fn refresh_if_stale(&self) {
+        let should_check = self
+            .state
+            .read()
+            .map(|g| g.2.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(false);
+        if !should_check {
+            return;
+        }
+        let new_mtime = ReloadableCertResolver::current_mtime(&self.cert_path, &self.key_path);
+        let prev_mtime = self.state.read().ok().and_then(|g| g.1);
+        let loaded = if new_mtime.is_some() && new_mtime != prev_mtime {
+            ReloadableCertResolver::load_certified_key(&self.cert_path, &self.key_path)
+                .ok()
+                .map(|(ck, _)| ck)
+        } else {
+            None
+        };
+        if let Ok(mut guard) = self.state.write() {
+            guard.2 = Instant::now();
+            if let Some(new_ck) = loaded {
+                guard.0 = new_ck;
+                guard.1 = new_mtime;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReloadableCertResolver {
+    inner: Arc<ReloadableCertInner>,
 }
 
 impl ReloadableCertResolver {
@@ -1450,9 +1547,12 @@ impl ReloadableCertResolver {
         let mtime = Self::current_mtime(cert_path, key_path);
         Ok((
             Self {
-                cert_path: cert_path.to_string(),
-                key_path: key_path.to_string(),
-                state: std::sync::RwLock::new((ck, mtime, Instant::now())),
+                inner: Arc::new(ReloadableCertInner {
+                    cert_path: cert_path.to_string(),
+                    key_path: key_path.to_string(),
+                    state: std::sync::RwLock::new((ck, mtime, Instant::now())),
+                    refresh_in_flight: AtomicBool::new(false),
+                }),
             },
             fp,
         ))
@@ -1461,29 +1561,35 @@ impl ReloadableCertResolver {
 
 impl ResolvesServerCert for ReloadableCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // Fast path: return cached cert if checked within last 60s
-        if let Ok(guard) = self.state.read() {
-            if guard.2.elapsed() < Duration::from_secs(60) {
-                return Some(guard.0.clone());
-            }
-        }
-        // Slow path: check mtime and reload PEM pair if renewed (e.g. Certbot Let's Encrypt)
-        if let Ok(mut guard) = self.state.write() {
-            if guard.2.elapsed() >= Duration::from_secs(60) {
-                guard.2 = Instant::now();
-                let new_mtime = Self::current_mtime(&self.cert_path, &self.key_path);
-                if new_mtime.is_some() && new_mtime != guard.1 {
-                    if let Ok((new_ck, _)) =
-                        Self::load_certified_key(&self.cert_path, &self.key_path)
-                    {
-                        guard.0 = new_ck;
-                        guard.1 = new_mtime;
+        let (ck, stale) = {
+            let guard = self.inner.state.read().ok()?;
+            (guard.0.clone(), guard.2.elapsed() >= Duration::from_secs(60))
+        };
+        if stale
+            && self
+                .inner
+                .refresh_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let inner = Arc::clone(&self.inner);
+            let run_refresh = move || {
+                struct ResetFlag<'a>(&'a AtomicBool);
+                impl Drop for ResetFlag<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
                     }
                 }
+                let _guard = ResetFlag(&inner.refresh_in_flight);
+                inner.refresh_if_stale();
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(run_refresh);
+            } else {
+                run_refresh();
             }
-            return Some(guard.0.clone());
         }
-        None
+        Some(ck)
     }
 }
 
@@ -1985,7 +2091,9 @@ pub fn try_deobfuscate_udp_datagram(secret: &[u8; 32], pkt: &[u8]) -> Option<Vec
         return None;
     }
     let payload_end = plain.len() - pad_len;
-    Some(plain[1..payload_end].to_vec())
+    plain.copy_within(1..payload_end, 0);
+    plain.truncate(payload_end - 1);
+    Some(plain)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2011,6 +2119,7 @@ struct SalamanderUdpSocket {
 
 impl SalamanderUdpSocket {
     const MAX_OBFS_PEERS: usize = 8192;
+    const MAX_OBFS_PEERS_PER_IP: usize = 64;
 
     fn new(
         inner: Arc<dyn quinn::AsyncUdpSocket>,
@@ -2062,7 +2171,7 @@ impl SalamanderUdpSocket {
         }
     }
 
-    fn try_deobfuscate_any(&self, pkt: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+    fn try_deobfuscate_any(&self, addr: &SocketAddr, pkt: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
         match self.mode {
             QuicObfsSocketMode::Plain => None,
             QuicObfsSocketMode::ClientObfs => {
@@ -2070,9 +2179,21 @@ impl SalamanderUdpSocket {
                 try_deobfuscate_udp_datagram(&sec, pkt).map(|p| (p, sec))
             }
             QuicObfsSocketMode::ServerAuto => {
-                for sec in self.secrets.all_secrets() {
-                    if let Some(plain) = try_deobfuscate_udp_datagram(&sec, pkt) {
-                        return Some((plain, sec));
+                // O(1) fast path: try peer's already-known secret first before scanning all active PSKs
+                if let Some(known_sec) = self
+                    .obfs_peers
+                    .read()
+                    .ok()
+                    .and_then(|g| g.0.get(addr).map(|(_, s)| *s))
+                {
+                    if let Some(plain) = try_deobfuscate_udp_datagram(&known_sec, pkt) {
+                        return Some((plain, known_sec));
+                    }
+                }
+                let secrets_arc = self.secrets.all_secrets_arc_nonblocking();
+                for sec in secrets_arc.iter() {
+                    if let Some(plain) = try_deobfuscate_udp_datagram(sec, pkt) {
+                        return Some((plain, *sec));
                     }
                 }
                 None
@@ -2101,8 +2222,16 @@ impl SalamanderUdpSocket {
                 g.0.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(180));
                 g.1 = now;
             }
-            if g.0.len() >= Self::MAX_OBFS_PEERS && !g.0.contains_key(&addr) {
-                return;
+            if !g.0.contains_key(&addr) {
+                if g.0.len() >= Self::MAX_OBFS_PEERS {
+                    return;
+                }
+                // Per-IP cap prevents a single peer from saturating `obfs_peers` via ephemeral UDP ports
+                let ip = addr.ip();
+                let same_ip_count = g.0.keys().filter(|k| k.ip() == ip).count();
+                if same_ip_count >= Self::MAX_OBFS_PEERS_PER_IP {
+                    return;
+                }
             }
             g.0.insert(addr, (now, secret));
         }
@@ -2186,7 +2315,9 @@ impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
             let stride = m.stride.max(1);
             if total_len <= stride {
                 // Single datagram in buffer
-                if let Some((plain, matched_sec)) = self.try_deobfuscate_any(&bufs[i][..total_len]) {
+                if let Some((plain, matched_sec)) =
+                    self.try_deobfuscate_any(&m.addr, &bufs[i][..total_len])
+                {
                     self.mark_peer_obfs(m.addr, matched_sec);
                     let copy_len = plain.len().min(bufs[i].len());
                     bufs[i][..copy_len].copy_from_slice(&plain[..copy_len]);
@@ -2201,7 +2332,7 @@ impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
                 // GRO coalesced multiple datagrams into bufs[i][..total_len]
                 let first_end = stride.min(total_len);
                 if let Some((first_plain, matched_sec)) =
-                    self.try_deobfuscate_any(&bufs[i][..first_end])
+                    self.try_deobfuscate_any(&m.addr, &bufs[i][..first_end])
                 {
                     self.mark_peer_obfs(m.addr, matched_sec);
                     let mut offset = first_end;
@@ -2209,7 +2340,7 @@ impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
                         let end = (offset + stride).min(total_len);
                         let seg = &bufs[i][offset..end];
                         let decoded_opt = try_deobfuscate_udp_datagram(&matched_sec, seg)
-                            .or_else(|| self.try_deobfuscate_any(seg).map(|(p, _)| p));
+                            .or_else(|| self.try_deobfuscate_any(&m.addr, seg).map(|(p, _)| p));
                         if let Some(decoded) = decoded_opt {
                             let mut seg_meta = m;
                             seg_meta.len = decoded.len();

@@ -392,11 +392,148 @@ pub fn normalize_routing_list(items: &[String]) -> Vec<String> {
     out
 }
 
+/// Normalizes and deduplicates process/folder entries (case-insensitive, unified Windows slashes).
+pub fn normalize_process_list(items: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let cleaned = raw.trim().trim_matches('"').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let mut normalized = if cleaned.contains('\\') || cleaned.contains('/') {
+            cleaned.replace('/', "\\")
+        } else {
+            cleaned.to_string()
+        };
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        let key = normalized.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+/// Normalizes domain suffixes (strips http(s)://, credentials, paths, fragments, ports, wildcard `*.`),
+/// rejects raw IPv4/IPv6/CIDR literals, deduplicates (including `.tld` vs `tld`), and eliminates
+/// redundant subdomains already covered by a shorter parent suffix in the same list.
+pub fn normalize_domain_list(items: &[String]) -> Vec<String> {
+    let mut cleaned_list: Vec<String> = Vec::new();
+    let mut seen_bare = std::collections::HashSet::new();
+
+    for raw in items {
+        for part in raw.split([',', ';', '\n', '\r']) {
+            let mut s = part.trim().trim_matches('"').trim().to_ascii_lowercase();
+            if s.is_empty() {
+                continue;
+            }
+            // Reject raw IPv4/IPv6/CIDR literals before stripping `/` or `:`
+            let ip_candidate = s
+                .split_once('/')
+                .map(|(a, _)| a)
+                .unwrap_or(s.as_str())
+                .trim_matches(|c| c == '[' || c == ']');
+            if ip_candidate.parse::<std::net::IpAddr>().is_ok() {
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+                s = rest.to_string();
+            }
+            if let Some((before_hash, _)) = s.split_once('#') {
+                s = before_hash.to_string();
+            }
+            if let Some((host, _)) = s.split_once('/') {
+                s = host.to_string();
+            }
+            if let Some((host, _)) = s.split_once('?') {
+                s = host.to_string();
+            }
+            if let Some((_, after_at)) = s.rsplit_once('@') {
+                s = after_at.to_string();
+            }
+            if let Some((host, _)) = s.split_once(':') {
+                s = host.to_string();
+            }
+            if let Some(rest) = s.strip_prefix("*.") {
+                s = rest.to_string();
+            }
+            // Strip trailing dots first, then preserve explicit TLD dot-prefix like ".ru" / ".xn--p1ai"
+            let trimmed_end = s.trim_end_matches('.');
+            let bare = trimmed_end.trim_start_matches('.');
+            if bare.is_empty()
+                || bare.contains(' ')
+                || bare.parse::<std::net::IpAddr>().is_ok()
+                || !bare
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+            {
+                continue;
+            }
+            let final_dom = if trimmed_end.starts_with('.') && !bare.contains('.') {
+                format!(".{}", bare)
+            } else {
+                bare.to_string()
+            };
+            if seen_bare.insert(bare.to_string()) {
+                cleaned_list.push(final_dom);
+            }
+        }
+    }
+
+    // Remove redundant subdomains covered by an existing parent suffix (e.g. www.youtube.com when youtube.com is present)
+    cleaned_list
+        .into_iter()
+        .filter(|dom| {
+            let bare = dom.trim_start_matches('.');
+            let mut rest = bare;
+            while let Some((_, parent)) = rest.split_once('.') {
+                if seen_bare.contains(parent) {
+                    return false;
+                }
+                rest = parent;
+            }
+            true
+        })
+        .collect()
+}
+
+/// Smart deduplication for a routing preset. Returns how many redundant/duplicate entries were removed.
+pub fn normalize_routing_preset(preset: &mut RoutingPreset) -> usize {
+    let before = preset.proxy_processes.len()
+        + preset.direct_processes.len()
+        + preset.proxy_domains.as_ref().map(|v| v.len()).unwrap_or(0)
+        + preset.direct_domains.as_ref().map(|v| v.len()).unwrap_or(0)
+        + preset.proxy_ips.as_ref().map(|v| v.len()).unwrap_or(0)
+        + preset.direct_ips.as_ref().map(|v| v.len()).unwrap_or(0);
+
+    preset.name = preset.name.trim().to_string();
+    preset.proxy_processes = normalize_process_list(&preset.proxy_processes);
+    preset.direct_processes = normalize_process_list(&preset.direct_processes);
+    preset.proxy_domains = preset.proxy_domains.as_ref().map(|v| normalize_domain_list(v));
+    preset.direct_domains = preset.direct_domains.as_ref().map(|v| normalize_domain_list(v));
+    preset.proxy_ips = preset.proxy_ips.as_ref().map(|v| normalize_routing_list(v));
+    preset.direct_ips = preset.direct_ips.as_ref().map(|v| normalize_routing_list(v));
+
+    let after = preset.proxy_processes.len()
+        + preset.direct_processes.len()
+        + preset.proxy_domains.as_ref().map(|v| v.len()).unwrap_or(0)
+        + preset.direct_domains.as_ref().map(|v| v.len()).unwrap_or(0)
+        + preset.proxy_ips.as_ref().map(|v| v.len()).unwrap_or(0)
+        + preset.direct_ips.as_ref().map(|v| v.len()).unwrap_or(0);
+
+    before.saturating_sub(after)
+}
+
 pub fn normalize_routing_config(cfg: &mut RoutingConfig) {
     // Российские сайты и IP мимо VPN — встроенная внутренняя функция клиента
     cfg.bypass_ru = true;
-    cfg.direct_domains = normalize_routing_list(&cfg.direct_domains);
-    cfg.proxy_domains = normalize_routing_list(&cfg.proxy_domains);
+    cfg.proxy_processes = normalize_process_list(&cfg.proxy_processes);
+    cfg.direct_processes = normalize_process_list(&cfg.direct_processes);
+    cfg.direct_domains = normalize_domain_list(&cfg.direct_domains);
+    cfg.proxy_domains = normalize_domain_list(&cfg.proxy_domains);
     cfg.direct_ips = normalize_routing_list(&cfg.direct_ips);
     cfg.proxy_ips = normalize_routing_list(&cfg.proxy_ips);
 }
@@ -1772,6 +1909,21 @@ pub struct PremiumSubscriptionState {
     /// All activated subscriptions on this device (multi-subscription support).
     #[serde(default)]
     pub subscriptions: Vec<PremiumSubscriptionEntry>,
+    /// Unfinished online payment order persisted securely inside state.json (DPAPI-protected on Windows).
+    #[serde(default)]
+    pub pending_payment_order: Option<SavedPendingPaymentOrder>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPendingPaymentOrder {
+    pub order: PremiumPaymentOrder,
+    pub devices: u32,
+    #[serde(default, alias = "locationLabel")]
+    pub location_label: String,
+    #[serde(default, alias = "protocolsLabel")]
+    pub protocols_label: String,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1848,6 +2000,7 @@ impl Default for PremiumSubscriptionState {
             trial_duration_minutes: default_trial_duration_minutes(),
             payments_enabled: false,
             subscriptions: vec![],
+            pending_payment_order: None,
         }
     }
 }
@@ -1952,6 +2105,7 @@ impl PremiumSubscriptionState {
             }
         }
         out.subscription_key.clear();
+        out.pending_payment_order = None;
         out
     }
 }

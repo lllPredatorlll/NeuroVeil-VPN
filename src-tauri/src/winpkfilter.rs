@@ -182,6 +182,7 @@ pub fn start_winpkfilter(
         &routing.direct_ips,
         socks_port,
         routing.bypass_lan,
+        routing.block_ipv6,
         tcp_only,
         proxy_all,
         exclude_server_ips,

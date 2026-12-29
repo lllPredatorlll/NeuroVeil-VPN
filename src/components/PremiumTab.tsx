@@ -269,7 +269,7 @@ function serverSupportsAnyBuyProtocol(protocols?: string[]): boolean {
   return protocols.some((p) => normalizeBuyProtocolId(p) !== null);
 }
 
-const PENDING_PAYMENT_STORAGE_KEY = "nv_pending_payment_order_v1";
+const LEGACY_PENDING_PAYMENT_STORAGE_KEY = "nv_pending_payment_order_v1";
 
 interface SavedPendingPayment {
   order: PremiumPaymentOrder;
@@ -279,18 +279,26 @@ interface SavedPendingPayment {
   email?: string;
 }
 
-function loadSavedPendingPayment(): SavedPendingPayment | null {
+interface RustSavedPendingPayment {
+  order: PremiumPaymentOrder;
+  devices: number;
+  location_label: string;
+  protocols_label: string;
+  email?: string | null;
+}
+
+function readLegacyLocalStoragePendingPayment(): SavedPendingPayment | null {
   try {
-    const raw = window.localStorage.getItem(PENDING_PAYMENT_STORAGE_KEY);
+    const raw = window.localStorage.getItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SavedPendingPayment;
     if (!parsed?.order?.order_id || !parsed?.order?.order_secret || !parsed?.order?.pay_url) {
-      window.localStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+      window.localStorage.removeItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
       return null;
     }
     const nowSec = Math.floor(Date.now() / 1000);
     if (parsed.order.expires_at > 0 && nowSec > parsed.order.expires_at + 120) {
-      window.localStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+      window.localStorage.removeItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
       return null;
     }
     return parsed;
@@ -299,15 +307,25 @@ function loadSavedPendingPayment(): SavedPendingPayment | null {
   }
 }
 
-function persistPendingPayment(data: SavedPendingPayment | null): void {
+async function persistPendingPayment(data: SavedPendingPayment | null): Promise<boolean> {
+  const payload: RustSavedPendingPayment | null = data
+    ? {
+        order: data.order,
+        devices: data.devices,
+        location_label: data.locationLabel,
+        protocols_label: data.protocolsLabel,
+        email: data.email || null,
+      }
+    : null;
   try {
-    if (!data) {
-      window.localStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(PENDING_PAYMENT_STORAGE_KEY, JSON.stringify(data));
-    }
+    await invoke("premium_set_pending_order", { pending: payload });
+    // Only wipe legacy plaintext localStorage AFTER Rust DPAPI persistence succeeds
+    try {
+      window.localStorage.removeItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
+    } catch {}
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -325,29 +343,61 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
-  // Online payment (Lava.ru) state — restored from localStorage if user closed popup or returned from bank app
-  const initialSavedPayment = useMemo(() => loadSavedPendingPayment(), []);
-  const [customerEmail, setCustomerEmail] = useState<string>(initialSavedPayment?.email || "");
+  // Online payment (Lava.ru) state — restored securely from DPAPI-protected Rust state.json
+  const [customerEmail, setCustomerEmail] = useState<string>("");
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [paymentError, setPaymentError] = useState<string | null>(null);
-  const [pendingOrder, setPendingOrder] = useState<PremiumPaymentOrder | null>(
-    initialSavedPayment?.order || null
-  );
+  const [pendingOrder, setPendingOrder] = useState<PremiumPaymentOrder | null>(null);
+  const [pendingOrderHydrated, setPendingOrderHydrated] = useState(false);
   const [pendingMeta, setPendingMeta] = useState<{
     devices: number;
     locationLabel: string;
     protocolsLabel: string;
     email?: string;
-  } | null>(
-    initialSavedPayment
-      ? {
-          devices: initialSavedPayment.devices,
-          locationLabel: initialSavedPayment.locationLabel,
-          protocolsLabel: initialSavedPayment.protocolsLabel,
-          email: initialSavedPayment.email,
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const legacy = readLegacyLocalStoragePendingPayment();
+        const saved = await invoke<RustSavedPendingPayment | null>("premium_get_pending_order");
+        if (cancelled) return;
+        if (saved?.order?.order_id) {
+          try {
+            window.localStorage.removeItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
+          } catch {}
+          setPendingOrder(saved.order);
+          setPendingMeta({
+            devices: saved.devices,
+            locationLabel: saved.location_label,
+            protocolsLabel: saved.protocols_label,
+            email: saved.email || undefined,
+          });
+          if (saved.email) setCustomerEmail(saved.email);
+        } else if (legacy) {
+          // One-time seamless migration from legacy localStorage to DPAPI-protected Rust state.json
+          await persistPendingPayment(legacy);
+          if (cancelled) return;
+          setPendingOrder(legacy.order);
+          setPendingMeta({
+            devices: legacy.devices,
+            locationLabel: legacy.locationLabel,
+            protocolsLabel: legacy.protocolsLabel,
+            email: legacy.email,
+          });
+          if (legacy.email) setCustomerEmail(legacy.email);
         }
-      : null
-  );
+      } catch {
+        // ignore if command unavailable
+      } finally {
+        if (!cancelled) setPendingOrderHydrated(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [orderStatus, setOrderStatus] = useState<"pending" | "expired" | "failed">("pending");
   const [checkingPayment, setCheckingPayment] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -975,8 +1025,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  persistPendingPayment(null);
+                onClick={async () => {
+                  await persistPendingPayment(null);
                   setPendingOrder(null);
                   setPendingMeta(null);
                   setOrderStatus("pending");
@@ -1007,9 +1057,9 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     activeOrderIdRef.current = null;
-                    persistPendingPayment(null);
+                    await persistPendingPayment(null);
                     setPendingOrder(null);
                     setPendingMeta(null);
                     setOrderStatus("pending");
@@ -1048,6 +1098,14 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
             </>
           )}
         </div>
+      </div>
+    );
+  }
+
+  if (!pendingOrderHydrated) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
+        Загрузка...
       </div>
     );
   }

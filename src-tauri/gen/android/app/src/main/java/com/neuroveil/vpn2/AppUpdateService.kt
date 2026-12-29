@@ -66,6 +66,7 @@ class AppUpdateService : Service() {
         const val EXTRA_ASSET_NAME = "asset_name"
         const val EXTRA_EXPECTED_SIZE = "expected_size"
         const val EXTRA_VERSION = "version"
+        const val EXTRA_EXPECTED_SHA256 = "expected_sha256"
 
         const val EXTRA_TRIGGER_UPDATE_INSTALL = "com.neuroveil.vpn2.EXTRA_TRIGGER_UPDATE_INSTALL"
         const val EXTRA_APK_PATH = "com.neuroveil.vpn2.EXTRA_APK_PATH"
@@ -132,11 +133,34 @@ class AppUpdateService : Service() {
             assetName: String,
             expectedSize: Long,
             version: String,
+            expectedSha256: String = "",
         ): UpdateSnapshot {
             val appCtx = context.applicationContext
             val cleanUrl = downloadUrl.trim()
             val cleanName = assetName.trim()
             val cleanVersion = version.trim()
+            val cleanSha256 = expectedSha256.trim().lowercase(Locale.US)
+            val officialPrefix = "https://github.com/lllPredatorlll/NeuroVeil-VPN/releases/download/"
+            val validSha256 = cleanSha256.length == 64 && cleanSha256.all { it in '0'..'9' || it in 'a'..'f' }
+            if (!cleanUrl.startsWith(officialPrefix) || !validSha256) {
+                val errSnap = UpdateSnapshot(
+                    stage = "error",
+                    active = false,
+                    downloaded = 0L,
+                    total = expectedSize,
+                    percent = 0.0,
+                    speedBps = 0L,
+                    downloadUrl = cleanUrl,
+                    assetName = cleanName,
+                    version = cleanVersion,
+                    apkPath = "",
+                    error = "Некорректный источник обновления или отсутствует контрольная сумма SHA-256.",
+                    installerLaunched = false,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+                stateRef.set(errSnap)
+                return errSnap
+            }
 
             ensureNotificationChannels(appCtx)
 
@@ -147,8 +171,8 @@ class AppUpdateService : Service() {
                 return current
             }
 
-            // Fast-path: check if a verified APK for this exact URL is already cached on disk
-            val cachedApk = findValidCachedApk(appCtx, cleanUrl, expectedSize)
+            // Fast-path: check if a verified APK for this exact URL (+ SHA-256) is already cached on disk
+            val cachedApk = findValidCachedApk(appCtx, cleanUrl, expectedSize, cleanSha256)
             if (cachedApk != null) {
                 val size = cachedApk.length()
                 pendingAutoInstallConsumed.set(false)
@@ -214,6 +238,7 @@ class AppUpdateService : Service() {
                 putExtra(EXTRA_ASSET_NAME, cleanName)
                 putExtra(EXTRA_EXPECTED_SIZE, expectedSize)
                 putExtra(EXTRA_VERSION, cleanVersion)
+                putExtra(EXTRA_EXPECTED_SHA256, cleanSha256)
             }
             ContextCompat.startForegroundService(appCtx, intent)
             return startingSnap
@@ -307,7 +332,27 @@ class AppUpdateService : Service() {
             }.getOrDefault(false)
         }
 
-        private fun findValidCachedApk(context: Context, downloadUrl: String, expectedSize: Long): File? {
+        fun computeFileSha256Hex(file: File): String? {
+            return runCatching {
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                md.digest().joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+        }
+
+        private fun findValidCachedApk(
+            context: Context,
+            downloadUrl: String,
+            expectedSize: Long,
+            expectedSha256: String = "",
+        ): File? {
             if (downloadUrl.isBlank()) return null
             val updatesDir = getUpdatesDir(context)
             val apkFile = File(updatesDir, "NeuroVeil-update.apk")
@@ -317,6 +362,16 @@ class AppUpdateService : Service() {
             if (savedUrl != downloadUrl) return null
             if (expectedSize > 0L && apkFile.length() != expectedSize) return null
             if (!isValidApkFile(apkFile)) return null
+            val cleanSha = expectedSha256.trim().lowercase(Locale.US)
+            if (cleanSha.length != 64 || !cleanSha.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return null
+            }
+            val actualSha = computeFileSha256Hex(apkFile)
+            if (actualSha == null || !actualSha.equals(cleanSha, ignoreCase = true)) {
+                runCatching { apkFile.delete() }
+                runCatching { metaFile.delete() }
+                return null
+            }
             return apkFile
         }
 
@@ -434,6 +489,7 @@ class AppUpdateService : Service() {
         val assetName = intent?.getStringExtra(EXTRA_ASSET_NAME)?.trim().orEmpty()
         val expectedSize = intent?.getLongExtra(EXTRA_EXPECTED_SIZE, 0L) ?: 0L
         val version = intent?.getStringExtra(EXTRA_VERSION)?.trim().orEmpty()
+        val expectedSha256 = intent?.getStringExtra(EXTRA_EXPECTED_SHA256)?.trim().orEmpty()
 
         if (downloadUrl.isEmpty()) {
             // Satisfy Android 12+ foreground contract before stopping
@@ -456,7 +512,7 @@ class AppUpdateService : Service() {
         MainActivity.updateKeepScreenOn(true)
 
         downloadExecutor.execute {
-            runDownloadJob(myGen, downloadUrl, assetName, expectedSize, version)
+            runDownloadJob(myGen, downloadUrl, assetName, expectedSize, version, expectedSha256)
         }
 
         return START_NOT_STICKY
@@ -655,6 +711,7 @@ class AppUpdateService : Service() {
         assetName: String,
         expectedSize: Long,
         version: String,
+        expectedSha256: String,
     ) {
         val title = if (version.isNotEmpty()) "Обновление NeuroVeil v$version" else "Обновление NeuroVeil VPN"
         val updatesDir = getUpdatesDir(this)
@@ -665,7 +722,7 @@ class AppUpdateService : Service() {
 
         try {
             // Double-check cache hit in worker thread
-            val cached = findValidCachedApk(this, downloadUrl, expectedSize)
+            val cached = findValidCachedApk(this, downloadUrl, expectedSize, expectedSha256)
             if (cached != null) {
                 finishDownloadSuccess(cached, downloadUrl, assetName, expectedSize, version)
                 return
@@ -911,6 +968,31 @@ class AppUpdateService : Service() {
                 runCatching { partFile.delete() }
                 runCatching { partMeta.delete() }
                 failDownload("Скачанный файл не является корректным APK.", downloadUrl, assetName, version)
+                return
+            }
+
+            val cleanExpectedSha = expectedSha256.trim().lowercase(Locale.US)
+            if (cleanExpectedSha.length != 64 || !cleanExpectedSha.all { it in '0'..'9' || it in 'a'..'f' }) {
+                runCatching { partFile.delete() }
+                runCatching { partMeta.delete() }
+                failDownload(
+                    "Отсутствует корректная контрольная сумма SHA-256 релиза. Установка APK отменена.",
+                    downloadUrl,
+                    assetName,
+                    version,
+                )
+                return
+            }
+            val actualSha = computeFileSha256Hex(partFile)
+            if (actualSha == null || !actualSha.equals(cleanExpectedSha, ignoreCase = true)) {
+                runCatching { partFile.delete() }
+                runCatching { partMeta.delete() }
+                failDownload(
+                    "Контрольная сумма SHA-256 APK не совпала. Установка отменена из соображений безопасности.",
+                    downloadUrl,
+                    assetName,
+                    version,
+                )
                 return
             }
 

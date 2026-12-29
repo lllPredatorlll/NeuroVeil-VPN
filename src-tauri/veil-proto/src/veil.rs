@@ -619,6 +619,8 @@ impl VeilHybridTransport {
 
         let (client_side, server_side) = tokio::io::duplex(512 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
+        let up_err = Arc::new(tokio::sync::Notify::new());
+        let up_err_up = up_err.clone();
 
         let up_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 32768];
@@ -634,17 +636,26 @@ impl VeilHybridTransport {
                             .await
                             .is_err()
                         {
+                            up_err_up.notify_one();
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        up_err_up.notify_one();
+                        break;
+                    }
                 }
             }
         });
 
         tokio::spawn(async move {
             loop {
-                match read_frame_async(&mut q_recv).await {
+                let frame_res = tokio::select! {
+                    biased;
+                    _ = up_err.notified() => break,
+                    r = read_frame_async(&mut q_recv) => r,
+                };
+                match frame_res {
                     Ok(Some((FRAME_DATA, payload))) => {
                         if !payload.is_empty() && local_w.write_all(&payload).await.is_err() {
                             break;

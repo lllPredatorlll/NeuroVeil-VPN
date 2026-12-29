@@ -17,6 +17,42 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Preflight Checks (TypeScript, Build & veil-proto Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify version consistency across manifests
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.toml','utf8'); const m=s.match(/^version\s*=\s*\"([^\"]+)\"/m); if(!m) process.exit(1); console.log(m[1]);")
+          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER"
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), and Cargo.toml ($CARGO_VER)"
+            exit 1
+          fi
+
+      - name: Install frontend dependencies & verify build
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Run veil-proto unit & end-to-end tests
+        run: cargo test --manifest-path src-tauri/veil-proto/Cargo.toml
+
   build-veil-srv:
     name: Build Veil & Obscure Linux Server
     runs-on: ubuntu-latest
@@ -54,7 +90,7 @@ jobs:
   build-android:
     name: Build & Sign Android ARM64 APK
     runs-on: ubuntu-latest
-    needs: [build-veil-srv]
+    needs: [preflight, build-veil-srv]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -129,7 +165,10 @@ jobs:
           VERSION: ${{ needs.build-veil-srv.outputs.version }}
         run: |
           set -euo pipefail
-          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" | head -n 1)
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*arm64*release-unsigned.apk" -print -quit)
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" -print -quit)
+          fi
           if [ -z "$UNSIGNED_APK" ] || [ ! -f "$UNSIGNED_APK" ]; then
             echo "Unsigned release APK not found!"
             exit 1
@@ -167,7 +206,7 @@ jobs:
   build-windows:
     name: Build Windows Portable & NSIS Installer
     runs-on: windows-latest
-    needs: [build-veil-srv]
+    needs: [preflight, build-veil-srv]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -184,11 +223,19 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run WinpkFilter x64 IOCTL & struct layout tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --edition 2021 --test src-tauri/src/winpkfilter_drv.rs -o "$env:TEMP\wpf_test.exe"
+          & "$env:TEMP\wpf_test.exe"
+
       - name: Build Windows portable & NSIS installer
         env:
           VERSION: ${{ needs.build-veil-srv.outputs.version }}
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           npx tauri build --bundles nsis
           Copy-Item -Force "src-tauri/target/release/neuroveil-vpn-v2.exe" "NeuroVeil.exe"
           $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
@@ -210,7 +257,7 @@ jobs:
   release:
     name: Create or Update Release
     runs-on: ubuntu-latest
-    needs: [build-veil-srv, build-android, build-windows]
+    needs: [preflight, build-veil-srv, build-android, build-windows]
     permissions:
       contents: write
     steps:
@@ -231,10 +278,11 @@ jobs:
             ### NeuroVeil VPN ${{ needs.build-veil-srv.outputs.tag }} (Build ${{ needs.build-veil-srv.outputs.build }})
 
             #### Что нового в этом релизе
-            - **Встроенная маршрутизация российских сайтов и IP**: базы `geoip-ru.srs` и `geosite-ru.srs` теперь работают полностью автоматически внутри клиента и тихо обновляются в фоне без лишних переключателей в интерфейсе.
-            - **Исправления Android и раздельного туннелирования**: исправлен режим белого списка приложений (`include_package`) и порядок DNS-правил, добавлена поддержка Premium-профилей в плитке быстрых настроек, усилена безопасность встроенного установщика обновлений (`FileProvider` + HTTPS-редиректы) и очистка состояния `libbox` при обновлении.
-            - **Улучшения WinpkFilter и стабильности ПК-клиента**: устранена утечка DNS на локальный роутер (`UDP/53`) и улучшена обработка закрытия TCP NAT-сессий, добавлено отслеживание разрыва UDP-канала, защита от гонок переключения профилей и корректная остановка туннеля при завершении сеанса Windows.
-            - **Усиление безопасности протоколов Veil, Obscure и Hydra v2**: добавлена replay-защита и потокобезопасное управление сессиями в сервере Hydra v2, строгая проверка TLS-сертификатов в клиенте, H2/QUIC-таймауты, мгновенный отзыв отозванных клиентских PSK на активных QUIC-соединениях и устойчивость `iptables-restore` на VPS.
+            - **Оптимизация WinpkFilter и защита от утечек IPv6**: единый фоновый маппер сокетов без блокировок игрового UDP-потока, защита от утечек публичного IPv6 в режиме WinpkFilter, переиспользование буферов UDP-релея и точное сопоставление процессов без ложных коллизий.
+            - **Ускорение и стабильность протоколов Veil и Obscure**: устранён UDP DNS head-of-line blocking на сервере, перезагрузка сертификатов и списков доменов/PSK вынесена в фоновые потоки без блокировки пакетов, оптимизирована деобфускация Salamander UDP и мгновенное закрытие зависших TCP-стримов.
+            - **Безопасность обновлений и платежей**: строгая (fail-closed) проверка SHA-256 при автообновлении Android APK и перенос активных заказов оплаты из `localStorage` в защищённое хранилище `state.json` (Windows DPAPI).
+            - **Диагностика для поддержки и экспорт пресетов маршрутизации**: кнопка копирования безопасного диагностического отчёта в 1 клик (с авто-цензурой ключей, IP, путей и токенов), умная дедупликация правил, экспорт/импорт пресетов (`.nvpreset` и ссылки `nvpreset://`) и защита от случайного удаления в 2 нажатия.
+            - **Ускорение интерфейса и полировка UI**: ленивая загрузка тяжёлых экранов (`React.lazy`, главный бандл уменьшен на 65%), остановка фоновых опросов при сворачивании в трей, компактные карточки режима сети, ровное внутреннее свечение выбранных карточек на всех темах и отключение «поверх всех окон» для окон VPS и маршрутизации.
 
             #### Файлы релиза
             - **Windows (Portable)**: `NeuroVeil.exe`

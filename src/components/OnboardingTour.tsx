@@ -243,17 +243,16 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     let cancelled = false;
     let rafId = 0;
     let arrowTimer = 0;
-    let attempts = 0;
+    const deadlineMs = performance.now() + 2000;
 
     const tryMeasure = () => {
       if (cancelled) return;
-      attempts += 1;
       const found = measureTarget();
       if (found) {
         arrowTimer = window.setTimeout(() => {
           if (!cancelled) setArrowVisible(true);
         }, 280);
-      } else if (attempts < 25) {
+      } else if (performance.now() < deadlineMs) {
         rafId = window.requestAnimationFrame(tryMeasure);
       } else {
         setTargetRect(null);

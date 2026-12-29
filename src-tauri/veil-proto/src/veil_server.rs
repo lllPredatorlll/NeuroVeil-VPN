@@ -98,8 +98,13 @@ type QuicFlowTaskList = Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>;
 
 const QUIC_UDP_FLOW_IDLE_SECS: u64 = 120;
 
+struct DomainFilterInner {
+    state: std::sync::RwLock<(Instant, Arc<Vec<String>>, Arc<Vec<String>>)>,
+    refresh_in_flight: AtomicBool,
+}
+
 struct DomainFilterCache {
-    inner: Mutex<(Instant, Vec<String>, Vec<String>)>,
+    inner: Arc<DomainFilterInner>,
 }
 
 impl DomainFilterCache {
@@ -110,7 +115,10 @@ impl DomainFilterCache {
     fn new() -> Self {
         let (allow, block) = Self::load_files();
         Self {
-            inner: Mutex::new((Instant::now(), allow, block)),
+            inner: Arc::new(DomainFilterInner {
+                state: std::sync::RwLock::new((Instant::now(), Arc::new(allow), Arc::new(block))),
+                refresh_in_flight: AtomicBool::new(false),
+            }),
         }
     }
 
@@ -133,23 +141,49 @@ impl DomainFilterCache {
         if h.is_empty() {
             return false;
         }
-        let now = Instant::now();
-        if let Ok(mut guard) = self.inner.lock() {
-            if now.duration_since(guard.0) >= Self::REFRESH_INTERVAL {
-                let (allow, block) = Self::load_files();
-                guard.0 = now;
-                guard.1 = allow;
-                guard.2 = block;
+        let snapshot = self
+            .inner
+            .state
+            .read()
+            .ok()
+            .map(|g| (g.0.elapsed() >= Self::REFRESH_INTERVAL, Arc::clone(&g.1), Arc::clone(&g.2)));
+        if let Some((stale, allow, block)) = snapshot {
+            if stale
+                && self
+                    .inner
+                    .refresh_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let inner = Arc::clone(&self.inner);
+                let do_refresh = move || {
+                    struct ResetFlag<'a>(&'a AtomicBool);
+                    impl Drop for ResetFlag<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let _guard = ResetFlag(&inner.refresh_in_flight);
+                    let (new_allow, new_block) = Self::load_files();
+                    if let Ok(mut guard) = inner.state.write() {
+                        guard.0 = Instant::now();
+                        guard.1 = Arc::new(new_allow);
+                        guard.2 = Arc::new(new_block);
+                    }
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(do_refresh);
+                } else {
+                    do_refresh();
+                }
             }
-            if guard
-                .1
+            if allow
                 .iter()
                 .any(|d| h == *d || h.ends_with(&format!(".{}", d)))
             {
                 return false;
             }
-            if guard
-                .2
+            if block
                 .iter()
                 .any(|d| h == *d || h.ends_with(&format!(".{}", d)))
             {
@@ -544,41 +578,115 @@ impl DnsCache {
         }
     }
 
-    async fn resolve(&self, target: &TargetAddr, allow_private: bool) -> Result<SocketAddr, String> {
+    /// Non-blocking fast path for IP literals and fresh cached domains.
+    /// Returns `None` only on a domain cache miss so UDP receive loops can offload
+    /// slow DNS lookups concurrently without head-of-line blocking.
+    fn try_resolve_fast(
+        &self,
+        target: &TargetAddr,
+        allow_private: bool,
+    ) -> Option<Result<SocketAddr, String>> {
         let sa = match target {
             TargetAddr::Ipv4(ip, port) => SocketAddr::new(IpAddr::V4(*ip), *port),
             TargetAddr::Ipv6(ip, port) => SocketAddr::new(IpAddr::V6(*ip), *port),
             TargetAddr::Domain(host, port) => {
                 let key = (host.trim().to_ascii_lowercase(), *port);
                 let now = Instant::now();
-                if let Ok(guard) = self.entries.lock() {
-                    if let Some((cached, ts)) = guard.get(&key) {
-                        if now.duration_since(*ts) < DNS_CACHE_TTL {
-                            let sa = *cached;
-                            if !allow_private && is_blocked_private_ip(sa.ip()) {
-                                return Err("blocked private target IP".to_string());
-                            }
-                            return Ok(sa);
-                        }
-                    }
+                let guard = self.entries.lock().ok()?;
+                let (cached, ts) = guard.get(&key)?;
+                if now.duration_since(*ts) >= DNS_CACHE_TTL {
+                    return None;
                 }
-                let resolved = target.resolve_socket_addr().await?;
-                if let Ok(mut guard) = self.entries.lock() {
-                    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
-                        guard.retain(|_, (_, ts)| now.duration_since(*ts) < DNS_CACHE_TTL);
-                        if guard.len() >= DNS_CACHE_MAX_ENTRIES {
-                            guard.clear();
-                        }
-                    }
-                    guard.insert(key, (resolved, now));
-                }
-                resolved
+                *cached
             }
         };
         if !allow_private && is_blocked_private_ip(sa.ip()) {
+            return Some(Err("blocked private target IP".to_string()));
+        }
+        Some(Ok(sa))
+    }
+
+    async fn resolve(&self, target: &TargetAddr, allow_private: bool) -> Result<SocketAddr, String> {
+        if let Some(fast) = self.try_resolve_fast(target, allow_private) {
+            return fast;
+        }
+        let resolved = target.resolve_socket_addr().await?;
+        if let TargetAddr::Domain(host, port) = target {
+            let key = (host.trim().to_ascii_lowercase(), *port);
+            let now = Instant::now();
+            if let Ok(mut guard) = self.entries.lock() {
+                if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                    guard.retain(|_, (_, ts)| now.duration_since(*ts) < DNS_CACHE_TTL);
+                    if guard.len() >= DNS_CACHE_MAX_ENTRIES {
+                        guard.clear();
+                    }
+                }
+                guard.insert(key, (resolved, now));
+            }
+        }
+        if !allow_private && is_blocked_private_ip(resolved.ip()) {
             return Err("blocked private target IP".to_string());
         }
-        Ok(sa)
+        Ok(resolved)
+    }
+}
+
+const MAX_INFLIGHT_UDP_DNS_RESOLVES: usize = 16;
+
+/// Sends a UDP payload to `target` using `sock_v4`/`sock_v6`.
+/// IP literals and cached domains send inline with zero spawn overhead; cache-miss
+/// domains are resolved asynchronously behind `dns_sem` to prevent UDP head-of-line blocking.
+async fn dispatch_udp_pair_packet(
+    shared: &Arc<ServerShared>,
+    target: TargetAddr,
+    udp_data: Bytes,
+    sock_v4: &Option<Arc<UdpSocket>>,
+    sock_v6: &Option<Arc<UdpSocket>>,
+    dns_sem: &Arc<Semaphore>,
+) {
+    if shared.is_target_blocked(&target) {
+        return;
+    }
+    match shared
+        .dns_cache
+        .try_resolve_fast(&target, shared.allow_private_targets)
+    {
+        Some(Ok(dst_sa)) => {
+            let sock_ref = if dst_sa.is_ipv4() {
+                sock_v4.as_ref()
+            } else {
+                sock_v6.as_ref()
+            };
+            if let Some(sock) = sock_ref {
+                let _ = sock.send_to(&udp_data, dst_sa).await;
+            }
+        }
+        Some(Err(_)) => {}
+        None => {
+            let Ok(permit) = dns_sem.clone().try_acquire_owned() else {
+                return;
+            };
+            let sh = Arc::clone(shared);
+            let sv4 = sock_v4.clone();
+            let sv6 = sock_v6.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(dst_sa) = sh
+                    .dns_cache
+                    .resolve(&target, sh.allow_private_targets)
+                    .await
+                {
+                    let sock_ref = if dst_sa.is_ipv4() {
+                        sv4.as_ref()
+                    } else {
+                        sv6.as_ref()
+                    };
+                    if let Some(sock) = sock_ref {
+                        let _ = sock.send_to(&udp_data, dst_sa).await;
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -871,40 +979,19 @@ impl ServerShared {
                             }
                         }
                         let _notify_guard = NotifyOnDrop(udp_closed_up);
-                        let send_udp_frame = |target: TargetAddr,
-                                              udp_data: Bytes,
-                                              sh: Arc<ServerShared>,
-                                              sv4: Option<Arc<UdpSocket>>,
-                                              sv6: Option<Arc<UdpSocket>>| async move {
-                            if sh.is_target_blocked(&target) {
-                                return;
-                            }
-                            if let Ok(dst_sa) = sh
-                                .dns_cache
-                                .resolve(&target, sh.allow_private_targets)
-                                .await
-                            {
-                                let sock_ref = if dst_sa.is_ipv4() {
-                                    sv4.as_ref()
-                                } else {
-                                    sv6.as_ref()
-                                };
-                                if let Some(sock) = sock_ref {
-                                    let _ = sock.send_to(&udp_data, dst_sa).await;
-                                }
-                            }
-                        };
+                        let dns_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP_DNS_RESOLVES));
 
                         loop {
                             match dec.next_frame() {
                                 Ok(Some((FRAME_UDP, payload))) => {
                                     if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                                        send_udp_frame(
+                                        dispatch_udp_pair_packet(
+                                            &shared_up,
                                             target,
                                             udp_data,
-                                            shared_up.clone(),
-                                            sock_v4.clone(),
-                                            sock_v6.clone(),
+                                            &sock_v4,
+                                            &sock_v6,
+                                            &dns_sem,
                                         )
                                         .await;
                                     }
@@ -938,12 +1025,13 @@ impl ServerShared {
                                 match dec.next_frame() {
                                     Ok(Some((FRAME_UDP, payload))) => {
                                         if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                                            send_udp_frame(
+                                            dispatch_udp_pair_packet(
+                                                &shared_up,
                                                 target,
                                                 udp_data,
-                                                shared_up.clone(),
-                                                sock_v4.clone(),
-                                                sock_v6.clone(),
+                                                &sock_v4,
+                                                &sock_v6,
+                                                &dns_sem,
                                             )
                                             .await;
                                         }
@@ -2103,27 +2191,21 @@ async fn handle_h2_request(
                     }
                 }
                 let _notify_guard = NotifyOnDrop(udp_closed_up);
+                let dns_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP_DNS_RESOLVES));
                 // Drain any UDP frames already buffered alongside the opening frame
                 loop {
                     match dec.next_frame() {
                         Ok(Some((FRAME_UDP, payload))) => {
                             if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                                if !shared_up.is_target_blocked(&target) {
-                                    if let Ok(dst_sa) = shared_up
-                                        .dns_cache
-                                        .resolve(&target, shared_up.allow_private_targets)
-                                        .await
-                                    {
-                                        let sock_ref = if dst_sa.is_ipv4() {
-                                            sock_v4.as_ref()
-                                        } else {
-                                            sock_v6.as_ref()
-                                        };
-                                        if let Some(sock) = sock_ref {
-                                            let _ = sock.send_to(&udp_data, dst_sa).await;
-                                        }
-                                    }
-                                }
+                                dispatch_udp_pair_packet(
+                                    &shared_up,
+                                    target,
+                                    udp_data,
+                                    &sock_v4,
+                                    &sock_v6,
+                                    &dns_sem,
+                                )
+                                .await;
                             }
                         }
                         Ok(Some((FRAME_CLOSE, _))) => return,
@@ -2143,23 +2225,15 @@ async fn handle_h2_request(
                         match dec.next_frame() {
                             Ok(Some((FRAME_UDP, payload))) => {
                                 if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                                    if shared_up.is_target_blocked(&target) {
-                                        continue;
-                                    }
-                                    if let Ok(dst_sa) = shared_up
-                                        .dns_cache
-                                        .resolve(&target, shared_up.allow_private_targets)
-                                        .await
-                                    {
-                                        let sock_ref = if dst_sa.is_ipv4() {
-                                            sock_v4.as_ref()
-                                        } else {
-                                            sock_v6.as_ref()
-                                        };
-                                        if let Some(sock) = sock_ref {
-                                            let _ = sock.send_to(&udp_data, dst_sa).await;
-                                        }
-                                    }
+                                    dispatch_udp_pair_packet(
+                                        &shared_up,
+                                        target,
+                                        udp_data,
+                                        &sock_v4,
+                                        &sock_v6,
+                                        &dns_sem,
+                                    )
+                                    .await;
                                 }
                             }
                             Ok(Some((FRAME_CLOSE, _))) => return,
@@ -2393,6 +2467,7 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
     let dgram_uni_overflow = uni_overflow.clone();
     let dgram_flow_tasks = flow_tasks.clone();
     let dgram_task = tokio::spawn(async move {
+        let dns_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP_DNS_RESOLVES));
         loop {
             let pkt = match dgram_conn.read_datagram().await {
                 Ok(p) => p,
@@ -2404,33 +2479,78 @@ async fn handle_quic_connection(conn: quinn::Connection, shared: Arc<ServerShare
             if dgram_shared.is_target_blocked(&target) {
                 continue;
             }
-            let Ok(dst_sa) = dgram_shared
+            match dgram_shared
                 .dns_cache
-                .resolve(&target, dgram_shared.allow_private_targets)
-                .await
-            else {
-                continue;
-            };
-            let Some(flow) = get_or_spawn_quic_udp_flow(
-                flow_id,
-                &dgram_conn,
-                &dgram_sockets,
-                &dgram_uni_overflow,
-                &dgram_flow_tasks,
-                dgram_shared.padding,
-            )
-            .await
-            else {
-                continue;
-            };
-
-            let sock_ref = if dst_sa.is_ipv4() {
-                flow.pair.0.as_ref()
-            } else {
-                flow.pair.1.as_ref()
-            };
-            if let Some(sock) = sock_ref {
-                let _ = sock.send_to(&payload, dst_sa).await;
+                .try_resolve_fast(&target, dgram_shared.allow_private_targets)
+            {
+                Some(Ok(dst_sa)) => {
+                    let Some(flow) = get_or_spawn_quic_udp_flow(
+                        flow_id,
+                        &dgram_conn,
+                        &dgram_sockets,
+                        &dgram_uni_overflow,
+                        &dgram_flow_tasks,
+                        dgram_shared.padding,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let sock_ref = if dst_sa.is_ipv4() {
+                        flow.pair.0.as_ref()
+                    } else {
+                        flow.pair.1.as_ref()
+                    };
+                    if let Some(sock) = sock_ref {
+                        let _ = sock.send_to(&payload, dst_sa).await;
+                    }
+                }
+                Some(Err(_)) => continue,
+                None => {
+                    // Cache-miss domain: resolve concurrently so a slow DNS lookup never stalls
+                    // other UDP datagrams/games on this QUIC connection.
+                    let Ok(permit) = dns_sem.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let sh = dgram_shared.clone();
+                    let conn_c = dgram_conn.clone();
+                    let socks_c = dgram_sockets.clone();
+                    let uni_c = dgram_uni_overflow.clone();
+                    let tasks_c = dgram_flow_tasks.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let Ok(dst_sa) = sh
+                            .dns_cache
+                            .resolve(&target, sh.allow_private_targets)
+                            .await
+                        else {
+                            return;
+                        };
+                        if conn_c.close_reason().is_some() {
+                            return;
+                        }
+                        let Some(flow) = get_or_spawn_quic_udp_flow(
+                            flow_id,
+                            &conn_c,
+                            &socks_c,
+                            &uni_c,
+                            &tasks_c,
+                            sh.padding,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let sock_ref = if dst_sa.is_ipv4() {
+                            flow.pair.0.as_ref()
+                        } else {
+                            flow.pair.1.as_ref()
+                        };
+                        if let Some(sock) = sock_ref {
+                            let _ = sock.send_to(&payload, dst_sa).await;
+                        }
+                    });
+                }
             }
         }
     });
@@ -2773,6 +2893,7 @@ async fn handle_quic_tcp_stream(
                 }
             }
             let _notify_guard = NotifyOnDrop(udp_closed_up);
+            let dns_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_UDP_DNS_RESOLVES));
             loop {
                 match read_frame_async(&mut q_recv).await {
                     Ok(Some((FRAME_UDP, payload))) => {
@@ -2782,23 +2903,15 @@ async fn handle_quic_tcp_stream(
                             }
                         }
                         if let Ok((target, udp_data)) = decode_udp_frame_payload(&payload) {
-                            if shared_up.is_target_blocked(&target) {
-                                continue;
-                            }
-                            if let Ok(dst_sa) = shared_up
-                                .dns_cache
-                                .resolve(&target, shared_up.allow_private_targets)
-                                .await
-                            {
-                                let sock_ref = if dst_sa.is_ipv4() {
-                                    sock_v4.as_ref()
-                                } else {
-                                    sock_v6.as_ref()
-                                };
-                                if let Some(sock) = sock_ref {
-                                    let _ = sock.send_to(&udp_data, dst_sa).await;
-                                }
-                            }
+                            dispatch_udp_pair_packet(
+                                &shared_up,
+                                target,
+                                udp_data,
+                                &sock_v4,
+                                &sock_v6,
+                                &dns_sem,
+                            )
+                            .await;
                         }
                     }
                     Ok(Some((FRAME_CLOSE, _))) | Ok(None) => break,

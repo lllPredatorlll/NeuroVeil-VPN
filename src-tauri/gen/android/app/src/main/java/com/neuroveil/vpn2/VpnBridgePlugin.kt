@@ -63,6 +63,7 @@ class StartBackgroundUpdateArgs {
     var assetName: String = ""
     var expectedSize: Long = 0L
     var version: String = ""
+    var expectedSha256: String = ""
 }
 
 @TauriPlugin
@@ -637,6 +638,7 @@ class VpnBridgePlugin(private val activity: Activity) : Plugin(activity) {
                 args.assetName,
                 args.expectedSize.coerceAtLeast(0L),
                 args.version,
+                args.expectedSha256,
             )
             invoke.resolve(updateSnapshotToJs(snap))
         } catch (e: Throwable) {

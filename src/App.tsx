@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useRef } from "react";
+import { useEffect, useMemo, useState, useRef, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -25,64 +25,80 @@ import {
   XCircle,
   Sparkles,
   FolderOpen,
-  FileCode,
-  FileText,
   Cpu,
   Search,
   QrCode,
   ScanLine,
-  Smartphone,
   FileDown,
-  UserPlus,
   Key,
   Minus,
   Square,
   X,
-  Palette,
-  Languages,
   Info,
   Monitor,
   Shield,
   ShieldCheck,
   Edit3,
   Sliders,
-  ShieldAlert,
-  ExternalLink,
   MessageSquare,
   Layers,
-  Radio,
-  Save,
   Gamepad2,
   Bookmark,
-  RotateCcw,
   ChevronLeft,
-  ChevronDown,
-  ChevronUp,
-  Archive,
-  Play,
-  LogOut,
-  Box,
   Gauge,
-  MapPin,
-  BarChart3,
-  Clock,
   Crown,
   ChevronRight,
 } from "lucide-react";
-import QRCode from "qrcode";
 import appIconLogo from "./assets/app-icon.png";
 import nvConnectLogo from "./assets/nv-connect-logo.png";
-import modieSoftwareLogo from "./assets/modie-software-logo.jpg";
 import { THEMES, resolveThemeId } from "./themes";
 import { LOCALES, Language } from "./locales";
-import { PrivacyPolicyModal } from "./components/PrivacyPolicyModal";
-import { AppArchitectureModal } from "./components/AppArchitectureModal";
-import { OnboardingTour } from "./components/OnboardingTour";
 import {
   TrafficStatsStrip,
   getLiveTrafficSnapshot,
   publishTrafficSnapshot,
 } from "./components/TrafficStatsStrip";
+import { LazyErrorBoundary } from "./components/LazyErrorBoundary";
+
+const PrivacyPolicyModal = lazy(() =>
+  import("./components/PrivacyPolicyModal").then((m) => ({ default: m.PrivacyPolicyModal }))
+);
+const AppArchitectureModal = lazy(() =>
+  import("./components/AppArchitectureModal").then((m) => ({ default: m.AppArchitectureModal }))
+);
+const OnboardingTour = lazy(() =>
+  import("./components/OnboardingTour").then((m) => ({ default: m.OnboardingTour }))
+);
+const AboutTab = lazy(() =>
+  import("./components/AboutTab").then((m) => ({ default: m.AboutTab }))
+);
+const LogsPopup = lazy(() =>
+  import("./components/LogsPopup").then((m) => ({ default: m.LogsPopup }))
+);
+const QrPopup = lazy(() =>
+  import("./components/QrPopup").then((m) => ({ default: m.QrPopup }))
+);
+const SpeedtestPopup = lazy(() =>
+  import("./components/SpeedtestPopup").then((m) => ({ default: m.SpeedtestPopup }))
+);
+const PremiumTab = lazy(() =>
+  import("./components/PremiumTab").then((m) => ({ default: m.PremiumTab }))
+);
+const PremiumBuyPopup = lazy(() =>
+  import("./components/PremiumTab").then((m) => ({ default: m.PremiumBuyPopup }))
+);
+const EditProfilePopup = lazy(() =>
+  import("./components/EditProfilePopup").then((m) => ({ default: m.EditProfilePopup }))
+);
+const RoutingRulesPopup = lazy(() =>
+  import("./components/RoutingRulesPopup").then((m) => ({ default: m.RoutingRulesPopup }))
+);
+const VpsAdminPopup = lazy(() =>
+  import("./components/VpsAdminPopup").then((m) => ({ default: m.VpsAdminPopup }))
+);
+const SettingsTab = lazy(() =>
+  import("./components/SettingsTab").then((m) => ({ default: m.SettingsTab }))
+);
 import {
   AppPersistentState,
   AppUpdateInfo,
@@ -124,12 +140,9 @@ import {
   formatHostPort,
   formatBytes,
   formatTelemetryDuration,
-  formatBpsToMbps,
-  formatTelemetryTime,
   getRandomInt,
   generateRandomAwg31Params,
   downloadTextFile,
-  parseIntOrFallback,
   parseRoutingListText,
 } from "./utils/formatters";
 import {
@@ -137,14 +150,12 @@ import {
   getProtocolMeta,
   getProtocolBadgeStyle,
   getProtocolPowerTheme,
-  getProtocolUriScheme,
   VPS_DEVICE_PROTOCOLS,
   VpsDeviceProtocolId,
   isProtocolAvailableInContainer,
   POPULAR_RU_ANDROID_PACKAGES,
 } from "./utils/protocols";
 import { ProtocolBadge } from "./components/ProtocolBadge";
-import { PremiumBuyPopup, PremiumTab } from "./components/PremiumTab";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<
@@ -351,28 +362,8 @@ export default function App() {
   const toggleBusyRef = useRef(false);
   const deferredMobileRoutingReloadRef = useRef(false);
 
-  // Window Opacity State (70% - 100%)
-  const [windowOpacity, setWindowOpacity] = useState<number>(() => {
-    try {
-      const saved =
-        localStorage.getItem("neuroveil_window_opacity") ||
-        localStorage.getItem("aegis_window_opacity");
-      if (!saved) return 100;
-      const parsed = Number.parseInt(saved, 10);
-      return Number.isFinite(parsed) ? Math.max(70, Math.min(100, parsed)) : 100;
-    } catch {
-      return 100;
-    }
-  });
-
-  const handleUpdateOpacity = (val: number) => {
-    const clamped = Math.max(70, Math.min(100, val));
-    setWindowOpacity(clamped);
-    try {
-      localStorage.setItem("neuroveil_window_opacity", String(clamped));
-    } catch {}
-    invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} }).catch(() => {});
-  };
+  const [confirmDeletePresetId, setConfirmDeletePresetId] = useState<string | null>(null);
+  const confirmDeletePresetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Visual Theme State
   const [systemPrefersLight, setSystemPrefersLight] = useState<boolean>(() => {
@@ -1226,7 +1217,6 @@ export default function App() {
       const uiPrefs = {
         theme: currentThemeId,
         language,
-        window_opacity: windowOpacity,
       };
       const savedPath = await invoke<string | null>("export_backup_file", {
         uiPrefs,
@@ -1327,16 +1317,6 @@ export default function App() {
             localStorage.setItem("neuroveil_lang", res.ui_prefs.language);
           } catch {}
         }
-        if (
-          typeof res.ui_prefs.window_opacity === "number" &&
-          Number.isFinite(res.ui_prefs.window_opacity)
-        ) {
-          const op = Math.max(70, Math.min(100, res.ui_prefs.window_opacity));
-          setWindowOpacity(op);
-          try {
-            localStorage.setItem("neuroveil_window_opacity", String(op));
-          } catch {}
-        }
         try {
           await invoke("emit_window_event", { event: "ui-prefs-updated", payload: {} });
         } catch {}
@@ -1410,7 +1390,6 @@ export default function App() {
       setSshKeyGenPassphrase("");
 
       setCurrentThemeId(THEMES[0].id);
-      setWindowOpacity(100);
       setLanguage("ru");
       try {
         localStorage.removeItem("neuroveil_theme");
@@ -2164,12 +2143,28 @@ export default function App() {
         isPolling = false;
       }
     };
-    const interval = setInterval(() => {
-      void pollStatusOnce();
-    }, 1000);
-    const handleVisibilityPoll = () => {
-      if (!document.hidden) {
+    let statusInterval: ReturnType<typeof setInterval> | null = null;
+    const startStatusPolling = () => {
+      if (statusInterval !== null || cancelled) return;
+      statusInterval = setInterval(() => {
         void pollStatusOnce();
+      }, 1000);
+    };
+    const stopStatusPolling = () => {
+      if (statusInterval !== null) {
+        clearInterval(statusInterval);
+        statusInterval = null;
+      }
+    };
+    if (!document.hidden) {
+      startStatusPolling();
+    }
+    const handleVisibilityPoll = () => {
+      if (document.hidden) {
+        stopStatusPolling();
+      } else {
+        void pollStatusOnce();
+        startStatusPolling();
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityPoll);
@@ -2180,15 +2175,6 @@ export default function App() {
         if (th) setCurrentThemeId(resolveThemeId(th));
         const lg = localStorage.getItem("neuroveil_lang") as Language | null;
         if (lg) setLanguage(lg);
-        const op =
-          localStorage.getItem("neuroveil_window_opacity") ||
-          localStorage.getItem("aegis_window_opacity");
-        if (op) {
-          const parsedOp = Number.parseInt(op, 10);
-          if (Number.isFinite(parsedOp)) {
-            setWindowOpacity(Math.max(70, Math.min(100, parsedOp)));
-          }
-        }
       } catch {}
     };
     window.addEventListener("storage", syncPrefsFromStorage);
@@ -2311,7 +2297,7 @@ export default function App() {
     return () => {
       cancelled = true;
       mountedRef.current = false;
-      clearInterval(interval);
+      stopStatusPolling();
       if (routingSavedBadgeTimerRef.current) {
         clearTimeout(routingSavedBadgeTimerRef.current);
         routingSavedBadgeTimerRef.current = null;
@@ -2323,6 +2309,10 @@ export default function App() {
       if (toastRemoveTimerRef.current) {
         clearTimeout(toastRemoveTimerRef.current);
         toastRemoveTimerRef.current = null;
+      }
+      if (confirmDeletePresetTimerRef.current) {
+        clearTimeout(confirmDeletePresetTimerRef.current);
+        confirmDeletePresetTimerRef.current = null;
       }
       window.removeEventListener("focus", refreshBatteryOptStatus);
       document.removeEventListener("visibilitychange", refreshBatteryOptStatus);
@@ -2345,7 +2335,7 @@ export default function App() {
     let cancelled = false;
     let busy = false;
     const fastTimer = setInterval(async () => {
-      if (cancelled || busy) return;
+      if (cancelled || busy || document.hidden) return;
       busy = true;
       try {
         const st = await invoke<VpnStatus>("get_vpn_status");
@@ -2407,12 +2397,6 @@ export default function App() {
   useEffect(() => {
     vpsLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [vpsLogs]);
-
-  useEffect(() => {
-    if (popupMode === "logs") {
-      coreLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }
-  }, [popupMode, status.logs.length]);
 
   useEffect(() => {
     if (popupParams.mode !== "qr") return;
@@ -2642,7 +2626,7 @@ export default function App() {
     if (popupParams.mode !== "speedtest" || speedTestSubTab !== "analytics") return;
     void loadTelemetryReport(false);
     const id = window.setInterval(() => {
-      void loadTelemetryReport(false);
+      if (!document.hidden) void loadTelemetryReport(false);
     }, 3000);
     return () => window.clearInterval(id);
   }, [popupParams.mode, speedTestSubTab]);
@@ -2721,14 +2705,18 @@ export default function App() {
     (premiumState.subscriptions || []).length > 0;
 
   useEffect(() => {
-    const tick = () => setClockNowSec(Math.floor(Date.now() / 1000));
-    const timer = window.setInterval(tick, 60_000);
-    window.addEventListener("focus", tick);
-    document.addEventListener("visibilitychange", tick);
+    const tickIfVisible = () => {
+      if (!document.hidden) {
+        setClockNowSec(Math.floor(Date.now() / 1000));
+      }
+    };
+    const timer = window.setInterval(tickIfVisible, 60_000);
+    window.addEventListener("focus", tickIfVisible);
+    document.addEventListener("visibilitychange", tickIfVisible);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener("focus", tick);
-      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("focus", tickIfVisible);
+      document.removeEventListener("visibilitychange", tickIfVisible);
     };
   }, []);
 
@@ -2751,7 +2739,7 @@ export default function App() {
     };
     void silentSync(0);
     const intervalId = window.setInterval(() => {
-      void silentSync(14 * 60 * 1000);
+      if (!document.hidden) void silentSync(14 * 60 * 1000);
     }, 15 * 60 * 1000);
     const onWake = () => {
       if (!document.hidden) void silentSync(5 * 60 * 1000);
@@ -4047,6 +4035,7 @@ export default function App() {
           qrPayload = `${basePart}${filtered ? `?${filtered}` : ""}${hashPart ? `#${hashPart}` : ""}`;
         }
       }
+      const { default: QRCode } = await import("qrcode");
       const dataUrl = await QRCode.toDataURL(qrPayload, {
         width: 280,
         margin: 2,
@@ -5731,6 +5720,81 @@ export default function App() {
     }
   };
 
+  const handleCopyPresetUri = async (preset: RoutingPreset) => {
+    try {
+      const uri = await invoke<string>("export_routing_preset_uri", {
+        presetId: preset.id,
+      });
+      await navigator.clipboard.writeText(uri);
+      showNotice("success", `Ссылка nvpreset:// для «${preset.name}» скопирована!`);
+    } catch (err: any) {
+      showNotice("error", `Ошибка копирования пресета: ${String(err)}`);
+    }
+  };
+
+  const handleExportPresetFile = async (preset: RoutingPreset) => {
+    try {
+      const savedPath = await invoke<string | null>("export_routing_preset_file", {
+        presetId: preset.id,
+      });
+      if (savedPath) {
+        showNotice("success", `Пресет «${preset.name}» сохранён в файл`);
+      }
+    } catch (err: any) {
+      showNotice("error", `Ошибка экспорта пресета: ${String(err)}`);
+    }
+  };
+
+  const handleImportPresetFile = async () => {
+    try {
+      const res = await invoke<{
+        preset: RoutingPreset;
+        presets: RoutingPreset[];
+        merged: boolean;
+        deduped_removed: number;
+      } | null>("import_routing_preset_file");
+      if (!res) return;
+      setRoutingPresets(res.presets);
+      const dedupSuffix =
+        res.deduped_removed > 0 ? `, удалено дублей: ${res.deduped_removed}` : "";
+      showNotice(
+        "success",
+        res.merged
+          ? `Пресет «${res.preset.name}» объединён с существующим${dedupSuffix}`
+          : `Пресет «${res.preset.name}» импортирован${dedupSuffix}`
+      );
+    } catch (err: any) {
+      showNotice("error", `Ошибка импорта пресета: ${String(err)}`);
+    }
+  };
+
+  const handleImportPresetFromClipboard = async () => {
+    try {
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (!clip) {
+        showNotice("error", "Буфер обмена пуст. Скопируйте ссылку nvpreset:// или JSON пресета.");
+        return;
+      }
+      const res = await invoke<{
+        preset: RoutingPreset;
+        presets: RoutingPreset[];
+        merged: boolean;
+        deduped_removed: number;
+      }>("import_routing_preset_text", { rawText: clip });
+      setRoutingPresets(res.presets);
+      const dedupSuffix =
+        res.deduped_removed > 0 ? `, удалено дублей: ${res.deduped_removed}` : "";
+      showNotice(
+        "success",
+        res.merged
+          ? `Пресет «${res.preset.name}» объединён из буфера${dedupSuffix}`
+          : `Пресет «${res.preset.name}» импортирован из буфера${dedupSuffix}`
+      );
+    } catch (err: any) {
+      showNotice("error", `Не удалось импортировать пресет из буфера: ${String(err)}`);
+    }
+  };
+
   const renderProtocolBadge = (protocol: string, version?: string | null) => (
     <ProtocolBadge protocol={protocol} version={version} lightTheme={isLightTheme} />
   );
@@ -5802,7 +5866,6 @@ export default function App() {
         data-window-inactive={!isMobilePlatform && !windowFocused ? "true" : undefined}
         style={{
           ...cssVarsStyle,
-          opacity: overlayMode ? 1 : windowOpacity / 100,
           borderColor: overlayMode ? undefined : "var(--color-accent-border)",
         }}
         className={
@@ -7312,2897 +7375,141 @@ export default function App() {
 
         {/* POPUP 4: ЖУРНАЛ ЯДРА SING-BOX */}
         {popupMode === "logs" && (
-          <div className="flex-1 flex flex-col overflow-hidden bg-[#0b101d]">
-            <div className="px-4 py-2.5 bg-[#111827] border-b border-slate-800 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2 text-xs text-slate-300">
-                <Terminal className="w-4 h-4 text-cyan-400" />
-                <span>
-                  Состояние ядра:{" "}
-                  <b className={status.connected ? "text-emerald-400" : "text-slate-300"}>
-                    {status.connected ? "Активно" : "Остановлено"}
-                  </b>{" "}
-                  {status.singbox_version ? `(${status.singbox_version})` : ""}
-                  <span className="ml-2 text-[11px] text-slate-400">
-                    • {status.logs.length} записей
-                  </span>
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportCoreLogs}
-                  className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 flex items-center gap-1 text-[11px] text-cyan-300 font-semibold transition cursor-pointer"
-                >
-                  <FileDown className="w-3.5 h-3.5" />
-                  Экспорт
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    invoke("clear_core_logs").catch(() => {});
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 hover:text-white transition cursor-pointer"
-                >
-                  Очистить
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 overflow-y-auto font-mono text-[11px] text-slate-300 bg-[#070a12] p-3.5 space-y-1 select-text custom-scrollbar">
-              {status.logs.length === 0 ? (
-                <div className="text-slate-600">Логи пусты...</div>
-              ) : (
-                status.logs.map((line, idx) => (
-                  <div key={idx} className="leading-relaxed break-all">
-                    {line}
-                  </div>
-                ))
-              )}
-              <div ref={coreLogEndRef} />
-            </div>
-            <div className="px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] flex justify-end shrink-0">
-              <button
-                type="button"
-                onClick={() => void closePopupWindow()}
-                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
-              >
-                Закрыть окно
-              </button>
-            </div>
-          </div>
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <LogsPopup
+              status={status}
+              coreLogEndRef={coreLogEndRef}
+              onExportCoreLogs={handleExportCoreLogs}
+              onClose={() => void closePopupWindow()}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
         {/* POPUP 4B: ТЕСТ СОЕДИНЕНИЯ, СКОРОСТЬ И ДИАГНОСТИКА */}
         {popupMode === "speedtest" && (
-          <div className="flex-1 flex flex-col overflow-hidden bg-[#0b101d]">
-            {/* Top Sub-Tab Switcher + Controls */}
-            <div className="px-4 py-2.5 bg-[#111827] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2.5 min-w-0">
-                {/* Segmented Tab Switcher */}
-                <div className="inline-flex p-0.5 rounded-xl bg-[#070a12] border border-slate-800 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setSpeedTestSubTab("test")}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition cursor-pointer ${
-                      speedTestSubTab === "test"
-                        ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-sm"
-                        : "text-slate-400 hover:text-slate-200 border border-transparent"
-                    }`}
-                  >
-                    <Gauge className="w-3.5 h-3.5" />
-                    Замер скорости
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSpeedTestSubTab("analytics");
-                      void loadTelemetryReport(true);
-                    }}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition cursor-pointer ${
-                      speedTestSubTab === "analytics"
-                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shadow-sm"
-                        : "text-slate-400 hover:text-slate-200 border border-transparent"
-                    }`}
-                  >
-                    <BarChart3 className="w-3.5 h-3.5" />
-                    Сравнение и история
-                    {telemetryReport?.active_session && (
-                      <span
-                        className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_6px_#34d399]"
-                        title="Идёт пассивный сбор данных"
-                      />
-                    )}
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      status.connected
-                        ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
-                        : "bg-slate-500"
-                    }`}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-white truncate flex items-center gap-1.5">
-                      <span className="truncate max-w-[160px]">
-                        {status.connected
-                          ? status.active_profile_name || "VPN подключён"
-                          : "VPN отключён"}
-                      </span>
-                      {status.connected && status.active_protocol && (
-                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-[9px] font-mono uppercase text-cyan-300 shrink-0">
-                          {status.active_protocol}
-                        </span>
-                      )}
-                    </div>
-                    {speedTestSubTab === "test" && status.connected && (
-                      <div className="flex items-center gap-1 mt-0.5">
-                        <button
-                          type="button"
-                          disabled={speedTestRunning}
-                          onClick={() => {
-                            setSpeedTestUseVpn(true);
-                            if (!speedTestRunning) void handleRunSpeedTest(true, true);
-                          }}
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold transition cursor-pointer ${
-                            speedTestUseVpn
-                              ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/40"
-                              : "text-slate-400 hover:text-slate-200 border border-transparent"
-                          }`}
-                        >
-                          Через VPN
-                        </button>
-                        <button
-                          type="button"
-                          disabled={speedTestRunning}
-                          onClick={() => {
-                            setSpeedTestUseVpn(false);
-                            if (!speedTestRunning) void handleRunSpeedTest(true, false);
-                          }}
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-semibold transition cursor-pointer ${
-                            !speedTestUseVpn
-                              ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                              : "text-slate-400 hover:text-slate-200 border border-transparent"
-                          }`}
-                        >
-                          Напрямую
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {speedTestSubTab === "test" ? (
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {speedTestRunning ? (
-                    <button
-                      type="button"
-                      onClick={handleStopSpeedTest}
-                      className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-xs font-bold text-rose-300 flex items-center gap-1.5 cursor-pointer transition"
-                    >
-                      <Square className="w-3.5 h-3.5 fill-current" />
-                      Остановить
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunSpeedTest(false)}
-                        className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-xs font-bold text-cyan-300 flex items-center gap-1.5 cursor-pointer transition shadow-sm"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                        Полный тест
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunSpeedTest(true)}
-                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
-                        title="Быстрый замер пинга, джиттера, IP и доступности сервисов (без нагрузки на трафик)"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        Пинг
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    disabled={!speedTestData}
-                    onClick={handleCopySpeedTestReport}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
-                    title="Скопировать отчёт в буфер обмена"
-                  >
-                    {speedTestCopied ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
-                  <button
-                    type="button"
-                    onClick={() => void handleTogglePassiveTelemetry()}
-                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition ${
-                      (telemetryReport?.enabled ?? true)
-                        ? "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300"
-                        : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-400"
-                    }`}
-                    title="Включить или приостановить автоматический фоновый сбор статистики по сессиям"
-                  >
-                    <Radio className="w-3.5 h-3.5" />
-                    Пассивный сбор: {(telemetryReport?.enabled ?? true) ? "ВКЛ" : "ВЫКЛ"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void loadTelemetryReport(true)}
-                    className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
-                    title="Обновить данные"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${telemetryLoading ? "animate-spin text-cyan-400" : ""}`} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExportTelemetry("csv")}
-                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-[11px] font-bold text-cyan-300 flex items-center gap-1 cursor-pointer transition"
-                    title="Сохранить сводку и историю в CSV-таблицу (открывается в Excel)"
-                  >
-                    <FileDown className="w-3.5 h-3.5" />
-                    CSV
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleExportTelemetry("json")}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
-                    title="Сохранить сырые данные аналитики в JSON"
-                  >
-                    <FileCode className="w-3.5 h-3.5" />
-                    JSON
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!telemetryReport || telemetryReport.summaries.length === 0}
-                    onClick={() => void handleCopyTelemetryComparison()}
-                    className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
-                    title="Скопировать сравнительную сводку протоколов"
-                  >
-                    {telemetryCopied ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleClearTelemetry()}
-                    className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition ${
-                      telemetryClearConfirm
-                        ? "bg-rose-500/25 border-rose-500/50 text-rose-200"
-                        : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-rose-300"
-                    }`}
-                    title="Очистить накопленную историю телеметрии и тестов"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    {telemetryClearConfirm ? "Точно?" : ""}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Body */}
-            {speedTestSubTab === "test" ? (
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-3 custom-scrollbar">
-                {/* Progress Indicator */}
-                {(speedTestRunning || (speedTestData && speedTestData.progress_pct > 0 && speedTestData.phase !== "idle")) && (
-                  <div className="p-2.5 rounded-xl bg-[#070a12] border border-slate-800/80 space-y-1.5">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-slate-200 flex items-center gap-1.5">
-                        {speedTestRunning && <RefreshCw className="w-3 h-3 animate-spin text-cyan-400" />}
-                        {speedTestData?.phase === "ping"
-                          ? "Замер пинга, джиттера и потерь пакетов..."
-                          : speedTestData?.phase === "download"
-                          ? "Тест скорости скачивания (Download)..."
-                          : speedTestData?.phase === "upload"
-                          ? "Тест скорости отдачи (Upload)..."
-                          : speedTestData?.phase === "diagnostics"
-                          ? "Проверка IP, геолокации, IPv6 и сервисов..."
-                          : speedTestData?.phase === "cancelled"
-                          ? "Тест остановлен пользователем"
-                          : "Тест завершён"}
-                      </span>
-                      <span className="font-mono text-cyan-300 font-bold">
-                        {speedTestData?.progress_pct ?? 0}%
-                        {speedTestData?.elapsed_ms ? ` · ${(speedTestData.elapsed_ms / 1000).toFixed(1)}с` : ""}
-                      </span>
-                    </div>
-                    <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                      <div
-                        className="h-full rounded-full bg-cyan-500 transition-all duration-200"
-                        style={{ width: `${speedTestData?.progress_pct ?? 0}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {speedTestError && (
-                  <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300 flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span>{speedTestError}</span>
-                  </div>
-                )}
-
-                {/* Primary 3 Cards: Download, Upload, Ping/Jitter */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {/* DOWNLOAD CARD */}
-                  <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800 flex flex-col justify-between space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                        <Download className="w-3.5 h-3.5 text-emerald-400" />
-                        Скачивание
-                      </span>
-                      {speedTestData && speedTestData.download_bytes > 0 && (
-                        <span className="text-[10px] font-mono text-slate-400">
-                          {(speedTestData.download_bytes / (1024 * 1024)).toFixed(1)} МБ
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-2xl font-extrabold font-mono text-white">
-                        {speedTestData?.phase === "download"
-                          ? (speedTestData.download_current_mbps ?? 0).toFixed(1)
-                          : speedTestData?.download_avg_mbps != null
-                          ? speedTestData.download_avg_mbps.toFixed(1)
-                          : "—"}
-                      </span>
-                      <span className="text-[10px] font-semibold text-slate-400">Мбит/с</span>
-                    </div>
-                    {/* Sparkline */}
-                    <div className="h-7 flex items-end gap-0.5 px-0.5 rounded bg-[#070a12]/70 p-1">
-                      {(() => {
-                        const samples = speedTestData?.download_samples_mbps || [];
-                        if (samples.length === 0) {
-                          return <span className="text-[9px] text-slate-500 m-auto">Нажмите «Полный тест»</span>;
-                        }
-                        const peak = Math.max(...samples, 1);
-                        return samples.slice(-20).map((v, i) => (
-                          <div
-                            key={i}
-                            className="flex-1 rounded-t bg-emerald-400/80 transition-all"
-                            style={{ height: `${Math.max(12, Math.round((v / peak) * 100))}%` }}
-                            title={`${v.toFixed(1)} Мбит/с`}
-                          />
-                        ));
-                      })()}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-800/80 text-[10px]">
-                      <div>
-                        <span className="text-slate-400">Мин: </span>
-                        <span className="font-mono font-bold text-slate-200">
-                          {speedTestData?.download_min_mbps != null
-                            ? `${speedTestData.download_min_mbps.toFixed(1)}`
-                            : "—"}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-slate-400">Макс: </span>
-                        <span className="font-mono font-bold text-emerald-300">
-                          {speedTestData?.download_max_mbps != null
-                            ? `${speedTestData.download_max_mbps.toFixed(1)}`
-                            : "—"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* UPLOAD CARD */}
-                  <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800 flex flex-col justify-between space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                        <Upload className="w-3.5 h-3.5 text-cyan-400" />
-                        Отдача
-                      </span>
-                      {speedTestData && speedTestData.upload_bytes > 0 && (
-                        <span className="text-[10px] font-mono text-slate-400">
-                          {(speedTestData.upload_bytes / (1024 * 1024)).toFixed(1)} МБ
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-2xl font-extrabold font-mono text-white">
-                        {speedTestData?.phase === "upload"
-                          ? (speedTestData.upload_current_mbps ?? 0).toFixed(1)
-                          : speedTestData?.upload_avg_mbps != null
-                          ? speedTestData.upload_avg_mbps.toFixed(1)
-                          : "—"}
-                      </span>
-                      <span className="text-[10px] font-semibold text-slate-400">Мбит/с</span>
-                    </div>
-                    {/* Sparkline */}
-                    <div className="h-7 flex items-end gap-0.5 px-0.5 rounded bg-[#070a12]/70 p-1">
-                      {(() => {
-                        const samples = speedTestData?.upload_samples_mbps || [];
-                        if (samples.length === 0) {
-                          return <span className="text-[9px] text-slate-500 m-auto">Ожидание теста</span>;
-                        }
-                        const peak = Math.max(...samples, 1);
-                        return samples.slice(-20).map((v, i) => (
-                          <div
-                            key={i}
-                            className="flex-1 rounded-t bg-cyan-400/80 transition-all"
-                            style={{ height: `${Math.max(12, Math.round((v / peak) * 100))}%` }}
-                            title={`${v.toFixed(1)} Мбит/с`}
-                          />
-                        ));
-                      })()}
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-800/80 text-[10px]">
-                      <div>
-                        <span className="text-slate-400">Мин: </span>
-                        <span className="font-mono font-bold text-slate-200">
-                          {speedTestData?.upload_min_mbps != null
-                            ? `${speedTestData.upload_min_mbps.toFixed(1)}`
-                            : "—"}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-slate-400">Макс: </span>
-                        <span className="font-mono font-bold text-cyan-300">
-                          {speedTestData?.upload_max_mbps != null
-                            ? `${speedTestData.upload_max_mbps.toFixed(1)}`
-                            : "—"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* PING, JITTER & LOSS CARD */}
-                  <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800 flex flex-col justify-between space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                        <Activity className="w-3.5 h-3.5 text-amber-400" />
-                        Пинг
-                      </span>
-                      {speedTestData?.packet_loss_pct != null && (
-                        <span
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                            speedTestData.packet_loss_pct === 0
-                              ? "bg-emerald-500/15 text-emerald-300"
-                              : "bg-rose-500/20 text-rose-300"
-                          }`}
-                        >
-                          Потери {speedTestData.packet_loss_pct}%
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-baseline gap-1.5">
-                      <span className="text-2xl font-extrabold font-mono text-white">
-                        {speedTestData?.ping_avg_ms != null
-                          ? Math.round(speedTestData.ping_avg_ms)
-                          : "—"}
-                      </span>
-                      <span className="text-[10px] font-semibold text-slate-400">мс (сред)</span>
-                    </div>
-                    {/* Ping Probes Bar Chart */}
-                    <div className="h-7 flex items-end gap-1 rounded bg-[#070a12]/70 p-1">
-                      {(() => {
-                        const samples = speedTestData?.ping_samples_ms || [];
-                        if (samples.length === 0) {
-                          return <span className="text-[9px] text-slate-500 m-auto">10 замеров RTT</span>;
-                        }
-                        const peak = Math.max(...samples, 20);
-                        return samples.map((v, i) => (
-                          <div
-                            key={i}
-                            className={`flex-1 rounded-t transition-all ${
-                              v < 80
-                                ? "bg-emerald-400/80"
-                                : v < 180
-                                ? "bg-amber-400/80"
-                                : "bg-rose-400/80"
-                            }`}
-                            style={{ height: `${Math.max(16, Math.round((v / peak) * 100))}%` }}
-                            title={`#${i + 1}: ${v.toFixed(1)} мс`}
-                          />
-                        ));
-                      })()}
-                    </div>
-                    <div className="grid grid-cols-3 gap-1 pt-1 border-t border-slate-800/80 text-[10px]">
-                      <div>
-                        <span className="text-slate-400">Мин: </span>
-                        <span className="font-mono font-bold text-emerald-300">
-                          {speedTestData?.ping_min_ms != null ? `${Math.round(speedTestData.ping_min_ms)}` : "—"}
-                        </span>
-                      </div>
-                      <div className="text-center">
-                        <span className="text-slate-400">Макс: </span>
-                        <span className="font-mono font-bold text-amber-300">
-                          {speedTestData?.ping_max_ms != null ? `${Math.round(speedTestData.ping_max_ms)}` : "—"}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-slate-400">Джит: </span>
-                        <span className="font-mono font-bold text-slate-200">
-                          {speedTestData?.jitter_ms != null ? `${speedTestData.jitter_ms.toFixed(1)}` : "—"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Useful Diagnostics Grid */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {/* External IP, Geo, VPS RTT, IPv6 Leak Check */}
-                  <div className="p-3.5 rounded-2xl bg-[#111827] border border-slate-800 space-y-2.5">
-                    <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-                      <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                        <MapPin className="w-3.5 h-3.5 text-cyan-400" />
-                        Внешний IP, Маршрут и Утечки
-                      </h4>
-                      {speedTestData?.colo && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-mono font-bold">
-                          CF {speedTestData.colo}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5 text-[11px]">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-400">Внешний IP:</span>
-                        <span className="font-mono font-bold text-white select-text">
-                          {speedTestData?.external_ip || "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-400">Локация:</span>
-                        <span className="font-semibold text-slate-200 text-right truncate">
-                          {speedTestData?.country
-                            ? `${speedTestData.country}${speedTestData.city ? `, ${speedTestData.city}` : ""}`
-                            : "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-400">Провайдер / ASN:</span>
-                        <span className="font-medium text-slate-300 text-right truncate max-w-[200px]" title={speedTestData?.isp || ""}>
-                          {speedTestData?.isp || "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-400">Пинг до узла VPS:</span>
-                        <span className="font-mono font-bold text-cyan-300">
-                          {speedTestData?.vps_rtt_ms != null ? `${speedTestData.vps_rtt_ms} мс` : "—"}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-400">Проверка утечки IPv6:</span>
-                        {speedTestData?.ipv6_reachable == null ? (
-                          <span className="text-slate-400 font-mono">—</span>
-                        ) : speedTestData.ipv6_reachable ? (
-                          <span className="text-amber-300 font-semibold">Обнаружен IPv6</span>
-                        ) : (
-                          <span className="text-emerald-300 font-semibold flex items-center gap-1">
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            Защищён (нет утечки)
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-400">Маршрут теста:</span>
-                        <span className="font-semibold text-slate-200">
-                          {speedTestData?.route_used === "vpn_tunnel"
-                            ? "Через VPN-туннель (SOCKS)"
-                            : speedTestData?.route_used === "system_tun"
-                            ? "Через системный TUN"
-                            : "Прямой канал (без VPN)"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Popular Services Latency Matrix */}
-                  <div className="p-3.5 rounded-2xl bg-[#111827] border border-slate-800 space-y-2.5">
-                    <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-                      <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                        <Globe className="w-3.5 h-3.5 text-cyan-400" />
-                        Доступность сервисов и задержка
-                      </h4>
-                      <span className="text-[10px] text-slate-400">HTTPS RTT</span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2">
-                      {(!speedTestData || speedTestData.services.length === 0) ? (
-                        ["Cloudflare", "YouTube", "Google", "GitHub", "Discord", "Telegram"].map((name) => (
-                          <div
-                            key={name}
-                            className="px-2.5 py-2 rounded-xl bg-[#070a12]/70 border border-slate-800/70 flex items-center justify-between text-[11px]"
-                          >
-                            <span className="text-slate-300 font-medium">{name}</span>
-                            <span className="font-mono text-slate-500">—</span>
-                          </div>
-                        ))
-                      ) : (
-                        speedTestData.services.map((svc) => (
-                          <div
-                            key={svc.name}
-                            className="px-2.5 py-2 rounded-xl bg-[#070a12]/80 border border-slate-800/80 flex items-center justify-between text-[11px]"
-                            title={svc.error || `${svc.host}:${svc.port}`}
-                          >
-                            <span className="text-slate-200 font-semibold flex items-center gap-1.5 truncate">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${
-                                  svc.reachable
-                                    ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
-                                    : "bg-rose-400 shadow-[0_0_6px_#f87171]"
-                                }`}
-                              />
-                              <span className="truncate">{svc.name}</span>
-                            </span>
-                            <span
-                              className={`font-mono font-bold shrink-0 ml-1 ${
-                                !svc.reachable
-                                  ? "text-rose-400"
-                                  : (svc.latency_ms ?? 0) < 100
-                                  ? "text-emerald-300"
-                                  : (svc.latency_ms ?? 0) < 220
-                                  ? "text-amber-300"
-                                  : "text-rose-300"
-                              }`}
-                            >
-                              {svc.reachable ? `${svc.latency_ms ?? 0} мс` : "Сбой"}
-                            </span>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-3 custom-scrollbar">
-                {telemetryExportMsg && (
-                  <div className="px-3 py-2 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-[11px] text-cyan-200 flex items-center justify-between gap-2">
-                    <span className="truncate">{telemetryExportMsg}</span>
-                    <button
-                      type="button"
-                      onClick={() => setTelemetryExportMsg(null)}
-                      className="text-cyan-300 hover:text-white cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Active Session Banner */}
-                {telemetryReport?.active_session ? (
-                  <div className="p-3 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-cyan-500/10 to-slate-900 border border-emerald-500/35 flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_8px_#34d399]" />
-                        <span className="text-xs font-bold text-white truncate">
-                          Активная сессия: {telemetryReport.active_session.profile_name}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-[9px] font-mono uppercase text-cyan-300">
-                          {telemetryReport.active_session.protocol}
-                          {telemetryReport.active_session.mimic_mode
-                            ? ` · ${telemetryReport.active_session.mimic_mode}`
-                            : ""}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-300 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono">
-                        <span>
-                          Онлайн: {formatTelemetryDuration(telemetryReport.active_session.duration_secs)}
-                        </span>
-                        <span>
-                          HS:{" "}
-                          {telemetryReport.active_session.handshake_ms != null
-                            ? `${telemetryReport.active_session.handshake_ms} мс`
-                            : "—"}
-                        </span>
-                        <span>
-                          Трафик: ↓{formatBytes(telemetryReport.active_session.down_bytes)} / ↑
-                          {formatBytes(telemetryReport.active_session.up_bytes)}
-                        </span>
-                        {telemetryReport.active_session.enigma_handshakes != null && (
-                          <span className="text-amber-300">
-                            Enigma HS: {telemetryReport.active_session.enigma_handshakes} · Decoys:{" "}
-                            {telemetryReport.active_session.enigma_decoys ?? 0}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-3 text-[11px] font-mono shrink-0">
-                      <div className="px-2.5 py-1.5 rounded-xl bg-[#070a12]/80 border border-slate-800 text-right">
-                        <div className="text-[9px] text-slate-400 uppercase">Пик ↓ / ↑</div>
-                        <div className="font-bold text-emerald-300">
-                          {formatBpsToMbps(telemetryReport.active_session.peak_down_bps)} /{" "}
-                          {formatBpsToMbps(telemetryReport.active_session.peak_up_bps)} Мбит/с
-                        </div>
-                      </div>
-                      <div className="px-2.5 py-1.5 rounded-xl bg-[#070a12]/80 border border-slate-800 text-right">
-                        <div className="text-[9px] text-slate-400 uppercase">Пассивный пинг</div>
-                        <div className="font-bold text-cyan-300">
-                          {telemetryReport.active_session.ping_avg_ms != null
-                            ? `${Math.round(telemetryReport.active_session.ping_avg_ms)} мс`
-                            : "…"}{" "}
-                          <span className="text-[9px] text-slate-400 font-normal">
-                            ({telemetryReport.active_session.probes_ok} ок /{" "}
-                            {telemetryReport.active_session.probes_fail} сбой)
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="px-3 py-2 rounded-xl bg-[#111827] border border-slate-800 text-[11px] text-slate-400 flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2">
-                      <Clock className="w-3.5 h-3.5 text-slate-500" />
-                      {(telemetryReport?.enabled ?? true)
-                        ? "Пассивный сбор включён — подключитесь к любому протоколу, статистика начнёт записываться автоматически (пинг ~100 байт каждые 20 с)."
-                        : "Пассивный сбор приостановлен — включите его кнопкой выше для фонового накопления статистики."}
-                    </span>
-                  </div>
-                )}
-
-                {/* 1. Protocol Comparison Summary Table */}
-                <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800 space-y-2.5">
-                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-                    <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <BarChart3 className="w-3.5 h-3.5 text-cyan-400" />
-                      Сводное сравнение протоколов
-                    </h4>
-                    <span className="text-[10px] text-slate-400">
-                      Протоколов: {telemetryReport?.summaries.length ?? 0}
-                    </span>
-                  </div>
-
-                  {!telemetryReport || telemetryReport.summaries.length === 0 ? (
-                    <div className="py-5 text-center text-xs text-slate-500">
-                      Пока нет накопленных данных. Поработайте через VPN несколько минут или запустите тест скорости.
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto custom-scrollbar">
-                      <table className="w-full text-left border-collapse text-[11px]">
-                        <thead>
-                          <tr className="border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-400">
-                            <th className="py-1.5 pr-2 font-semibold">Протокол</th>
-                            <th className="py-1.5 px-2 font-semibold">Сессии / Время</th>
-                            <th className="py-1.5 px-2 font-semibold">Рукопожатие</th>
-                            <th className="py-1.5 px-2 font-semibold">В работе ↓ / ↑ (Пик)</th>
-                            <th className="py-1.5 px-2 font-semibold">Пинг / P95 / Джит</th>
-                            <th className="py-1.5 px-2 font-semibold">Потери / Завис.</th>
-                            <th className="py-1.5 pl-2 font-semibold text-right">Speedtest ↓ / ↑</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/60 font-mono">
-                          {telemetryReport.summaries.map((s) => (
-                            <tr key={s.protocol} className="hover:bg-slate-800/30 transition">
-                              <td className="py-2 pr-2 font-sans font-bold text-white uppercase">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] border ${
-                                    s.protocol === "veil"
-                                      ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
-                                      : s.protocol === "obscure"
-                                      ? "bg-purple-500/15 border-purple-400/50 text-purple-300"
-                                      : isHydraProtocol(s.protocol)
-                                      ? "bg-sky-500/15 border-sky-400/45 text-sky-300"
-                                      : s.protocol === "vless"
-                                      ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
-                                      : s.protocol === "amneziawg"
-                                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-                                      : "bg-slate-800 border-slate-700 text-slate-200"
-                                  }`}
-                                >
-                                  {s.protocol}
-                                </span>
-                              </td>
-                              <td className="py-2 px-2 text-slate-200">
-                                <div>{s.sessions_count} шт</div>
-                                <div className="text-[10px] text-slate-400">
-                                  {formatTelemetryDuration(s.total_duration_secs)}
-                                </div>
-                              </td>
-                              <td className="py-2 px-2">
-                                <div className="text-emerald-300">
-                                  {s.handshake_success_pct != null
-                                    ? `${s.handshake_success_pct.toFixed(0)}%`
-                                    : "—"}
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  {s.avg_handshake_ms != null ? `${s.avg_handshake_ms} мс` : "—"}
-                                </div>
-                              </td>
-                              <td className="py-2 px-2">
-                                <div className="text-white font-semibold">
-                                  {s.avg_active_down_mbps != null
-                                    ? s.avg_active_down_mbps.toFixed(1)
-                                    : "—"}{" "}
-                                  /{" "}
-                                  {s.avg_active_up_mbps != null
-                                    ? s.avg_active_up_mbps.toFixed(1)
-                                    : "—"}{" "}
-                                  <span className="text-[9px] text-slate-400 font-normal">Мбит</span>
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  Пик{" "}
-                                  {s.peak_down_mbps != null ? s.peak_down_mbps.toFixed(1) : "—"} /{" "}
-                                  {s.peak_up_mbps != null ? s.peak_up_mbps.toFixed(1) : "—"}
-                                </div>
-                              </td>
-                              <td className="py-2 px-2">
-                                <div className="text-cyan-300">
-                                  {s.avg_ping_ms != null ? `${Math.round(s.avg_ping_ms)} мс` : "—"}
-                                  {s.p95_ping_ms != null && (
-                                    <span className="text-[10px] text-slate-400">
-                                      {" "}
-                                      (P95 {s.p95_ping_ms})
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  джит{" "}
-                                  {s.avg_jitter_ms != null
-                                    ? `${s.avg_jitter_ms.toFixed(1)} мс`
-                                    : "—"}
-                                </div>
-                              </td>
-                              <td className="py-2 px-2">
-                                <div
-                                  className={
-                                    (s.packet_loss_pct ?? 0) > 2
-                                      ? "text-rose-300"
-                                      : "text-emerald-300"
-                                  }
-                                >
-                                  {s.packet_loss_pct != null
-                                    ? `${s.packet_loss_pct.toFixed(1)}%`
-                                    : "—"}
-                                </div>
-                                <div
-                                  className={`text-[10px] ${
-                                    s.stalls_total > 0 ? "text-amber-300" : "text-slate-400"
-                                  }`}
-                                >
-                                  завис: {s.stalls_total}
-                                </div>
-                              </td>
-                              <td className="py-2 pl-2 text-right">
-                                <div className="text-emerald-300 font-semibold">
-                                  {s.speedtest_avg_down_mbps != null
-                                    ? `${s.speedtest_avg_down_mbps.toFixed(1)}`
-                                    : "—"}{" "}
-                                  /{" "}
-                                  {s.speedtest_avg_up_mbps != null
-                                    ? `${s.speedtest_avg_up_mbps.toFixed(1)}`
-                                    : "—"}
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  замеров: {s.speedtest_count}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-
-                {/* 2. Session History (Passive Tracking) */}
-                <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800 space-y-2.5">
-                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-                    <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Activity className="w-3.5 h-3.5 text-emerald-400" />
-                      История сессий (пассивный сбор)
-                    </h4>
-                    <span className="text-[10px] text-slate-400">
-                      Записей: {telemetryReport?.sessions.length ?? 0}
-                    </span>
-                  </div>
-
-                  {(() => {
-                    const active = telemetryReport?.active_session;
-                    const stored = (telemetryReport?.sessions || []).filter(
-                      (s) => !active || s.id !== active.id
-                    );
-                    const allSessions = active ? [active, ...stored] : stored;
-                    if (allSessions.length === 0) {
-                      return (
-                        <div className="py-4 text-center text-xs text-slate-500">
-                          Завершённых или активных сессий пока нет.
-                        </div>
-                      );
-                    }
-                    return (
-                      <div className="space-y-1.5 max-h-56 overflow-y-auto custom-scrollbar pr-1">
-                        {allSessions.slice(0, 40).map((sess) => (
-                          <div
-                            key={sess.id}
-                            className="p-2.5 rounded-xl bg-[#070a12]/80 border border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                {sess.disconnect_reason === "active" && (
-                                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                                )}
-                                <span className="font-bold text-white truncate max-w-[180px]">
-                                  {sess.profile_name}
-                                </span>
-                                <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9px] font-mono uppercase text-cyan-300">
-                                  {sess.protocol}
-                                  {sess.mimic_mode ? ` · ${sess.mimic_mode}` : ""}
-                                </span>
-                                <span className="text-[10px] text-slate-400 font-mono">
-                                  {formatTelemetryTime(sess.started_at)}
-                                </span>
-                              </div>
-                              <div className="text-[10px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                                <span>Длит: {formatTelemetryDuration(sess.duration_secs)}</span>
-                                <span>
-                                  HS: {sess.handshake_ok ? "ОК" : "Сбой"}
-                                  {sess.handshake_ms != null ? ` (${sess.handshake_ms} мс)` : ""}
-                                </span>
-                                <span>
-                                  Трафик: ↓{formatBytes(sess.down_bytes)} / ↑
-                                  {formatBytes(sess.up_bytes)}
-                                </span>
-                                {sess.enigma_handshakes != null && (
-                                  <span className="text-amber-300/90">
-                                    Enigma HS:{sess.enigma_handshakes} Dec:{sess.enigma_decoys ?? 0}
-                                  </span>
-                                )}
-                                <span className="text-slate-500">[{sess.disconnect_reason}]</span>
-                              </div>
-                            </div>
-                            <div className="text-right font-mono text-[10px] shrink-0 space-y-0.5">
-                              <div className="text-emerald-300 font-semibold">
-                                Актив ↓{formatBpsToMbps(sess.avg_active_down_bps)} / ↑
-                                {formatBpsToMbps(sess.avg_active_up_bps)} Мбит
-                                <span className="text-slate-400 font-normal">
-                                  {" "}
-                                  (пик {formatBpsToMbps(sess.peak_down_bps)})
-                                </span>
-                              </div>
-                              <div className="text-slate-300">
-                                Пинг{" "}
-                                {sess.ping_avg_ms != null
-                                  ? `${Math.round(sess.ping_avg_ms)} мс (${
-                                      sess.ping_min_ms ?? "—"
-                                    }–${sess.ping_max_ms ?? "—"})`
-                                  : "—"}{" "}
-                                · пробы {sess.probes_ok}/{sess.probes_ok + sess.probes_fail}
-                                {sess.stalls_count > 0 && (
-                                  <span className="text-amber-300">
-                                    {" "}
-                                    · завис:{sess.stalls_count}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  })()}
-                </div>
-
-                {/* 3. Manual Speedtest History */}
-                <div className="p-3 rounded-2xl bg-[#111827] border border-slate-800 space-y-2.5">
-                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-                    <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Zap className="w-3.5 h-3.5 text-amber-400" />
-                      История замеров Speedtest
-                    </h4>
-                    <span className="text-[10px] text-slate-400">
-                      Замеров: {telemetryReport?.speedtests.length ?? 0}
-                    </span>
-                  </div>
-
-                  {!telemetryReport || telemetryReport.speedtests.length === 0 ? (
-                    <div className="py-4 text-center text-xs text-slate-500">
-                      Запустите «Полный тест» или «Пинг» во вкладке «Замер скорости», и результат сохранится сюда автоматически.
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5 max-h-52 overflow-y-auto custom-scrollbar pr-1">
-                      {telemetryReport.speedtests.slice(0, 40).map((st) => (
-                        <div
-                          key={st.id}
-                          className="p-2.5 rounded-xl bg-[#070a12]/80 border border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-bold text-white truncate max-w-[180px]">
-                                {st.profile_name}
-                              </span>
-                              <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9px] font-mono uppercase text-cyan-300">
-                                {st.protocol}
-                              </span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
-                                  st.quick_only
-                                    ? "bg-slate-800 text-slate-300"
-                                    : "bg-cyan-500/15 text-cyan-300"
-                                }`}
-                              >
-                                {st.quick_only ? "Пинг" : "Полный тест"}
-                              </span>
-                              <span className="text-[10px] text-slate-400 font-mono">
-                                {formatTelemetryTime(st.timestamp)}
-                              </span>
-                            </div>
-                            <div className="text-[10px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5">
-                              <span>
-                                Маршрут:{" "}
-                                {st.route_used === "vpn_tunnel"
-                                  ? "VPN SOCKS"
-                                  : st.route_used === "system_tun"
-                                  ? "VPN TUN"
-                                  : "Напрямую"}
-                              </span>
-                              {st.colo && <span>CF {st.colo}</span>}
-                              {st.vps_rtt_ms != null && <span>VPS {st.vps_rtt_ms} мс</span>}
-                            </div>
-                          </div>
-                          <div className="text-right font-mono text-[10px] shrink-0 space-y-0.5">
-                            <div className="text-emerald-300 font-bold">
-                              {st.download_avg_mbps != null
-                                ? `↓ ${st.download_avg_mbps.toFixed(1)} (макс ${
-                                    st.download_max_mbps?.toFixed(1) ?? "—"
-                                  })`
-                                : "↓ —"}{" "}
-                              ·{" "}
-                              {st.upload_avg_mbps != null
-                                ? `↑ ${st.upload_avg_mbps.toFixed(1)} Мбит`
-                                : "↑ —"}
-                            </div>
-                            <div className="text-slate-300">
-                              Пинг{" "}
-                              {st.ping_avg_ms != null ? `${Math.round(st.ping_avg_ms)} мс` : "—"}{" "}
-                              | Джит{" "}
-                              {st.jitter_ms != null ? `${st.jitter_ms.toFixed(1)} мс` : "—"} |
-                              Потери {st.packet_loss_pct != null ? `${st.packet_loss_pct}%` : "—"}
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Footer */}
-            <div className="px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] flex items-center justify-between shrink-0">
-              <span className="text-[10px] text-slate-400">
-                {speedTestSubTab === "test"
-                  ? "Потоковый тест через Cloudflare CDN с замером мин/сред/макс в реальном времени"
-                  : "Пассивная телеметрия хранится локально на ПК (до 200 сессий и 200 замеров)"}
-              </span>
-              <button
-                type="button"
-                onClick={() => void closePopupWindow()}
-                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
-              >
-                Закрыть окно
-              </button>
-            </div>
-          </div>
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <SpeedtestPopup
+              status={status}
+              speedTestRunning={speedTestRunning}
+              speedTestUseVpn={speedTestUseVpn}
+              speedTestData={speedTestData}
+              speedTestError={speedTestError}
+              speedTestCopied={speedTestCopied}
+              speedTestSubTab={speedTestSubTab}
+              telemetryReport={telemetryReport}
+              telemetryLoading={telemetryLoading}
+              telemetryCopied={telemetryCopied}
+              telemetryExportMsg={telemetryExportMsg}
+              telemetryClearConfirm={telemetryClearConfirm}
+              setSpeedTestSubTab={setSpeedTestSubTab}
+              setSpeedTestUseVpn={setSpeedTestUseVpn}
+              setTelemetryExportMsg={setTelemetryExportMsg}
+              handleRunSpeedTest={handleRunSpeedTest}
+              handleStopSpeedTest={handleStopSpeedTest}
+              handleCopySpeedTestReport={handleCopySpeedTestReport}
+              loadTelemetryReport={loadTelemetryReport}
+              handleTogglePassiveTelemetry={handleTogglePassiveTelemetry}
+              handleClearTelemetry={handleClearTelemetry}
+              handleExportTelemetry={handleExportTelemetry}
+              handleCopyTelemetryComparison={handleCopyTelemetryComparison}
+              closePopupWindow={() => closePopupWindow()}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
         {/* POPUP 5: QR-КОД И ПОДКЛЮЧЕНИЕ СМАРТФОНА */}
         {popupMode === "qr" && (
-          <div className="flex-1 flex flex-col overflow-hidden">
-            {!qrModalProfile ? (
-              <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
-                Загрузка QR-кода конфигурации...
-              </div>
-            ) : (
-              <div className="flex-1 overflow-y-auto p-4 space-y-3.5 custom-scrollbar">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                  <div>
-                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                      <Smartphone className="w-4 h-4 text-cyan-400 shrink-0" />
-                      <span>Подключение смартфона: {qrModalProfile.name}</span>
-                    </h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      Сервер: {formatHostPort(qrModalProfile.server, qrModalProfile.port)} (
-                      {getProtocolMeta(qrModalProfile.protocol, qrModalProfile.awg_version).label})
-                    </p>
-                  </div>
-                </div>
-
-                {profiles.some(
-                  (p) =>
-                    p.server === qrModalProfile.server &&
-                    p.protocol !== qrModalProfile.protocol
-                ) && (
-                  <div className="flex flex-wrap items-center justify-between p-2.5 rounded-xl bg-[#0b101d] border border-purple-500/30 gap-2">
-                    <span className="text-xs text-slate-300">
-                      Другие протоколы для этого сервера:
-                    </span>
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {profiles
-                        .filter(
-                          (p) =>
-                            p.server === qrModalProfile.server &&
-                            p.protocol !== qrModalProfile.protocol
-                        )
-                        .map((alt) => (
-                          <button
-                            key={alt.id}
-                            type="button"
-                            onClick={() => loadQrForProfile(alt)}
-                            className="px-2.5 py-1 rounded-lg bg-purple-600/30 hover:bg-purple-600/50 border border-purple-500/40 text-xs font-semibold text-purple-200 cursor-pointer"
-                          >
-                            {getProtocolMeta(alt.protocol, alt.awg_version).label}
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-col items-center justify-center py-1">
-                  <div className="p-3 bg-white rounded-2xl shadow-xl">
-                    <img
-                      src={qrDataUrl}
-                      alt="VPN QR Code"
-                      className="w-48 h-48 block"
-                    />
-                  </div>
-                </div>
-
-                <div
-                  className={`grid ${
-                    qrModalProfile.protocol === "amneziawg" ||
-                    qrModalProfile.protocol === "awg2" ||
-                    qrModalProfile.protocol === "wireguard" ||
-                    isEnigmaKeybookProtocol(qrModalProfile.protocol)
-                      ? "grid-cols-3"
-                      : "grid-cols-2"
-                  } gap-2`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleCopyUri(qrModalProfile)}
-                    className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Copy className="w-4 h-4 shrink-0" />
-                    <span className="truncate">
-                      Ссылка {getProtocolUriScheme(qrModalProfile.protocol)}
-                    </span>
-                  </button>
-                  {(qrModalProfile.protocol === "amneziawg" ||
-                    qrModalProfile.protocol === "awg2" ||
-                    qrModalProfile.protocol === "wireguard") && (
-                    <button
-                      type="button"
-                      onClick={() => handleDownloadAwgConf(qrModalProfile)}
-                      className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white"
-                    >
-                      <FileDown className="w-4 h-4 shrink-0" />
-                      <span className="truncate">
-                        {qrModalProfile.protocol === "wireguard" ? ".conf (WireGuard)" : ".conf (Amnezia)"}
-                      </span>
-                    </button>
-                  )}
-                  {isEnigmaKeybookProtocol(qrModalProfile.protocol) && (
-                    <button
-                      type="button"
-                      onClick={() => void handleExportEnigmaKeybook(qrModalProfile)}
-                      className={`py-2 px-3 rounded-xl text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white ${
-                        isHydraProtocol(qrModalProfile.protocol)
-                          ? "bg-sky-600 hover:bg-sky-500"
-                          : "bg-amber-600 hover:bg-amber-500"
-                      }`}
-                    >
-                      <FileDown className="w-4 h-4 shrink-0" />
-                      <span className="truncate">Файл .nvkey</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleExportJson(qrModalProfile)}
-                    className="py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white"
-                  >
-                    <FileDown className="w-4 h-4 shrink-0" />
-                    <span className="truncate">Скачать .json</span>
-                  </button>
-                </div>
-
-                <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/40 text-[11px] text-amber-100 space-y-1.5">
-                  <div className="font-bold text-amber-300">
-                    Совет по подключению со смартфона:
-                  </div>
-                  <div>
-                    1. <b>Лучше всего использовать NeuroVeil VPN для Android</b> — просто отсканируйте QR-код встроенным сканером (поддерживаются все протоколы, включая Veil, Obscure и Hydra v2).
-                  </div>
-                  <div>
-                    2. Для Hiddify откройте <b>Параметры конфигурации</b> → <b>Регион</b> → <b>«Другой (other)»</b> и включите <b>«Allow Insecure»</b> (для Hysteria 2).
-                  </div>
-                  <div>
-                    3. <b>Также подходят <code>sing-box</code>, v2rayNG / NekoBox</b> или экспорт файла <code>.json</code> / <code>.conf</code>.
-                  </div>
-                </div>
-              </div>
-            )}
-            <div className="px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] flex justify-end shrink-0">
-              <button
-                type="button"
-                onClick={() => void closePopupWindow()}
-                className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition cursor-pointer"
-              >
-                Закрыть окно
-              </button>
-            </div>
-          </div>
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <QrPopup
+              qrModalProfile={qrModalProfile}
+              qrDataUrl={qrDataUrl}
+              profiles={profiles}
+              onSelectProfileForQr={loadQrForProfile}
+              onCopyUri={handleCopyUri}
+              onDownloadAwgConf={handleDownloadAwgConf}
+              onExportEnigmaKeybook={(p) => void handleExportEnigmaKeybook(p)}
+              onExportJson={handleExportJson}
+              onClose={() => void closePopupWindow()}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
         {/* POPUP 6: РЕДАКТИРОВАНИЕ КОНФИГУРАЦИИ */}
         {popupMode === "edit" && (
-          <div className="flex-1 flex flex-col overflow-hidden">
-            {!editingProfile ? (
-              <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
-                Загрузка параметров конфигурации...
-              </div>
-            ) : (
-              <>
-                <div className="px-4 py-3 border-b border-slate-800 bg-[#0b101d] flex items-center justify-between gap-2 shrink-0">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="p-2 rounded-xl bg-cyan-500/10 text-cyan-400 border border-cyan-500/30 shrink-0">
-                      <Edit3 className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <h3 className="text-sm font-bold text-white truncate">
-                        {editingProfile.name}
-                      </h3>
-                      <p className="text-[11px] text-slate-400 truncate">
-                        Протокол:{" "}
-                        {editingProfile.protocol === "veil"
-                          ? "VEIL HYBRID (QUIC/H3 + H2)"
-                          : editingProfile.protocol === "obscure"
-                          ? "OBSCURE STEALTH (TLS/H2 • SPLIT)"
-                          : isHydraProtocol(editingProfile.protocol)
-                          ? "ENIGMA v2 HYDRA (TLS 1.3)"
-                          : editingProfile.protocol === "awg2"
-                          ? "AMNEZIAWG 2.0"
-                          : editingProfile.protocol === "awg_quic"
-                          ? "AWG + QUIC PRE-WARM"
-                          : editingProfile.protocol === "awg_vless"
-                          ? "ГИБРИД AWG + REALITY"
-                          : editingProfile.protocol === "amneziawg"
-                          ? "AMNEZIA 3.1"
-                          : editingProfile.protocol.toUpperCase()}{" "}
-                        • ID: {editingProfile.id}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!editModeRaw) {
-                        const isAwgOrWg =
-                          editingProfile.protocol === "amneziawg" ||
-                          editingProfile.protocol === "awg_quic" ||
-                          editingProfile.protocol === "awg_vless" ||
-                          editingProfile.protocol === "awg2" ||
-                          editingProfile.protocol === "wireguard";
-                        if (isAwgOrWg) {
-                          try {
-                            const conf = await invoke<string>("export_awg_conf", {
-                              profileId: editingProfile.id,
-                              profile: { ...editingProfile, ...editForm },
-                            });
-                            setEditRawConf(conf);
-                          } catch {}
-                        }
-                        setEditRawJson(JSON.stringify({ ...editingProfile, ...editForm }, null, 2));
-                      }
-                      setEditModeRaw(!editModeRaw);
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 text-xs font-semibold text-cyan-300 border border-cyan-500/40 flex items-center gap-1.5 transition shrink-0 cursor-pointer"
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    {editModeRaw ? "Визуальный редактор" : "Редактировать текст конфига"}
-                  </button>
-                </div>
-
-                <div className="flex-1 overflow-y-auto p-4 space-y-3.5 custom-scrollbar select-text">
-                  {editModeRaw ? (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs text-slate-300 font-bold">Текстовый редактор конфигурации:</span>
-                          {(editingProfile.protocol === "amneziawg" ||
-                            editingProfile.protocol === "awg_quic" ||
-                            editingProfile.protocol === "awg_vless" ||
-                            editingProfile.protocol === "awg2" ||
-                            editingProfile.protocol === "wireguard") && (
-                            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-800 border border-slate-700">
-                              <button
-                                type="button"
-                                onClick={() => setRawTextFormat("conf")}
-                                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition cursor-pointer ${
-                                  rawTextFormat === "conf" ? "bg-cyan-600 text-white" : "text-slate-400 hover:text-white"
-                                }`}
-                              >
-                                .conf (WireGuard / Amnezia)
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setRawTextFormat("json")}
-                                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition cursor-pointer ${
-                                  rawTextFormat === "json" ? "bg-cyan-600 text-white" : "text-slate-400 hover:text-white"
-                                }`}
-                              >
-                                JSON (Sing-box)
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                        <span className="text-[11px] text-slate-400">
-                          {rawTextFormat === "conf" ? "Синтаксис .conf [Interface] / [Peer]" : "Синтаксис JSON"}
-                        </span>
-                      </div>
-
-                      {rawTextFormat === "conf" ? (
-                        <textarea
-                          rows={16}
-                          value={editRawConf}
-                          onChange={(e) => setEditRawConf(e.target.value)}
-                          placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = ...&#10;ListenPort = ...&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = ..."
-                          className="w-full p-3 rounded-xl bg-[#070a12] border border-slate-800 text-xs font-mono text-emerald-300 focus:outline-none focus:border-cyan-500 leading-relaxed"
-                        />
-                      ) : (
-                        <textarea
-                          rows={16}
-                          value={editRawJson}
-                          onChange={(e) => setEditRawJson(e.target.value)}
-                          className="w-full p-3 rounded-xl bg-[#070a12] border border-slate-800 text-xs font-mono text-cyan-200 focus:outline-none focus:border-cyan-500 leading-relaxed"
-                        />
-                      )}
-                      <p className="text-[11px] text-slate-400">
-                        💡 Вы можете напрямую отредактировать или вставить текст конфигурации. При сохранении параметры будут проверены и применены.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="space-y-3.5">
-                      <div className="grid grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Название профиля</label>
-                          <input
-                            type="text"
-                            value={editForm.name || ""}
-                            onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
-                            className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Сервер / IP</label>
-                          <input
-                            type="text"
-                            value={editForm.server || ""}
-                            onChange={(e) => setEditForm({ ...editForm, server: e.target.value })}
-                            className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Порт (сервера)</label>
-                          <input
-                            type="number"
-                            value={editForm.port || 0}
-                            onChange={(e) => setEditForm({ ...editForm, port: parseInt(e.target.value, 10) || 0 })}
-                            className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs text-slate-400 mb-1">Порт прослушивания (Listen Port)</label>
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="number"
-                              value={editForm.listen_port ?? ""}
-                              placeholder="Случайный / не задан"
-                              onChange={(e) =>
-                                setEditForm({
-                                  ...editForm,
-                                  listen_port: e.target.value ? parseInt(e.target.value, 10) || null : null,
-                                })
-                              }
-                              className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setEditForm({
-                                  ...editForm,
-                                  listen_port: getRandomInt(10000, 47999),
-                                })
-                              }
-                              className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-cyan-300 shrink-0 transition cursor-pointer"
-                              title="Выбрать случайный порт прослушивания"
-                            >
-                              🎲
-                            </button>
-                          </div>
-                        </div>
-                        {(editingProfile.protocol === "amneziawg" ||
-                          editingProfile.protocol === "awg_quic" ||
-                          editingProfile.protocol === "awg_vless" ||
-                          editingProfile.protocol === "awg2" ||
-                          editingProfile.protocol === "wireguard") && (
-                          <div className="col-span-2">
-                            <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 hover:border-cyan-500/40 cursor-pointer transition">
-                              <input
-                                type="checkbox"
-                                checked={editForm.auto_rotate_listen_port ?? true}
-                                onChange={(e) =>
-                                  setEditForm({
-                                    ...editForm,
-                                    auto_rotate_listen_port: e.target.checked,
-                                  })
-                                }
-                                className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
-                              />
-                              <div>
-                                <div className="text-xs font-semibold text-slate-200">
-                                  Менять порт прослушивания (ListenPort) при переподключении
-                                </div>
-                                <div className="text-[10px] text-slate-400">
-                                  При нажатии кнопки «Переподключиться» выбирается новый свободный UDP-порт; основная кнопка подключения сохраняет текущий порт
-                                </div>
-                              </div>
-                            </label>
-                          </div>
-                        )}
-                        {!isEnigmaKeybookProtocol(editingProfile.protocol) && (
-                          <div
-                            className={
-                              editingProfile.protocol !== "amneziawg" &&
-                              editingProfile.protocol !== "awg_quic" &&
-                              editingProfile.protocol !== "awg_vless" &&
-                              editingProfile.protocol !== "awg2" &&
-                              editingProfile.protocol !== "wireguard"
-                                ? "col-span-1"
-                                : "col-span-2"
-                            }
-                          >
-                            <label className="block text-xs text-slate-400 mb-1">SNI / Хост маскировки</label>
-                            <input
-                              type="text"
-                              value={editForm.sni || ""}
-                              onChange={(e) => setEditForm({ ...editForm, sni: e.target.value })}
-                              className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                            />
-                          </div>
-                        )}
-                        {editingProfile.protocol !== "amneziawg" &&
-                          editingProfile.protocol !== "awg_quic" &&
-                          editingProfile.protocol !== "awg_vless" &&
-                          editingProfile.protocol !== "awg2" &&
-                          editingProfile.protocol !== "wireguard" &&
-                          editingProfile.protocol !== "veil" &&
-                          editingProfile.protocol !== "obscure" &&
-                          !isEnigmaKeybookProtocol(editingProfile.protocol) && (
-                            <div className={editingProfile.protocol === "tuic" ? "col-span-1" : "col-span-2"}>
-                              <label className="block text-xs text-slate-400 mb-1">
-                                {editingProfile.protocol === "vless"
-                                  ? "UUID пользователя"
-                                  : "Пароль / Секретный ключ"}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.password || editForm.uuid || ""}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  if (editingProfile.protocol === "vless") {
-                                    setEditForm({ ...editForm, password: val, uuid: val });
-                                  } else {
-                                    setEditForm({ ...editForm, password: val });
-                                  }
-                                }}
-                                className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          )}
-                        {editingProfile.protocol === "tuic" && (
-                          <div className="col-span-2">
-                            <label className="block text-xs text-slate-400 mb-1">TUIC UUID</label>
-                            <input
-                              type="text"
-                              value={editForm.uuid || ""}
-                              onChange={(e) => setEditForm({ ...editForm, uuid: e.target.value })}
-                              className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      {editingProfile.protocol === "awg_vless" && (
-                        <div className="p-3.5 rounded-xl bg-fuchsia-950/20 border border-fuchsia-500/35 space-y-2.5">
-                          <div className="text-xs font-bold text-fuchsia-300">
-                            Параметры капсулы VLESS Reality Detour (TCP 443):
-                          </div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Порт VLESS Reality (TCP)</label>
-                              <input
-                                type="number"
-                                value={editForm.vless_port ?? 443}
-                                onChange={(e) => setEditForm({ ...editForm, vless_port: parseInt(e.target.value, 10) || 443 })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">UUID VLESS</label>
-                              <input
-                                type="text"
-                                value={editForm.uuid || ""}
-                                placeholder="UUID пользователя VLESS"
-                                onChange={(e) => setEditForm({ ...editForm, uuid: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Reality Public Key</label>
-                              <input
-                                type="text"
-                                value={editForm.reality_public_key || ""}
-                                placeholder="Public Key Reality"
-                                onChange={(e) => setEditForm({ ...editForm, reality_public_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Reality Short ID (sid)</label>
-                              <input
-                                type="text"
-                                value={editForm.reality_short_id || ""}
-                                placeholder="0123456789abcdef"
-                                onChange={(e) => setEditForm({ ...editForm, reality_short_id: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {(editingProfile.protocol === "amneziawg" ||
-                        editingProfile.protocol === "awg_quic" ||
-                        editingProfile.protocol === "awg_vless") && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <div>
-                              <div className="text-xs font-bold text-emerald-400">
-                                Параметры Amnezia 3.1 (Header Protection + 32-bit H1-H4):
-                              </div>
-                              <span className="text-[10px] text-slate-400">
-                                Стек обфускации, 32-битные заголовки H1-H4, динамические сдвиги S1-S4 ≥ 12 и Port Hunting
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const r = generateRandomAwg31Params();
-                                setEditForm({ ...editForm, ...r });
-                                showNotice("success", "Параметры Amnezia 3.1 (включая 32-битные H1-H4) рандомизированы!");
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-600/50 border border-emerald-500/40 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition shrink-0 cursor-pointer"
-                            >
-                              🎲 Рандомизировать 3.1
-                            </button>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                AWG Private Key {!editForm.awg_private_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_private_key || editForm.password || ""}
-                                placeholder="Вставьте PrivateKey из .conf"
-                                onChange={(e) => setEditForm({ ...editForm, awg_private_key: e.target.value, password: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                AWG Public Key (Сервер) {!editForm.awg_public_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_public_key || ""}
-                                placeholder="Вставьте PublicKey сервера"
-                                onChange={(e) => setEditForm({ ...editForm, awg_public_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address (IP / CIDR)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_local_address || ""}
-                                placeholder="10.8.0.2/32"
-                                onChange={(e) => setEditForm({ ...editForm, awg_local_address: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">HeaderProtectionKey (Base64 32 байта)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_header_protection_key || ""}
-                                placeholder="Base64 32 байта"
-                                onChange={(e) => setEditForm({ ...editForm, awg_header_protection_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div className="col-span-2">
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Preshared Key (PSK, опционально)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_preshared_key || ""}
-                                placeholder="Опциональный pre-shared key"
-                                onChange={(e) => setEditForm({ ...editForm, awg_preshared_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div className="col-span-2">
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Диапазон перебора портов (Port Hunting Range)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_hop_ports || ""}
-                                placeholder="20000:65000"
-                                onChange={(e) => setEditForm({ ...editForm, awg_hop_ports: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div className="col-span-2 grid grid-cols-3 gap-2">
-                              <div>
-                                <label className="block text-[10px] text-slate-400">Jc (Мусорные пакеты)</label>
-                                <input
-                                  type="number"
-                                  value={editForm.awg_jc ?? 5}
-                                  onChange={(e) => setEditForm({ ...editForm, awg_jc: parseIntOrFallback(e.target.value, 0) })}
-                                  className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[10px] text-slate-400">Jmin (Мин. размер)</label>
-                                <input
-                                  type="number"
-                                  value={editForm.awg_jmin ?? 10}
-                                  onChange={(e) => setEditForm({ ...editForm, awg_jmin: parseIntOrFallback(e.target.value, 0) })}
-                                  className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[10px] text-slate-400">Jmax (Макс. размер)</label>
-                                <input
-                                  type="number"
-                                  value={editForm.awg_jmax ?? 50}
-                                  onChange={(e) => setEditForm({ ...editForm, awg_jmax: parseIntOrFallback(e.target.value, 0) })}
-                                  className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                />
-                              </div>
-                            </div>
-
-                            <div className="col-span-2">
-                              <label className="block text-[10px] text-slate-400 mb-1">Сдвиги пакетов S1 - S4 (Amnezia 3.1: каждый ≥ 12 байт)</label>
-                              <div className="grid grid-cols-4 gap-2">
-                                <div>
-                                  <input
-                                    type="number"
-                                    placeholder="S1"
-                                    value={editForm.awg_s1 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s1: parseIntOrFallback(e.target.value, 0) })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">S1</span>
-                                </div>
-                                <div>
-                                  <input
-                                    type="number"
-                                    placeholder="S2"
-                                    value={editForm.awg_s2 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s2: parseIntOrFallback(e.target.value, 0) })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">S2</span>
-                                </div>
-                                <div>
-                                  <input
-                                    type="number"
-                                    placeholder="S3"
-                                    value={editForm.awg_s3 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s3: parseIntOrFallback(e.target.value, 0) })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">S3</span>
-                                </div>
-                                <div>
-                                  <input
-                                    type="number"
-                                    placeholder="S4"
-                                    value={editForm.awg_s4 ?? 12}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_s4: parseIntOrFallback(e.target.value, 0) })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">S4</span>
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="col-span-2">
-                              <label className="block text-[10px] text-slate-400 mb-1">Заголовки H1 - H4 (1, 2, 3, 4)</label>
-                              <div className="grid grid-cols-4 gap-2">
-                                <div>
-                                  <input
-                                    type="text"
-                                    placeholder="H1"
-                                    value={editForm.awg_h1 ?? "1"}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_h1: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center font-mono"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">H1</span>
-                                </div>
-                                <div>
-                                  <input
-                                    type="text"
-                                    placeholder="H2"
-                                    value={editForm.awg_h2 ?? "2"}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_h2: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center font-mono"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">H2</span>
-                                </div>
-                                <div>
-                                  <input
-                                    type="text"
-                                    placeholder="H3"
-                                    value={editForm.awg_h3 ?? "3"}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_h3: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center font-mono"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">H3</span>
-                                </div>
-                                <div>
-                                  <input
-                                    type="text"
-                                    placeholder="H4"
-                                    value={editForm.awg_h4 ?? "4"}
-                                    onChange={(e) => setEditForm({ ...editForm, awg_h4: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white text-center font-mono"
-                                  />
-                                  <span className="text-[9px] text-slate-500 block text-center mt-0.5">H4</span>
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="col-span-2 pt-1 border-t border-slate-800">
-                              <label className="block text-[10px] text-slate-400 mb-1">Таймеры и параметры рукопожатия Amnezia 3.1</label>
-                              <div className="grid grid-cols-3 gap-2">
-                                <div>
-                                  <span className="text-[9px] text-slate-500 block mb-0.5">RekeyAfterTime</span>
-                                  <input
-                                    type="text"
-                                    value={editForm.awg_rekey_after_time ?? ""}
-                                    placeholder="100-120"
-                                    onChange={(e) => setEditForm({ ...editForm, awg_rekey_after_time: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                  />
-                                </div>
-                                <div>
-                                  <span className="text-[9px] text-slate-500 block mb-0.5">RekeyTimeout</span>
-                                  <input
-                                    type="text"
-                                    value={editForm.awg_rekey_timeout ?? ""}
-                                    placeholder="3-7"
-                                    onChange={(e) => setEditForm({ ...editForm, awg_rekey_timeout: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                  />
-                                </div>
-                                <div>
-                                  <span className="text-[9px] text-slate-500 block mb-0.5">RejectAfterTime</span>
-                                  <input
-                                    type="text"
-                                    value={editForm.awg_reject_after_time ?? ""}
-                                    placeholder="150-180"
-                                    onChange={(e) => setEditForm({ ...editForm, awg_reject_after_time: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                  />
-                                </div>
-                                <div>
-                                  <span className="text-[9px] text-slate-500 block mb-0.5">KeepaliveTimeout</span>
-                                  <input
-                                    type="text"
-                                    value={editForm.awg_keepalive_timeout ?? ""}
-                                    placeholder="5-15"
-                                    onChange={(e) => setEditForm({ ...editForm, awg_keepalive_timeout: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                  />
-                                </div>
-                                <div>
-                                  <span className="text-[9px] text-slate-500 block mb-0.5">MaxHandshakeAttempts</span>
-                                  <input
-                                    type="text"
-                                    value={editForm.awg_max_handshake_attempts ?? ""}
-                                    placeholder="15-20"
-                                    onChange={(e) => setEditForm({ ...editForm, awg_max_handshake_attempts: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                  />
-                                </div>
-                                <div>
-                                  <span className="text-[9px] text-slate-500 block mb-0.5">PersistentKeepalive</span>
-                                  <input
-                                    type="text"
-                                    value={editForm.awg_persistent_keepalive ?? ""}
-                                    placeholder="25-35"
-                                    onChange={(e) => setEditForm({ ...editForm, awg_persistent_keepalive: e.target.value })}
-                                    className="w-full px-2 py-1 rounded bg-[#0b101d] border border-slate-700 text-xs text-white"
-                                  />
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {(editingProfile.protocol === "veil" || editingProfile.protocol === "obscure") && (
-                        <div
-                          className={`p-3.5 rounded-xl border space-y-3 ${
-                            editingProfile.protocol === "obscure"
-                              ? "bg-purple-950/20 border-purple-500/35"
-                              : "bg-emerald-950/20 border-emerald-500/35"
-                          }`}
-                        >
-                          <div>
-                            <div
-                              className={`text-xs font-bold ${
-                                editingProfile.protocol === "obscure" ? "text-purple-300" : "text-emerald-300"
-                              }`}
-                            >
-                              {editingProfile.protocol === "obscure"
-                                ? "Параметры NeuroVeil Obscure Stealth (TLS 1.3 HTTP/2 • Split-HTTP)"
-                                : "Параметры NeuroVeil Veil Hybrid (QUIC/H3 BBR + авто-фоллбэк H2)"}
-                            </div>
-                            <span className="text-[10px] text-slate-400">
-                              {editingProfile.protocol === "obscure"
-                                ? "Защищённый TCP TLS 1.3 транспорт: H2 Multiplex или Split-HTTP (<10 КБ POST + GET), умный паддинг и опциональный CDN/Relay."
-                                : "Высокоскоростной QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с мгновенным авто-фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS умным паддингом и HTTPS-фасадом."}
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                            <div className="sm:col-span-2">
-                              <label className="block text-[10px] text-slate-400 mb-0.5">
-                                Мастер-секрет (HMAC-SHA256, 32 байта Base64URL/Hex)
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.veil_secret || editForm.password || ""}
-                                onChange={(e) =>
-                                  setEditForm({
-                                    ...editForm,
-                                    veil_secret: e.target.value,
-                                    password: e.target.value,
-                                  })
-                                }
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
-                              />
-                            </div>
-                            <div className="sm:col-span-2">
-                              <label className="block text-[10px] text-slate-400 mb-0.5">
-                                SHA-256 отпечаток сертификата VPS (Pinning, опц.)
-                              </label>
-                              <input
-                                type="text"
-                                placeholder="64 hex-символа SHA-256 (защита от MITM)"
-                                value={editForm.veil_cert_sha256 || ""}
-                                onChange={(e) =>
-                                  setEditForm({ ...editForm, veil_cert_sha256: e.target.value.trim() })
-                                }
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none"
-                              />
-                            </div>
-
-                            {editingProfile.protocol === "obscure" && (
-                              <>
-                                <div>
-                                  <label className="block text-[10px] text-slate-400 mb-0.5">
-                                    Режим Obscure
-                                  </label>
-                                  <select
-                                    value={editForm.obscure_mode === "split" ? "split" : "h2"}
-                                    onChange={(e) =>
-                                      setEditForm({
-                                        ...editForm,
-                                        obscure_mode: e.target.value === "split" ? "split" : "h2",
-                                      })
-                                    }
-                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-purple-500 focus:outline-none"
-                                  >
-                                    <option value="h2">TLS 1.3 HTTP/2 Multiplex</option>
-                                    <option value="split">Split-HTTP (&lt;10 КБ / CDN)</option>
-                                  </select>
-                                </div>
-                                <div>
-                                  <label className="block text-[10px] text-slate-400 mb-0.5">
-                                    Размер чанка Split-HTTP (КБ)
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min={2}
-                                    max={15}
-                                    value={editForm.obscure_chunk_kb ?? 10}
-                                    onChange={(e) =>
-                                      setEditForm({
-                                        ...editForm,
-                                        obscure_chunk_kb: Math.max(2, Math.min(15, Number(e.target.value) || 10)),
-                                      })
-                                    }
-                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
-                                  />
-                                </div>
-                                <div className="sm:col-span-2">
-                                  <label className="block text-[10px] text-slate-400 mb-0.5">
-                                    CDN / Relay URL (опционально)
-                                  </label>
-                                  <input
-                                    type="text"
-                                    placeholder="https://cdn.example.com (опц.)"
-                                    value={editForm.obscure_relay_url || ""}
-                                    onChange={(e) =>
-                                      setEditForm({ ...editForm, obscure_relay_url: e.target.value.trim() })
-                                    }
-                                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white font-mono focus:border-purple-500 focus:outline-none"
-                                  />
-                                </div>
-                              </>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap gap-4 pt-1">
-                            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={editForm.veil_padding ?? true}
-                                onChange={(e) => setEditForm({ ...editForm, veil_padding: e.target.checked })}
-                              />
-                              <span>Anti-TLS-in-TLS Smart Padding</span>
-                            </label>
-                            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={editForm.tls_fragment ?? true}
-                                onChange={(e) => setEditForm({ ...editForm, tls_fragment: e.target.checked })}
-                              />
-                              <span>Фрагментация TCP ClientHello (опц.)</span>
-                            </label>
-                            {editingProfile.protocol === "veil" && (
-                              <>
-                                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={Boolean(editForm.veil_quic_obfs)}
-                                    onChange={(e) =>
-                                      setEditForm({ ...editForm, veil_quic_obfs: e.target.checked })
-                                    }
-                                  />
-                                  <span>Обфускация QUIC Initial (Salamander)</span>
-                                </label>
-                                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={editForm.veil_auto_fallback ?? true}
-                                    onChange={(e) =>
-                                      setEditForm({ ...editForm, veil_auto_fallback: e.target.checked })
-                                    }
-                                  />
-                                  <span>Happy Eyeballs + фоллбэк TLS/H2 и возврат на QUIC</span>
-                                </label>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {isHydraProtocol(editingProfile.protocol) && (
-                        <div className="p-3.5 rounded-xl bg-sky-950/20 border border-sky-500/35 space-y-3">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div>
-                              <div className="text-xs font-bold text-sky-300">
-                                Параметры NeuroVeil Enigma v2 Hydra (TLS 1.3 • Микро-потоки)
-                              </div>
-                              <span className="text-[10px] text-slate-400">
-                                Короткие TLS 1.3 + HTTP/1.1 микро-потоки (&lt;13 КБ/сокет), 16КБ книга .nvkey, пул прогретых соединений и опциональный CDN/Relay.
-                              </span>
-                            </div>
-                            <span
-                              className={`text-[10px] px-2 py-0.5 rounded-full border font-mono font-bold shrink-0 ${
-                                (editForm.enigma_keybook || editForm.enigma_key_path || "").trim()
-                                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                                  : "bg-rose-500/15 text-rose-300 border-rose-500/40"
-                              }`}
-                            >
-                              {(editForm.enigma_keybook || editForm.enigma_key_path || "").trim()
-                                ? ".nvkey ✓ (16 384 Б)"
-                                : "Нет .nvkey файла"}
-                            </span>
-                          </div>
-
-                          <div className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[11px] font-semibold text-slate-200">
-                                Файл ключ-книги (.nvkey)
-                              </div>
-                              <div className="text-[10px] text-slate-400 font-mono truncate">
-                                {editForm.enigma_key_path
-                                  ? editForm.enigma_key_path
-                                  : editForm.enigma_keybook
-                                  ? "Встроена в профиль (Base64 • 16 384 Б)"
-                                  : "Файл .nvkey не привязан — импортируйте файл с VPS"}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void handleExportEnigmaKeybook({
-                                    ...editingProfile,
-                                    ...editForm,
-                                  } as VpnProfile)
-                                }
-                                className="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-[11px] font-semibold text-sky-200 flex items-center gap-1 cursor-pointer transition"
-                              >
-                                <FileDown className="w-3.5 h-3.5" />
-                                <span>Экспорт .nvkey</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleImportEnigmaKeybook(editingProfile.id)}
-                                className="px-2.5 py-1.5 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 border border-cyan-500/40 text-[11px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer transition"
-                              >
-                                <FolderOpen className="w-3.5 h-3.5" />
-                                <span>Импорт .nvkey</span>
-                              </button>
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                TLS 1.3 SNI (маскировка)
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.sni ?? ""}
-                                placeholder="www.microsoft.com"
-                                onChange={(e) => setEditForm({ ...editForm, sni: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                CDN / Relay URL (обход бана IP VPS)
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.hydra_relay_url || ""}
-                                placeholder="https://worker.example.com (опц.)"
-                                onChange={(e) => setEditForm({ ...editForm, hydra_relay_url: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                Лимит на сокет (КБ, 4–12)
-                              </label>
-                              <input
-                                type="number"
-                                min={4}
-                                max={12}
-                                value={editForm.hydra_max_chunk_kb ?? 11}
-                                onChange={(e) =>
-                                  setEditForm({
-                                    ...editForm,
-                                    hydra_max_chunk_kb: Number(e.target.value) || 11,
-                                  })
-                                }
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                Пул TLS-сокетов (2–16)
-                              </label>
-                              <input
-                                type="number"
-                                min={2}
-                                max={16}
-                                value={editForm.hydra_pool_size ?? 6}
-                                onChange={(e) =>
-                                  setEditForm({
-                                    ...editForm,
-                                    hydra_pool_size: Number(e.target.value) || 6,
-                                  })
-                                }
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                WireGuard Private Key {!editForm.awg_private_key && !editForm.password && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_private_key || editForm.password || ""}
-                                placeholder="Base64 PrivateKey"
-                                onChange={(e) => setEditForm({ ...editForm, awg_private_key: e.target.value, password: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                WireGuard Server Public Key {!editForm.awg_public_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_public_key || ""}
-                                placeholder="Base64 PublicKey сервера"
-                                onChange={(e) => setEditForm({ ...editForm, awg_public_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-sky-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address IPv4</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_local_address || ""}
-                                placeholder="10.8.8.2/24"
-                                onChange={(e) => setEditForm({ ...editForm, awg_local_address: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address IPv6 (опц.)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_local_address_v6 || ""}
-                                placeholder="fd00:10:8:8::2/64"
-                                onChange={(e) => setEditForm({ ...editForm, awg_local_address_v6: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {editingProfile.protocol === "awg2" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-                          <div>
-                            <div className="text-xs font-bold text-teal-400">Параметры AmneziaWG 2.0:</div>
-                            <span className="text-[10px] text-slate-400">
-                              Чистая конфигурация (PrivateKey, Address, DNS 1.1.1.1, MTU 1420, PublicKey, PresharedKey, Endpoint)
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                AWG Private Key {!editForm.awg_private_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_private_key || editForm.password || ""}
-                                placeholder="Вставьте PrivateKey из .conf"
-                                onChange={(e) => setEditForm({ ...editForm, awg_private_key: e.target.value, password: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                AWG Public Key (Сервер) {!editForm.awg_public_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_public_key || ""}
-                                placeholder="Вставьте PublicKey сервера"
-                                onChange={(e) => setEditForm({ ...editForm, awg_public_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address (IP / CIDR)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_local_address || ""}
-                                placeholder="10.8.1.2/24"
-                                onChange={(e) => setEditForm({ ...editForm, awg_local_address: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Preshared Key (PSK, опционально)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_preshared_key || ""}
-                                placeholder="Опциональный pre-shared key"
-                                onChange={(e) => setEditForm({ ...editForm, awg_preshared_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {editingProfile.protocol === "wireguard" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-                          <div>
-                            <div className="text-xs font-bold text-rose-400">Параметры стандартного WireGuard:</div>
-                            <span className="text-[10px] text-slate-400">Чистый протокол WireGuard (без обфускации AWG)</span>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                Private Key {!editForm.awg_private_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_private_key || editForm.password || ""}
-                                placeholder="Вставьте PrivateKey из .conf"
-                                onChange={(e) => setEditForm({ ...editForm, awg_private_key: e.target.value, password: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">
-                                Public Key (Сервер) {!editForm.awg_public_key && <span className="text-amber-400 font-bold ml-1">(обязательно)</span>}
-                              </label>
-                              <input
-                                type="text"
-                                value={editForm.awg_public_key || ""}
-                                placeholder="Вставьте PublicKey сервера"
-                                onChange={(e) => setEditForm({ ...editForm, awg_public_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Local Address (IP / CIDR)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_local_address || ""}
-                                placeholder="10.8.0.2/32"
-                                onChange={(e) => setEditForm({ ...editForm, awg_local_address: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Preshared Key (PSK, опционально)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_preshared_key || ""}
-                                placeholder="Опциональный pre-shared key"
-                                onChange={(e) => setEditForm({ ...editForm, awg_preshared_key: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div className="col-span-2">
-                              <label className="block text-[11px] text-slate-400 mb-0.5">PersistentKeepalive (секунды)</label>
-                              <input
-                                type="text"
-                                value={editForm.awg_persistent_keepalive || "25"}
-                                placeholder="25"
-                                onChange={(e) => setEditForm({ ...editForm, awg_persistent_keepalive: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {editingProfile.protocol === "hysteria2" && (
-                        <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-2">
-                          <div className="text-xs font-bold text-cyan-400">Параметры Hysteria 2:</div>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Пароль обфускации Salamander</label>
-                              <input
-                                type="text"
-                                value={editForm.obfs_password || ""}
-                                onChange={(e) => setEditForm({ ...editForm, obfs_password: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-0.5">Port Hopping Range</label>
-                              <input
-                                type="text"
-                                value={editForm.hop_ports || ""}
-                                placeholder="20000:65000"
-                                onChange={(e) => setEditForm({ ...editForm, hop_ports: e.target.value })}
-                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700 text-xs text-white font-mono"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex justify-end gap-2.5 px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void closePopupWindow()}
-                    className="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 transition cursor-pointer"
-                  >
-                    Отмена
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSaveEditedProfile}
-                    disabled={editSaving}
-                    className="px-5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-bold text-white shadow-lg shadow-cyan-600/30 transition flex items-center gap-2 cursor-pointer keep-white"
-                  >
-                    {editSaving ? "Сохранение..." : "Сохранить изменения"}
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <EditProfilePopup
+              closePopupWindow={closePopupWindow}
+              editForm={editForm}
+              editModeRaw={editModeRaw}
+              editRawConf={editRawConf}
+              editRawJson={editRawJson}
+              editSaving={editSaving}
+              editingProfile={editingProfile}
+              handleExportEnigmaKeybook={handleExportEnigmaKeybook}
+              handleImportEnigmaKeybook={handleImportEnigmaKeybook}
+              handleSaveEditedProfile={handleSaveEditedProfile}
+              rawTextFormat={rawTextFormat}
+              setEditForm={setEditForm}
+              setEditModeRaw={setEditModeRaw}
+              setEditRawConf={setEditRawConf}
+              setEditRawJson={setEditRawJson}
+              setRawTextFormat={setRawTextFormat}
+              showNotice={showNotice}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
         {/* POPUP 7: РАСШИРЕННАЯ НАСТРОЙКА ПРАВИЛ РАЗДЕЛЬНОГО ТУННЕЛИРОВАНИЯ (ДВОЙНОЕ ОКНО ДЛЯ ОБОИХ РЕЖИМОВ) */}
-        {popupMode === "routing_rules" && (() => {
-          const isOnlySelectedModeModal = popupRulesTarget === "proxy";
-          const proxyDomCount = parseRoutingListText(proxyDomainsText).length;
-          const proxyIpCount = parseRoutingListText(proxyIpsText).length;
-          const directDomCount = parseRoutingListText(directDomainsText).length;
-          const directIpCount = parseRoutingListText(directIpsText).length;
-          const proxyTotal = proxyProcessesList.length + proxyDomCount + proxyIpCount;
-          const directTotal = directProcessesList.length + directDomCount + directIpCount;
-
-          const appendRuDirectDomains = () => {
-            const current = parseRoutingListText(directDomainsText);
-            const set = new Set(current.map((s) => s.toLowerCase()));
-            const toAdd = [".ru", ".su", ".xn--p1ai"].filter((d) => !set.has(d));
-            if (toAdd.length === 0) return;
-            setDirectDomainsText([...current, ...toAdd].join("\n"));
-          };
-
-          const renderProxyColumn = (isPrimary: boolean) => (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-cyan-500/12 border border-cyan-500/30">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Shield className="w-4 h-4 text-cyan-300 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-extrabold text-cyan-200 uppercase tracking-wide">
-                      {isPrimary ? "Через VPN (основной список)" : "Принудительно через VPN (исключения)"}
-                    </div>
-                    <div className="text-[10px] text-cyan-300/75 truncate">
-                      {isPrimary
-                        ? "Эти приложения, домены и IP идут в VPN-туннель"
-                        : "Идут через VPN даже поверх исключений из левого столбца"}
-                    </div>
-                  </div>
-                </div>
-                <span className="text-[10.5px] font-mono font-bold px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 shrink-0">
-                  {proxyTotal}
-                </span>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                    <Cpu className="w-3.5 h-3.5" />
-                    {isMobilePlatform
-                      ? `Приложения Android ЧЕРЕЗ VPN (${proxyProcessesList.length})`
-                      : `Приложения, процессы и папки (${proxyProcessesList.length})`}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {!isMobilePlatform && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handlePickExeFile("proxy")}
-                        className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
-                      >
-                        <FileCode className="w-3 h-3" /> + Файл (.exe)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handlePickFolder("proxy")}
-                        className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer"
-                      >
-                        <FolderOpen className="w-3 h-3" /> + Папка
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleOpenProcessModal("proxy")}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 flex items-center gap-1 transition cursor-pointer"
-                  >
-                    <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
-                  </button>
-                </div>
-
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    placeholder={
-                      isMobilePlatform
-                        ? "ID пакета Android (например org.telegram.messenger)..."
-                        : "Имя процесса (chrome.exe, Discord.exe) или папка..."
-                    }
-                    value={manualProxyProcInput}
-                    onChange={(e) => setManualProxyProcInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        addProcessItem("proxy", manualProxyProcInput);
-                        setManualProxyProcInput("");
-                      }
-                    }}
-                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-cyan-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      addProcessItem("proxy", manualProxyProcInput);
-                      setManualProxyProcInput("");
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
-                  >
-                    Добавить
-                  </button>
-                </div>
-
-                <div className="h-36 overflow-y-auto rounded-lg bg-[#050811] border border-slate-800/80 p-1.5 space-y-1 custom-scrollbar">
-                  {proxyProcessesList.length === 0 ? (
-                    <div className="h-full flex items-center justify-center text-[11px] text-slate-500 text-center px-3">
-                      {isMobilePlatform
-                        ? "Список пуст. Выберите приложение Android из установленных или введите ID пакета."
-                        : "Список пуст. Добавьте .exe файл, папку или выберите из запущенных процессов."}
-                    </div>
-                  ) : (
-                    proxyProcessesList.map((item, idx) => {
-                      const isPath = item.includes("\\") || item.includes("/");
-                      const isExe = item.toLowerCase().endsWith(".exe");
-                      return (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between px-2 py-1 rounded bg-[#0e1628] border border-slate-800 text-xs"
-                        >
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
-                            {isPath && !isExe ? (
-                              <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : isPath ? (
-                              <FileCode className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                            ) : (
-                              <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                            )}
-                            <div className="truncate font-mono text-[11px] text-slate-200" title={item}>
-                              {item}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => removeProcessItem("proxy", item)}
-                            className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
-                            title="Удалить"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
-                  <span className="flex items-center gap-1.5">
-                    <Globe className="w-3.5 h-3.5 shrink-0" />
-                    <span>Домены ЧЕРЕЗ VPN</span>
-                  </span>
-                  <span className="text-[10px] font-mono text-cyan-300/80">
-                    {proxyDomCount}
-                  </span>
-                </label>
-                <textarea
-                  rows={3}
-                  value={proxyDomainsText}
-                  placeholder="youtube.com, discord.com, openai.com&#10;или по одному на строку"
-                  onChange={(e) => {
-                    setProxyDomainsText(e.target.value);
-                  }}
-                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#080d19] border border-cyan-500/25 space-y-1.5">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between gap-1.5">
-                  <span className="flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 shrink-0" />
-                    <span>IP-адреса и CIDR ЧЕРЕЗ VPN</span>
-                  </span>
-                  <span className="text-[10px] font-mono text-cyan-300/80">
-                    {proxyIpCount}
-                  </span>
-                </label>
-                <textarea
-                  rows={3}
-                  value={proxyIpsText}
-                  placeholder="1.1.1.1, 8.8.8.8, 149.154.160.0/20"
-                  onChange={(e) => {
-                    setProxyIpsText(e.target.value);
-                  }}
-                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-cyan-500 focus:outline-none"
-                />
-              </div>
-            </div>
-          );
-
-          const renderDirectColumn = (isPrimary: boolean) => (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/12 border border-emerald-500/30">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Zap className="w-4 h-4 text-emerald-300 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-extrabold text-emerald-200 uppercase tracking-wide">
-                      {isPrimary ? "Мимо VPN (исключения)" : "Исключения мимо VPN (напрямую)"}
-                    </div>
-                    <div className="text-[10px] text-emerald-300/75 truncate">
-                      {isPrimary
-                        ? "Эти приложения, домены и IP идут напрямую в обход VPN"
-                        : "Идут напрямую даже внутри приложений из левого столбца (напр. .ru в Chrome)"}
-                    </div>
-                  </div>
-                </div>
-                <span className="text-[10.5px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-200 shrink-0">
-                  {directTotal}
-                </span>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                    <Cpu className="w-3.5 h-3.5" />
-                    {isMobilePlatform
-                      ? `Приложения Android МИМО VPN (${directProcessesList.length})`
-                      : `Приложения, процессы и папки МИМО VPN (${directProcessesList.length})`}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {!isMobilePlatform && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handlePickExeFile("direct")}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
-                      >
-                        <FileCode className="w-3 h-3" /> + Файл (.exe)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handlePickFolder("direct")}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
-                      >
-                        <FolderOpen className="w-3 h-3" /> + Папка
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleOpenProcessModal("direct")}
-                    className="px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-[11px] font-semibold text-indigo-300 flex items-center gap-1 transition cursor-pointer"
-                  >
-                    <Cpu className="w-3 h-3" /> {isMobilePlatform ? "+ Выбрать приложение" : "+ Из запущенных"}
-                  </button>
-                  {isMobilePlatform && (
-                    <button
-                      type="button"
-                      onClick={() => void handleAddInstalledRuApps()}
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer"
-                    >
-                      <Sparkles className="w-3 h-3" /> + Все РУ-приложения
-                    </button>
-                  )}
-                </div>
-
-                {isMobilePlatform && (
-                  <p className="text-[10px] leading-snug text-emerald-300/80 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2.5 py-1.5">
-                    На Android приложения вроде Ozon, Wildberries и банков проверяют наличие VPN-транспорта в системе — добавьте само приложение в этот список (не только домены .ru) и перезапустите его из списка недавних.
-                  </p>
-                )}
-
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    placeholder={
-                      isMobilePlatform
-                        ? "ID пакета Android (например com.whatsapp)..."
-                        : "Имя процесса (cs2.exe, Tanki.exe) или папка..."
-                    }
-                    value={manualDirectProcInput}
-                    onChange={(e) => setManualDirectProcInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        addProcessItem("direct", manualDirectProcInput);
-                        setManualDirectProcInput("");
-                      }
-                    }}
-                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs text-white focus:border-emerald-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      addProcessItem("direct", manualDirectProcInput);
-                      setManualDirectProcInput("");
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0"
-                  >
-                    Добавить
-                  </button>
-                </div>
-
-                <div className="h-36 overflow-y-auto rounded-lg bg-[#040b0b] border border-slate-800/80 p-1.5 space-y-1 custom-scrollbar">
-                  {directProcessesList.length === 0 ? (
-                    <div className="h-full flex items-center justify-center text-[11px] text-slate-500 text-center px-3">
-                      {isMobilePlatform
-                        ? "Список пуст. Выберите приложение Android из установленных или введите ID пакета."
-                        : "Список пуст. Добавьте .exe файл, папку или выберите из запущенных процессов."}
-                    </div>
-                  ) : (
-                    directProcessesList.map((item, idx) => {
-                      const isPath = item.includes("\\") || item.includes("/");
-                      const isExe = item.toLowerCase().endsWith(".exe");
-                      return (
-                        <div
-                          key={idx}
-                          className="flex items-center justify-between px-2 py-1 rounded bg-[#091818] border border-slate-800 text-xs"
-                        >
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-2">
-                            {isPath && !isExe ? (
-                              <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            ) : isPath ? (
-                              <FileCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            ) : (
-                              <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                            )}
-                            <div className="truncate font-mono text-[11px] text-slate-200" title={item}>
-                              {item}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => removeProcessItem("direct", item)}
-                            className="text-slate-500 hover:text-rose-400 p-0.5 shrink-0 cursor-pointer"
-                            title="Удалить"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                  <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                    <Globe className="w-3.5 h-3.5 shrink-0" />
-                    <span>Домены МИМО VPN</span>
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={appendRuDirectDomains}
-                      className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] font-mono font-semibold text-emerald-200 cursor-pointer transition"
-                      title="Добавить .ru, .su, .рф в список доменов мимо VPN"
-                    >
-                      + .ru / .su / .рф
-                    </button>
-                    <span className="text-[10px] font-mono text-emerald-300/80">
-                      {directDomCount}
-                    </span>
-                  </div>
-                </div>
-                <textarea
-                  rows={3}
-                  value={directDomainsText}
-                  placeholder=".ru, adminvps.ru, vk.com, yandex.ru&#10;или по одному на строку"
-                  onChange={(e) => {
-                    setDirectDomainsText(e.target.value);
-                  }}
-                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="p-3 rounded-xl bg-[#061111] border border-emerald-500/25 space-y-1.5">
-                <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between gap-1.5">
-                  <span className="flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 shrink-0" />
-                    <span>IP-адреса и CIDR МИМО VPN</span>
-                  </span>
-                  <span className="text-[10px] font-mono text-emerald-300/80">
-                    {directIpCount}
-                  </span>
-                </label>
-                <textarea
-                  rows={3}
-                  value={directIpsText}
-                  placeholder="192.168.0.0/16, 10.0.0.0/8"
-                  onChange={(e) => {
-                    setDirectIpsText(e.target.value);
-                  }}
-                  className="w-full p-2.5 rounded-lg bg-[#0b101d] border border-slate-700/80 text-xs font-mono text-slate-200 focus:border-emerald-500 focus:outline-none"
-                />
-              </div>
-            </div>
-          );
-
-          return (
-            <div className="flex-1 flex flex-col overflow-hidden">
-              <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 bg-[#0b101d] shrink-0">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div
-                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                      isOnlySelectedModeModal
-                        ? "bg-cyan-500/20 border border-cyan-500/40 text-cyan-300"
-                        : "bg-emerald-500/20 border border-emerald-500/40 text-emerald-300"
-                    }`}
-                  >
-                    {isOnlySelectedModeModal ? (
-                      <Shield className="w-4 h-4" />
-                    ) : (
-                      <Zap className="w-4 h-4" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <h3 className="text-xs font-bold text-white truncate">
-                      {popupEditPresetId ? "Редактирование предустановки" : "Новая предустановка"} •{" "}
-                      {isOnlySelectedModeModal
-                        ? "Только выбранное через VPN (с исключениями)"
-                        : "Весь трафик через VPN (исключения и переопределения)"}
-                    </h3>
-                    <p className="text-[10px] text-slate-400 truncate">
-                      {isOnlySelectedModeModal
-                        ? "Слева — что пускать через VPN, справа — домены/IP/процессы-исключения, идущие напрямую. Остальное на ПК идёт напрямую."
-                        : "Слева — что пускать мимо VPN, справа — домены/IP/процессы, идущие через VPN поверх исключений."}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-3 custom-scrollbar select-text">
-                {/* Строка ввода имени предустановки */}
-                <div
-                  className={`p-3 rounded-xl border space-y-1.5 transition ${
-                    presetNameError
-                      ? "bg-rose-950/25 border-rose-500/70"
-                      : isOnlySelectedModeModal
-                      ? "bg-[#080d19] border-cyan-500/30"
-                      : "bg-[#061111] border-emerald-500/30"
-                  }`}
-                >
-                  <label className="text-[11px] font-bold uppercase tracking-wider text-slate-200 flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5">
-                      <Bookmark
-                        className={`w-3.5 h-3.5 shrink-0 ${
-                          presetNameError
-                            ? "text-rose-400"
-                            : isOnlySelectedModeModal
-                            ? "text-cyan-400"
-                            : "text-emerald-400"
-                        }`}
-                      />
-                      <span>Название предустановки *</span>
-                    </span>
-                    {presetNameError && (
-                      <span className="text-[10px] normal-case tracking-normal font-semibold text-rose-400">
-                        Обязательное поле
-                      </span>
-                    )}
-                  </label>
-                  <input
-                    ref={presetNameInputRef}
-                    type="text"
-                    autoFocus
-                    value={presetDraftName}
-                    onChange={(e) => {
-                      setPresetDraftName(e.target.value);
-                      if (presetNameError && e.target.value.trim()) {
-                        setPresetNameError(false);
-                      }
-                    }}
-                    placeholder="Например: Chrome + обход .ru, Игры и Discord, Мой ПК..."
-                    className={`w-full px-3 py-2 rounded-lg bg-[#0b101d] border text-xs font-semibold text-white placeholder:text-slate-500 focus:outline-none transition ${
-                      presetNameError
-                        ? "border-rose-500 focus:border-rose-400"
-                        : "border-slate-700/80 focus:border-cyan-500"
-                    }`}
-                  />
-                </div>
-
-                {/* Двойное расширенное окно для ОБОИХ режимов */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                  {isOnlySelectedModeModal ? (
-                    <>
-                      {renderProxyColumn(true)}
-                      {renderDirectColumn(false)}
-                    </>
-                  ) : (
-                    <>
-                      {renderDirectColumn(true)}
-                      {renderProxyColumn(false)}
-                    </>
-                  )}
-                </div>
-
-                <div
-                  className={`px-3 py-2 rounded-xl border text-[11px] flex items-start gap-2 leading-snug ${
-                    isOnlySelectedModeModal
-                      ? "bg-cyan-500/8 border-cyan-500/25 text-cyan-100/90"
-                      : "bg-emerald-500/8 border-emerald-500/25 text-emerald-100/90"
-                  }`}
-                >
-                  <Sparkles
-                    className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
-                      isOnlySelectedModeModal ? "text-cyan-400" : "text-emerald-400"
-                    }`}
-                  />
-                  <span>
-                    {isOnlySelectedModeModal ? (
-                      <>
-                        <b>Приоритет:</b> если слева добавлен <code className="font-mono text-cyan-300">chrome.exe</code>, а справа <code className="font-mono text-emerald-300">.ru</code> — Chrome работает через VPN, но все <code className="font-mono text-emerald-300">.ru</code> сайты внутри него идут напрямую мимо VPS. Все невыбранные программы ПК работают напрямую.
-                      </>
-                    ) : (
-                      <>
-                        <b>Приоритет:</b> весь трафик ПК идёт через VPN, кроме списка слева. Если справа указан конкретный домен или IP (например <code className="font-mono text-cyan-300">youtube.com</code>), он пойдёт через VPN даже поверх исключений из левого столбца.
-                      </>
-                    )}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-t border-slate-800 bg-[#0d1322] shrink-0">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    if (isMobilePlatform) {
-                      setProxyProcessesList(routing.proxy_processes || []);
-                      setDirectProcessesList(routing.direct_processes || []);
-                      setProxyDomainsText((routing.proxy_domains || []).join("\n"));
-                      setDirectDomainsText((routing.direct_domains || []).join("\n"));
-                      setProxyIpsText((routing.proxy_ips || []).join("\n"));
-                      setDirectIpsText((routing.direct_ips || []).join("\n"));
-                    }
-                    await closePopupWindow();
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 cursor-pointer transition"
-                >
-                  Отмена
-                </button>
-                <button
-                  type="button"
-                  disabled={savingPresetDraft}
-                  onClick={() =>
-                    void handleSavePresetFromRulesModal(popupRulesTarget, popupEditPresetId)
-                  }
-                  className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-bold text-white shadow-md shadow-cyan-600/25 flex items-center gap-1.5 cursor-pointer transition keep-white"
-                >
-                  <Save className="w-3.5 h-3.5 shrink-0" />
-                  <span>{savingPresetDraft ? "Сохранение..." : "Сохранить"}</span>
-                </button>
-              </div>
-            </div>
-          );
-        })()}
+        {popupMode === "routing_rules" && (
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <RoutingRulesPopup
+              addProcessItem={addProcessItem}
+              closePopupWindow={closePopupWindow}
+              directDomainsText={directDomainsText}
+              directIpsText={directIpsText}
+              directProcessesList={directProcessesList}
+              handleAddInstalledRuApps={handleAddInstalledRuApps}
+              handleOpenProcessModal={handleOpenProcessModal}
+              handlePickExeFile={handlePickExeFile}
+              handlePickFolder={handlePickFolder}
+              handleSavePresetFromRulesModal={handleSavePresetFromRulesModal}
+              isMobilePlatform={isMobilePlatform}
+              manualDirectProcInput={manualDirectProcInput}
+              manualProxyProcInput={manualProxyProcInput}
+              popupEditPresetId={popupEditPresetId}
+              popupRulesTarget={popupRulesTarget}
+              presetDraftName={presetDraftName}
+              presetNameError={presetNameError}
+              presetNameInputRef={presetNameInputRef}
+              proxyDomainsText={proxyDomainsText}
+              proxyIpsText={proxyIpsText}
+              proxyProcessesList={proxyProcessesList}
+              removeProcessItem={removeProcessItem}
+              routing={routing}
+              savingPresetDraft={savingPresetDraft}
+              setDirectDomainsText={setDirectDomainsText}
+              setDirectIpsText={setDirectIpsText}
+              setDirectProcessesList={setDirectProcessesList}
+              setManualDirectProcInput={setManualDirectProcInput}
+              setManualProxyProcInput={setManualProxyProcInput}
+              setPresetDraftName={setPresetDraftName}
+              setPresetNameError={setPresetNameError}
+              setProxyDomainsText={setProxyDomainsText}
+              setProxyIpsText={setProxyIpsText}
+              setProxyProcessesList={setProxyProcessesList}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
+        )}
 
         {/* POPUP 8: ВЫБОР ИЗ ЗАПУЩЕННЫХ ПРОЦЕССОВ / ПРИЛОЖЕНИЙ */}
         {popupMode === "processes" && (
@@ -10407,3084 +7714,173 @@ export default function App() {
         )}
 
         {/* POPUP 11: УПРАВЛЕНИЕ VPS (СНАЧАЛА КОМПАКТНОЕ ОКНО ВХОДА, ЗАТЕМ ОКНО УПРАВЛЕНИЯ) */}
-        {popupMode === "vps_admin" &&
-          (!isVpsAdmin ? (
-            <div className="flex-1 overflow-y-auto px-4 pb-4 pt-1 space-y-3.5 custom-scrollbar min-w-0 w-full">
-              <div className="flex items-center gap-3 pb-0.5">
-                <div className="w-9 h-9 rounded-xl bg-cyan-500/14 flex items-center justify-center text-cyan-400 shrink-0">
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <h3 className="text-[13px] font-bold text-white leading-tight">
-                    Подключение к VPS по SSH
-                  </h3>
-                  <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                    Войдите по SSH для управления контейнерами, существующими ключами и создания новых конфигов.
-                  </p>
-                </div>
-              </div>
-
-                  <div className="grid grid-cols-3 gap-2.5">
-                    <div className="col-span-2">
-                      <label className="block text-[11px] text-slate-400 mb-1">IP-адрес (IPv4 / IPv6) или домен</label>
-                      <input
-                        type="text"
-                        placeholder="185.x.x.x или 2a01:4f8:..."
-                        value={vpsCreds.host}
-                        onChange={(e) => setVpsCreds({ ...vpsCreds, host: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs text-white font-mono focus:outline-none select-text transition"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">Порт SSH</label>
-                      <input
-                        type="number"
-                        value={vpsCreds.ssh_port}
-                        onChange={(e) =>
-                          setVpsCreds({ ...vpsCreds, ssh_port: Number(e.target.value) || 22 })
-                        }
-                        className="w-full px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs text-white focus:outline-none select-text transition"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-slate-400">Способ входа SSH</span>
-                      <div className="inline-flex p-0.5 rounded-xl nv-stats-strip gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setVpsCreds({ ...vpsCreds, ssh_auth_mode: "password" })}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer nv-seg-btn ${
-                            vpsCreds.ssh_auth_mode !== "key" ? "is-active" : ""
-                          }`}
-                        >
-                          По паролю
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setVpsCreds({ ...vpsCreds, ssh_auth_mode: "key" })}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer flex items-center gap-1 nv-seg-btn ${
-                            vpsCreds.ssh_auth_mode === "key" ? "is-active" : ""
-                          }`}
-                        >
-                          <Key className="w-3 h-3" />
-                          <span>По SSH-ключу</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {vpsCreds.ssh_auth_mode !== "key" ? (
-                      <div className="grid grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">Логин SSH</label>
-                          <input
-                            type="text"
-                            value={vpsCreds.username}
-                            onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
-                            className="w-full px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs text-white focus:outline-none select-text transition"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-slate-400 mb-1">Пароль root / SSH</label>
-                          <div className="relative">
-                            <input
-                              type={showVpsPassword ? "text" : "password"}
-                              placeholder="••••••••••••"
-                              value={vpsCreds.password}
-                              onChange={(e) => setVpsCreds({ ...vpsCreds, password: e.target.value })}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !adminLoginLoading) {
-                                  void handleLoginVpsAdmin();
-                                }
-                              }}
-                              autoFocus
-                              className="w-full pl-3 pr-8 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs text-white focus:outline-none select-text transition"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowVpsPassword(!showVpsPassword)}
-                              className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200 cursor-pointer"
-                            >
-                              {showVpsPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        <div className="grid grid-cols-2 gap-2.5">
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Логин SSH</label>
-                            <input
-                              type="text"
-                              value={vpsCreds.username}
-                              onChange={(e) => setVpsCreds({ ...vpsCreds, username: e.target.value })}
-                              className="w-full px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs text-white focus:outline-none select-text transition"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-400 mb-1">Passphrase (опционально)</label>
-                            <div className="relative">
-                              <input
-                                type={showSshPassphrase ? "text" : "password"}
-                                placeholder="Если ключ зашифрован"
-                                value={vpsCreds.ssh_key_passphrase || ""}
-                                onChange={(e) =>
-                                  setVpsCreds({ ...vpsCreds, ssh_key_passphrase: e.target.value })
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && !adminLoginLoading) {
-                                    void handleLoginVpsAdmin();
-                                  }
-                                }}
-                                className="w-full pl-3 pr-8 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs text-white focus:outline-none select-text transition"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => setShowSshPassphrase(!showSshPassphrase)}
-                                className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200 cursor-pointer"
-                              >
-                                {showSshPassphrase ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <label className="text-[11px] text-slate-400">Приватный SSH-ключ</label>
-                            <div className="flex items-center gap-1.5">
-                              <label className="h-7 px-2.5 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer">
-                                <Upload className="w-3 h-3" />
-                                <span>Загрузить файл</span>
-                                <input
-                                  type="file"
-                                  className="hidden"
-                                  onChange={(e) => {
-                                    const f = e.target.files?.[0] || null;
-                                    e.target.value = "";
-                                    void handleImportSshKeyFile(f, {
-                                      applyToCreds: true,
-                                      switchAuthMode: true,
-                                    });
-                                  }}
-                                />
-                              </label>
-                              {Boolean((vpsCreds.ssh_private_key || "").trim()) && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    downloadTextFile("id_ed25519", vpsCreds.ssh_private_key || "")
-                                  }
-                                  className="h-7 px-2.5 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 cursor-pointer transition"
-                                  title="Скачать текущий приватный ключ"
-                                >
-                                  <Download className="w-3 h-3" />
-                                  <span>Скачать</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <textarea
-                            rows={3}
-                            placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
-                            value={vpsCreds.ssh_private_key || ""}
-                            onChange={(e) =>
-                              setVpsCreds({ ...vpsCreds, ssh_private_key: e.target.value })
-                            }
-                            className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-[11px] font-mono text-cyan-200 focus:outline-none select-text resize-none transition"
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Route SSH through active VPN tunnel (bypass ISP IP blocks & split tunneling) */}
-                  <div className="space-y-2">
-                    {(() => {
-                      const useAutoVpn = (vpsCreds.ssh_proxy || "").trim().toLowerCase() === "auto_vpn";
-                      const customProxyVal = useAutoVpn ? "" : vpsCreds.ssh_proxy || "";
-                      return (
-                        <>
-                          <div
-                            onClick={() =>
-                              setVpsCreds({
-                                ...vpsCreds,
-                                ssh_proxy: useAutoVpn ? "" : "auto_vpn",
-                              })
-                            }
-                            className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-[11.5px] font-bold text-white">
-                                  Через активный VPN-туннель
-                                </span>
-                                {status.connected && (
-                                  <span className="text-[9.5px] px-1.5 py-0.5 rounded-full bg-emerald-500/16 text-emerald-300 font-semibold whitespace-nowrap">
-                                    VPN активен
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                                Прямое SSH-подключение через активный VPN-туннель
-                              </div>
-                            </div>
-                            <div
-                              className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                                useAutoVpn ? "theme-toggle-on" : "nv-toggle-track"
-                              }`}
-                            >
-                              <div
-                                className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                                  useAutoVpn ? "translate-x-4" : "translate-x-0"
-                                }`}
-                              />
-                            </div>
-                          </div>
-
-                          {!useAutoVpn && (
-                            <input
-                              type="text"
-                              placeholder="Или прокси стороннего VPN (например socks5://127.0.0.1:10808)"
-                              value={customProxyVal}
-                              onChange={(e) =>
-                                setVpsCreds({ ...vpsCreds, ssh_proxy: e.target.value })
-                              }
-                              className="w-full px-3 py-1.5 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-[11px] font-mono text-slate-200 placeholder-slate-500 focus:outline-none select-text transition"
-                            />
-                          )}
-                        </>
-                      );
-                    })()}
-                  </div>
-
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleLoginVpsAdmin()}
-                      disabled={adminLoginLoading}
-                      className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-xs font-bold text-white shadow-md shadow-cyan-500/20 flex items-center justify-center gap-2 transition cursor-pointer keep-white"
-                    >
-                      {adminLoginLoading ? (
-                        <RefreshCw className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <Lock className="w-4 h-4" />
-                      )}
-                      <span>{adminLoginLoading ? "Подключение по SSH..." : "Войти в управление VPS"}</span>
-                    </button>
-                  </div>
-
-                  <div className="pt-2 border-t border-white/6 space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !showReplaceIpPanel;
-                        setShowReplaceIpPanel(next);
-                        if (next && !replaceOldIp.trim()) {
-                          const firstSrv = profiles[0]?.server || vpsCreds.host || "";
-                          if (firstSrv) setReplaceOldIp(firstSrv);
-                        }
-                      }}
-                      className="w-full py-2 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-indigo-300 flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>
-                        {showReplaceIpPanel
-                          ? "Скрыть массовую замену IP"
-                          : "Сменился IP у VPS? Заменить IP на всех созданных конфигах"}
-                      </span>
-                    </button>
-
-                    {showReplaceIpPanel && (() => {
-                      const uniqueServers = Array.from(
-                        new Set(profiles.map((p) => (p.server || "").trim()).filter(Boolean))
-                      );
-                      return (
-                        <div className="p-3 rounded-xl bg-[#0b101d] border border-indigo-500/35 space-y-2.5">
-                          <div className="text-[11px] text-slate-300 leading-snug">
-                            Обновляет IP/домен во всех профилях, URI-ссылках и сохранённых данных VPS без пересоздания контейнеров.
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-slate-400 mb-1">Старый IP / хост</label>
-                            <input
-                              type="text"
-                              placeholder="Старый IPv4 / IPv6 / домен"
-                              value={replaceOldIp}
-                              onChange={(e) => setReplaceOldIp(e.target.value)}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-white font-mono focus:border-indigo-500 focus:outline-none select-text"
-                            />
-                            {uniqueServers.length > 0 && (
-                              <div className="flex flex-wrap gap-1 mt-1.5">
-                                {uniqueServers.slice(0, 6).map((srv) => (
-                                  <button
-                                    key={srv}
-                                    type="button"
-                                    onClick={() => setReplaceOldIp(srv)}
-                                    className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer"
-                                  >
-                                    {srv}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-slate-400 mb-1">Новый IP / хост (IPv4, IPv6 или домен)</label>
-                            <input
-                              type="text"
-                              placeholder="Новый IPv4 / IPv6 / домен"
-                              value={replaceNewIp}
-                              onChange={(e) => setReplaceNewIp(e.target.value)}
-                              className="w-full px-2.5 py-1.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => void handleReplaceVpsIp()}
-                            disabled={replaceIpBusy}
-                            className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-xs font-bold text-white cursor-pointer keep-white"
-                          >
-                            {replaceIpBusy ? "Обновление конфигов..." : "Заменить IP на всех конфигах"}
-                          </button>
-                          {replaceIpResult && (
-                            <div className="p-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 text-[11px] text-emerald-300">
-                              {replaceIpResult.message}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })()}
-                  </div>
-            </div>
-          ) : (
-            <div className="flex-1 flex flex-col overflow-hidden p-4 space-y-3 custom-scrollbar min-w-0 w-full">
-                {/* Connected VPS Banner — Modern Borderless Dashboard Style */}
-                {(() => {
-                  const totalActiveKeys = syncedServerProfiles.filter(
-                    (p) => getVpsKeyActivity(p).isActive
-                  ).length;
-                  const totalFlowingKeys = syncedServerProfiles.filter(
-                    (p) => getVpsKeyActivity(p).dataFlowing
-                  ).length;
-                  return (
-                    <div className="p-3.5 rounded-2xl nv-vps-card space-y-3 shrink-0 min-w-0 w-full">
-                      {/* Top Row: Server Identity + Primary Session Actions */}
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
-                        <div className="flex items-center gap-3 min-w-0 flex-1">
-                          <div className="w-10 h-10 rounded-xl bg-emerald-500/12 flex items-center justify-center text-emerald-400 shrink-0">
-                            <Server className="w-4.5 h-4.5" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                              <span className="text-[13px] font-bold text-white font-mono truncate">
-                                {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
-                              </span>
-                              <span className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-semibold whitespace-nowrap shrink-0">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]" />
-                                SSH Активен
-                              </span>
-                              {totalActiveKeys > 0 && (
-                                <span
-                                  className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/14 text-cyan-300 font-semibold whitespace-nowrap shrink-0"
-                                  title={
-                                    totalFlowingKeys > 0
-                                      ? `Через ${totalFlowingKeys} ключ(ей) прямо сейчас идут данные`
-                                      : `Активных ключей на сервере: ${totalActiveKeys}`
-                                  }
-                                >
-                                  <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
-                                    {totalFlowingKeys > 0 && (
-                                      <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-cyan-400 opacity-70" />
-                                    )}
-                                    <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-cyan-400" />
-                                  </span>
-                                  Активно: {totalActiveKeys}
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
-                              <span>
-                                Контейнеров: <b className="text-slate-200">{vpsContainers.length}</b>
-                              </span>
-                              <span className="text-slate-600">•</span>
-                              <span>
-                                Ключей: <b className="text-slate-200">{buildVpsConfigEntries(syncedServerProfiles).length}</b>
-                              </span>
-                              {vpsDetectedIpv4 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void navigator.clipboard.writeText(vpsDetectedIpv4).catch(() => {});
-                                    showNotice("info", `IPv4 скопирован: ${vpsDetectedIpv4}`);
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg nv-tonal-btn text-[10px] font-mono text-cyan-300 cursor-pointer"
-                                  title="Публичный IPv4 VPS (нажмите, чтобы скопировать)"
-                                >
-                                  <span>{vpsDetectedIpv4}</span>
-                                  <Copy className="w-2.5 h-2.5 opacity-60" />
-                                </button>
-                              )}
-                              {vpsDetectedIpv6 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void navigator.clipboard.writeText(vpsDetectedIpv6).catch(() => {});
-                                    showNotice("info", `IPv6 скопирован: ${vpsDetectedIpv6}`);
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg nv-tonal-btn text-[10px] font-mono text-indigo-300 cursor-pointer"
-                                  title="Публичный IPv6 VPS (нажмите, чтобы скопировать)"
-                                >
-                                  <span>IPv6: {vpsDetectedIpv6}</span>
-                                  <Copy className="w-2.5 h-2.5 opacity-60" />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => void openPopupWindow("vps")}
-                            className="px-3 py-1.5 rounded-xl bg-emerald-500/16 hover:bg-emerald-500/26 text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                            title="Развернуть новый изолированный контейнер на этом или другом VPS"
-                          >
-                            <Plus className="w-3.5 h-3.5 shrink-0" />
-                            <span>Новый контейнер</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleLoginVpsAdmin()}
-                            disabled={adminLoginLoading}
-                            className="px-2.5 py-1.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                            title="Обновить состояние контейнеров, ключей и активности с VPS"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${adminLoginLoading ? "animate-spin" : ""}`} />
-                            <span>Обновить</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleLogoutVpsAdmin()}
-                            className="px-2.5 py-1.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/22 text-[11px] font-semibold text-rose-300 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                            title="Завершить сессию администрирования"
-                          >
-                            <LogOut className="w-3.5 h-3.5 shrink-0" />
-                            <span>Выйти</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Bottom Unified Toolbar Strip: Server Toggles & Utilities */}
-                      <div className="nv-stats-strip rounded-xl p-1.5 flex items-center flex-wrap gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleVpsAntiSleep()}
-                          disabled={vpsAntiSleepBusy}
-                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                            vpsAntiSleepEnabled ? "is-on" : "is-warn"
-                          }`}
-                          title={
-                            vpsAntiSleepEnabled
-                              ? "Фоновый анти-слип на VPS активен (keepalive 35с + защита от swap). Нажмите для отключения."
-                              : "Установить и включить лёгкий фоновый анти-слип на этом VPS (ARP/UDP keepalive 35с + защита от swap)."
-                          }
-                        >
-                          <Zap className={`w-3.5 h-3.5 shrink-0 ${vpsAntiSleepBusy ? "animate-pulse" : ""}`} />
-                          <span>
-                            {vpsAntiSleepBusy
-                              ? "Применение..."
-                              : vpsAntiSleepEnabled
-                                ? "Анти-слип"
-                                : "Анти-слип: ВЫКЛ"}
-                          </span>
-                          {!vpsAntiSleepBusy && vpsAntiSleepEnabled && (
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleVpsUfw()}
-                          disabled={vpsUfwBusy}
-                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                            vpsUfwEnabled ? "is-on" : ""
-                          }`}
-                          title={
-                            vpsUfwEnabled
-                              ? "Фаервол UFW активен: открыты только SSH и порты контейнеров VPN. Нажмите для отключения."
-                              : "Включить автоматический фаервол UFW (закроет все входящие порты, кроме SSH и активных портов VPN)."
-                          }
-                        >
-                          <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${vpsUfwBusy ? "animate-pulse" : ""}`} />
-                          <span>
-                            {vpsUfwBusy
-                              ? "UFW..."
-                              : vpsUfwEnabled
-                                ? "UFW"
-                                : "UFW: ВЫКЛ"}
-                          </span>
-                          {!vpsUfwBusy && vpsUfwEnabled && (
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                          )}
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleOpenVpsTrafficFilter}
-                          disabled={vpsFilterApplying || vpsFilterUpdatingZones}
-                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                            vpsAdminView === "traffic_filter"
-                              ? "is-open"
-                              : vpsBlockRuEnabled
-                                ? "is-on"
-                                : ""
-                          }`}
-                          title="Открыть раздел «Фильтр трафика»: ipset/iptables, GeoIP, домены и исключения"
-                        >
-                          <ShieldAlert
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              vpsFilterApplying || vpsFilterUpdatingZones ? "animate-pulse" : ""
-                            }`}
-                          />
-                          <span>
-                            {vpsBlockRuEnabled ? "Фильтр трафика" : "Фильтр: ВЫКЛ"}
-                          </span>
-                          {vpsBlockRuEnabled && (
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                          )}
-                        </button>
-
-                        <span className="hidden sm:inline-block w-px h-4 bg-white/10 mx-1" />
-
-                        <button
-                          type="button"
-                          onClick={() => setShowSshKeysPanel((v) => !v)}
-                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                            showSshKeysPanel
-                              ? "is-open"
-                              : !vpsSshPasswordAuthEnabled
-                                ? "is-on"
-                                : ""
-                          }`}
-                          title={
-                            !vpsSshPasswordAuthEnabled
-                              ? `SSH-ключи (${vpsSshAuthorizedKeys.length}): вход по паролю отключён, работает только вход по ключу`
-                              : `Управление SSH-ключами на VPS (установлено: ${vpsSshAuthorizedKeys.length}, вход по паролю включён)`
-                          }
-                        >
-                          <Key className="w-3.5 h-3.5 shrink-0" />
-                          <span>
-                            SSH-ключи ({vpsSshAuthorizedKeys.length})
-                            {!vpsSshPasswordAuthEnabled ? " • Ключ" : ""}
-                          </span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const next = !showReplaceIpPanel;
-                            setShowReplaceIpPanel(next);
-                            if (next) {
-                              if (!replaceOldIp.trim()) {
-                                const otherServer = profiles
-                                  .map((p) => (p.server || "").trim())
-                                  .find((s) => s && s !== vpsCreds.host.trim());
-                                setReplaceOldIp(otherServer || vpsCreds.host.trim());
-                              }
-                              if (!replaceNewIp.trim() && vpsDetectedIpv4 && vpsDetectedIpv4 !== replaceOldIp.trim()) {
-                                setReplaceNewIp(vpsDetectedIpv4);
-                              }
-                            }
-                          }}
-                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                            showReplaceIpPanel ? "is-open" : ""
-                          }`}
-                          title="Массово заменить IP-адрес VPS на всех созданных конфигах без пересоздания контейнеров"
-                        >
-                          <Edit3 className="w-3.5 h-3.5 shrink-0" />
-                          <span>Сменить IP</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setShowVpsConsolePanel((v) => !v)}
-                          className={`nv-vps-tool-btn px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                            showVpsConsolePanel ? "is-on" : ""
-                          }`}
-                          title="Открыть SSH-консоль сервера"
-                        >
-                          <Terminal className="w-3.5 h-3.5 shrink-0" />
-                          <span>Консоль</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* Inline VPS SSH Console Panel */}
-                {showVpsConsolePanel && (
-                  <div className="p-3.5 rounded-2xl bg-[#090e1a] border border-emerald-500/35 space-y-2.5 shrink-0">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
-                        <span className="text-xs font-bold text-emerald-200 truncate">
-                          SSH-консоль: {vpsCreds.username || "root"}@{formatHostPort(vpsCreds.host, vpsCreds.ssh_port)}
-                        </span>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700 truncate max-w-[160px]">
-                          {vpsConsoleCwd}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        {!isMobilePlatform && (
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenVpsSystemTerminal()}
-                            className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10.5px] font-semibold text-cyan-200 flex items-center gap-1 cursor-pointer transition"
-                            title="Открыть интерактивную SSH-сессию в системном терминале (Windows Terminal / CMD / Terminal)"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Системный терминал</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setVpsConsoleEntries([])}
-                          disabled={vpsConsoleEntries.length === 0}
-                          className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] text-slate-300 disabled:opacity-40 cursor-pointer transition"
-                        >
-                          Очистить
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowVpsConsolePanel(false)}
-                          className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded-lg bg-slate-800/80 cursor-pointer"
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {(
-                        [
-                          { label: "docker ps", cmd: "docker ps -a --format 'table {{.Names}}\\t{{.Status}}'" },
-                          { label: "neuroveil сервисы", cmd: "systemctl list-units --type=service --all 'neuroveil-*' --no-pager" },
-                          { label: "порты (ss)", cmd: "ss -tulnp | head -n 35" },
-                          { label: "диск (df)", cmd: "df -h" },
-                          { label: "память (free)", cmd: "free -h" },
-                          { label: "uptime", cmd: "uptime && uname -a" },
-                          { label: "контейнеры (ls)", cmd: "ls -la /opt/neuroveil/containers" },
-                        ] as const
-                      ).map((chip) => (
-                        <button
-                          key={chip.label}
-                          type="button"
-                          disabled={vpsConsoleBusy}
-                          onClick={() => void handleRunVpsConsoleCmd(chip.cmd)}
-                          className="px-2 py-0.5 rounded-md bg-slate-800/80 hover:bg-emerald-500/20 border border-slate-700 hover:border-emerald-500/40 text-[10px] font-mono text-slate-300 hover:text-emerald-200 transition cursor-pointer disabled:opacity-40"
-                        >
-                          {chip.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="rounded-xl bg-[#050811] border border-slate-800 p-2.5 max-h-60 min-h-[120px] overflow-y-auto font-mono text-[11px] space-y-2 custom-scrollbar select-text">
-                      {vpsConsoleEntries.length === 0 ? (
-                        <div className="text-slate-500 text-[11px] leading-relaxed">
-                          Введите Linux-команду ниже и нажмите Enter (поддерживается переход <code>cd</code>, история команд клавишами ↑/↓ и быстрые кнопки диагностики).
-                        </div>
-                      ) : (
-                        vpsConsoleEntries.map((item) => (
-                          <div key={item.id} className="space-y-0.5">
-                            <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                              <div className="text-emerald-400 break-all">
-                                <span className="text-slate-500 mr-1.5">[{item.time}]</span>
-                                <span className="text-cyan-400">
-                                  {vpsCreds.username || "root"}@{vpsCreds.host}:{item.cwd}#
-                                </span>{" "}
-                                <span className="text-white font-semibold">{item.command}</span>
-                              </div>
-                              <span
-                                className={`text-[9.5px] px-1.5 py-0.2 rounded shrink-0 ${
-                                  item.exitCode === 0 && !item.error
-                                    ? "bg-emerald-500/15 text-emerald-300"
-                                    : "bg-rose-500/20 text-rose-300"
-                                }`}
-                              >
-                                exit {item.exitCode}
-                              </span>
-                            </div>
-                            {item.error ? (
-                              <pre className="whitespace-pre-wrap break-words text-rose-300 text-[10.5px] leading-snug pl-2 border-l-2 border-rose-500/50">
-                                {item.error}
-                              </pre>
-                            ) : item.stdout ? (
-                              <pre className="whitespace-pre-wrap break-words text-slate-200 text-[10.5px] leading-snug pl-2 border-l-2 border-slate-700/80">
-                                {item.stdout}
-                              </pre>
-                            ) : (
-                              <div className="text-slate-500 text-[10px] pl-2">(вывод пуст)</div>
-                            )}
-                          </div>
-                        ))
-                      )}
-                      {vpsConsoleBusy && (
-                        <div className="text-emerald-400/80 text-[10.5px] flex items-center gap-1.5">
-                          <RefreshCw className="w-3 h-3 animate-spin" />
-                          <span>Выполнение команды на VPS...</span>
-                        </div>
-                      )}
-                      <div ref={vpsConsoleEndRef} />
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#050811] border border-slate-700 focus-within:border-emerald-500">
-                        <span className="text-[11px] font-mono text-emerald-400 shrink-0 select-none">
-                          #
-                        </span>
-                        <input
-                          type="text"
-                          value={vpsConsoleInput}
-                          onChange={(e) => setVpsConsoleInput(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !vpsConsoleBusy) {
-                              e.preventDefault();
-                              void handleRunVpsConsoleCmd();
-                            } else if (e.key === "ArrowUp") {
-                              if (vpsConsoleHistory.length > 0) {
-                                e.preventDefault();
-                                const nextIdx =
-                                  vpsConsoleHistoryIdx === -1
-                                    ? vpsConsoleHistory.length - 1
-                                    : Math.max(0, vpsConsoleHistoryIdx - 1);
-                                setVpsConsoleHistoryIdx(nextIdx);
-                                setVpsConsoleInput(vpsConsoleHistory[nextIdx] || "");
-                              }
-                            } else if (e.key === "ArrowDown") {
-                              if (vpsConsoleHistoryIdx !== -1) {
-                                e.preventDefault();
-                                if (vpsConsoleHistoryIdx >= vpsConsoleHistory.length - 1) {
-                                  setVpsConsoleHistoryIdx(-1);
-                                  setVpsConsoleInput("");
-                                } else {
-                                  const nextIdx = vpsConsoleHistoryIdx + 1;
-                                  setVpsConsoleHistoryIdx(nextIdx);
-                                  setVpsConsoleInput(vpsConsoleHistory[nextIdx] || "");
-                                }
-                              }
-                            }
-                          }}
-                          placeholder="Введите команду (например: docker logs --tail 30 neuroveil-c_...)"
-                          disabled={vpsConsoleBusy}
-                          className="w-full bg-transparent text-xs font-mono text-white placeholder-slate-500 focus:outline-none select-text"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleRunVpsConsoleCmd()}
-                        disabled={vpsConsoleBusy || !vpsConsoleInput.trim()}
-                        className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-45 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white shrink-0"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                        <span>Выполнить</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Inline SSH Key Manager Panel */}
-                {showSshKeysPanel && (
-                  <div className="p-3.5 rounded-2xl bg-[#111827] border border-cyan-500/35 space-y-3 shrink-0">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="text-xs font-bold text-cyan-200 flex items-center gap-1.5">
-                          <Key className="w-4 h-4 text-cyan-400 shrink-0" />
-                          <span>Управление SSH-ключами и защитой входа на VPS</span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
-                          Создайте пару ключей Ed25519, скачайте её и установите на сервер. Перед отключением пароля клиент автоматически проверяет вход по новому ключу, чтобы исключить потерю доступа.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setShowSshKeysPanel(false)}
-                        className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded-lg bg-slate-800/80 cursor-pointer"
-                      >
-                        ✕
-                      </button>
-                    </div>
-
-                    {/* Server SSH Auth Policy Bar */}
-                    <div className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-[11px]">
-                        <span
-                          className={`px-2 py-0.5 rounded-full border font-semibold ${
-                            !vpsSshPasswordAuthEnabled
-                              ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
-                              : "bg-amber-500/15 border-amber-500/35 text-amber-300"
-                          }`}
-                        >
-                          {!vpsSshPasswordAuthEnabled
-                            ? "Только SSH-ключи (пароль отключён)"
-                            : "Вход по паролю разрешён"}
-                        </span>
-                        <span className="text-slate-400">
-                          Ключей в <code className="text-slate-300">authorized_keys</code>:{" "}
-                          <b className="text-slate-200">{vpsSshAuthorizedKeys.length}</b>
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleVpsSshPasswordAuth()}
-                        disabled={vpsSshKeysBusy}
-                        className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50 ${
-                          vpsSshPasswordAuthEnabled
-                            ? "bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200"
-                            : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200"
-                        }`}
-                      >
-                        <Lock className="w-3.5 h-3.5" />
-                        <span>
-                          {vpsSshKeysBusy
-                            ? "Применение..."
-                            : vpsSshPasswordAuthEnabled
-                              ? "Отключить вход по паролю"
-                              : "Включить вход по паролю обратно"}
-                        </span>
-                      </button>
-                    </div>
-
-                    {/* Server Security Audit & qemu-guest-agent Card */}
-                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${vpsSshSecurityWarnings.length > 0 ? "text-amber-400" : "text-emerald-400"}`} />
-                          <span className="font-bold text-slate-200">
-                            Аудит безопасности VPS
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${
-                              vpsQemuAgentActive === true
-                                ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
-                                : vpsQemuAgentActive === false
-                                ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
-                                : "bg-slate-800 border-slate-700 text-slate-400"
-                            }`}
-                          >
-                            {vpsQemuAgentActive === true
-                              ? "qemu-agent: АКТИВЕН"
-                              : vpsQemuAgentActive === false
-                              ? "qemu-agent: ОТКЛЮЧЁН"
-                              : "qemu-agent: не установлен"}
-                          </span>
-                        </div>
-                        {vpsQemuAgentActive !== null && (
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleVpsQemuAgent()}
-                            disabled={vpsQemuAgentBusy}
-                            className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-semibold cursor-pointer disabled:opacity-50 transition ${
-                              vpsQemuAgentActive
-                                ? "bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/40 text-rose-200"
-                                : "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
-                            }`}
-                          >
-                            {vpsQemuAgentBusy
-                              ? "Применение..."
-                              : vpsQemuAgentActive
-                              ? "Заблокировать qemu-agent"
-                              : "Включить обратно"}
-                          </button>
-                        )}
-                      </div>
-
-                      {vpsSshSecurityWarnings.length > 0 ? (
-                        <div className="space-y-1">
-                          {vpsSshSecurityWarnings.map((w, idx) => (
-                            <div
-                              key={idx}
-                              className="px-2.5 py-1.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[10.5px] text-amber-200 leading-snug"
-                            >
-                              • {w}
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="text-[10.5px] text-emerald-300">
-                          Замечаний не обнаружено: qemu-agent не активен, вход по паролю отключён, подозрительных ключей нет.
-                        </div>
-                      )}
-
-                      {vpsSshRecentLogins.length > 0 && (
-                        <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
-                          <div className="text-[10.5px] font-semibold text-slate-400">
-                            Последние успешные входы по SSH ({vpsSshRecentLogins.length}):
-                          </div>
-                          <div className="max-h-32 overflow-y-auto space-y-1 pr-1 custom-scrollbar">
-                            {vpsSshRecentLogins.map((entry, idx) => (
-                              <div
-                                key={`${entry.timestamp}-${entry.ip}-${idx}`}
-                                className="px-2 py-1 rounded-lg bg-[#111827] border border-slate-800/80 flex items-center justify-between gap-2 text-[10px] font-mono"
-                              >
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span
-                                    className={`px-1.5 py-0.2 rounded shrink-0 ${
-                                      entry.method === "publickey"
-                                        ? "bg-cyan-500/15 text-cyan-300"
-                                        : "bg-amber-500/15 text-amber-300"
-                                    }`}
-                                  >
-                                    {entry.method === "publickey" ? "KEY" : "PWD"}
-                                  </span>
-                                  <span className="text-slate-200 truncate">{entry.ip || "?"}</span>
-                                  {entry.key_fingerprint && (
-                                    <span className="text-slate-500 truncate hidden sm:inline">
-                                      {entry.key_fingerprint.slice(0, 19)}…
-                                    </span>
-                                  )}
-                                </div>
-                                <span className="text-slate-400 shrink-0">
-                                  {entry.timestamp.replace("T", " ").slice(0, 16)}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Step 1: Generate or Load Keypair */}
-                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2.5">
-                      <div className="text-[11px] font-bold text-slate-200">
-                        1. Создать новый SSH-ключ (Ed25519) или загрузить существующий
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <div>
-                          <label className="block text-[10.5px] text-slate-400 mb-1">
-                            Комментарий ключа (метка)
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="neuroveil-vpn"
-                            value={sshKeyComment}
-                            onChange={(e) => setSshKeyComment(e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-xl bg-[#111827] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-[10.5px] text-slate-400 mb-1">
-                            Кодовая фраза / Passphrase (опционально)
-                          </label>
-                          <div className="relative">
-                            <input
-                              type={showSshPassphrase ? "text" : "password"}
-                              placeholder="Оставить пустым — вход без ввода фразы"
-                              value={sshKeyGenPassphrase}
-                              onChange={(e) => setSshKeyGenPassphrase(e.target.value)}
-                              className="w-full pl-2.5 pr-8 py-1.5 rounded-xl bg-[#111827] border border-slate-700 text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowSshPassphrase(!showSshPassphrase)}
-                              className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-200 cursor-pointer"
-                            >
-                              {showSshPassphrase ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleGenerateSshKey({ applyToCreds: false })}
-                          disabled={vpsSshKeysBusy}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white"
-                        >
-                          <Key className="w-3.5 h-3.5" />
-                          <span>Создать ключ Ed25519</span>
-                        </button>
-                        <label className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer">
-                          <Upload className="w-3.5 h-3.5" />
-                          <span>Загрузить из файла</span>
-                          <input
-                            type="file"
-                            className="hidden"
-                            onChange={(e) => {
-                              const f = e.target.files?.[0] || null;
-                              e.target.value = "";
-                              void handleImportSshKeyFile(f, { applyToCreds: false });
-                            }}
-                          />
-                        </label>
-                      </div>
-
-                      {generatedSshKey && (
-                        <div className="p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/35 space-y-2">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="text-[11px] text-emerald-300 font-semibold flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>
-                                Ключ {generatedSshKey.key_type}
-                                {generatedSshKey.encrypted ? " (с passphrase)" : ""}
-                              </span>
-                            </div>
-                            {generatedSshKey.fingerprint && (
-                              <span className="text-[10px] font-mono text-slate-300 truncate max-w-full">
-                                {generatedSshKey.fingerprint}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                downloadTextFile("id_ed25519", generatedSshKey.private_key)
-                              }
-                              className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-[11px] font-bold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Скачать приватный (id_ed25519)</span>
-                            </button>
-                            {generatedSshKey.public_key && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    downloadTextFile("id_ed25519.pub", `${generatedSshKey.public_key}\n`)
-                                  }
-                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Скачать публичный (.pub)</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void navigator.clipboard
-                                      .writeText(generatedSshKey.public_key)
-                                      .catch(() => {});
-                                    showNotice("info", "Публичный SSH-ключ скопирован в буфер");
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
-                                >
-                                  <Copy className="w-3 h-3" />
-                                  <span>Копировать .pub</span>
-                                </button>
-                              </>
-                            )}
-                          </div>
-
-                          <label className="flex items-start gap-2 cursor-pointer pt-0.5">
-                            <input
-                              type="checkbox"
-                              className="mt-0.5"
-                              checked={sshDisablePassOnInstall}
-                              onChange={(e) => setSshDisablePassOnInstall(e.target.checked)}
-                            />
-                            <span className="text-[11px] text-slate-200 leading-snug">
-                              <b className="text-rose-300">Отключить вход по паролю после контрольной проверки ключа</b> — сначала скачайте приватный файл <code className="text-[10px] text-slate-300">id_ed25519</code> и сохраните его в надёжном месте!
-                            </span>
-                          </label>
-
-                          <button
-                            type="button"
-                            onClick={() => void handleInstallSshKeyToVps("generated")}
-                            disabled={vpsSshKeysBusy}
-                            className="w-full py-2 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-xs font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer keep-white"
-                          >
-                            <ShieldCheck className="w-4 h-4" />
-                            <span>
-                              {vpsSshKeysBusy
-                                ? "Установка и проверка ключа..."
-                                : sshDisablePassOnInstall
-                                  ? "Установить ключ, проверить вход и отключить пароль"
-                                  : "Установить ключ на VPS и проверить вход"}
-                            </span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Step 2: Add Existing Public Key Manually */}
-                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
-                      <div className="text-[11px] font-bold text-slate-200">
-                        2. Добавить готовый публичный ключ (.pub) вручную
-                      </div>
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="text"
-                          placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... my-pc"
-                          value={customSshPubKeyInput}
-                          onChange={(e) => setCustomSshPubKeyInput(e.target.value)}
-                          className="flex-1 px-2.5 py-1.5 rounded-xl bg-[#111827] border border-slate-700 text-[11px] text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleInstallSshKeyToVps("custom_pub")}
-                          disabled={vpsSshKeysBusy || !customSshPubKeyInput.trim()}
-                          className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 disabled:opacity-50 text-xs font-semibold text-cyan-200 whitespace-nowrap cursor-pointer"
-                        >
-                          Добавить на VPS
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Step 3: Installed Authorized Keys List */}
-                    <div className="p-3 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
-                      <div className="text-[11px] font-bold text-slate-200">
-                        3. Установленные ключи на сервере (~/.ssh/authorized_keys)
-                      </div>
-                      {vpsSshAuthorizedKeys.length === 0 ? (
-                        <div className="text-[11px] text-slate-400">
-                          На этом VPS пока не добавлено ни одного SSH-ключа.
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
-                          {vpsSshAuthorizedKeys.map((k, idx) => {
-                            const isLastLocked =
-                              !vpsSshPasswordAuthEnabled && vpsSshAuthorizedKeys.length <= 1;
-                            return (
-                              <div
-                                key={`${k.preview}-${idx}`}
-                                className="px-2.5 py-2 rounded-xl bg-[#111827] border border-slate-800 flex items-center justify-between gap-2"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-[10px] font-mono text-cyan-300">
-                                      {k.key_type}
-                                    </span>
-                                    <span className="text-[11px] font-semibold text-slate-200 truncate">
-                                      {k.comment || "Без комментария"}
-                                    </span>
-                                  </div>
-                                  <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
-                                    {k.preview}
-                                  </div>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleRemoveVpsSshKey(k.public_key)}
-                                  disabled={vpsSshKeysBusy || isLastLocked}
-                                  title={
-                                    isLastLocked
-                                      ? "Нельзя удалить последний ключ, пока отключён вход по паролю"
-                                      : "Удалить этот ключ с VPS"
-                                  }
-                                  className="p-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 border border-rose-500/30 text-rose-300 disabled:opacity-35 cursor-pointer shrink-0"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Inline Bulk VPS IP Replacement Panel */}
-                {showReplaceIpPanel && (() => {
-                  const uniqueServers = Array.from(
-                    new Set(profiles.map((p) => (p.server || "").trim()).filter(Boolean))
-                  );
-                  const quickNewTargets = Array.from(
-                    new Set(
-                      [vpsDetectedIpv4, vpsDetectedIpv6, vpsCreds.host.trim()]
-                        .filter((x): x is string => Boolean(x && x.trim()))
-                    )
-                  );
-                  return (
-                    <div className="p-3.5 rounded-2xl bg-indigo-950/25 border border-indigo-500/40 space-y-2.5 shrink-0">
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <div className="text-xs font-bold text-indigo-200">
-                            Массовая замена IP-адреса VPS на всех созданных конфигах
-                          </div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">
-                            Контейнеры и протоколы на VPS слушают <code>::</code> и не привязаны к старому IP. Укажите старый и новый адрес (IPv4, IPv6 или домен) — все профили и URI-ссылки обновятся мгновенно.
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setShowReplaceIpPanel(false)}
-                          className="text-xs text-slate-400 hover:text-white px-2 py-0.5 rounded-lg bg-slate-800/80 cursor-pointer"
-                        >
-                          ✕
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div className="space-y-1">
-                          <label className="block text-[10.5px] text-slate-400">
-                            Старый IP / хост (в конфигах)
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="Например: 185.22.14.99"
-                            value={replaceOldIp}
-                            onChange={(e) => setReplaceOldIp(e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-indigo-500 focus:outline-none select-text"
-                          />
-                          {uniqueServers.length > 0 && (
-                            <div className="flex flex-wrap gap-1 pt-0.5">
-                              {uniqueServers.slice(0, 6).map((srv) => (
-                                <button
-                                  key={srv}
-                                  type="button"
-                                  onClick={() => setReplaceOldIp(srv)}
-                                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer"
-                                  title="Выбрать как старый IP"
-                                >
-                                  {srv}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="space-y-1">
-                          <label className="block text-[10.5px] text-slate-400">
-                            Новый IP / хост (IPv4, IPv6 или домен)
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="Например: 45.10.20.30 или 2a01:4f8:..."
-                            value={replaceNewIp}
-                            onChange={(e) => setReplaceNewIp(e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-xl bg-[#0b101d] border border-slate-700 text-xs text-white font-mono focus:border-cyan-500 focus:outline-none select-text"
-                          />
-                          {quickNewTargets.length > 0 && (
-                            <div className="flex flex-wrap gap-1 pt-0.5">
-                              {quickNewTargets.map((srv) => (
-                                <button
-                                  key={srv}
-                                  type="button"
-                                  onClick={() => setReplaceNewIp(srv)}
-                                  className="px-1.5 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-[10px] font-mono text-cyan-300 cursor-pointer"
-                                  title="Выбрать как новый IP"
-                                >
-                                  {srv}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleReplaceVpsIp()}
-                          disabled={replaceIpBusy || !replaceOldIp.trim() || !replaceNewIp.trim()}
-                          className="px-4 py-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 ${replaceIpBusy ? "animate-spin" : ""}`} />
-                          <span>
-                            {replaceIpBusy ? "Замена IP..." : "Заменить IP на всех конфигах"}
-                          </span>
-                        </button>
-                        {replaceIpResult && (
-                          <span className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            <span>{replaceIpResult.message}</span>
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* Container-Centric Workspace */}
-                <div className="flex-1 overflow-y-auto overflow-x-hidden space-y-2.5 pr-1 custom-scrollbar min-h-0 min-w-0">
-                  {/* VIEW 1: CONTAINERS LIST */}
-                  {vpsAdminView === "containers" && (
-                    <>
-                      {vpsContainers.length === 0 ? (
-                        <div className="p-6 rounded-2xl bg-[#111827] border text-center space-y-3">
-                          <Box className="w-8 h-8 text-slate-500 mx-auto" />
-                          <div>
-                            <div className="text-xs font-bold text-white">На сервере пока нет контейнеров VPN</div>
-                            <p className="text-[11px] text-slate-400 mt-1">
-                              Нажмите «+ Новый контейнер» вверху панели — каждый деплой создаёт изолированный контейнер со свободными портами и выбранными протоколами.
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="flex flex-wrap items-center justify-between gap-2 px-1 min-w-0">
-                            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                              <Box className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                              <span>Контейнеры ({vpsContainers.length})</span>
-                            </span>
-                            <span className="text-[10.5px] text-slate-500">
-                              Выберите контейнер для просмотра ключей и живой активности
-                            </span>
-                          </div>
-                          <div className="p-2.5 rounded-2xl nv-vps-card space-y-2 min-w-0">
-                          {vpsContainers.map((c) => {
-                            const isBusy = containerBusyId === c.id;
-                            const isRunning = c.status === "running";
-                            const confirmingDelete = confirmDeleteContainerId === c.id;
-                            const containerProfiles = syncedServerProfiles.filter(
-                              (p) => p.container_id === c.id
-                            );
-                            const containerEntryCount = buildVpsConfigEntries(containerProfiles).length;
-                            const activeCount = containerProfiles.filter(
-                              (p) => getVpsKeyActivity(p).isActive
-                            ).length;
-                            const flowingCount = containerProfiles.filter(
-                              (p) => getVpsKeyActivity(p).dataFlowing
-                            ).length;
-                            return (
-                              <div
-                                key={c.id}
-                                className={`p-3 rounded-xl nv-key-row space-y-2.5 min-w-0 ${
-                                  flowingCount > 0 ? "is-live" : activeCount > 0 ? "is-online" : ""
-                                }`}
-                              >
-                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
-                                  <div className="min-w-0 flex-1 space-y-1">
-                                    <div className="flex items-center gap-2 flex-wrap min-w-0">
-                                      <span
-                                        className={`w-2 h-2 rounded-full shrink-0 ${
-                                          isRunning
-                                            ? "bg-emerald-400 shadow-[0_0_7px_rgba(52,211,153,0.85)]"
-                                            : "bg-slate-500"
-                                        }`}
-                                        title={isRunning ? "Контейнер запущен" : "Контейнер остановлен"}
-                                      />
-                                      <span className="text-[13px] font-bold text-white truncate">
-                                        {c.name}
-                                      </span>
-                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md nv-vps-chip shrink-0">
-                                        {c.id}
-                                      </span>
-                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-indigo-500/14 text-indigo-300 uppercase shrink-0">
-                                        {c.runtime}
-                                      </span>
-                                      <span
-                                        className={`text-[10px] px-2 py-0.5 rounded-full font-semibold shrink-0 ${
-                                          isRunning
-                                            ? "bg-emerald-500/14 text-emerald-300"
-                                            : "nv-vps-chip text-slate-400"
-                                        }`}
-                                      >
-                                        {isRunning ? "Запущен" : "Остановлен"}
-                                      </span>
-                                      {activeCount > 0 && (
-                                        <span
-                                          className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/18 text-emerald-300 font-semibold shrink-0"
-                                          title={
-                                            flowingCount > 0
-                                              ? `Через ${flowingCount} ключ(ей) прямо сейчас идёт трафик`
-                                              : `Активных ключей: ${activeCount}`
-                                          }
-                                        >
-                                          <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
-                                            {flowingCount > 0 && (
-                                              <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 opacity-75" />
-                                            )}
-                                            <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
-                                          </span>
-                                          <span>
-                                            {flowingCount > 0
-                                              ? `Трафик (${flowingCount})`
-                                              : `Онлайн (${activeCount})`}
-                                          </span>
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-4">
-                                      <span>
-                                        Ключей: <b className="text-slate-200">{c.client_count}</b>
-                                      </span>
-                                      {c.ports.length > 0 && (
-                                        <span className="font-mono break-all">
-                                          • Порты: <b className="text-cyan-300">{c.ports.join(", ")}</b>
-                                        </span>
-                                      )}
-                                      {c.created_at && <span>• Создан: {c.created_at}</span>}
-                                    </div>
-                                  </div>
-
-                                  <div className="flex items-center gap-1 shrink-0 flex-wrap sm:flex-nowrap">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedAdminContainerId(c.id);
-                                        setVpsAdminView("container_keys");
-                                      }}
-                                      className="h-7 px-2.5 rounded-lg bg-indigo-500/18 hover:bg-indigo-500/28 text-[11px] font-bold text-indigo-200 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                                      title="Просмотреть все ключи и конфигурации в этом контейнере"
-                                    >
-                                      <Key className="w-3 h-3 shrink-0" />
-                                      <span>Ключи ({containerEntryCount})</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedAdminContainerId(c.id);
-                                        selectContainerAvailableProtocols(c.id);
-                                        setVpsAdminView("new_key");
-                                      }}
-                                      className="h-7 px-2.5 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                      title="Выпустить ключи в этом контейнере"
-                                    >
-                                      <UserPlus className="w-3 h-3 shrink-0" />
-                                      <span>+ Ключ</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() =>
-                                        void handleManageContainer(c.id, isRunning ? "stop" : "start")
-                                      }
-                                      className={`h-7 px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50 whitespace-nowrap ${
-                                        isRunning
-                                          ? "bg-amber-500/14 hover:bg-amber-500/24 text-amber-300"
-                                          : "bg-emerald-500/14 hover:bg-emerald-500/24 text-emerald-300"
-                                      }`}
-                                    >
-                                      {isRunning ? (
-                                        <>
-                                          <Square className="w-3 h-3 shrink-0" />
-                                          <span>Стоп</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Play className="w-3 h-3 shrink-0" />
-                                          <span>Старт</span>
-                                        </>
-                                      )}
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => void handleManageContainer(c.id, "restart")}
-                                      className="h-7 px-2.5 rounded-lg nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                                      title="Перезапустить контейнер"
-                                    >
-                                      <RotateCcw className={`w-3 h-3 shrink-0 ${isBusy ? "animate-spin" : ""}`} />
-                                      <span>Рестарт</span>
-                                    </button>
-
-                                    {confirmingDelete ? (
-                                      <div className="flex items-center gap-1">
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => void handleManageContainer(c.id, "delete")}
-                                          className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white cursor-pointer disabled:opacity-50 keep-white whitespace-nowrap"
-                                        >
-                                          Удалить?
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() => setConfirmDeleteContainerId(null)}
-                                          className="h-7 px-2 rounded-lg nv-tonal-btn text-[11px] text-slate-300 cursor-pointer whitespace-nowrap"
-                                        >
-                                          Отмена
-                                        </button>
-                                      </div>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        disabled={isBusy}
-                                        onClick={() => setConfirmDeleteContainerId(c.id)}
-                                        className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer disabled:opacity-50 shrink-0"
-                                        title="Удалить контейнер с VPS и убрать связанные профили"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-
-                                {c.protocols.length > 0 && (
-                                  <div className="flex flex-wrap gap-1.5 pl-4">
-                                    {c.protocols.map((proto, idx) => (
-                                      <span
-                                        key={idx}
-                                        className="px-2 py-0.5 rounded-md nv-vps-chip text-[10px] font-mono"
-                                      >
-                                        {proto}
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                          </div>
-                        </>
-                      )}
-                    </>
-                  )}
-
-                  {/* VIEW 2: SELECTED CONTAINER KEYS — Modern Aligned Rows + Live Activity */}
-                  {vpsAdminView === "container_keys" && (() => {
-                    const activeContainer =
-                      vpsContainers.find((c) => c.id === selectedAdminContainerId) ||
-                      vpsContainers[0];
-                    const activeCid = activeContainer?.id || selectedAdminContainerId;
-                    const filteredRaw = syncedServerProfiles.filter(
-                      (p) => !activeCid || p.container_id === activeCid
-                    );
-                    const filteredEntries = buildVpsConfigEntries(filteredRaw);
-                    const containerActiveKeys = filteredRaw.filter(
-                      (p) => getVpsKeyActivity(p).isActive
-                    ).length;
-                    const containerFlowingKeys = filteredRaw.filter(
-                      (p) => getVpsKeyActivity(p).dataFlowing
-                    ).length;
-
-                    return (
-                      <div className="space-y-2.5">
-                        {/* Container Header Strip */}
-                        <div className="p-3 rounded-2xl nv-vps-card flex flex-wrap items-center justify-between gap-2.5">
-                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                            <button
-                              type="button"
-                              onClick={() => setVpsAdminView("containers")}
-                              className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
-                            >
-                              <ChevronLeft className="w-3.5 h-3.5" />
-                              <span>Контейнеры</span>
-                            </button>
-                            <div className="min-w-0 flex-1">
-                              <div className="text-[13px] font-bold text-white flex items-center gap-2 flex-wrap min-w-0">
-                                <span className="truncate">
-                                  {activeContainer?.name || "Ключи контейнера"}
-                                </span>
-                                {activeContainer && (
-                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md nv-vps-chip shrink-0">
-                                    {activeContainer.id}
-                                  </span>
-                                )}
-                                {containerActiveKeys > 0 && (
-                                  <span
-                                    className="inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/16 text-emerald-300 font-semibold shrink-0"
-                                    title={
-                                      containerFlowingKeys > 0
-                                        ? `Через ${containerFlowingKeys} ключ(ей) прямо сейчас идут данные`
-                                        : `Онлайн ключей: ${containerActiveKeys}`
-                                    }
-                                  >
-                                    <span className="relative flex h-1.5 w-1.5 shrink-0 items-center justify-center">
-                                      {containerFlowingKeys > 0 && (
-                                        <span className="animate-ping absolute inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 opacity-75" />
-                                      )}
-                                      <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
-                                    </span>
-                                    Онлайн: {containerActiveKeys}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2 mt-0.5">
-                                <span>
-                                  Ключей: <b className="text-slate-200">{filteredEntries.length}</b>
-                                </span>
-                                {activeContainer && activeContainer.ports.length > 0 && (
-                                  <span className="font-mono text-slate-400">
-                                    • Порты: <span className="text-cyan-300">{activeContainer.ports.join(", ")}</span>
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => setVpsLiveMonitor((v) => !v)}
-                              className={`h-8 px-2.5 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
-                                vpsLiveMonitor
-                                  ? "bg-emerald-500/18 text-emerald-300"
-                                  : "nv-tonal-btn text-slate-300"
-                              }`}
-                              title={
-                                vpsLiveMonitor
-                                  ? "Live-мониторинг включён (1 общая SSH-сессия, обновление каждые 12с без нагрузки на сервер и с паузой в фоне)"
-                                  : "Включить щадящий Live-мониторинг активности и трафика (1 общая SSH-сессия, раз в 12с)"
-                              }
-                            >
-                              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                                {vpsLiveMonitor && (
-                                  <span
-                                    className={`animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 ${
-                                      vpsLiveTicking ? "opacity-90" : "opacity-55"
-                                    }`}
-                                  />
-                                )}
-                                <span
-                                  className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
-                                    vpsLiveMonitor ? "bg-emerald-400" : "bg-slate-400"
-                                  }`}
-                                />
-                              </span>
-                              <span>Live</span>
-                            </button>
-
-                            {activeContainer && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedAdminContainerId(activeContainer.id);
-                                  selectContainerAvailableProtocols(activeContainer.id);
-                                  setVpsAdminView("new_key");
-                                }}
-                                className="h-8 px-3 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-[11px] font-bold text-white flex items-center gap-1.5 cursor-pointer keep-white shrink-0 whitespace-nowrap"
-                              >
-                                <UserPlus className="w-3.5 h-3.5" />
-                                <span>+ Ключ</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {filteredEntries.length === 0 ? (
-                          <div className="p-6 rounded-2xl nv-vps-card text-center space-y-3">
-                            <div className="text-xs text-slate-400">
-                              В этом контейнере пока нет ключей.
-                            </div>
-                            {activeContainer && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedAdminContainerId(activeContainer.id);
-                                  selectContainerAvailableProtocols(activeContainer.id);
-                                  setVpsAdminView("new_key");
-                                }}
-                                className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-xs font-bold text-white cursor-pointer keep-white"
-                              >
-                                + Создать первый ключ
-                              </button>
-                            )}
-                          </div>
-                        ) : (
-                          <div className="p-2.5 rounded-2xl nv-vps-card space-y-1.5">
-                          {filteredEntries.map((entry) => {
-                            if (entry.kind === "multi") {
-                              const isExpanded = expandedMultiGroupIds.includes(entry.keyId);
-                              const allPinnedOnPc = entry.profiles.every((sub) =>
-                                isServerProfilePinnedOnPc(sub)
-                              );
-                              const totalUp = entry.profiles.reduce(
-                                (sum, sub) => sum + (sub.total_up_bytes || 0),
-                                0
-                              );
-                              const totalDown = entry.profiles.reduce(
-                                (sum, sub) => sum + (sub.total_down_bytes || 0),
-                                0
-                              );
-                              const uniquePorts = Array.from(
-                                new Set(entry.profiles.map((sub) => sub.port))
-                              );
-                              const isDeleting = deletingMultiGroupId === entry.keyId;
-                              const groupActs = entry.profiles.map((sub) => getVpsKeyActivity(sub));
-                              const groupFlowing = groupActs.some((a) => a.dataFlowing);
-                              const groupActive = groupActs.some((a) => a.isActive);
-                              const groupMaxBps = groupActs.reduce((m, a) => Math.max(m, a.bps), 0);
-
-                              return (
-                                <div
-                                  key={entry.keyId}
-                                  className={`p-3 rounded-xl nv-key-row space-y-2.5 ${
-                                    groupFlowing ? "is-live" : groupActive ? "is-online" : ""
-                                  }`}
-                                >
-                                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5">
-                                    <div className="min-w-0 flex-1 space-y-1.5">
-                                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                                        <span className="text-[10px] px-2 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 font-bold inline-flex items-center gap-1 shrink-0">
-                                          <Layers className="w-3 h-3" />
-                                          <span>МУЛЬТИ ×{entry.profiles.length}</span>
-                                        </span>
-                                        <span className="text-[12.5px] font-bold text-white truncate min-w-0">
-                                          {entry.groupName}
-                                        </span>
-                                        {groupActive && (
-                                          <span
-                                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/18 text-emerald-300 text-[10px] font-semibold shrink-0 whitespace-nowrap"
-                                            title={
-                                              groupFlowing
-                                                ? groupMaxBps >= 512
-                                                  ? `Через мульти-ключ идут данные (${formatBytes(groupMaxBps)}/с)`
-                                                  : "Через мульти-ключ прямо сейчас идёт трафик"
-                                                : "Один или несколько протоколов в группе активны"
-                                            }
-                                          >
-                                            <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
-                                              {groupFlowing && (
-                                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                                              )}
-                                              <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400" />
-                                            </span>
-                                            <span>
-                                              {groupFlowing
-                                                ? groupMaxBps >= 512
-                                                  ? `${formatBytes(groupMaxBps)}/с`
-                                                  : "Данные идут"
-                                                : "Онлайн"}
-                                            </span>
-                                          </span>
-                                        )}
-                                        {allPinnedOnPc && (
-                                          <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-300 font-semibold shrink-0 whitespace-nowrap">
-                                            {isMobilePlatform ? "В списке" : "На ПК"}
-                                          </span>
-                                        )}
-                                      </div>
-
-                                      <div className="flex items-center gap-1.5 flex-wrap">
-                                        {entry.profiles.map((sub) => (
-                                          <span key={sub.id}>
-                                            {renderProtocolBadge(sub.protocol, sub.awg_version)}
-                                          </span>
-                                        ))}
-                                      </div>
-
-                                      <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                                        <span>{entry.profiles[0]?.server}</span>
-                                        <span>• Порты: {uniquePorts.join(", ")}</span>
-                                        {(() => {
-                                          const grpDate =
-                                            entry.profiles.find((sub) => sub.created_at)?.created_at ||
-                                            vpsMultiGroups.find((g) => g.id === entry.keyId)?.created_at ||
-                                            activeContainer?.created_at;
-                                          return grpDate ? (
-                                            <span className="text-slate-300">• Создан: {grpDate}</span>
-                                          ) : null;
-                                        })()}
-                                        <span className={groupFlowing ? "text-emerald-300" : ""}>
-                                          • ↑ {formatBytes(totalUp)} / ↓ {formatBytes(totalDown)}
-                                        </span>
-                                      </div>
-                                    </div>
-
-                                    <div className="flex items-center gap-1 shrink-0 flex-wrap sm:flex-nowrap">
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void handleCopyMultiUris(
-                                            entry.profiles,
-                                            entry.groupName,
-                                            entry.keyId
-                                          )
-                                        }
-                                        className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                        title="Скопировать все URI мульти-протокола"
-                                      >
-                                        {copiedMultiId === entry.keyId ? (
-                                          <Check className="w-3 h-3 text-emerald-400" />
-                                        ) : (
-                                          <Copy className="w-3 h-3" />
-                                        )}
-                                        <span>URI</span>
-                                      </button>
-
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void handleExportMultiJson(
-                                            entry.profiles,
-                                            entry.groupName
-                                          )
-                                        }
-                                        className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                        title="Скачать единый мульти-протокол (.json для sing-box / NeuroVeil)"
-                                      >
-                                        <FileCode className="w-3 h-3" />
-                                        <span>.json</span>
-                                      </button>
-
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void handleExportMultiZip(
-                                            entry.profiles,
-                                            entry.groupName
-                                          )
-                                        }
-                                        className="h-7 px-2 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                        title="Скачать полный пакет мульти-протокола (.zip: .conf + .json + URI)"
-                                      >
-                                        <Archive className="w-3 h-3" />
-                                        <span>.zip</span>
-                                      </button>
-
-                                      {!allPinnedOnPc && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            void handlePinMultiGroupOnPc(
-                                              entry.profiles,
-                                              entry.groupName
-                                            )
-                                          }
-                                          className="h-7 px-2 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                          title={isMobilePlatform ? "Добавить все ключи мульти-протокола в список" : "Добавить все ключи мульти-протокола на этот ПК"}
-                                        >
-                                          <Monitor className="w-3 h-3" />
-                                          <span>{isMobilePlatform ? "Добавить" : "На ПК"}</span>
-                                        </button>
-                                      )}
-
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setExpandedMultiGroupIds((prev) =>
-                                            prev.includes(entry.keyId)
-                                              ? prev.filter((id) => id !== entry.keyId)
-                                              : [...prev, entry.keyId]
-                                          )
-                                        }
-                                        className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                        title="Показать или скрыть отдельные протоколы в составе мульти-ключа"
-                                      >
-                                        {isExpanded ? (
-                                          <ChevronUp className="w-3 h-3" />
-                                        ) : (
-                                          <ChevronDown className="w-3 h-3" />
-                                        )}
-                                        <span>({entry.profiles.length})</span>
-                                      </button>
-
-                                      <button
-                                        type="button"
-                                        disabled={isDeleting}
-                                        onClick={() =>
-                                          void handleDeleteMultiGroup(
-                                            entry.groupId,
-                                            entry.groupName,
-                                            entry.profiles,
-                                            entry.keyId
-                                          )
-                                        }
-                                        className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer disabled:opacity-50 shrink-0"
-                                        title="Удалить весь мульти-протокол с VPS"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  {isExpanded && (
-                                    <div className="pt-2 border-t border-white/5 space-y-1.5">
-                                      {entry.profiles.map((sub) => {
-                                        const subAwgConfSupported =
-                                          sub.protocol === "amneziawg" ||
-                                          sub.protocol === "awg2" ||
-                                          sub.protocol === "awg_quic" ||
-                                          sub.protocol === "awg_vless" ||
-                                          sub.protocol === "wireguard";
-                                        const subPinnedOnPc = isServerProfilePinnedOnPc(sub);
-                                        const subAct = getVpsKeyActivity(sub);
-
-                                        return (
-                                          <div
-                                            key={getVpsProfileStableKey(sub)}
-                                            className={`px-2.5 py-2 rounded-lg nv-stats-strip flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                                              subAct.dataFlowing
-                                                ? "ring-1 ring-emerald-400/35"
-                                                : subAct.isActive
-                                                  ? "ring-1 ring-emerald-500/20"
-                                                  : ""
-                                            }`}
-                                          >
-                                            <div className="min-w-0 flex-1 space-y-0.5">
-                                              <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                                                {renderProtocolBadge(sub.protocol, sub.awg_version)}
-                                                <span className="text-[11.5px] font-bold text-white truncate min-w-0">
-                                                  {sub.name}
-                                                </span>
-                                                {renderVpsKeyLiveBadge(sub)}
-                                                {subPinnedOnPc && (
-                                                  <span className="text-[10px] px-1.5 py-0.2 rounded-md bg-emerald-500/12 text-emerald-300 font-semibold shrink-0 whitespace-nowrap">
-                                                    {isMobilePlatform ? "В списке" : "На ПК"}
-                                                  </span>
-                                                )}
-                                              </div>
-                                              <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                                                <span>
-                                                  {formatHostPort(sub.server, sub.port)}
-                                                </span>
-                                                {sub.awg_local_address && (
-                                                  <span>• {sub.awg_local_address}</span>
-                                                )}
-                                                {(sub.created_at || activeContainer?.created_at) && (
-                                                  <span className="text-slate-300">
-                                                    • Создан: {sub.created_at || activeContainer?.created_at}
-                                                  </span>
-                                                )}
-                                                <span className={subAct.dataFlowing ? "text-emerald-300" : ""}>
-                                                  • ↑ {formatBytes(sub.total_up_bytes || 0)} / ↓{" "}
-                                                  {formatBytes(sub.total_down_bytes || 0)}
-                                                </span>
-                                              </div>
-                                            </div>
-
-                                            <div className="flex items-center gap-1 shrink-0 flex-nowrap">
-                                              <button
-                                                type="button"
-                                                onClick={() => handleCopyUri(sub)}
-                                                className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                                title="Скопировать ссылку-ключ"
-                                              >
-                                                {copiedId === sub.id ? (
-                                                  <Check className="w-3 h-3 text-emerald-400" />
-                                                ) : (
-                                                  <Copy className="w-3 h-3" />
-                                                )}
-                                                <span>URI</span>
-                                              </button>
-
-                                              <button
-                                                type="button"
-                                                onClick={() => void handleOpenQrModal(sub)}
-                                                className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-purple-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                                title="Показать QR-код для телефона"
-                                              >
-                                                <QrCode className="w-3 h-3" />
-                                                <span>QR</span>
-                                              </button>
-
-                                              {subAwgConfSupported && (
-                                                <button
-                                                  type="button"
-                                                  onClick={() => void handleDownloadAwgConf(sub)}
-                                                  className="h-7 px-2 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                                  title="Скачать .conf файл"
-                                                >
-                                                  <FileDown className="w-3 h-3" />
-                                                  <span>.conf</span>
-                                                </button>
-                                              )}
-
-                                              {isEnigmaKeybookProtocol(sub.protocol) && (
-                                                <button
-                                                  type="button"
-                                                  onClick={() => void handleExportEnigmaKeybook(sub)}
-                                                  className={`h-7 px-2 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
-                                                    isHydraProtocol(sub.protocol)
-                                                      ? "bg-sky-500/14 hover:bg-sky-500/24 text-sky-300"
-                                                      : "bg-amber-500/14 hover:bg-amber-500/24 text-amber-300"
-                                                  }`}
-                                                  title="Скачать .nvkey ключ-книгу (ZIP)"
-                                                >
-                                                  <Key className="w-3 h-3" />
-                                                  <span>.nvkey</span>
-                                                </button>
-                                              )}
-
-                                              <button
-                                                type="button"
-                                                onClick={() => void handleExportJson(sub)}
-                                                className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                                title="Сохранить .json конфиг"
-                                              >
-                                                <FileCode className="w-3 h-3" />
-                                                <span>.json</span>
-                                              </button>
-
-                                              {!subPinnedOnPc && (
-                                                <button
-                                                  type="button"
-                                                  onClick={() => void handlePinProfileOnPc(sub.id)}
-                                                  className="h-7 px-2 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                                  title={isMobilePlatform ? "Добавить этот ключ в список подключений" : "Добавить этот ключ в список подключений на этом ПК"}
-                                                >
-                                                  <Monitor className="w-3 h-3" />
-                                                  <span>{isMobilePlatform ? "Добавить" : "На ПК"}</span>
-                                                </button>
-                                              )}
-
-                                              <button
-                                                type="button"
-                                                onClick={() => void handleDeleteProfile(sub.id, true)}
-                                                className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer shrink-0"
-                                                title="Удалить этот протокол с VPS"
-                                              >
-                                                <Trash2 className="w-3 h-3" />
-                                              </button>
-                                            </div>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            }
-
-                            const p = entry.profile;
-                            const isAwgConfSupported =
-                              p.protocol === "amneziawg" ||
-                              p.protocol === "awg2" ||
-                              p.protocol === "awg_quic" ||
-                              p.protocol === "awg_vless" ||
-                              p.protocol === "wireguard";
-                            const isPinnedOnPc = isServerProfilePinnedOnPc(p);
-                            const keyAct = getVpsKeyActivity(p);
-
-                            return (
-                              <div
-                                key={getVpsProfileStableKey(p)}
-                                className={`px-3 py-2.5 rounded-xl nv-key-row flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
-                                  keyAct.dataFlowing
-                                    ? "is-live"
-                                    : keyAct.isActive
-                                      ? "is-online"
-                                      : ""
-                                }`}
-                              >
-                                <div className="min-w-0 flex-1 space-y-1">
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    {renderProtocolBadge(p.protocol, p.awg_version)}
-                                    <span className="text-[12.5px] font-bold text-white truncate min-w-0">
-                                      {p.name}
-                                    </span>
-                                    {renderVpsKeyLiveBadge(p)}
-                                    {isPinnedOnPc && (
-                                      <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-300 font-semibold shrink-0 whitespace-nowrap">
-                                        {isMobilePlatform ? "В списке" : "На ПК"}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="text-[10.5px] text-slate-400 font-mono flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                                    <span>
-                                      {formatHostPort(p.server, p.port)}
-                                    </span>
-                                    {p.awg_local_address && (
-                                      <span>• {p.awg_local_address}</span>
-                                    )}
-                                    {(p.created_at || activeContainer?.created_at) && (
-                                      <span className="text-slate-300">
-                                        • Создан: {p.created_at || activeContainer?.created_at}
-                                      </span>
-                                    )}
-                                    <span className={keyAct.dataFlowing ? "text-emerald-300" : ""}>
-                                      • ↑ {formatBytes(p.total_up_bytes || 0)} / ↓{" "}
-                                      {formatBytes(p.total_down_bytes || 0)}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                <div className="flex items-center gap-1 shrink-0 flex-wrap sm:flex-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyUri(p)}
-                                    className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                    title="Скопировать ссылку-ключ"
-                                  >
-                                    {copiedId === p.id ? (
-                                      <Check className="w-3 h-3 text-emerald-400" />
-                                    ) : (
-                                      <Copy className="w-3 h-3" />
-                                    )}
-                                    <span>URI</span>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleOpenQrModal(p)}
-                                    className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-purple-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                    title="Показать QR-код для телефона"
-                                  >
-                                    <QrCode className="w-3 h-3" />
-                                    <span>QR</span>
-                                  </button>
-
-                                  {isAwgConfSupported && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleDownloadAwgConf(p)}
-                                      className="h-7 px-2 rounded-lg bg-emerald-500/14 hover:bg-emerald-500/24 text-[10.5px] font-semibold text-emerald-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                      title="Скачать .conf файл"
-                                    >
-                                      <FileDown className="w-3 h-3" />
-                                      <span>.conf</span>
-                                    </button>
-                                  )}
-
-                                  {isEnigmaKeybookProtocol(p.protocol) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleExportEnigmaKeybook(p)}
-                                      className={`h-7 px-2 rounded-lg text-[10.5px] font-semibold flex items-center gap-1 transition cursor-pointer whitespace-nowrap ${
-                                        isHydraProtocol(p.protocol)
-                                          ? "bg-sky-500/14 hover:bg-sky-500/24 text-sky-300"
-                                          : "bg-amber-500/14 hover:bg-amber-500/24 text-amber-300"
-                                      }`}
-                                      title="Скачать .nvkey ключ-книгу (ZIP)"
-                                    >
-                                      <Key className="w-3 h-3" />
-                                      <span>.nvkey</span>
-                                    </button>
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleExportJson(p)}
-                                    className="h-7 px-2 rounded-lg nv-tonal-btn text-[10.5px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                    title="Сохранить .json конфиг"
-                                  >
-                                    <FileCode className="w-3 h-3" />
-                                    <span>.json</span>
-                                  </button>
-
-                                  {!isPinnedOnPc && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handlePinProfileOnPc(p.id)}
-                                      className="h-7 px-2 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 text-[10.5px] font-semibold text-cyan-300 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
-                                      title={isMobilePlatform ? "Добавить этот ключ в список подключений" : "Добавить этот ключ в список подключений на этом ПК"}
-                                    >
-                                      <Monitor className="w-3 h-3" />
-                                      <span>{isMobilePlatform ? "Добавить" : "На ПК"}</span>
-                                    </button>
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDeleteProfile(p.id, true)}
-                                    className="w-7 h-7 rounded-lg bg-rose-500/12 hover:bg-rose-500/24 text-rose-300 flex items-center justify-center transition cursor-pointer shrink-0"
-                                    title="Удалить ключ с VPS"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
-
-                  {/* VIEW 3: CREATE NEW DEVICE KEY (IN CONTAINER) */}
-                  {vpsAdminView === "new_key" && (() => {
-                    const activeContainer = vpsContainers.find(
-                      (c) => c.id === selectedAdminContainerId
-                    );
-                    const activeContainerKeyCount = activeContainer
-                      ? buildVpsConfigEntries(
-                          syncedServerProfiles.filter((p) => p.container_id === activeContainer.id)
-                        ).length
-                      : 0;
-                    const availableCount = activeContainer
-                      ? VPS_DEVICE_PROTOCOLS.filter((pk) =>
-                          isProtocolAvailableInContainer(pk, activeContainer)
-                        ).length
-                      : 0;
-                    const copyAllCreatedUris = async () => {
-                      if (!lastCreatedKeys || lastCreatedKeys.created.length === 0) return;
-                      const text = lastCreatedKeys.created
-                        .map((p) => `${p.name}: ${p.uri}`)
-                        .filter((line) => line.trim().length > 0)
-                        .join("\n");
-                      try {
-                        await navigator.clipboard.writeText(text);
-                        showNotice(
-                          "success",
-                          `Скопировано ссылок: ${lastCreatedKeys.created.length}`
-                        );
-                      } catch {
-                        showNotice("error", "Не удалось скопировать ссылки в буфер обмена");
-                      }
-                    };
-
-                    return (
-                      <div className="space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setVpsAdminView("containers")}
-                            className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer"
-                          >
-                            <ChevronLeft className="w-3.5 h-3.5" />
-                            <span>Контейнеры</span>
-                          </button>
-                          {activeContainer && (
-                            <button
-                              type="button"
-                              onClick={() => setVpsAdminView("container_keys")}
-                              className="h-8 px-3 rounded-xl bg-indigo-500/18 hover:bg-indigo-500/28 text-[11px] font-semibold text-indigo-200 flex items-center gap-1.5 cursor-pointer transition"
-                            >
-                              <Key className="w-3.5 h-3.5" />
-                              <span>Ключи контейнера ({activeContainerKeyCount})</span>
-                            </button>
-                          )}
-                        </div>
-                        <div className="p-4 rounded-2xl nv-vps-card space-y-3.5">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-9 h-9 rounded-xl bg-cyan-500/14 flex items-center justify-center text-cyan-400 shrink-0">
-                              <UserPlus className="w-4 h-4" />
-                            </div>
-                            <div>
-                              <h3 className="text-xs font-bold text-white">
-                                Выпуск клиентских мульти-ключей на VPS
-                              </h3>
-                              <p className="text-[11px] text-slate-400">
-                                Отметьте один или сразу несколько протоколов (включая гибриды) — все ключи создадутся за один проход внутри выбранного контейнера.
-                              </p>
-                            </div>
-                          </div>
-
-                          {vpsContainers.length > 0 && (
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-1">
-                                Целевой контейнер
-                              </label>
-                              <select
-                                value={selectedAdminContainerId}
-                                onChange={(e) => {
-                                  const nextId = e.target.value;
-                                  setSelectedAdminContainerId(nextId);
-                                  selectContainerAvailableProtocols(nextId);
-                                }}
-                                className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none"
-                              >
-                                {vpsContainers.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.name} ({c.id}) — {c.protocols.join(", ") || c.runtime}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                          )}
-
-                          <div className="space-y-3">
-                            <div>
-                              <label className="block text-[11px] text-slate-400 mb-1">
-                                Название устройства / клиента
-                              </label>
-                              <input
-                                type="text"
-                                placeholder="Например: iPhone, Планшет, Друг Алексей"
-                                value={deviceNameInput}
-                                onChange={(e) => setDeviceNameInput(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && !creatingDevice) {
-                                    void handleCreateDeviceKey();
-                                  }
-                                }}
-                                className="w-full px-3 py-2 rounded-xl bg-[#0b101d] border text-xs text-white focus:border-cyan-500 focus:outline-none select-text"
-                              />
-                            </div>
-
-                            {/* IPv4 / IPv6 Endpoint Selector */}
-                            <div className="p-2.5 rounded-xl bg-[#0b101d] border border-slate-800 space-y-2">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="text-[11px] font-semibold text-slate-300">
-                                  Адрес сервера в создаваемых конфигах:
-                                </span>
-                                <div className="flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => setNewKeyUseIpv6(false)}
-                                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border transition cursor-pointer ${
-                                      !newKeyUseIpv6
-                                        ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
-                                        : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white"
-                                    }`}
-                                  >
-                                    IPv4 ({vpsDetectedIpv4 || vpsCreds.host || "по умолчанию"})
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setNewKeyUseIpv6(true);
-                                      if (!newKeyIpv6Host.trim() && vpsDetectedIpv6) {
-                                        setNewKeyIpv6Host(vpsDetectedIpv6);
-                                      }
-                                    }}
-                                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border transition cursor-pointer ${
-                                      newKeyUseIpv6
-                                        ? "bg-indigo-500/25 border-indigo-400/55 text-indigo-200"
-                                        : "bg-slate-900 border-slate-700 text-slate-400 hover:text-white"
-                                    }`}
-                                  >
-                                    IPv6 {vpsDetectedIpv6 ? `(${vpsDetectedIpv6.slice(0, 18)}${vpsDetectedIpv6.length > 18 ? "…" : ""})` : "(авто / вручную)"}
-                                  </button>
-                                </div>
-                              </div>
-                              {newKeyUseIpv6 && (
-                                <input
-                                  type="text"
-                                  placeholder="Публичный IPv6 сервера (если пусто — автоопределение на VPS)"
-                                  value={newKeyIpv6Host}
-                                  onChange={(e) => setNewKeyIpv6Host(e.target.value)}
-                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#111827] border border-indigo-500/35 text-[11px] text-white font-mono focus:border-indigo-400 focus:outline-none select-text"
-                                />
-                              )}
-                            </div>
-
-                            <div>
-                              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                                <label className="text-[11px] text-slate-400">
-                                  Протоколы ключей (выбрано:{" "}
-                                  <b className="text-cyan-300">{selectedDeviceProtocols.length}</b>)
-                                </label>
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  {activeContainer && availableCount > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => selectContainerAvailableProtocols()}
-                                      className="px-2 py-0.5 rounded-md bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[10px] font-semibold text-cyan-300 cursor-pointer transition"
-                                    >
-                                      Доступные ({availableCount})
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setSelectedDeviceProtocols([...VPS_DEVICE_PROTOCOLS])
-                                    }
-                                    className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border text-[10px] font-semibold text-slate-300 cursor-pointer transition"
-                                  >
-                                    Все ({VPS_DEVICE_PROTOCOLS.length})
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setSelectedDeviceProtocols([])}
-                                    className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border text-[10px] font-semibold text-slate-400 cursor-pointer transition"
-                                  >
-                                    Сбросить
-                                  </button>
-                                </div>
-                              </div>
-
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                {VPS_DEVICE_PROTOCOLS.map((protoKey) => {
-                                  const meta = getProtocolMeta(protoKey);
-                                  const isSelected = selectedDeviceProtocols.includes(protoKey);
-                                  const isAvailable = isProtocolAvailableInContainer(
-                                    protoKey,
-                                    activeContainer
-                                  );
-                                  return (
-                                    <button
-                                      key={protoKey}
-                                      type="button"
-                                      onClick={() => toggleDeviceProtocol(protoKey)}
-                                      style={{
-                                        background: isSelected
-                                          ? "var(--bg-card, #111827)"
-                                          : "var(--bg-card-alt, #0b101d)",
-                                        borderColor: isSelected
-                                          ? isLightTheme
-                                            ? LIGHT_PROTOCOL_COLORS[meta.id]?.border || meta.border
-                                            : meta.border
-                                          : "var(--border-card, rgba(51, 65, 85, 0.55))",
-                                      }}
-                                      className={`relative overflow-hidden p-2.5 pl-3.5 rounded-xl border text-left transition cursor-pointer flex flex-col gap-1 ${
-                                        activeContainer && !isAvailable && !isSelected
-                                          ? "opacity-65 hover:opacity-100"
-                                          : ""
-                                      }`}
-                                    >
-                                      <span
-                                        style={{
-                                          background: meta.isHybrid ? meta.gradientLine : meta.accent,
-                                        }}
-                                        className="absolute left-0 top-0 bottom-0 w-1"
-                                      />
-                                      <div className="flex items-center justify-between gap-1.5">
-                                        <span className="text-xs font-bold text-white flex items-center gap-1.5 min-w-0">
-                                          <span
-                                            className={`w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition ${
-                                              isSelected
-                                                ? "bg-cyan-500 border-cyan-400 text-white keep-white"
-                                                : "border-slate-600 bg-transparent"
-                                            }`}
-                                          >
-                                            {isSelected && <Check className="w-2.5 h-2.5" />}
-                                          </span>
-                                          <span
-                                            style={{
-                                              background: meta.isHybrid
-                                                ? meta.gradientLine
-                                                : meta.accent,
-                                            }}
-                                            className="w-2 h-2 rounded-full shrink-0"
-                                          />
-                                          <span className="truncate">{meta.label}</span>
-                                        </span>
-                                        <span
-                                          style={getProtocolBadgeStyle(meta, isLightTheme)}
-                                          className="text-[9px] px-1.5 py-0.5 rounded border font-mono font-bold shrink-0"
-                                        >
-                                          {meta.shortBadge}
-                                        </span>
-                                      </div>
-                                      <p className="protocol-card-desc text-[10.5px] leading-snug">
-                                        {meta.description}
-                                      </p>
-                                      {activeContainer && (
-                                        <div className="flex items-center justify-end">
-                                          <span
-                                            className={`text-[9px] font-mono px-1.5 py-0.2 rounded ${
-                                              isAvailable
-                                                ? "text-emerald-400"
-                                                : "text-slate-500"
-                                            }`}
-                                          >
-                                            {isAvailable
-                                              ? "● активен в контейнере"
-                                              : "○ создастся автоматически"}
-                                          </span>
-                                        </div>
-                                      )}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => void handleCreateDeviceKey()}
-                            disabled={
-                              creatingDevice ||
-                              vpsContainers.length === 0 ||
-                              selectedDeviceProtocols.length === 0
-                            }
-                            className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-50 text-xs font-bold text-white shadow-lg shadow-cyan-500/20 flex items-center justify-center gap-2 transition cursor-pointer keep-white"
-                          >
-                            {creatingDevice ? (
-                              <RefreshCw className="w-4 h-4 animate-spin" />
-                            ) : (
-                              <QrCode className="w-4 h-4" />
-                            )}
-                            <span>
-                              {creatingDevice
-                                ? `Генерация ключей (${selectedDeviceProtocols.length}) и перезапуск контейнера...`
-                                : selectedDeviceProtocols.length > 1
-                                ? `Создать мульти-ключи (${selectedDeviceProtocols.length})`
-                                : "Создать ключ и показать QR"}
-                            </span>
-                          </button>
-                        </div>
-
-                        {lastCreatedKeys &&
-                          (lastCreatedKeys.created.length > 0 ||
-                            lastCreatedKeys.skipped.length > 0) && (
-                            <div className="p-3.5 rounded-2xl bg-[#111827] border space-y-2.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
-                                  <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                                  <span>
-                                    Созданные ключи ({lastCreatedKeys.created.length})
-                                  </span>
-                                  {lastCreatedKeys.created.length > 1 && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 font-bold inline-flex items-center gap-1">
-                                      <Layers className="w-3 h-3" />
-                                      <span>МУЛЬТИ ×{lastCreatedKeys.created.length}</span>
-                                    </span>
-                                  )}
-                                </span>
-                                {lastCreatedKeys.created.length > 1 && (() => {
-                                  const multiName =
-                                    lastCreatedKeys.created[0]?.multi_group_name ||
-                                    "NeuroVeil_Multi";
-                                  return (
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                      <button
-                                        type="button"
-                                        onClick={() => void copyAllCreatedUris()}
-                                        className="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer transition"
-                                      >
-                                        <Copy className="w-3 h-3" />
-                                        <span>Скопировать все ссылки</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void handleExportMultiJson(
-                                            lastCreatedKeys.created,
-                                            multiName
-                                          )
-                                        }
-                                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
-                                        title="Скачать единый мульти-протокол (.json для sing-box / NeuroVeil)"
-                                      >
-                                        <FileCode className="w-3 h-3" />
-                                        <span>.json (Мульти)</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          void handleExportMultiZip(
-                                            lastCreatedKeys.created,
-                                            multiName
-                                          )
-                                        }
-                                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 cursor-pointer transition"
-                                        title="Скачать пакет мульти-протокола (.zip: .conf + .json + URI)"
-                                      >
-                                        <Archive className="w-3 h-3" />
-                                        <span>.zip (Пакет)</span>
-                                      </button>
-                                    </div>
-                                  );
-                                })()}
-                              </div>
-
-                              {lastCreatedKeys.created.length > 0 && (
-                                <div className="space-y-2">
-                                  {lastCreatedKeys.created.map((p) => {
-                                    const isAwgConfSupported =
-                                      p.protocol === "amneziawg" ||
-                                      p.protocol === "awg2" ||
-                                      p.protocol === "awg_quic" ||
-                                      p.protocol === "awg_vless" ||
-                                      p.protocol === "wireguard";
-                                    return (
-                                      <div
-                                        key={p.id}
-                                        className="p-2.5 rounded-xl bg-[#0b101d] border flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                                      >
-                                        <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                                          {renderProtocolBadge(p.protocol, p.awg_version)}
-                                          <span className="text-xs font-bold text-white truncate">
-                                            {p.name}
-                                          </span>
-                                          <span className="text-[10px] font-mono text-slate-400">
-                                            {p.server}:{p.port}
-                                          </span>
-                                        </div>
-                                        <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
-                                          <button
-                                            type="button"
-                                            onClick={() => handleCopyUri(p)}
-                                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer transition"
-                                          >
-                                            {copiedId === p.id ? (
-                                              <Check className="w-3 h-3 text-emerald-400" />
-                                            ) : (
-                                              <Copy className="w-3 h-3" />
-                                            )}
-                                            <span>URI</span>
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => void handleOpenQrModal(p)}
-                                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-purple-300 flex items-center gap-1 cursor-pointer transition"
-                                          >
-                                            <QrCode className="w-3 h-3" />
-                                            <span>QR</span>
-                                          </button>
-                                          {isAwgConfSupported && (
-                                            <button
-                                              type="button"
-                                              onClick={() => void handleDownloadAwgConf(p)}
-                                              className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300 flex items-center gap-1 cursor-pointer transition"
-                                            >
-                                              <FileDown className="w-3 h-3" />
-                                              <span>.conf</span>
-                                            </button>
-                                          )}
-                                          {isEnigmaKeybookProtocol(p.protocol) && (
-                                            <button
-                                              type="button"
-                                              onClick={() => void handleExportEnigmaKeybook(p)}
-                                              className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition ${
-                                                isHydraProtocol(p.protocol)
-                                                  ? "bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/35 text-sky-300"
-                                                  : "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/35 text-amber-300"
-                                              }`}
-                                              title="Скачать .nvkey ключ-книгу (ZIP)"
-                                            >
-                                              <Key className="w-3 h-3" />
-                                              <span>.nvkey</span>
-                                            </button>
-                                          )}
-                                          <button
-                                            type="button"
-                                            onClick={() => void handleExportJson(p)}
-                                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-300 flex items-center gap-1 cursor-pointer transition"
-                                          >
-                                            <FileCode className="w-3 h-3" />
-                                            <span>.json</span>
-                                          </button>
-                                        </div>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-
-                              {lastCreatedKeys.skipped.length > 0 && (
-                                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300 space-y-1">
-                                  <div className="font-bold">Пропущенные протоколы:</div>
-                                  {lastCreatedKeys.skipped.map((reason, idx) => (
-                                    <div key={idx}>• {reason}</div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                      </div>
-                    );
-                  })()}
-
-                  {/* VIEW 4: TRAFFIC FILTER (ipset/iptables + GeoIP + Domains + Exceptions) */}
-                  {vpsAdminView === "traffic_filter" && (() => {
-                    const allowDomCount = parseRoutingListText(vpsFilterAllowDomainsText).length;
-                    const allowIpCount = parseRoutingListText(vpsFilterAllowIpsText).length;
-                    const blockDomCount = parseRoutingListText(vpsFilterBlockDomainsText).length;
-                    const blockIpCount = parseRoutingListText(vpsFilterBlockIpsText).length;
-                    const busyAny = vpsFilterApplying || vpsFilterUpdatingZones;
-
-                    return (
-                      <div className="space-y-3 min-w-0">
-                        {/* Section Header */}
-                        <div className="p-3.5 rounded-2xl nv-vps-card flex flex-wrap items-center justify-between gap-2.5">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <button
-                              type="button"
-                              onClick={() => setVpsAdminView("containers")}
-                              className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
-                            >
-                              <ChevronLeft className="w-3.5 h-3.5" />
-                              <span>Контейнеры</span>
-                            </button>
-                            <div className="min-w-0">
-                              <div className="text-xs font-extrabold text-white flex items-center gap-2 flex-wrap">
-                                <span>Фильтр исходящего трафика</span>
-                                <span
-                                  className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                                    vpsFilterDraft.enabled
-                                      ? "bg-emerald-500/18 text-emerald-300"
-                                      : "bg-slate-700/60 text-slate-300"
-                                  }`}
-                                >
-                                  {vpsFilterDraft.enabled ? "Активен" : "Выключен"}
-                                </span>
-                              </div>
-                              <div className="text-[10.5px] text-slate-400 mt-0.5">
-                                Управление ядром ipset / iptables, базой GeoIP, доменами и исключениями на VPS
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                            <button
-                              type="button"
-                              disabled={vpsFilterLoading || busyAny}
-                              onClick={() => void handleLoadVpsTrafficFilter(false)}
-                              className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-                              title="Перечитать текущий статус ipset, iptables, GeoIP и исключений с VPS"
-                            >
-                              <RefreshCw
-                                className={`w-3.5 h-3.5 ${vpsFilterLoading ? "animate-spin" : ""}`}
-                              />
-                              <span>Статус</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyAny}
-                              onClick={() =>
-                                void handleApplyVpsTrafficFilter({
-                                  overrideEnabled: !vpsFilterDraft.enabled,
-                                })
-                              }
-                              className={`h-8 px-3 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 transition ${
-                                vpsFilterDraft.enabled
-                                  ? "bg-rose-500/18 hover:bg-rose-500/28 text-rose-200"
-                                  : "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200"
-                              }`}
-                            >
-                              <Power className="w-3.5 h-3.5" />
-                              <span>
-                                {vpsFilterDraft.enabled ? "Выключить фильтр" : "Включить фильтр"}
-                              </span>
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* 3-Layer Diagnostics & Layer Toggles */}
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                          {/* Layer 1: Kernel ipset / iptables */}
-                          <div className="p-3 rounded-2xl nv-vps-card space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
-                                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                <span>ipset / iptables</span>
-                              </span>
-                              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={vpsFilterDraft.enable_kernel_ipset}
-                                  onChange={(e) =>
-                                    setVpsFilterDraft((prev) => ({
-                                      ...prev,
-                                      enable_kernel_ipset: e.target.checked,
-                                    }))
-                                  }
-                                />
-                                <span>Вкл</span>
-                              </label>
-                            </div>
-                            <div className="text-[10.5px] text-slate-300 space-y-1 font-mono">
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">IPv4 / IPv6:</span>
-                                <span className="text-white">
-                                  {vpsFilterStatus?.ipset_v4_entries ?? 0} /{" "}
-                                  {vpsFilterStatus?.ipset_v6_entries ?? 0}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Белый список:</span>
-                                <span className="text-emerald-300">
-                                  {(vpsFilterStatus?.ipset_allow_v4_entries ?? 0) +
-                                    (vpsFilterStatus?.ipset_allow_v6_entries ?? 0)}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Правила ядра:</span>
-                                <span
-                                  className={
-                                    vpsFilterStatus?.iptables_v4_active
-                                      ? "text-emerald-300"
-                                      : "text-slate-500"
-                                  }
-                                >
-                                  {vpsFilterStatus?.iptables_v4_active ? "Активны" : "Неактивны"}
-                                </span>
-                              </div>
-                              {vpsFilterStatus?.zone_updated_at && (
-                                <div className="text-[9.5px] text-slate-500 truncate">
-                                  База: {vpsFilterStatus.zone_updated_at}
-                                </div>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              disabled={busyAny || !vpsFilterDraft.enabled}
-                              onClick={() =>
-                                void handleApplyVpsTrafficFilter({ forceZoneUpdate: true })
-                              }
-                              className="w-full py-1.5 px-2.5 rounded-xl nv-tonal-btn text-[10.5px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
-                              title="Принудительно скачать свежие IP-зоны и обновить ipset + GeoIP"
-                            >
-                              <RefreshCw
-                                className={`w-3 h-3 ${vpsFilterUpdatingZones ? "animate-spin" : ""}`}
-                              />
-                              <span>
-                                {vpsFilterUpdatingZones ? "Обновление баз..." : "Обновить базы IP"}
-                              </span>
-                            </button>
-                          </div>
-
-                          {/* Layer 2: GeoIP (sing-box) */}
-                          <div className="p-3 rounded-2xl nv-vps-card space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
-                                <Globe className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                                <span>GeoIP (sing-box)</span>
-                              </span>
-                              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={vpsFilterDraft.enable_geoip}
-                                  onChange={(e) =>
-                                    setVpsFilterDraft((prev) => ({
-                                      ...prev,
-                                      enable_geoip: e.target.checked,
-                                    }))
-                                  }
-                                />
-                                <span>Вкл</span>
-                              </label>
-                            </div>
-                            <div className="text-[10.5px] text-slate-300 space-y-1 font-mono">
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">База .srs:</span>
-                                <span
-                                  className={
-                                    vpsFilterStatus?.geoip_srs_present
-                                      ? "text-emerald-300"
-                                      : "text-amber-300"
-                                  }
-                                >
-                                  {vpsFilterStatus?.geoip_srs_present
-                                    ? `${Math.max(1, Math.round((vpsFilterStatus.geoip_srs_size || 0) / 1024))} КБ`
-                                    : "Нет файла"}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Контейнеров:</span>
-                                <span className="text-white">
-                                  {vpsFilterStatus?.singbox_containers_filtered ?? 0} /{" "}
-                                  {vpsFilterStatus?.singbox_containers_total ?? 0}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="text-[10px] text-slate-400 leading-snug pt-0.5">
-                              Включает <code className="font-mono text-slate-300">sniff</code> и{" "}
-                              <code className="font-mono text-slate-300">resolve</code> до проверки GeoIP; исключения проверяются первыми.
-                            </div>
-                          </div>
-
-                          {/* Layer 3: Domains (sing-box + Veil / Obscure) */}
-                          <div className="p-3 rounded-2xl nv-vps-card space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
-                                <Sliders className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                                <span>Доменный фильтр</span>
-                              </span>
-                              <label className="inline-flex items-center gap-1.5 text-[10px] text-slate-300 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={vpsFilterDraft.enable_domains}
-                                  onChange={(e) =>
-                                    setVpsFilterDraft((prev) => ({
-                                      ...prev,
-                                      enable_domains: e.target.checked,
-                                    }))
-                                  }
-                                />
-                                <span>Вкл</span>
-                              </label>
-                            </div>
-                            <div className="text-[10.5px] text-slate-300 space-y-1 font-mono">
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Veil / Obscure:</span>
-                                <span className="text-white">
-                                  {vpsFilterStatus?.veil_services_filtered ?? 0} /{" "}
-                                  {vpsFilterStatus?.veil_services_total ?? 0}
-                                </span>
-                              </div>
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Исключений:</span>
-                                <span className="text-emerald-300">
-                                  {allowDomCount} дом. • {allowIpCount} IP
-                                </span>
-                              </div>
-                            </div>
-                            <div className="text-[10px] text-slate-400 leading-snug pt-0.5">
-                              Домены из исключений автоматически резолвятся в белый список{" "}
-                              <code className="font-mono text-slate-300">ipset</code> каждые 30 мин.
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Exceptions (Allowlist) */}
-                        <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
-                              <CheckCircle2 className="w-4 h-4 shrink-0" />
-                              <span>Исключения (разрешить через VPS в обход фильтра)</span>
-                            </div>
-                            <span className="text-[10px] text-slate-400">
-                              По одному значению на строку
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            <div className="space-y-1.5 min-w-0">
-                              <div className="flex items-center justify-between gap-2">
-                                <label className="text-[11px] font-semibold text-slate-200">
-                                  Исключения по доменам
-                                </label>
-                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/14 text-emerald-300">
-                                  {allowDomCount}
-                                </span>
-                              </div>
-                              <textarea
-                                rows={4}
-                                value={vpsFilterAllowDomainsText}
-                                onChange={(e) => setVpsFilterAllowDomainsText(e.target.value)}
-                                placeholder={"example.com\napi.service.org\nsubdomain.site.net"}
-                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-emerald-500/60 text-xs font-mono text-emerald-200 placeholder-slate-500 focus:outline-none select-text resize-y"
-                              />
-                              <p className="text-[10px] text-slate-400 leading-snug">
-                                Пропускаются в <code className="font-mono">sing-box</code> и{" "}
-                                <code className="font-mono">Veil/Obscure</code>, а их IPv4/IPv6 попадают в{" "}
-                                <code className="font-mono">ipset ACCEPT</code> перед блокировкой.
-                              </p>
-                            </div>
-
-                            <div className="space-y-1.5 min-w-0">
-                              <div className="flex items-center justify-between gap-2">
-                                <label className="text-[11px] font-semibold text-slate-200">
-                                  Исключения по IP / CIDR
-                                </label>
-                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/14 text-emerald-300">
-                                  {allowIpCount}
-                                </span>
-                              </div>
-                              <textarea
-                                rows={4}
-                                value={vpsFilterAllowIpsText}
-                                onChange={(e) => setVpsFilterAllowIpsText(e.target.value)}
-                                placeholder={"1.2.3.4\n5.6.7.0/24\n2a00:1450::/32"}
-                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-emerald-500/60 text-xs font-mono text-emerald-200 placeholder-slate-500 focus:outline-none select-text resize-y"
-                              />
-                              <p className="text-[10px] text-slate-400 leading-snug">
-                                Добавляются в белый список <code className="font-mono">ipset</code> (правило{" "}
-                                <code className="font-mono">ACCEPT</code> выше <code className="font-mono">REJECT</code>) и в{" "}
-                                <code className="font-mono">direct</code>-правило <code className="font-mono">sing-box</code>.
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Custom Extra Blocks */}
-                        <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
-                            <div className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
-                              <ShieldAlert className="w-4 h-4 shrink-0" />
-                              <span>Дополнительные правила блокировки (опционально)</span>
-                            </div>
-                            <span className="text-[10px] text-slate-400">
-                              Свои домены и подсети сверх базового фильтра
-                            </span>
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            <div className="space-y-1.5 min-w-0">
-                              <div className="flex items-center justify-between gap-2">
-                                <label className="text-[11px] font-semibold text-slate-200">
-                                  Заблокировать домены
-                                </label>
-                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/14 text-amber-300">
-                                  {blockDomCount}
-                                </span>
-                              </div>
-                              <textarea
-                                rows={3}
-                                value={vpsFilterBlockDomainsText}
-                                onChange={(e) => setVpsFilterBlockDomainsText(e.target.value)}
-                                placeholder={"telemetry.example.com\ntracker.net"}
-                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-amber-500/60 text-xs font-mono text-amber-200 placeholder-slate-500 focus:outline-none select-text resize-y"
-                              />
-                            </div>
-
-                            <div className="space-y-1.5 min-w-0">
-                              <div className="flex items-center justify-between gap-2">
-                                <label className="text-[11px] font-semibold text-slate-200">
-                                  Заблокировать IP / CIDR
-                                </label>
-                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/14 text-amber-300">
-                                  {blockIpCount}
-                                </span>
-                              </div>
-                              <textarea
-                                rows={3}
-                                value={vpsFilterBlockIpsText}
-                                onChange={(e) => setVpsFilterBlockIpsText(e.target.value)}
-                                placeholder={"203.0.113.10\n198.51.100.0/24"}
-                                className="w-full p-2.5 rounded-xl nv-stats-strip border border-transparent focus:border-amber-500/60 text-xs font-mono text-amber-200 placeholder-slate-500 focus:outline-none select-text resize-y"
-                              />
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Live Rule Checker + Save & Apply */}
-                        <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <input
-                              type="text"
-                              value={vpsFilterCheckInput}
-                              onChange={(e) => setVpsFilterCheckInput(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !vpsFilterCheckBusy) {
-                                  void handleCheckVpsTrafficFilterTarget();
-                                }
-                              }}
-                              placeholder="Проверить домен или IP на VPS (например: example.com или 77.88.55.88)"
-                              className="flex-1 min-w-[200px] px-3 py-2 rounded-xl nv-stats-strip border border-transparent focus:border-cyan-500/60 text-xs font-mono text-white placeholder-slate-500 focus:outline-none select-text"
-                            />
-                            <button
-                              type="button"
-                              disabled={vpsFilterCheckBusy || !vpsFilterCheckInput.trim()}
-                              onClick={() => void handleCheckVpsTrafficFilterTarget()}
-                              className="h-9 px-3.5 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 shrink-0"
-                            >
-                              <Activity
-                                className={`w-3.5 h-3.5 ${vpsFilterCheckBusy ? "animate-pulse" : ""}`}
-                              />
-                              <span>{vpsFilterCheckBusy ? "Проверка..." : "Проверить"}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyAny}
-                              onClick={() => void handleApplyVpsTrafficFilter({ forceZoneUpdate: false })}
-                              className="h-9 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-45 text-xs font-extrabold text-white flex items-center gap-1.5 cursor-pointer shadow-md shadow-cyan-500/20 shrink-0 keep-white"
-                            >
-                              {vpsFilterApplying ? (
-                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                              )}
-                              <span>
-                                {vpsFilterApplying ? "Применение на VPS..." : "Сохранить и применить"}
-                              </span>
-                            </button>
-                          </div>
-
-                          {vpsFilterCheckResult && (
-                            <div
-                              className={`p-2.5 rounded-xl text-[11px] space-y-1 border ${
-                                vpsFilterCheckResult.verdict === "allowed_exception"
-                                  ? "bg-emerald-500/12 border-emerald-500/35 text-emerald-200"
-                                  : vpsFilterCheckResult.verdict === "blocked"
-                                  ? "bg-rose-500/12 border-rose-500/35 text-rose-200"
-                                  : "bg-cyan-500/10 border-cyan-500/30 text-cyan-200"
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span className="font-mono font-bold">
-                                  {vpsFilterCheckResult.target}
-                                </span>
-                                <span className="text-[10px] font-bold uppercase">
-                                  {vpsFilterCheckResult.verdict === "allowed_exception"
-                                    ? "Разрешён (исключение)"
-                                    : vpsFilterCheckResult.verdict === "blocked"
-                                    ? "Заблокирован"
-                                    : "Прямой доступ"}
-                                </span>
-                              </div>
-                              <div>{vpsFilterCheckResult.details}</div>
-                              {vpsFilterCheckResult.resolved_ips.length > 0 && (
-                                <div className="text-[10px] font-mono opacity-85">
-                                  IP: {vpsFilterCheckResult.resolved_ips.join(", ")}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </div>
-            </div>
-          ))}
+        {popupMode === "vps_admin" && (
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <VpsAdminPopup
+              adminLoginLoading={adminLoginLoading}
+              buildVpsConfigEntries={buildVpsConfigEntries}
+              confirmDeleteContainerId={confirmDeleteContainerId}
+              containerBusyId={containerBusyId}
+              copiedId={copiedId}
+              copiedMultiId={copiedMultiId}
+              creatingDevice={creatingDevice}
+              customSshPubKeyInput={customSshPubKeyInput}
+              deletingMultiGroupId={deletingMultiGroupId}
+              deviceNameInput={deviceNameInput}
+              expandedMultiGroupIds={expandedMultiGroupIds}
+              generatedSshKey={generatedSshKey}
+              getVpsKeyActivity={getVpsKeyActivity}
+              getVpsProfileStableKey={getVpsProfileStableKey}
+              handleApplyVpsTrafficFilter={handleApplyVpsTrafficFilter}
+              handleCheckVpsTrafficFilterTarget={handleCheckVpsTrafficFilterTarget}
+              handleCopyMultiUris={handleCopyMultiUris}
+              handleCopyUri={handleCopyUri}
+              handleCreateDeviceKey={handleCreateDeviceKey}
+              handleDeleteMultiGroup={handleDeleteMultiGroup}
+              handleDeleteProfile={handleDeleteProfile}
+              handleDownloadAwgConf={handleDownloadAwgConf}
+              handleExportEnigmaKeybook={handleExportEnigmaKeybook}
+              handleExportJson={handleExportJson}
+              handleExportMultiJson={handleExportMultiJson}
+              handleExportMultiZip={handleExportMultiZip}
+              handleGenerateSshKey={handleGenerateSshKey}
+              handleImportSshKeyFile={handleImportSshKeyFile}
+              handleInstallSshKeyToVps={handleInstallSshKeyToVps}
+              handleLoadVpsTrafficFilter={handleLoadVpsTrafficFilter}
+              handleLoginVpsAdmin={handleLoginVpsAdmin}
+              handleLogoutVpsAdmin={handleLogoutVpsAdmin}
+              handleManageContainer={handleManageContainer}
+              handleOpenQrModal={handleOpenQrModal}
+              handleOpenVpsSystemTerminal={handleOpenVpsSystemTerminal}
+              handleOpenVpsTrafficFilter={handleOpenVpsTrafficFilter}
+              handlePinMultiGroupOnPc={handlePinMultiGroupOnPc}
+              handlePinProfileOnPc={handlePinProfileOnPc}
+              handleRemoveVpsSshKey={handleRemoveVpsSshKey}
+              handleReplaceVpsIp={handleReplaceVpsIp}
+              handleRunVpsConsoleCmd={handleRunVpsConsoleCmd}
+              handleToggleVpsAntiSleep={handleToggleVpsAntiSleep}
+              handleToggleVpsQemuAgent={handleToggleVpsQemuAgent}
+              handleToggleVpsSshPasswordAuth={handleToggleVpsSshPasswordAuth}
+              handleToggleVpsUfw={handleToggleVpsUfw}
+              isLightTheme={isLightTheme}
+              isMobilePlatform={isMobilePlatform}
+              isServerProfilePinnedOnPc={isServerProfilePinnedOnPc}
+              isVpsAdmin={isVpsAdmin}
+              lastCreatedKeys={lastCreatedKeys}
+              newKeyIpv6Host={newKeyIpv6Host}
+              newKeyUseIpv6={newKeyUseIpv6}
+              openPopupWindow={openPopupWindow}
+              profiles={profiles}
+              renderProtocolBadge={renderProtocolBadge}
+              renderVpsKeyLiveBadge={renderVpsKeyLiveBadge}
+              replaceIpBusy={replaceIpBusy}
+              replaceIpResult={replaceIpResult}
+              replaceNewIp={replaceNewIp}
+              replaceOldIp={replaceOldIp}
+              selectContainerAvailableProtocols={selectContainerAvailableProtocols}
+              selectedAdminContainerId={selectedAdminContainerId}
+              selectedDeviceProtocols={selectedDeviceProtocols}
+              setConfirmDeleteContainerId={setConfirmDeleteContainerId}
+              setCustomSshPubKeyInput={setCustomSshPubKeyInput}
+              setDeviceNameInput={setDeviceNameInput}
+              setExpandedMultiGroupIds={setExpandedMultiGroupIds}
+              setNewKeyIpv6Host={setNewKeyIpv6Host}
+              setNewKeyUseIpv6={setNewKeyUseIpv6}
+              setReplaceNewIp={setReplaceNewIp}
+              setReplaceOldIp={setReplaceOldIp}
+              setSelectedAdminContainerId={setSelectedAdminContainerId}
+              setSelectedDeviceProtocols={setSelectedDeviceProtocols}
+              setShowReplaceIpPanel={setShowReplaceIpPanel}
+              setShowSshKeysPanel={setShowSshKeysPanel}
+              setShowSshPassphrase={setShowSshPassphrase}
+              setShowVpsConsolePanel={setShowVpsConsolePanel}
+              setShowVpsPassword={setShowVpsPassword}
+              setSshDisablePassOnInstall={setSshDisablePassOnInstall}
+              setSshKeyComment={setSshKeyComment}
+              setSshKeyGenPassphrase={setSshKeyGenPassphrase}
+              setVpsAdminView={setVpsAdminView}
+              setVpsConsoleEntries={setVpsConsoleEntries}
+              setVpsConsoleHistoryIdx={setVpsConsoleHistoryIdx}
+              setVpsConsoleInput={setVpsConsoleInput}
+              setVpsCreds={setVpsCreds}
+              setVpsFilterAllowDomainsText={setVpsFilterAllowDomainsText}
+              setVpsFilterAllowIpsText={setVpsFilterAllowIpsText}
+              setVpsFilterBlockDomainsText={setVpsFilterBlockDomainsText}
+              setVpsFilterBlockIpsText={setVpsFilterBlockIpsText}
+              setVpsFilterCheckInput={setVpsFilterCheckInput}
+              setVpsFilterDraft={setVpsFilterDraft}
+              setVpsLiveMonitor={setVpsLiveMonitor}
+              showNotice={showNotice}
+              showReplaceIpPanel={showReplaceIpPanel}
+              showSshKeysPanel={showSshKeysPanel}
+              showSshPassphrase={showSshPassphrase}
+              showVpsConsolePanel={showVpsConsolePanel}
+              showVpsPassword={showVpsPassword}
+              sshDisablePassOnInstall={sshDisablePassOnInstall}
+              sshKeyComment={sshKeyComment}
+              sshKeyGenPassphrase={sshKeyGenPassphrase}
+              status={status}
+              syncedServerProfiles={syncedServerProfiles}
+              toggleDeviceProtocol={toggleDeviceProtocol}
+              vpsAdminView={vpsAdminView}
+              vpsAntiSleepBusy={vpsAntiSleepBusy}
+              vpsAntiSleepEnabled={vpsAntiSleepEnabled}
+              vpsBlockRuEnabled={vpsBlockRuEnabled}
+              vpsConsoleBusy={vpsConsoleBusy}
+              vpsConsoleCwd={vpsConsoleCwd}
+              vpsConsoleEndRef={vpsConsoleEndRef}
+              vpsConsoleEntries={vpsConsoleEntries}
+              vpsConsoleHistory={vpsConsoleHistory}
+              vpsConsoleHistoryIdx={vpsConsoleHistoryIdx}
+              vpsConsoleInput={vpsConsoleInput}
+              vpsContainers={vpsContainers}
+              vpsCreds={vpsCreds}
+              vpsDetectedIpv4={vpsDetectedIpv4}
+              vpsDetectedIpv6={vpsDetectedIpv6}
+              vpsFilterAllowDomainsText={vpsFilterAllowDomainsText}
+              vpsFilterAllowIpsText={vpsFilterAllowIpsText}
+              vpsFilterApplying={vpsFilterApplying}
+              vpsFilterBlockDomainsText={vpsFilterBlockDomainsText}
+              vpsFilterBlockIpsText={vpsFilterBlockIpsText}
+              vpsFilterCheckBusy={vpsFilterCheckBusy}
+              vpsFilterCheckInput={vpsFilterCheckInput}
+              vpsFilterCheckResult={vpsFilterCheckResult}
+              vpsFilterDraft={vpsFilterDraft}
+              vpsFilterLoading={vpsFilterLoading}
+              vpsFilterStatus={vpsFilterStatus}
+              vpsFilterUpdatingZones={vpsFilterUpdatingZones}
+              vpsLiveMonitor={vpsLiveMonitor}
+              vpsLiveTicking={vpsLiveTicking}
+              vpsMultiGroups={vpsMultiGroups}
+              vpsQemuAgentActive={vpsQemuAgentActive}
+              vpsQemuAgentBusy={vpsQemuAgentBusy}
+              vpsSshAuthorizedKeys={vpsSshAuthorizedKeys}
+              vpsSshKeysBusy={vpsSshKeysBusy}
+              vpsSshPasswordAuthEnabled={vpsSshPasswordAuthEnabled}
+              vpsSshRecentLogins={vpsSshRecentLogins}
+              vpsSshSecurityWarnings={vpsSshSecurityWarnings}
+              vpsUfwBusy={vpsUfwBusy}
+              vpsUfwEnabled={vpsUfwEnabled}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
+        )}
 
         {/* POPUP 12: ОФОРМЛЕНИЕ ПОДПИСКИ PREMIUM */}
         {popupMode === "premium_buy" && (
-          <PremiumBuyPopup
-            premium={premiumState}
-            isLightTheme={isLightTheme}
-            onPremiumUpdated={(next) => {
-              setPremiumState(next);
-            }}
-            onClose={() => void closePopupWindow()}
-          />
+          <LazyErrorBoundary resetKey={`${popupMode ?? ""}|${popupParams.profileId ?? ""}|${popupParams.submode ?? ""}`}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <PremiumBuyPopup
+              premium={premiumState}
+              isLightTheme={isLightTheme}
+              onPremiumUpdated={(next) => {
+                setPremiumState(next);
+              }}
+              onClose={() => void closePopupWindow()}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
       </div>
@@ -13502,7 +7898,6 @@ export default function App() {
       data-window-inactive={!isMobilePlatform && !windowFocused ? "true" : undefined}
       style={{
         ...cssVarsStyle,
-        opacity: isMobilePlatform ? 1 : windowOpacity / 100,
       }}
       className={`flex ${isMobilePlatform ? "flex-col" : ""} h-screen w-screen overflow-hidden ${
         isLightTheme ? "text-slate-900" : "text-slate-100"
@@ -15012,8 +9407,8 @@ export default function App() {
                               borderColor: selectedBorderColor,
                               background: selectedBg,
                               boxShadow: isLightTheme
-                                ? `0 2px 10px -2px ${protoMeta.accent}35`
-                                : `0 0 14px ${protoMeta.accent}38`,
+                                ? `inset 0 0 12px ${protoMeta.accent}22`
+                                : `inset 0 0 16px ${protoMeta.accent}30`,
                             }
                           : undefined
                       }
@@ -15181,6 +9576,8 @@ export default function App() {
         {/* TAB 2: ПРЕМИУМ ПОДПИСКА */}
         {activeTab === "premium" && (
           <div key="tab-premium" className="flex-1 flex flex-col min-h-0 overflow-hidden animate-tab-enter">
+          <LazyErrorBoundary resetKey={activeTab}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
           <PremiumTab
             premium={premiumState}
             status={status}
@@ -15224,6 +9621,8 @@ export default function App() {
             onOpenBuyModal={() => void openPopupWindow("premium_buy")}
             showNotice={showNotice}
           />
+          </Suspense>
+          </LazyErrorBoundary>
           </div>
         )}
 
@@ -15475,6 +9874,13 @@ export default function App() {
                     {visibleClientProfiles.map((prof) => {
                     const isPrem = Boolean(prof.is_premium);
                     const protoMeta = getProtocolMeta(prof.protocol, prof.awg_version);
+                    const lightProto = LIGHT_PROTOCOL_COLORS[protoMeta.id];
+                    const selectedBorderColor = isLightTheme
+                      ? lightProto?.border || protoMeta.accent
+                      : protoMeta.accent;
+                    const selectedBg = isLightTheme
+                      ? lightProto?.bg || protoMeta.bg
+                      : protoMeta.gradient || protoMeta.bg;
                     const isSelected = selectedProfileId === prof.id;
                     return (
                     <div
@@ -15482,8 +9888,11 @@ export default function App() {
                       style={
                         !isPrem && isSelected
                           ? {
-                              borderColor: protoMeta.accent,
-                              boxShadow: `0 0 14px -4px ${protoMeta.accent}55`,
+                              borderColor: selectedBorderColor,
+                              background: selectedBg,
+                              boxShadow: isLightTheme
+                                ? `inset 0 0 12px ${protoMeta.accent}22`
+                                : `inset 0 0 14px ${protoMeta.accent}2c`,
                             }
                           : undefined
                       }
@@ -15492,6 +9901,8 @@ export default function App() {
                           ? isSelected
                             ? "nv-tile-selected"
                             : "nv-tile-premium"
+                          : isSelected
+                          ? "border transition"
                           : "nv-key-row"
                       }`}
                     >
@@ -16018,7 +10429,7 @@ export default function App() {
 
                 {/* Предустановки маршрутизации */}
                 <div className="pt-2 space-y-3 border-t border-white/6">
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-2">
                     <div className="min-w-0">
                       <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2 flex-wrap">
                         <span>Предустановки маршрутизации</span>
@@ -16038,21 +10449,41 @@ export default function App() {
                         Переключение наборов программ, доменов и IP в один клик
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void openPopupWindow(
-                          "routing_rules",
-                          routingProfileId || selectedProfileId || null,
-                          isOnlySelectedMode ? "proxy" : "direct"
-                        );
-                      }}
-                      className="h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
-                      title="Открыть расширенное двойное окно настройки маршрутизации"
-                    >
-                      <Plus className="w-3.5 h-3.5 shrink-0" />
-                      <span>Добавить</span>
-                    </button>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void openPopupWindow(
+                            "routing_rules",
+                            routingProfileId || selectedProfileId || null,
+                            isOnlySelectedMode ? "proxy" : "direct"
+                          );
+                        }}
+                        className="h-8 px-3 rounded-xl nv-tonal-btn text-[11px] font-semibold text-cyan-300 flex items-center justify-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+                        title="Открыть расширенное двойное окно настройки маршрутизации"
+                      >
+                        <Plus className="w-3.5 h-3.5 shrink-0" />
+                        <span>Добавить</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleImportPresetFile()}
+                        className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-300 hover:text-cyan-200 flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                        title="Импортировать пресет из файла .nvpreset / .json"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
+                        <span>Импорт</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleImportPresetFromClipboard()}
+                        className="h-8 px-2.5 rounded-xl nv-tonal-btn text-[11px] font-semibold text-slate-300 hover:text-cyan-200 flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                        title="Вставить пресет из буфера обмена (ссылка nvpreset:// или JSON)"
+                      >
+                        <Copy className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
+                        <span>Из буфера</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Бесшовные чипы предустановок */}
@@ -16106,13 +10537,18 @@ export default function App() {
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
+                                if (confirmDeletePresetTimerRef.current) {
+                                  clearTimeout(confirmDeletePresetTimerRef.current);
+                                  confirmDeletePresetTimerRef.current = null;
+                                }
+                                setConfirmDeletePresetId(null);
                                 void openPopupWindow(
                                   "routing_rules",
                                   routingProfileId || selectedProfileId || null,
                                   `${prTarget}|${pr.id}`
                                 );
                               }}
-                              className="text-slate-400 hover:text-cyan-300 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
+                              className="text-slate-400 hover:text-cyan-300 p-1 rounded-md opacity-75 group-hover:opacity-100 transition cursor-pointer"
                               title="Редактировать предустановку"
                             >
                               <Edit3 className="w-3 h-3" />
@@ -16121,13 +10557,67 @@ export default function App() {
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleDeletePreset(pr.id);
+                                void handleCopyPresetUri(pr);
                               }}
-                              className="text-slate-400 hover:text-rose-400 p-0.5 opacity-60 group-hover:opacity-100 transition cursor-pointer"
-                              title="Удалить пресет"
+                              className="text-slate-400 hover:text-emerald-300 p-1 rounded-md opacity-70 group-hover:opacity-100 transition cursor-pointer"
+                              title="Скопировать ссылку nvpreset:// (поделиться)"
                             >
-                              <X className="w-3 h-3" />
+                              <Copy className="w-3 h-3" />
                             </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleExportPresetFile(pr);
+                              }}
+                              className="text-slate-400 hover:text-sky-300 p-1 rounded-md opacity-70 group-hover:opacity-100 transition cursor-pointer"
+                              title="Экспортировать в файл .nvpreset"
+                            >
+                              <FileDown className="w-3 h-3" />
+                            </button>
+                            <span
+                              className={`ml-1 pl-1.5 border-l inline-flex items-center ${
+                                isLightTheme ? "border-slate-400/35" : "border-white/15"
+                              }`}
+                            >
+                              {confirmDeletePresetId === pr.id ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (confirmDeletePresetTimerRef.current) {
+                                      clearTimeout(confirmDeletePresetTimerRef.current);
+                                      confirmDeletePresetTimerRef.current = null;
+                                    }
+                                    setConfirmDeletePresetId(null);
+                                    void handleDeletePreset(pr.id);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded-md bg-rose-500/25 hover:bg-rose-500/35 border border-rose-500/50 text-rose-200 text-[10px] font-bold transition cursor-pointer whitespace-nowrap"
+                                  title="Нажмите ещё раз для подтверждения удаления"
+                                >
+                                  Удалить?
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeletePresetId(pr.id);
+                                    if (confirmDeletePresetTimerRef.current) {
+                                      clearTimeout(confirmDeletePresetTimerRef.current);
+                                    }
+                                    confirmDeletePresetTimerRef.current = setTimeout(() => {
+                                      setConfirmDeletePresetId((cur) => (cur === pr.id ? null : cur));
+                                      confirmDeletePresetTimerRef.current = null;
+                                    }, 3500);
+                                  }}
+                                  className="text-slate-400 hover:text-rose-400 p-1 rounded-md opacity-55 group-hover:opacity-100 transition cursor-pointer"
+                                  title="Удалить пресет (потребуется подтверждение)"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </span>
                           </div>
                         );
                       })}
@@ -16160,2093 +10650,98 @@ export default function App() {
 
         {/* TAB 5: SETTINGS & THEMES */}
         {activeTab === "settings" && (
-          <div key="tab-settings" className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
-            {/* Header */}
-            <div>
-              <h2 className="text-[15px] font-bold text-white flex items-center gap-2 tracking-tight">
-                <Settings className={`w-4.5 h-4.5 ${currentTheme.styles.accentText}`} />
-                {t.settingsTitle}
-              </h2>
-              <p className="text-[11px] text-slate-400 mt-0.5">{t.settingsSubtitle}</p>
-            </div>
-
-            {/* Category Filter Bar */}
-            <div className="nv-stats-strip p-1.5 rounded-xl flex flex-wrap gap-1.5">
-              {(
-                [
-                  {
-                    id: "all",
-                    label: language === "en" ? "All" : "Все",
-                    Icon: Sliders,
-                  },
-                  {
-                    id: "network",
-                    label: language === "en" ? "Network" : "Сеть",
-                    Icon: Globe,
-                  },
-                  {
-                    id: "security",
-                    label: language === "en" ? "Security" : "Безопасность",
-                    Icon: ShieldAlert,
-                  },
-                  {
-                    id: "system",
-                    label: language === "en" ? "System" : "Система",
-                    Icon: Monitor,
-                  },
-                  {
-                    id: "appearance",
-                    label: language === "en" ? "Appearance" : "Оформление",
-                    Icon: Palette,
-                  },
-                  {
-                    id: "core",
-                    label: language === "en" ? "Core & Data" : "Ядро и данные",
-                    Icon: Cpu,
-                  },
-                ] as const
-              ).map(({ id, label, Icon }) => {
-                const active = settingsCategory === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setSettingsCategory(id)}
-                    className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all nv-preset-chip ${
-                      active ? "is-active" : ""
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* NETWORK OPERATING MODE SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "network") &&
-              (isMobilePlatform ? (
-              <div data-tour="network-mode" className="p-4 rounded-2xl nv-vps-card space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                      <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                    </div>
-                    <div>
-                      <h3 className="text-xs font-bold text-white">Режим работы сети</h3>
-                      <p className="text-[10.5px] text-slate-400">
-                        Системный VpnService (Layer-3 TUN через libbox)
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 font-semibold font-mono">
-                    Android TUN
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  На Android весь трафик выбранных приложений и доменов перехватывается через системный интерфейс VpnService без root-прав.
-                </p>
-              </div>
-            ) : (
-              <div data-tour="network-mode" className="p-4 rounded-2xl nv-vps-card space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                      <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                    </div>
-                    <div>
-                      <h3 className="text-xs font-bold text-white">Режим работы сети</h3>
-                      <p className="text-[10.5px] text-slate-400">
-                        Выбор способа перехвата сетевого трафика в Windows
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 font-semibold font-mono">
-                    {routing.mode === "tun"
-                      ? "TUN-режим"
-                      : routing.mode === "winpkfilter"
-                        ? "WinpkFilter"
-                        : "System Proxy"}
-                  </span>
-                </div>
-
-                <div className="nv-stats-strip p-1.5 rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handleQuickSwitchMode("system_proxy")}
-                    className={`routing-segment-btn p-3 rounded-lg text-left transition-all cursor-pointer ${
-                      routing.mode === "system_proxy" ? "is-active" : ""
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-bold">System Proxy</span>
-                      <Globe className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                    </div>
-                    <p className="text-[11px] opacity-75 leading-relaxed">
-                      Легкий режим без прав администратора (браузеры, Telegram, Discord).
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleQuickSwitchMode("winpkfilter")}
-                    className={`routing-segment-btn p-3 rounded-lg text-left transition-all cursor-pointer ${
-                      routing.mode === "winpkfilter" ? "is-active" : ""
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-bold">WinpkFilter</span>
-                      <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                    </div>
-                    <p className="text-[11px] opacity-75 leading-relaxed">
-                      По процессам (без Wintun): остальные приложения идут 100% напрямую.
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleQuickSwitchMode("tun")}
-                    className={`routing-segment-btn p-3 rounded-lg text-left transition-all cursor-pointer ${
-                      routing.mode === "tun" ? "is-active" : ""
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs font-bold">TUN-режим (Вирт. адаптер)</span>
-                      <Zap className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                    </div>
-                    <p className="text-[11px] opacity-75 leading-relaxed">
-                      Перехватывает весь трафик ПК, включая игры и любые приложения.
-                    </p>
-                  </button>
-                </div>
-
-                {routing.mode === "winpkfilter" && (
-                  <div className="pt-3 mt-1 border-t border-white/6 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-[11.5px] font-bold text-white">
-                          Перехват по процессам (WinpkFilter · встроенный Rust-движок)
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          Без ProxiFyre и без Wintun: исходящие пакеты выбранных приложений идут в SOCKS5, входящие остальных — напрямую в ядре
-                        </div>
-                      </div>
-                      <span
-                        className={`text-[9.5px] font-mono px-2.5 py-0.5 rounded-full font-semibold ${
-                          winpkStatus?.ready
-                            ? "bg-emerald-500/14 text-emerald-300"
-                            : "bg-amber-500/15 text-amber-300"
-                        }`}
-                      >
-                        {winpkChecking
-                          ? "Проверка..."
-                          : winpkStatus?.ready
-                            ? "Готов"
-                            : "Нужен драйвер"}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <div className="p-2.5 rounded-xl nv-stats-strip flex items-center justify-between gap-2">
-                        <span className="text-[10.5px] text-slate-300">Драйвер ndisrd</span>
-                        {winpkStatus?.driver_installed ? (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            {winpkStatus.driver_running ? "Активен" : "Установлен"}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300">
-                            <XCircle className="w-3.5 h-3.5" />
-                            Не найден
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="p-2.5 rounded-xl nv-stats-strip flex items-center justify-between gap-2">
-                        <span className="text-[10.5px] text-slate-300">Движок</span>
-                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Встроенный Rust
-                        </span>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl nv-stats-strip flex items-center justify-between gap-2">
-                        <span className="text-[10.5px] text-slate-300">Приложений в VPN</span>
-                        <span
-                          className={`text-[10.5px] font-mono font-bold ${
-                            (routing.proxy_processes?.length ?? 0) > 0
-                              ? "text-cyan-300"
-                              : "text-amber-300"
-                          }`}
-                        >
-                          {routing.proxy_processes?.length ?? 0}
-                        </span>
-                      </div>
-                    </div>
-
-                    {winpkStatus?.message && (
-                      <div className="text-[10.5px] text-slate-300 leading-relaxed">
-                        {winpkStatus.message}
-                      </div>
-                    )}
-
-                    {(routing.proxy_processes?.length ?? 0) === 0 && (
-                      <div className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/20 text-[10.5px] text-amber-200 leading-relaxed">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
-                        <span>
-                          Список приложений пуст. В режиме WinpkFilter перехватываются только программы из списка «Через VPN (Процессы)» в разделе Маршрутизация / Предустановки.
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => void checkWinpkFilterStatus(false)}
-                        disabled={winpkChecking}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg nv-stats-strip text-[10.5px] font-semibold text-white hover:bg-white/10 transition-colors cursor-pointer"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${winpkChecking ? "animate-spin" : ""}`} />
-                        Проверить
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDownloadWinpkFilter()}
-                        disabled={winpkDownloading}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 text-cyan-200 text-[10.5px] font-semibold hover:bg-cyan-500/25 disabled:opacity-60 transition-colors cursor-pointer"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${winpkDownloading ? "animate-spin" : ""}`} />
-                        {winpkDownloading
-                          ? "Загрузка..."
-                          : winpkStatus?.driver_installed
-                            ? "Обновить WinpkFilter"
-                            : "Скачать и установить WinpkFilter"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleOpenExternalUrl(
-                            "https://github.com/wiresock/ndisapi/releases/latest"
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg nv-stats-strip text-[10.5px] font-semibold text-slate-300 hover:bg-white/10 transition-colors cursor-pointer"
-                      >
-                        GitHub
-                      </button>
-                    </div>
-
-                    {winpkProgress && (
-                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-1.5">
-                        <div className="flex items-center justify-between gap-2 text-[10px]">
-                          <span
-                            className={
-                              winpkProgress.phase === "error"
-                                ? "text-rose-300"
-                                : winpkProgress.phase === "done"
-                                  ? "text-emerald-300"
-                                  : "text-cyan-200"
-                            }
-                          >
-                            {winpkProgress.message}
-                          </span>
-                          {winpkProgress.phase === "downloading" && (
-                            <span className="font-mono text-slate-300 shrink-0">
-                              {winpkProgress.percent}%
-                            </span>
-                          )}
-                        </div>
-                        {(winpkProgress.phase === "checking" ||
-                          winpkProgress.phase === "downloading" ||
-                          winpkProgress.phase === "verifying" ||
-                          winpkProgress.phase === "launching") && (
-                          <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
-                            <div
-                              className="h-full bg-cyan-400 transition-all duration-150"
-                              style={{
-                                width:
-                                  winpkProgress.phase === "checking"
-                                    ? "15%"
-                                    : `${Math.max(8, winpkProgress.percent)}%`,
-                              }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {routing.mode === "tun" && (
-                  <div className="pt-3 mt-1 border-t border-white/6 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="text-[11.5px] font-bold text-white">
-                          Параметры виртуального адаптера (neuroveil-tun)
-                        </div>
-                        <div className="text-[10px] text-slate-400">
-                          Full Cone NAT • Без фрагментации UDP-игр • Обход LAN мимо Wintun
-                        </div>
-                      </div>
-                      <span className="text-[9.5px] font-mono px-2.5 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-semibold">
-                        {(routing.tun_stack || "mixed").toUpperCase()} · MTU {routing.tun_mtu || 1500} · UDP {Math.round((routing.udp_timeout_secs || 1200) / 60)}m
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      {/* TUN Stack */}
-                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-2">
-                        <div className="text-[10.5px] font-semibold text-slate-300">Стек TUN</div>
-                        <div className="grid grid-cols-3 gap-1">
-                          {(
-                            [
-                              { id: "gvisor", label: "gVisor" },
-                              { id: "mixed", label: "Mixed" },
-                              { id: "system", label: "System" },
-                            ] as const
-                          ).map((opt) => {
-                            const active = (routing.tun_stack || "mixed") === opt.id;
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                onClick={() =>
-                                  handleUpdateTunSetting(
-                                    { tun_stack: opt.id },
-                                    `Стек TUN: ${opt.label}`
-                                  )
-                                }
-                                className={`px-1.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer nv-seg-btn ${
-                                  active ? "is-active" : ""
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="text-[9.5px] text-slate-400 leading-tight">
-                          Mixed (рек.): TCP через ядро Windows, UDP — Full Cone
-                        </div>
-                      </div>
-
-                      {/* TUN MTU */}
-                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-2">
-                        <div className="text-[10.5px] font-semibold text-slate-300">MTU адаптера</div>
-                        <div className="grid grid-cols-4 gap-1">
-                          {[1500, 1400, 1280, 9000].map((mtuVal) => {
-                            const active = (routing.tun_mtu || 1500) === mtuVal;
-                            return (
-                              <button
-                                key={mtuVal}
-                                type="button"
-                                onClick={() =>
-                                  handleUpdateTunSetting(
-                                    { tun_mtu: mtuVal },
-                                    `MTU адаптера: ${mtuVal}`
-                                  )
-                                }
-                                className={`px-1 py-1.5 rounded-lg text-[10px] font-mono font-semibold cursor-pointer nv-seg-btn ${
-                                  active ? "is-active" : ""
-                                }`}
-                              >
-                                {mtuVal}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="text-[9.5px] text-slate-400 leading-tight">
-                          1500 — стандарт Ethernet (не режет UDP-пакеты игр)
-                        </div>
-                      </div>
-
-                      {/* UDP NAT Timeout */}
-                      <div className="p-2.5 rounded-xl nv-stats-strip space-y-2">
-                        <div className="text-[10.5px] font-semibold text-slate-300">Таймаут UDP NAT</div>
-                        <div className="grid grid-cols-4 gap-1">
-                          {[
-                            { secs: 300, label: "5м" },
-                            { secs: 900, label: "15м" },
-                            { secs: 1200, label: "20м" },
-                            { secs: 1800, label: "30м" },
-                          ].map((opt) => {
-                            const active = (routing.udp_timeout_secs || 1200) === opt.secs;
-                            return (
-                              <button
-                                key={opt.secs}
-                                type="button"
-                                onClick={() =>
-                                  handleUpdateTunSetting(
-                                    { udp_timeout_secs: opt.secs },
-                                    `Таймаут UDP NAT: ${opt.label}`
-                                  )
-                                }
-                                className={`px-1 py-1.5 rounded-lg text-[10px] font-mono font-semibold cursor-pointer nv-seg-btn ${
-                                  active ? "is-active" : ""
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        <div className="text-[9.5px] text-slate-400 leading-tight">
-                          20м удерживает сессии игр и голоса в долгих боях
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            ))}
-
-            {/* SECURITY & KILL SWITCH SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "security") && (
-            <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <ShieldAlert className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white">
-                    Сетевая безопасность, Kill Switch и защита от утечек
-                  </h3>
-                  <p className="text-[10px] text-slate-400">
-                    Защита от утечек IP, DNS и аварийная блокировка трафика
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-1.5 pt-0.5">
-                {/* Kill Switch Toggle */}
-                <div
-                  onClick={handleToggleKillSwitch}
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        Kill Switch (Аварийная блокировка)
-                      </span>
-                      <span className="text-[8.5px] px-1.5 py-0.5 rounded-md bg-cyan-500/16 text-cyan-300 font-semibold">
-                        PRO
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {isMobilePlatform
-                        ? "Изолирует маршруты и блокирует утечку трафика мимо туннеля при обрыве VPN"
-                        : "Блокирует исходящий трафик в Windows при обрыве VPN"}
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      routing.kill_switch
-                        ? "theme-toggle-on"
-                        : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        routing.kill_switch ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* IPv6 Leak Shield Toggle */}
-                <div
-                  onClick={handleToggleBlockIpv6}
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        Блокировка протокола IPv6 (IPv6 Shield)
-                      </span>
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      Предотвращает утечку реального IPv6 мимо VPN-туннеля
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      (routing.block_ipv6 ?? true)
-                        ? "theme-toggle-on"
-                        : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        (routing.block_ipv6 ?? true) ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* TLS ClientHello Splitting Card */}
-                <div
-                  onClick={() => void handleToggleTlsFragment()}
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        Фрагментация TLS-рукопожатия (ClientHello)
-                      </span>
-                      <span
-                        className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                          (routing.tls_fragment ?? true)
-                            ? "bg-cyan-500/16 text-cyan-300"
-                            : "nv-vps-chip text-slate-400"
-                        }`}
-                      >
-                        {(routing.tls_fragment ?? true) ? "Активно" : "Выкл"}
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      Разбивает ClientHello на фрагменты для VLESS Reality и Hysteria 2
-                    </p>
-                  </div>
-
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      (routing.tls_fragment ?? true)
-                        ? "theme-toggle-on"
-                        : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        (routing.tls_fragment ?? true) ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-            )}
-
-            {/* MOBILE QUICK SETTINGS TILE SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "system") && isMobilePlatform && (
-              <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                    <Sliders className={`w-4 h-4 shrink-0 ${currentTheme.styles.accentText}`} />
-                  </div>
-                  <div>
-                    <h3 className="text-xs font-bold text-white">
-                      Значок в верхней панели Android
-                    </h3>
-                    <p className="text-[10px] text-slate-400">
-                      Переключатель туннеля вкл/выкл прямо в верхней шторке быстрых настроек
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const res = await invoke<{ status?: string; message?: string }>(
-                        "request_add_android_tile"
-                      );
-                      showNotice(
-                        res?.status === "added" || res?.status === "already_added"
-                          ? "success"
-                          : "info",
-                        res?.message || "Проверьте панель быстрых настроек Android."
-                      );
-                    } catch (err: any) {
-                      showNotice("error", String(err));
-                    }
-                  }}
-                  className="w-full py-2 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/24 text-[11px] font-bold text-cyan-200 flex items-center justify-center gap-2 transition cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5 text-cyan-300" />
-                  <span>Добавить значок туннеля в верхнюю панель</span>
-                </button>
-              </div>
-            )}
-
-            {/* MOBILE BATTERY OPTIMIZATION EXEMPTION */}
-            {(settingsCategory === "all" || settingsCategory === "system") && isMobilePlatform && (
-              <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-emerald-500/12 flex items-center justify-center shrink-0">
-                      <ShieldCheck
-                        className={`w-4 h-4 shrink-0 ${
-                          batteryOptIgnored ? "text-emerald-400" : "text-amber-400"
-                        }`}
-                      />
-                    </div>
-                    <div>
-                      <h3 className="text-xs font-bold text-white">
-                        Фоновая работа (оптимизация батареи)
-                      </h3>
-                      <p className="text-[10px] text-slate-400">
-                        Защита от автоматического отключения VPN системой Android / OneUI в фоне
-                      </p>
-                    </div>
-                  </div>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[9.5px] font-bold shrink-0 ${
-                      batteryOptIgnored
-                        ? "bg-emerald-500/16 text-emerald-300"
-                        : "bg-amber-500/16 text-amber-300"
-                    }`}
-                  >
-                    {batteryOptIgnored ? "Без ограничений" : "Ограничено"}
-                  </span>
-                </div>
-                {!batteryOptIgnored && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const res = await invoke<{ ignored?: boolean; message?: string }>(
-                          "request_battery_optimization_exemption"
-                        );
-                        if (res?.ignored) setBatteryOptIgnored(true);
-                        if (res?.message) showNotice("info", res.message);
-                      } catch (err: any) {
-                        showNotice("error", String(err));
-                      }
-                    }}
-                    className="w-full py-2 px-3 rounded-xl bg-amber-500/16 hover:bg-amber-500/24 text-[11px] font-bold text-amber-200 flex items-center justify-center gap-2 transition cursor-pointer"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
-                    <span>Отключить ограничение батареи для NeuroVeil VPN</span>
-                  </button>
-                )}
-              </div>
-            )}
-
-            {/* SYSTEM AUTOSTART & TRAY BEHAVIOR SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "system") && (
-            <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <Monitor className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white">
-                    {isMobilePlatform ? "Поведение при запуске" : t.systemSectionTitle}
-                  </h3>
-                  <p className="text-[10px] text-slate-400">
-                    {isMobilePlatform
-                      ? "Автоматическое подключение к активному профилю при открытии приложения"
-                      : t.systemSectionSubtitle}
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-1.5 pt-0.5">
-                {/* Autostart Toggle (Windows only) */}
-                {!isMobilePlatform && (
-                  <div
-                    onClick={() => handleUpdateSystemSettings({ autostart: !autostart })}
-                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                  >
-                    <div className="min-w-0 pr-1">
-                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        {t.autostartTitle}
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                        {t.autostartDesc}
-                      </div>
-                    </div>
-                    <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                        autostart
-                          ? "theme-toggle-on"
-                          : "nv-toggle-track"
-                      }`}
-                    >
-                      <div
-                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                          autostart ? "translate-x-4" : "translate-x-0"
-                        }`}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Start Minimized Toggle (Windows only) */}
-                {!isMobilePlatform && (
-                  <div
-                    onClick={() => handleUpdateSystemSettings({ startMinimized: !startMinimized })}
-                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                  >
-                    <div className="min-w-0 pr-1">
-                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        {t.startMinimizedTitle}
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                        {t.startMinimizedDesc}
-                      </div>
-                    </div>
-                    <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                        startMinimized
-                          ? "theme-toggle-on"
-                          : "nv-toggle-track"
-                      }`}
-                    >
-                      <div
-                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                          startMinimized ? "translate-x-4" : "translate-x-0"
-                        }`}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Close to Tray Toggle (Windows only) */}
-                {!isMobilePlatform && (
-                  <div
-                    onClick={() => handleUpdateSystemSettings({ closeToTray: !closeToTray })}
-                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                  >
-                    <div className="min-w-0 pr-1">
-                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        {t.closeToTrayTitle}
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                        {t.closeToTrayDesc}
-                      </div>
-                    </div>
-                    <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                        closeToTray
-                          ? "theme-toggle-on"
-                          : "nv-toggle-track"
-                      }`}
-                    >
-                      <div
-                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                          closeToTray ? "translate-x-4" : "translate-x-0"
-                        }`}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                {/* Auto-connect on startup Toggle */}
-                <div
-                  onClick={() => handleUpdateSystemSettings({ autoConnect: !autoConnect })}
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                      {t.autoConnectTitle}
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {t.autoConnectDesc}
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      autoConnect
-                        ? "theme-toggle-on"
-                        : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        autoConnect ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* Kill External VPN Clients on Connect Toggle (PC ONLY) */}
-                {!isMobilePlatform && (
-                  <div
-                    onClick={() =>
-                      handleUpdateSystemSettings({
-                        killExternalVpnOnConnect: !killExternalVpnOnConnect,
-                      })
-                    }
-                    className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                  >
-                    <div className="min-w-0 pr-1">
-                      <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                        {language === "en"
-                          ? "Close other VPN clients on connect"
-                          : "Закрывать сторонние VPN при подключении"}
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                        {language === "en"
-                          ? "Automatically stops conflicting third-party VPN clients and services before starting the tunnel"
-                          : "Автоматически завершает конфликтующие сторонние VPN-клиенты и их службы перед запуском туннеля"}
-                      </div>
-                    </div>
-                    <div
-                      className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                        killExternalVpnOnConnect ? "theme-toggle-on" : "nv-toggle-track"
-                      }`}
-                    >
-                      <div
-                        className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                          killExternalVpnOnConnect ? "translate-x-4" : "translate-x-0"
-                        }`}
-                      />
-                    </div>
-                  </div>
-                )}
-                {/* Auto-check for updates Toggle */}
-                <div
-                  onClick={() =>
-                    handleUpdateSystemSettings({
-                      autoCheckUpdates: !autoCheckUpdates,
-                      ...(autoCheckUpdates ? { autoInstallUpdates: false } : {}),
-                    })
-                  }
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                      {language === "en"
-                        ? "Automatic update check"
-                        : "Автопроверка обновлений"}
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {language === "en"
-                        ? "Check for new versions at startup and every 3 hours (turn off for manual checks only)"
-                        : "Проверять наличие новых версий при запуске и каждые 3 часа (отключите для ручной проверки)"}
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      autoCheckUpdates ? "theme-toggle-on" : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        autoCheckUpdates ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                {/* Auto-install updates Toggle */}
-                <div
-                  onClick={() =>
-                    handleUpdateSystemSettings({
-                      autoInstallUpdates: !autoInstallUpdates,
-                      ...(!autoInstallUpdates && !autoCheckUpdates ? { autoCheckUpdates: true } : {}),
-                    })
-                  }
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                      {language === "en" ? "Auto-update" : "Автообновление"}
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {language === "en"
-                        ? "Automatically download and install new releases as soon as they are detected"
-                        : "Автоматически скачивать и устанавливать новые версии сразу после обнаружения"}
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      autoInstallUpdates ? "theme-toggle-on" : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        autoInstallUpdates ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-            )}
-
-            {/* DESKTOP WINDOW SCALING SECTION (PC ONLY) */}
-            {(settingsCategory === "all" || settingsCategory === "appearance") && !isMobilePlatform && (
-              <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                      <Sliders className={`w-4 h-4 shrink-0 ${currentTheme.styles.accentText}`} />
-                    </div>
-                    <div className="min-w-0">
-                      <h3 className="text-xs font-bold text-white">
-                        {language === "en" ? "Window scale" : "Масштаб окна приложения"}
-                      </h3>
-                      <p className="text-[10px] text-slate-400">
-                        {language === "en"
-                          ? "Shrink or enlarge the desktop client window (65% – 125%)"
-                          : "Уменьшите или увеличьте размер окна клиента на ПК (65% – 125%)"}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <span className="text-[10.5px] px-2.5 py-0.5 rounded-full bg-cyan-500/16 text-cyan-300 font-mono font-bold">
-                      {Math.round(windowScale * 100)}%
-                    </span>
-                    {Math.round(windowScale * 100) !== 100 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleSetWindowScale(1.0)}
-                        className="w-6 h-6 rounded-lg nv-tonal-btn text-slate-300 hover:text-white flex items-center justify-center cursor-pointer"
-                        title={language === "en" ? "Reset to 100%" : "Сбросить до 100%"}
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleSetWindowScale(windowScale - 0.05)}
-                    disabled={windowScale <= 0.65}
-                    className="w-7 h-7 rounded-lg nv-tonal-btn text-slate-200 flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
-                    title={language === "en" ? "Decrease (-5%)" : "Уменьшить (-5%)"}
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                  <input
-                    type="range"
-                    min={65}
-                    max={125}
-                    step={5}
-                    value={Math.round(windowScale * 100)}
-                    onChange={(e) => {
-                      const pct = Number(e.target.value);
-                      if (Number.isFinite(pct)) {
-                        void handleSetWindowScale(pct / 100);
-                      }
-                    }}
-                    className="flex-1 accent-cyan-400 cursor-pointer h-1.5"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleSetWindowScale(windowScale + 0.05)}
-                    disabled={windowScale >= 1.25}
-                    className="w-7 h-7 rounded-lg nv-tonal-btn text-slate-200 flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed shrink-0"
-                    title={language === "en" ? "Increase (+5%)" : "Увеличить (+5%)"}
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                <div className="nv-stats-strip p-1 rounded-xl grid grid-cols-5 gap-1">
-                  {[70, 80, 90, 100, 110].map((pct) => {
-                    const isActive = Math.round(windowScale * 100) === pct;
-                    return (
-                      <button
-                        key={pct}
-                        type="button"
-                        onClick={() => void handleSetWindowScale(pct / 100)}
-                        className={`py-1 rounded-lg text-[10.5px] font-mono font-semibold cursor-pointer nv-seg-btn ${
-                          isActive ? "is-active" : ""
-                        }`}
-                      >
-                        {pct}%
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* INTERFACE LANGUAGE SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "appearance") && (
-            <div className="p-3.5 rounded-2xl nv-vps-card space-y-2.5">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <Languages className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white">{t.languageSectionTitle}</h3>
-                  <p className="text-[10px] text-slate-400">{t.languageSectionSubtitle}</p>
-                </div>
-              </div>
-
-              <div className="nv-stats-strip p-1.5 rounded-xl grid grid-cols-2 gap-1.5">
-                {/* Russian Card */}
-                <button
-                  type="button"
-                  onClick={() => handleUpdateSystemSettings({ language: "ru" })}
-                  className={`routing-segment-btn p-2.5 rounded-lg cursor-pointer transition-all flex items-center justify-between ${
-                    language === "ru" ? "is-active" : ""
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-md bg-cyan-500/14 flex items-center justify-center font-black font-mono text-[10px] text-cyan-300 shrink-0">
-                      RU
-                    </div>
-                    <div className="text-left">
-                      <div className="text-[11.5px] font-bold">{t.langRu}</div>
-                      <div className="text-[9.5px] opacity-70">Русский</div>
-                    </div>
-                  </div>
-                  <span
-                    className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
-                      language === "ru"
-                        ? "bg-cyan-500 text-white"
-                        : isLightTheme
-                        ? "bg-slate-200"
-                        : "bg-white/10"
-                    }`}
-                  >
-                    {language === "ru" && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                  </span>
-                </button>
-
-                {/* English Card */}
-                <button
-                  type="button"
-                  onClick={() => handleUpdateSystemSettings({ language: "en" })}
-                  className={`routing-segment-btn p-2.5 rounded-lg cursor-pointer transition-all flex items-center justify-between ${
-                    language === "en" ? "is-active" : ""
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-md bg-cyan-500/14 flex items-center justify-center font-black font-mono text-[10px] text-cyan-300 shrink-0">
-                      EN
-                    </div>
-                    <div className="text-left">
-                      <div className="text-[11.5px] font-bold">{t.langEn}</div>
-                      <div className="text-[9.5px] opacity-70">English</div>
-                    </div>
-                  </div>
-                  <span
-                    className={`w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
-                      language === "en"
-                        ? "bg-cyan-500 text-white"
-                        : isLightTheme
-                        ? "bg-slate-200"
-                        : "bg-white/10"
-                    }`}
-                  >
-                    {language === "en" && <Check className="w-2.5 h-2.5 stroke-[3]" />}
-                  </span>
-                </button>
-              </div>
-            </div>
-            )}
-
-            {/* THEMES & APPEARANCE SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "appearance") && (
-            <div className="p-3.5 rounded-2xl nv-vps-card space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                    <Palette className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                  </div>
-                  <div>
-                    <h3 className="text-xs font-bold text-white">{t.themesSectionTitle}</h3>
-                    <p className="text-[10px] text-slate-400">{t.themesSectionSubtitle}</p>
-                  </div>
-                </div>
-                <span className="text-[10px] px-2.5 py-0.5 rounded-full nv-vps-chip font-medium">
-                  {t.activeTheme}:{" "}
-                  <b className="text-white">
-                    {isMobilePlatform && mobileAutoTheme
-                      ? `${language === "en" ? "Auto" : "Авто"} (${currentTheme.name})`
-                      : currentTheme.name}
-                  </b>
-                </span>
-              </div>
-
-              {/* Theme Grid Cards */}
-              <div className="grid grid-cols-3 gap-2 pt-0.5">
-                {THEMES.filter((th) => !isMobilePlatform || !th.isAcrylic).map((theme) => {
-                  const isSelected =
-                    theme.id === effectiveThemeId && !(isMobilePlatform && mobileAutoTheme);
-                  return (
-                    <div
-                      key={theme.id}
-                      onClick={() => handleSelectTheme(theme.id)}
-                      style={
-                        isSelected
-                          ? {
-                              borderColor: "var(--color-accent-border)",
-                              boxShadow: "0 0 12px -2px var(--color-accent-glow)",
-                            }
-                          : undefined
-                      }
-                      className={`p-2 rounded-xl cursor-pointer nv-key-row text-left relative group flex flex-col justify-between ${
-                        isSelected ? "is-selected" : ""
-                      }`}
-                    >
-                      <div>
-                        {/* Swatch Previews */}
-                        <div className="flex items-center justify-between gap-1 mb-1.5">
-                          <div className="flex items-center gap-1">
-                            <div
-                              className={`w-2.5 h-2.5 rounded-full ${
-                                theme.isLight ? "ring-1 ring-slate-400/50" : "ring-1 ring-white/15"
-                              }`}
-                              style={{ backgroundColor: theme.preview.bg }}
-                              title="Background"
-                            />
-                            <div
-                              className={`w-2.5 h-2.5 rounded-full ${
-                                theme.isLight ? "ring-1 ring-slate-400/50" : "ring-1 ring-white/15"
-                              }`}
-                              style={{ backgroundColor: theme.preview.card }}
-                              title="Cards"
-                            />
-                            <div
-                              className="w-2.5 h-2.5 rounded-full ring-1 ring-white/15"
-                              style={{ backgroundColor: theme.preview.accent }}
-                              title="Color Note Accent"
-                            />
-                            <div
-                              className="w-2.5 h-2.5 rounded-full ring-1 ring-white/15"
-                              style={{ backgroundColor: theme.preview.secondary }}
-                              title="Secondary Accent"
-                            />
-                          </div>
-                          {isSelected ? (
-                            <span className="w-4 h-4 rounded-full bg-cyan-500/20 flex items-center justify-center shrink-0">
-                              <Check className="w-2.5 h-2.5 text-cyan-400" />
-                            </span>
-                          ) : (
-                            <span className="text-[8px] px-1.5 py-0.2 rounded-md nv-vps-chip font-medium shrink-0">
-                              {theme.isLight ? "Light" : "Dark"}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="text-[10.5px] font-bold text-white group-hover:text-cyan-200 transition truncate mb-0.5">
-                          {theme.name}
-                        </div>
-
-                        <p
-                          className="text-[9px] text-slate-400 leading-tight line-clamp-1 mb-2"
-                          title={theme.description}
-                        >
-                          {theme.description}
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSelectTheme(theme.id);
-                        }}
-                        className={`w-full py-1 px-1.5 rounded-lg text-[9.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer nv-preset-chip ${
-                          isSelected ? "is-active" : ""
-                        }`}
-                      >
-                        {isSelected ? (
-                          <>
-                            <Check className="w-2.5 h-2.5 text-cyan-400" />
-                            <span>{t.themeSelected}</span>
-                          </>
-                        ) : (
-                          <span>{t.applyTheme}</span>
-                        )}
-                      </button>
-                    </div>
-                  );
-                })}
-                {isMobilePlatform && (
-                  <div
-                    onClick={() => handleSelectTheme("auto")}
-                    style={
-                      mobileAutoTheme
-                        ? {
-                            borderColor: "var(--color-accent-border)",
-                            boxShadow: "0 0 12px -2px var(--color-accent-glow)",
-                          }
-                        : undefined
-                    }
-                    className={`p-2 rounded-xl cursor-pointer nv-key-row text-left relative group flex flex-col justify-between ${
-                      mobileAutoTheme ? "is-selected" : ""
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-1 mb-1.5">
-                        <div className="flex items-center gap-1">
-                          <div className="w-2.5 h-2.5 rounded-full bg-black ring-1 ring-white/25" />
-                          <div className="w-2.5 h-2.5 rounded-full bg-slate-100 ring-1 ring-slate-400/50" />
-                        </div>
-                        {mobileAutoTheme ? (
-                          <span className="w-4 h-4 rounded-full bg-cyan-500/20 flex items-center justify-center shrink-0">
-                            <Check className="w-2.5 h-2.5 text-cyan-400" />
-                          </span>
-                        ) : (
-                          <span className="text-[8px] px-1.5 py-0.2 rounded-md nv-vps-chip font-medium shrink-0">
-                            Auto
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10.5px] font-bold text-white group-hover:text-cyan-200 transition truncate mb-0.5">
-                        {language === "en" ? "System Auto" : "Системная"}
-                      </div>
-                      <p className="text-[9px] text-slate-400 leading-tight line-clamp-1 mb-2">
-                        {language === "en"
-                          ? "Follows device theme"
-                          : "Как в настройках Android"}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleSelectTheme("auto");
-                      }}
-                      className={`w-full py-1 px-1.5 rounded-lg text-[9.5px] font-semibold flex items-center justify-center gap-1 cursor-pointer nv-preset-chip ${
-                        mobileAutoTheme ? "is-active" : ""
-                      }`}
-                    >
-                      {mobileAutoTheme ? (
-                        <>
-                          <Check className="w-2.5 h-2.5 text-cyan-400" />
-                          <span>{t.themeSelected}</span>
-                        </>
-                      ) : (
-                        <span>{t.applyTheme}</span>
-                      )}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Window Opacity Slider — только для Desktop */}
-              {!isMobilePlatform && (
-                <div className="pt-3 border-t border-white/6 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <Sliders className={`w-3.5 h-3.5 ${currentTheme.styles.accentText}`} />
-                      <h4 className="text-[11.5px] font-bold text-white">Прозрачность окна приложения</h4>
-                    </div>
-                    <span className="text-[10.5px] px-2.5 py-0.5 rounded-full bg-cyan-500/16 text-cyan-300 font-mono font-bold">
-                      {windowOpacity}%
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-2">
-                    <span className="text-[10px] text-slate-400 font-mono">70%</span>
-                    <input
-                      type="range"
-                      min={70}
-                      max={100}
-                      step={1}
-                      value={windowOpacity}
-                      onChange={(e) => handleUpdateOpacity(parseInt(e.target.value, 10))}
-                      className="flex-1 cursor-pointer h-1.5 rounded-lg appearance-none"
-                    />
-                    <span className="text-[10px] text-slate-400 font-mono">100%</span>
-                    <button
-                      type="button"
-                      onClick={() => handleUpdateOpacity(100)}
-                      className="px-2 py-1 rounded-lg nv-tonal-btn text-[10px] font-semibold text-slate-300 cursor-pointer"
-                    >
-                      100%
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-            )}
-
-            {/* SYSTEM & CORE SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "core") && (
-            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white">{t.coreSectionTitle}</h3>
-                  <p className="text-[10px] text-slate-400">
-                    {isMobilePlatform
-                      ? "Встроенное ядро libbox (sing-box) и журнал событий VPN-сервиса"
-                      : t.coreSectionSubtitle}
-                  </p>
-                </div>
-              </div>
-
-              <div className="nv-stats-strip rounded-xl p-3 space-y-2.5 divide-y divide-white/6">
-                <div className="space-y-1">
-                  <span className="text-[10px] text-slate-400">{t.coreVersionLabel}</span>
-                  <div className="text-xs font-mono font-semibold text-white flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] shrink-0" />
-                    <span className="truncate">{status.singbox_version || "sing-box (готов)"}</span>
-                  </div>
-                </div>
-
-                <div className="pt-2.5 space-y-1">
-                  <span className="text-[10px] text-slate-400">{t.coreDriverLabel}</span>
-                  <div className="text-xs font-mono font-semibold text-white flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_#34d399] shrink-0" />
-                    <span className="truncate">
-                      {isMobilePlatform
-                        ? "Android VpnService (libbox Layer-3 TUN)"
-                        : "wintun.dll (High-performance Layer-3 TUN)"}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {!isMobilePlatform && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadCore}
-                    disabled={downloadingCore}
-                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${downloadingCore ? "animate-spin" : ""}`} />
-                    {downloadingCore ? "Проверка..." : t.reinstallCoreBtn}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void openPopupWindow("logs")}
-                  className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Terminal className="w-3.5 h-3.5" />
-                  Журнал ядра
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await invoke("clear_core_logs");
-                      showNotice("info", "Журнал логов ядра очищен");
-                    } catch (err: any) {
-                      showNotice("error", String(err));
-                    }
-                  }}
-                  className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-medium text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  {t.clearLogsBtn}
-                </button>
-              </div>
-            </div>
-            )}
-
-            {/* BACKUPS & FACTORY RESET SECTION */}
-            {(settingsCategory === "all" || settingsCategory === "core") && (
-            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <Save className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <div>
-                  <h3 className="text-xs font-bold text-white">
-                    Резервные копии и сброс настроек
-                  </h3>
-                  <p className="text-[10px] text-slate-400">
-                    Экспорт и восстановление профилей ({profiles.length}), правил и параметров или полный сброс
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportBackup}
-                  disabled={backupBusy !== "idle" || resetBusy}
-                  className="h-9 px-3 rounded-xl bg-cyan-500/16 hover:bg-cyan-500/24 disabled:opacity-50 border border-cyan-500/45 text-xs font-semibold text-cyan-300 flex items-center justify-center gap-1.5 transition cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  {backupBusy === "export" ? "Сохранение..." : "Создать бэкап"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleImportBackup}
-                  disabled={backupBusy !== "idle" || resetBusy}
-                  className="h-9 px-3 rounded-xl nv-tonal-btn disabled:opacity-50 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  {backupBusy === "import" ? "Восстановление..." : "Восстановить из файла"}
-                </button>
-              </div>
-
-              <div className="pt-3 border-t border-white/6 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                      <span>Сброс до заводских настроек</span>
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      Удалит все туннели, правила, параметры и сбросит тему оформления (ядро sing-box сохранится).
-                    </p>
-                  </div>
-                  {!confirmFactoryReset && (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmFactoryReset(true)}
-                      disabled={resetBusy || backupBusy !== "idle"}
-                      className="h-8 px-3 rounded-xl bg-rose-500/14 hover:bg-rose-500/24 border border-rose-500/45 text-xs font-semibold text-rose-300 flex items-center gap-1.5 transition cursor-pointer shrink-0"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Сбросить
-                    </button>
-                  )}
-                </div>
-
-                {confirmFactoryReset && (
-                  <div className="p-2.5 rounded-xl bg-rose-500/12 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-rose-200">
-                      Точно удалить все данные и сбросить настройки?
-                    </span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={handleFactoryReset}
-                        disabled={resetBusy}
-                        className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-[11px] font-bold text-white transition cursor-pointer keep-white"
-                      >
-                        {resetBusy ? "Сброс..." : "Подтвердить сброс"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmFactoryReset(false)}
-                        disabled={resetBusy}
-                        className="h-7 px-2.5 rounded-lg nv-tonal-btn text-[11px] font-medium text-slate-300 cursor-pointer"
-                      >
-                        Отмена
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-            )}
-
-            {/* Bottom Footer Bar */}
-            <div className="py-2.5 px-3 rounded-xl nv-stats-strip text-[10.5px] text-slate-400 text-center">
-              <span className="font-semibold text-slate-300">NeuroVeil VPN v{APP_VERSION} (Build {APP_BUILD})</span>
-            </div>
-
-          </div>
+          <LazyErrorBoundary resetKey={activeTab}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <SettingsTab
+              autoCheckUpdates={autoCheckUpdates}
+              autoConnect={autoConnect}
+              autoInstallUpdates={autoInstallUpdates}
+              autostart={autostart}
+              backupBusy={backupBusy}
+              batteryOptIgnored={batteryOptIgnored}
+              checkWinpkFilterStatus={checkWinpkFilterStatus}
+              closeToTray={closeToTray}
+              confirmFactoryReset={confirmFactoryReset}
+              currentTheme={currentTheme}
+              downloadingCore={downloadingCore}
+              effectiveThemeId={effectiveThemeId}
+              handleDownloadCore={handleDownloadCore}
+              handleDownloadWinpkFilter={handleDownloadWinpkFilter}
+              handleExportBackup={handleExportBackup}
+              handleFactoryReset={handleFactoryReset}
+              handleImportBackup={handleImportBackup}
+              handleOpenExternalUrl={handleOpenExternalUrl}
+              handleQuickSwitchMode={handleQuickSwitchMode}
+              handleSelectTheme={handleSelectTheme}
+              handleSetWindowScale={handleSetWindowScale}
+              handleToggleBlockIpv6={handleToggleBlockIpv6}
+              handleToggleKillSwitch={handleToggleKillSwitch}
+              handleToggleTlsFragment={handleToggleTlsFragment}
+              handleUpdateSystemSettings={handleUpdateSystemSettings}
+              handleUpdateTunSetting={handleUpdateTunSetting}
+              isLightTheme={isLightTheme}
+              isMobilePlatform={isMobilePlatform}
+              killExternalVpnOnConnect={killExternalVpnOnConnect}
+              language={language}
+              mobileAutoTheme={mobileAutoTheme}
+              openPopupWindow={openPopupWindow}
+              profiles={profiles}
+              resetBusy={resetBusy}
+              routing={routing}
+              setBatteryOptIgnored={setBatteryOptIgnored}
+              setConfirmFactoryReset={setConfirmFactoryReset}
+              setSettingsCategory={setSettingsCategory}
+              settingsCategory={settingsCategory}
+              showNotice={showNotice}
+              startMinimized={startMinimized}
+              status={status}
+              t={t}
+              windowScale={windowScale}
+              winpkChecking={winpkChecking}
+              winpkDownloading={winpkDownloading}
+              winpkProgress={winpkProgress}
+              winpkStatus={winpkStatus}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
         {/* TAB 6: ABOUT & DEVELOPER (MoDiE) */}
         {activeTab === "about" && (
-          <div key="tab-about" className="flex-1 overflow-y-auto p-3.5 space-y-3.5 animate-tab-enter">
-            {/* Header + Top Update Actions */}
-            <div className="space-y-1">
-              <h2 className="text-[16px] font-bold text-white flex items-center gap-2 tracking-tight">
-                <Info className={`w-5 h-5 shrink-0 ${currentTheme.styles.accentText}`} />
-                <span>О программе NeuroVeil VPN</span>
-              </h2>
-              <div className="flex items-center justify-between gap-2.5">
-                <p className="text-[11px] text-slate-400 leading-snug flex-1 min-w-0">
-                  Архитектура безопасности, протоколы защиты соединения, перехват трафика и центр обновлений
-                </p>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={checkingUpdate || installingUpdate}
-                    onClick={() => handleCheckUpdate(false)}
-                    title="Проверить обновления"
-                    className="h-8 px-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-[11px] font-semibold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-cyan-600/20 keep-white whitespace-nowrap"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${checkingUpdate ? "animate-spin" : ""}`} />
-                    <span>{checkingUpdate ? "Проверка..." : "Обновления"}</span>
-                  </button>
-                  {updateInfo?.has_update && (
-                    <button
-                      type="button"
-                      disabled={installingUpdate}
-                      onClick={() => void handleInstallUpdate()}
-                      title={`Обновить до v${updateInfo.latest_version}`}
-                      className="h-8 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-bold text-white transition flex items-center gap-1 cursor-pointer shadow-sm shadow-emerald-600/25 keep-white whitespace-nowrap"
-                    >
-                      <Download className={`w-3.5 h-3.5 shrink-0 ${installingUpdate ? "animate-bounce" : ""}`} />
-                      <span>
-                        {installingUpdate
-                          ? "..."
-                          : `v${updateInfo.latest_version}`}
-                      </span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Brand Hero Banner */}
-            <div className="p-4 rounded-2xl nv-vps-card relative overflow-hidden">
-              <div className="flex flex-col md:flex-row items-center gap-3.5 relative z-10">
-                <div className="w-20 h-20 rounded-2xl overflow-hidden bg-[#0c1220] p-1.5 flex items-center justify-center shadow-lg shadow-cyan-500/15 shrink-0">
-                  <img
-                    src={appIconLogo}
-                    alt="NeuroVeil VPN"
-                    className="w-full h-full object-cover rounded-xl pointer-events-none"
-                  />
-                </div>
-                <div className="text-center md:text-left flex-1 min-w-0">
-                  <div className="flex items-center justify-center md:justify-start gap-1.5 flex-wrap">
-                    <h3 className="text-lg font-bold text-white tracking-tight mr-1">NeuroVeil VPN Client</h3>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/16 text-emerald-300 font-semibold">
-                      Stable v{APP_VERSION}
-                    </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-cyan-500/14 text-cyan-300 font-mono">
-                      sing-box-lx 1.14+
-                    </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-teal-500/14 text-teal-300 font-mono">
-                      WinpkFilter
-                    </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-emerald-500/14 text-emerald-300 font-mono">
-                      Veil Hybrid
-                    </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-fuchsia-500/14 text-fuchsia-300 font-mono">
-                      Obscure Stealth
-                    </span>
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-violet-500/14 text-violet-300 font-mono">
-                      Hydra v2
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-300 mt-2 leading-relaxed">
-                    NeuroVeil VPN — защищённый клиент нового поколения для Windows и Android. Поддерживает 8 актуальных протоколов — включая фирменные <b>Veil Hybrid</b> (QUIC/H3 BBR + авто-фоллбэк TLS/H2), <b>Obscure Stealth</b> (TLS/H2 + Split-HTTP &lt;10 КБ + CDN/Relay), многопортовый <b>Enigma v2 «Hydra»</b> и гибрид <b>AWG + VLESS Reality</b> — три режима перехвата на Windows (<b>WinpkFilter</b>, <b>WinTun mixed</b> и <b>System Proxy</b>), автодеплой VPS в 1 клик с <b>UFW</b>, защитой от утечек RU, TOFU-пиннингом SSH и фоновыми обновлениями.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Key Client Capabilities & Functional Modules */}
-            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <Zap className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <h3 className="text-sm font-bold text-white">Актуальный функционал и возможности клиента</h3>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-teal-400 font-bold text-xs">
-                    <Layers className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-                    Встроенный движок WinpkFilter
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Нативный Rust-движок поверх драйвера <code>\\.\NDISRD</code>: в VPN идут только выбранные <code>.exe</code> (TCP + UDP), остальные программы и игры работают напрямую в ядре Windows. Официальный MSI скачивается в фоне.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
-                    <RefreshCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    Ротация портов
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Динамическая смена портов для <b>Hydra v2</b>, циклический перебор <code>ListenPort</code> и пула <code>20000:65000</code> для <b>Amnezia 3.1</b> с контролем рукопожатия в реальном времени.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-cyan-400 font-bold text-xs">
-                    <Server className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                    Автодеплой VPS, SSH-защита и RU-блок
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Деплой напрямую или через активный VPN, <b>UFW</b>, блокировка RU на уровне ядра (<code>ipset</code> + <code>iptables</code> + <code>--block-ru</code> в Veil/Obscure), <b>DPAPI</b> для ключей, <b>TOFU-пиннинг</b>, отключение <code>qemu-guest-agent</code>, аудит входов и щадящий Live-мониторинг (1 SSH-сессия, раз в 12с).
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-indigo-400 font-bold text-xs">
-                    <Bookmark className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    Раздельное туннелирование и Пресеты
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Режимы «Только выбранное через VPN» / «Весь трафик через VPN», умный <code>sniff</code> по необходимости, автосохранение правил и обновление списков программ, доменов и IP «на лету».
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-purple-400 font-bold text-xs">
-                    <Smartphone className="w-3.5 h-3.5 text-purple-400 shrink-0" />
-                    Проверка ключей, QR-сканер и экспорт
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    3-шаговая проверка ключей при импорте, выпуск персональных и мультипротокольных ключей (IPv4 / IPv6), QR-сканер на Android и экспорт готовых <code>.conf</code>, <code>.nvkey</code> и <code>.json</code>.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-amber-400 font-bold text-xs">
-                    <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    Фрагментация, Speedtest и детектор VPN
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Фрагментация TCP/TLS ClientHello, тест скорости и задержек с историей, предупреждение о запущенных сторонних VPN-клиентах и стабильное Android-ядро <code>libbox</code>.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-rose-400 font-bold text-xs">
-                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                    Kill Switch, DoH, IPv6 Shield и Бэкап
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Аварийная блокировка трафика при обрыве туннеля, Cloudflare DoH (<code>1.1.1.1</code>), защита от утечек IPv6, строгий CSP, резервное копирование и настройка масштаба окна на ПК.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Architecture & Tech Specs Details */}
-            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                  <Cpu className={`w-4 h-4 ${currentTheme.styles.accentText}`} />
-                </div>
-                <h3 className="text-sm font-bold text-white">Технологический стек и поддерживаемые протоколы (8 режимов)</h3>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-emerald-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                    Veil Hybrid (QUIC/H3 • Авто-H2)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Фирменный гибридный транспорт на базе QUIC/HTTP3 (BBR + RFC 9221 UDP Datagram) с мгновенным фоллбэком в TLS 1.3 HTTP/2, Anti-TLS-in-TLS паддингом и HTTPS-фасадом.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-purple-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-purple-400 shrink-0" />
-                    Obscure Stealth (TLS 1.3 • H2/Split-HTTP)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Защищённый TCP-протокол: TLS 1.3 HTTP/2 или Split-HTTP (&lt;10 КБ POST + GET), умный паддинг, поддержка CDN/Relay и HTTPS.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-violet-300 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-violet-400 shrink-0" />
-                    Enigma v2 «Hydra» (Multi-Port • .nvkey)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Флагманский протокол с пулом параллельных TLS/HTTP2-соединений, мгновенной ротацией портов (443, 8443, 2053, 2083, 2087, 2096), поддержкой HTTP Relay и низким пингом на ПК и Android.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-fuchsia-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-fuchsia-400 shrink-0" />
-                    Гибрид AWG + Reality (Спецпротокол)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Двухслойная инкапсуляция (<code>detour</code>): рукопожатие и датаграммы AmneziaWG / WireGuard упаковываются внутрь TLS 1.3 соединения VLESS Reality (TCP порт 443, <code>xtls-rprx-vision</code> + <code>xudp</code>).
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                    Amnezia 3.1 & WireGuard
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Шифрование заголовков ChaCha20 (HPK), 32-битная рандомизация <code>H1–H4</code>, сдвиги <code>S1–S4</code>, мусорные пакеты <code>Jc</code> и классический высокоскоростной WireGuard.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-cyan-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-cyan-400 shrink-0" />
-                    VLESS Reality (Vision)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Нативная TLS 1.3 верификация с профилем браузера Chrome uTLS, защитой от активного зондирования и высокой производительностью без покупки собственного домена.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-purple-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-purple-400 shrink-0" />
-                    Hysteria 2 (Salamander)
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Ультраскоростной UDP QUIC-протокол с обфускацией заголовков Salamander, контролем перегрузок Brutal/BBR и Port Hopping (20000–65000 + порт 53) для каналов с потерями.
-                  </p>
-                </div>
-
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-1.5">
-                  <div className="flex items-center gap-2 text-teal-400 font-bold text-xs">
-                    <span className="w-2 h-2 rounded-full bg-teal-400 shrink-0" />
-                    {isMobilePlatform ? "Android VpnService & libbox" : "WinTun L3, WinpkFilter & Proxy"}
-                  </div>
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
-                    {isMobilePlatform ? (
-                      <>
-                        Нативный системный TUN-интерфейс <code>Android VpnService</code> на базе встроенного ядра <code>libbox</code> (sing-box) с маршрутизацией по приложениям, доменам и IP.
-                      </>
-                    ) : (
-                      <>
-                        Три режима перехвата трафика: <b>WinpkFilter</b> (<code>\\.\NDISRD</code>, встроенный Rust-движок для выбранных программ), <b>WinTun L3</b> (стек <code>mixed</code>: TCP через ядро Windows, UDP через gVisor) и <b>System Proxy</b>.
-                      </>
-                    )}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Developer Card (MoDiE Software) */}
-            <div className="p-4 rounded-2xl nv-vps-card space-y-3.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3.5">
-                  <div className="w-14 h-14 rounded-2xl overflow-hidden bg-[#141414] shadow-md shadow-blue-500/15 shrink-0 flex items-center justify-center">
-                    <img
-                      src={modieSoftwareLogo}
-                      alt="MoDiE Software"
-                      className="w-full h-full object-cover pointer-events-none"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="text-[15px] font-bold text-white">Разработчик: MoDiE Software</h3>
-                      <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-blue-500/16 text-blue-300 font-semibold">
-                        Software Studio & System Architecture
-                      </span>
-                    </div>
-                    <p className="text-[11.5px] text-slate-400 mt-0.5">
-                      Разработка архитектуры клиента, сетевых протоколов и интерфейса NeuroVeil VPN
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-xl nv-stats-strip flex flex-col md:flex-row items-center justify-between gap-3.5">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-[#5865F2]/16 flex items-center justify-center text-[#5865F2] shrink-0">
-                    <MessageSquare className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-bold text-white">Discord сообщество проекта</div>
-                    <div className="text-[11px] text-slate-400">
-                      Обсуждение релизов, помощь с настройкой собственных VPS и обратная связь с разработчиком
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 w-full md:w-auto shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenExternalUrl("https://discord.gg/A2yFtWwXnu")}
-                    title="https://discord.gg/A2yFtWwXnu"
-                    className="w-full md:w-auto h-8 px-4 rounded-xl bg-[#5865F2] hover:bg-[#4752C4] text-white font-semibold text-xs transition shadow-sm shadow-[#5865F2]/25 flex items-center justify-center gap-1.5 cursor-pointer keep-white whitespace-nowrap"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    Discord Сообщество
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Documentation & Privacy Policy Section (RU / EN) */}
-            <div className="p-4 rounded-2xl nv-vps-card space-y-2.5">
-              {/* Interactive Onboarding Tour */}
-              <div className="p-3 rounded-xl nv-stats-strip flex flex-col gap-2.5">
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-amber-500/14 flex items-center justify-center shrink-0 mt-0.5">
-                    <Sparkles className="w-4 h-4 text-amber-400" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h3 className="text-xs font-bold text-white leading-tight">
-                      {language === "en" ? "Interactive Tutorial" : "Обучение"}
-                    </h3>
-                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                      {language === "en"
-                        ? "Step-by-step guided spotlight walkthrough with arrows across all key sections"
-                        : "Пошаговое руководство со стрелками и подсветкой основных возможностей клиента"}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 pl-10">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTourReturnTab("about");
-                      setActiveTab("dashboard");
-                      setShowOnboardingTour(true);
-                    }}
-                    className="h-8 px-3.5 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition shadow-sm shadow-cyan-600/20 keep-white whitespace-nowrap"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                    <span>{language === "en" ? "Start Guide" : "Обучение"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Architecture & How It Works */}
-              <div className="p-3 rounded-xl nv-stats-strip flex flex-col gap-2.5">
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-cyan-500/14 flex items-center justify-center shrink-0 mt-0.5">
-                    <FileText className="w-4 h-4 text-cyan-400" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h3 className="text-xs font-bold text-white leading-tight">
-                      {language === "en" ? "How It Works & Technologies" : "Описание работы и технологии"}
-                    </h3>
-                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                      {language === "en"
-                        ? "Architecture, 8 protocols, WinpkFilter/TUN engines, Split Tunneling & security"
-                        : "Архитектура, 8 протоколов, движки WinpkFilter/TUN, маршрутизация и безопасность"}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 pl-10">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setArchitectureDocLang("ru");
-                      setShowArchitectureDoc(true);
-                    }}
-                    className="h-8 px-3.5 rounded-xl nv-tonal-btn text-xs font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
-                  >
-                    <FileText className="w-3.5 h-3.5 shrink-0" />
-                    <span>{language === "en" ? "Read (RU)" : "Ознакомиться (RU)"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setArchitectureDocLang("en");
-                      setShowArchitectureDoc(true);
-                    }}
-                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
-                  >
-                    <span>EN</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Privacy Policy */}
-              <div className="p-3 rounded-xl nv-stats-strip flex flex-col gap-2.5">
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-emerald-500/14 flex items-center justify-center shrink-0 mt-0.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <h3 className="text-xs font-bold text-white leading-tight">
-                      {language === "en" ? "Privacy Policy" : "Политика конфиденциальности"}
-                    </h3>
-                    <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                      {language === "en"
-                        ? "No-Logs policy, local-first storage, DPAPI encryption & system permissions"
-                        : "Принцип No-Logs, локальное хранение, DPAPI-шифрование и системные разрешения"}
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 pl-10">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPrivacyPolicyLang("ru");
-                      setShowPrivacyPolicy(true);
-                    }}
-                    className="h-8 px-3.5 rounded-xl nv-tonal-btn text-xs font-semibold text-emerald-300 hover:text-emerald-200 flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>{language === "en" ? "Read (RU)" : "Ознакомиться (RU)"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPrivacyPolicyLang("en");
-                      setShowPrivacyPolicy(true);
-                    }}
-                    className="h-8 px-3 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 hover:text-white flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
-                  >
-                    <span>EN</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Updates Section */}
-            <div className="p-4 rounded-2xl nv-vps-card space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-cyan-500/12 flex items-center justify-center shrink-0">
-                    <RefreshCw
-                      className={`w-4 h-4 ${currentTheme.styles.accentText} ${
-                        checkingUpdate || installingUpdate ? "animate-spin" : ""
-                      }`}
-                    />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-white">Центр обновлений приложения</h3>
-                    <p className="text-[11px] text-slate-400">
-                      Автопроверка при запуске и каждые 3 часа • установка новых версий в 1 клик
-                    </p>
-                  </div>
-                </div>
-                {updateInfo?.has_update ? (
-                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-amber-500/16 text-amber-300 font-semibold flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                    Доступно обновление v{updateInfo.latest_version}
-                  </span>
-                ) : (
-                  <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 font-medium flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    Актуальная версия v{APP_VERSION}
-                  </span>
-                )}
-              </div>
-
-              <div className="p-3.5 rounded-xl nv-stats-strip flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-white">
-                      NeuroVeil VPN v{updateInfo?.current_version || APP_VERSION} (Build {APP_BUILD})
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Канал: Основной релиз (Stable)
-                    {lastUpdateCheck ? ` • Проверено в ${lastUpdateCheck}` : ""}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={checkingUpdate || installingUpdate}
-                    onClick={() => handleCheckUpdate(false)}
-                    className="h-8 px-3.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-xs font-semibold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-cyan-600/20 keep-white"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
-                    {checkingUpdate ? "Проверка обновлений..." : "Проверить обновления"}
-                  </button>
-
-                  {updateInfo?.has_update && (
-                    <button
-                      type="button"
-                      disabled={installingUpdate}
-                      onClick={() => void handleInstallUpdate()}
-                      className="h-8 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition flex items-center gap-1.5 cursor-pointer shadow-sm shadow-emerald-600/25 keep-white"
-                    >
-                      <Download className={`w-3.5 h-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
-                      {installingUpdate
-                        ? "Загрузка и установка..."
-                        : `Обновить до v${updateInfo.latest_version}`}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Update Preferences Toggles */}
-              <div className="grid grid-cols-1 gap-1.5">
-                <div
-                  onClick={() =>
-                    handleUpdateSystemSettings({
-                      autoCheckUpdates: !autoCheckUpdates,
-                      ...(autoCheckUpdates ? { autoInstallUpdates: false } : {}),
-                    })
-                  }
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                      {language === "en" ? "Automatic update check" : "Автопроверка обновлений"}
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {language === "en"
-                        ? "Check for updates at startup and every 3 hours (disable for manual checks only)"
-                        : "Проверять обновления при запуске и каждые 3 часа (отключите для ручной проверки)"}
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      autoCheckUpdates ? "theme-toggle-on" : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        autoCheckUpdates ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                <div
-                  onClick={() =>
-                    handleUpdateSystemSettings({
-                      autoInstallUpdates: !autoInstallUpdates,
-                      ...(!autoInstallUpdates && !autoCheckUpdates ? { autoCheckUpdates: true } : {}),
-                    })
-                  }
-                  className="p-2.5 px-3 rounded-xl nv-key-row cursor-pointer flex items-center justify-between gap-2.5 group"
-                >
-                  <div className="min-w-0 pr-1">
-                    <div className="text-[11.5px] font-bold text-white group-hover:text-cyan-200 transition">
-                      {language === "en" ? "Auto-update" : "Автообновление"}
-                    </div>
-                    <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {language === "en"
-                        ? "Automatically download and install new releases when detected"
-                        : "Автоматически скачивать и устанавливать новые версии при обнаружении"}
-                    </div>
-                  </div>
-                  <div
-                    className={`w-9 h-5 rounded-full transition-all p-0.5 shrink-0 flex items-center ${
-                      autoInstallUpdates ? "theme-toggle-on" : "nv-toggle-track"
-                    }`}
-                  >
-                    <div
-                      className={`w-4 h-4 rounded-full bg-white shadow-sm transform transition-transform ${
-                        autoInstallUpdates ? "translate-x-4" : "translate-x-0"
-                      }`}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {updateInfo && (
-                <div className="p-3.5 rounded-xl nv-stats-strip space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/6 pb-2">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-xs font-bold text-white">
-                        {updateInfo.release_name || `NeuroVeil VPN v${updateInfo.latest_version}`}
-                      </span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-md nv-vps-chip font-mono">
-                        v{updateInfo.latest_version}
-                      </span>
-                      {updateInfo.asset_name ? (
-                        <span className="text-[10px] text-cyan-300 font-mono">
-                          • {updateInfo.asset_name}
-                        </span>
-                      ) : null}
-                      {updateInfo.asset_size ? (
-                        <span className="text-[10px] text-slate-400">
-                          • {formatBytes(updateInfo.asset_size)}
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {!updateInfo.has_update && updateInfo.download_url && (
-                        <button
-                          type="button"
-                          disabled={installingUpdate}
-                          onClick={() => void handleInstallUpdate()}
-                          className="h-7 text-[11px] px-2.5 rounded-lg nv-tonal-btn text-slate-200 flex items-center gap-1 cursor-pointer"
-                          title="Скачать заново и переустановить актуальную сборку"
-                        >
-                          <Download className="w-3 h-3 text-cyan-400" />
-                          {installingUpdate ? "Установка..." : "Переустановить сборку"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="text-[11px] text-slate-300 whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto pr-1">
-                    {updateInfo.release_notes}
-                  </div>
-                </div>
-              )}
-            </div>
-
-          </div>
+          <LazyErrorBoundary resetKey={activeTab}>
+          <Suspense fallback={<div className="flex-1 flex items-center justify-center text-xs text-slate-400">Загрузка...</div>}>
+            <AboutTab
+              appVersion={APP_VERSION}
+              appBuild={APP_BUILD}
+              currentTheme={currentTheme}
+              isMobilePlatform={isMobilePlatform}
+              language={language}
+              updateInfo={updateInfo}
+              checkingUpdate={checkingUpdate}
+              installingUpdate={installingUpdate}
+              lastUpdateCheck={lastUpdateCheck}
+              autoCheckUpdates={autoCheckUpdates}
+              autoInstallUpdates={autoInstallUpdates}
+              onCheckUpdate={handleCheckUpdate}
+              onInstallUpdate={() => void handleInstallUpdate()}
+              onUpdateSystemSettings={handleUpdateSystemSettings}
+              onOpenExternalUrl={handleOpenExternalUrl}
+              onStartOnboardingTour={() => {
+                setTourReturnTab("about");
+                setActiveTab("dashboard");
+                setShowOnboardingTour(true);
+              }}
+              onOpenArchitectureDoc={(lang) => {
+                setArchitectureDocLang(lang);
+                setShowArchitectureDoc(true);
+              }}
+              onOpenPrivacyPolicy={(lang) => {
+                setPrivacyPolicyLang(lang);
+                setShowPrivacyPolicy(true);
+              }}
+            />
+          </Suspense>
+          </LazyErrorBoundary>
         )}
 
         {/* Mobile Bottom Navigation Bar */}
@@ -18787,37 +11282,55 @@ export default function App() {
         </div>
       )}
 
-      <PrivacyPolicyModal
-        open={showPrivacyPolicy}
-        initialLang={privacyPolicyLang}
-        isLightTheme={isLightTheme}
-        onClose={() => setShowPrivacyPolicy(false)}
-        onOpenExternalUrl={handleOpenExternalUrl}
-      />
-      <AppArchitectureModal
-        open={showArchitectureDoc}
-        initialLang={architectureDocLang}
-        isLightTheme={isLightTheme}
-        onClose={() => setShowArchitectureDoc(false)}
-        onOpenExternalUrl={handleOpenExternalUrl}
-      />
-      <OnboardingTour
-        open={showOnboardingTour}
-        language={language}
-        isMobilePlatform={isMobilePlatform}
-        isLightTheme={isLightTheme}
-        hasDashboardProfiles={hasTunnelsOrVps}
-        onSelectTab={(tab) => {
-          if (tab === "settings") {
-            setSettingsCategory("all");
-          }
-          setActiveTab(tab);
-        }}
-        onClose={(completed) => {
-          setShowOnboardingTour(false);
-          setActiveTab(completed ? "dashboard" : tourReturnTab);
-        }}
-      />
+      {showPrivacyPolicy && (
+        <LazyErrorBoundary resetKey={`privacy|${privacyPolicyLang}`}>
+        <Suspense fallback={null}>
+          <PrivacyPolicyModal
+            open={showPrivacyPolicy}
+            initialLang={privacyPolicyLang}
+            isLightTheme={isLightTheme}
+            onClose={() => setShowPrivacyPolicy(false)}
+            onOpenExternalUrl={handleOpenExternalUrl}
+          />
+        </Suspense>
+        </LazyErrorBoundary>
+      )}
+      {showArchitectureDoc && (
+        <LazyErrorBoundary resetKey={`arch|${architectureDocLang}`}>
+        <Suspense fallback={null}>
+          <AppArchitectureModal
+            open={showArchitectureDoc}
+            initialLang={architectureDocLang}
+            isLightTheme={isLightTheme}
+            onClose={() => setShowArchitectureDoc(false)}
+            onOpenExternalUrl={handleOpenExternalUrl}
+          />
+        </Suspense>
+        </LazyErrorBoundary>
+      )}
+      {showOnboardingTour && (
+        <LazyErrorBoundary resetKey={`tour|${language}`}>
+        <Suspense fallback={null}>
+          <OnboardingTour
+            open={showOnboardingTour}
+            language={language}
+            isMobilePlatform={isMobilePlatform}
+            isLightTheme={isLightTheme}
+            hasDashboardProfiles={hasTunnelsOrVps}
+            onSelectTab={(tab) => {
+              if (tab === "settings") {
+                setSettingsCategory("all");
+              }
+              setActiveTab(tab);
+            }}
+            onClose={(completed) => {
+              setShowOnboardingTour(false);
+              setActiveTab(completed ? "dashboard" : tourReturnTab);
+            }}
+          />
+        </Suspense>
+        </LazyErrorBoundary>
+      )}
     </div>
   );
 }

@@ -1,0 +1,98 @@
+name: CI Preflight Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-and-proto:
+    name: Frontend Typecheck, Build & veil-proto Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify version consistency across manifests
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO_VER=$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.toml','utf8'); const m=s.match(/^version\s*=\s*\"([^\"]+)\"/m); if(!m) process.exit(1); console.log(m[1]);")
+          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER"
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), and Cargo.toml ($CARGO_VER)"
+            exit 1
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck & production bundle
+        run: |
+          npx tsc --noEmit
+          npm run build
+
+      - name: Check optional worker syntax (when present)
+        run: |
+          for wf in premium-api-worker/src/worker.js discord-ticket-worker/src/worker.js; do
+            if [ -f "$wf" ]; then
+              node --check "$wf"
+            fi
+          done
+
+      - name: Run veil-proto unit & end-to-end tests
+        run: cargo test --manifest-path src-tauri/veil-proto/Cargo.toml
+
+  windows-rust-check:
+    name: Windows Rust Check & WinpkFilter Layout Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies & build dist
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci
+          npm run build
+
+      - name: Cargo check (all targets)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+
+      - name: WinpkFilter x64 IOCTL & struct layout tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --edition 2021 --test src-tauri/src/winpkfilter_drv.rs -o "$env:TEMP\wpf_test.exe"
+          & "$env:TEMP\wpf_test.exe"

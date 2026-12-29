@@ -358,6 +358,7 @@ struct StartBackgroundUpdatePayload {
     asset_name: String,
     expected_size: u64,
     version: String,
+    expected_sha256: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -393,6 +394,7 @@ pub fn start_background_update<R: Runtime>(
     asset_name: String,
     expected_size: u64,
     version: String,
+    expected_sha256: String,
 ) -> Result<AndroidUpdateStatus, String> {
     let state = vpn_handle(app)?;
     state
@@ -404,6 +406,7 @@ pub fn start_background_update<R: Runtime>(
                 asset_name,
                 expected_size,
                 version,
+                expected_sha256,
             },
         )
         .map_err(|e| format!("Не удалось запустить фоновую загрузку обновления: {}", e))

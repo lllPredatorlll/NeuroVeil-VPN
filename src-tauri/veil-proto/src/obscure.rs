@@ -669,6 +669,8 @@ impl H2StealthClient {
         let (client_side, server_side) = tokio::io::duplex(512 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
         let padding_enabled = self.padding;
+        let up_err = Arc::new(tokio::sync::Notify::new());
+        let up_err_up = up_err.clone();
 
         // Upload pump: local -> H2 framed stream
         let up_task = tokio::spawn(async move {
@@ -690,10 +692,14 @@ impl H2StealthClient {
                             .await
                             .is_err()
                         {
+                            up_err_up.notify_one();
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        up_err_up.notify_one();
+                        break;
+                    }
                 }
             }
         });
@@ -722,7 +728,15 @@ impl H2StealthClient {
                     }
                 }
             }
-            while let Some(chunk_res) = recv_body.data().await {
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = up_err.notified() => break,
+                    c = recv_body.data() => c,
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
                 let data = match chunk_res {
                     Ok(d) => d,
                     Err(_) => break,
@@ -834,6 +848,8 @@ impl H2StealthClient {
 
         let (client_side, server_side) = tokio::io::duplex(512 * 1024);
         let (mut local_r, mut local_w) = tokio::io::split(server_side);
+        let up_err = Arc::new(tokio::sync::Notify::new());
+        let up_err_up = up_err.clone();
 
         // Upload pump: pipelines up to 4 concurrent POST requests preserving `seq` order
         // (server reorders via BTreeMap), lifting high-RTT upload throughput 3-4x.
@@ -851,6 +867,7 @@ impl H2StealthClient {
             let sem = Arc::new(tokio::sync::Semaphore::new(4));
             let failed = Arc::new(AtomicBool::new(false));
             let mut in_flight = tokio::task::JoinSet::new();
+            let mut clean_eof = false;
             loop {
                 if failed.load(Ordering::Relaxed) {
                     break;
@@ -868,12 +885,16 @@ impl H2StealthClient {
                     Ok(0) => {
                         while let Some(res) = in_flight.join_next().await {
                             if !matches!(res, Ok(Ok(()))) {
-                                return;
+                                failed.store(true, Ordering::Relaxed);
+                                break;
                             }
                         }
-                        out.clear();
-                        padder.encode_data(FRAME_CLOSE, &[], &mut out);
-                        let _ = this.send_split_post(&sid_up, seq, out.split().freeze()).await;
+                        if !failed.load(Ordering::Relaxed) {
+                            out.clear();
+                            padder.encode_data(FRAME_CLOSE, &[], &mut out);
+                            let _ = this.send_split_post(&sid_up, seq, out.split().freeze()).await;
+                            clean_eof = true;
+                        }
                         break;
                     }
                     Ok(n) => {
@@ -888,17 +909,25 @@ impl H2StealthClient {
                         let t = this.clone();
                         let sid_c = sid_up.clone();
                         let fail_c = failed.clone();
+                        let err_notify = up_err_up.clone();
                         in_flight.spawn(async move {
                             let _p = permit;
                             let r = t.send_split_post(&sid_c, s, payload).await;
                             if r.is_err() {
                                 fail_c.store(true, Ordering::Relaxed);
+                                err_notify.notify_one();
                             }
                             r
                         });
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
                 }
+            }
+            if !clean_eof {
+                up_err_up.notify_one();
             }
             in_flight.abort_all();
         });
@@ -927,7 +956,15 @@ impl H2StealthClient {
                     }
                 }
             }
-            while let Some(chunk_res) = recv_body.data().await {
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = up_err.notified() => break,
+                    c = recv_body.data() => c,
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
                 let data = match chunk_res {
                     Ok(d) => d,
                     Err(_) => break,
