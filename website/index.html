@@ -64,6 +64,9 @@
   </script>
 </head>
 <body data-page="home">
+  <!-- Full-Viewport 3D Neural Lattice Fly-Through -->
+  <canvas class="neural-world-canvas" id="neuralWorldCanvas" aria-hidden="true"></canvas>
+
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="/">
@@ -124,9 +127,10 @@
   </header>
 
   <main>
-    <!-- Hero -->
-    <section class="hero">
-      <div class="container hero-grid">
+    <!-- Scene 1: Hero + 3D Neural Core + Compact Highlights -->
+    <section class="hero home-scene is-scene-active" id="top" data-scene-index="0">
+      <div class="scene-inner">
+        <div class="container hero-grid">
         <div>
           <div class="eyebrow">
             <span class="pulse-dot"></span>
@@ -167,17 +171,17 @@
 
           <div class="hero-meta">
             <span>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
               <span data-lang="ru">Без рекламы и слежки</span>
               <span data-lang="en">No Ads or Tracking</span>
             </span>
             <span>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
               <span data-lang="ru">Открытый исходный код</span>
               <span data-lang="en">Open-Source Client</span>
             </span>
             <span>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
               <span data-lang="ru">Windows и Android</span>
               <span data-lang="en">Windows &amp; Android</span>
             </span>
@@ -329,45 +333,47 @@
           </div>
         </div>
       </div>
-    </section>
 
-    <!-- Simple Highlights -->
-    <section class="metrics-strip">
-      <div class="container metrics-grid">
-        <div class="metric-card">
-          <div class="metric-val gradient-text">0 мс</div>
-          <div class="metric-label">
-            <span data-lang="ru">Дополнительной задержки в играх и локальных сервисах</span>
-            <span data-lang="en">Extra latency for games and local services</span>
+      <!-- Compact Key Highlights inside Scene 1 -->
+      <div class="container hero-metrics-wrap">
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <div class="metric-val gradient-text">0 мс</div>
+            <div class="metric-label">
+              <span data-lang="ru">Дополнительной задержки в играх и локальных сервисах</span>
+              <span data-lang="en">Extra latency for games and local services</span>
+            </div>
           </div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val"><span data-lang="ru">1 клик</span><span data-lang="en">1 Click</span></div>
-          <div class="metric-label">
-            <span data-lang="ru">Понятное подключение на компьютере и телефоне</span>
-            <span data-lang="en">Simple connection on desktop and mobile</span>
+          <div class="metric-card">
+            <div class="metric-val"><span data-lang="ru">1 клик</span><span data-lang="en">1 Click</span></div>
+            <div class="metric-label">
+              <span data-lang="ru">Понятное подключение на компьютере и телефоне</span>
+              <span data-lang="en">Simple connection on desktop and mobile</span>
+            </div>
           </div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val"><span data-lang="ru">0 ₽</span><span data-lang="en">Free</span></div>
-          <div class="metric-label">
-            <span data-lang="ru">Сам клиент полностью бесплатен и без рекламы</span>
-            <span data-lang="en">The client app is completely free with no ads</span>
+          <div class="metric-card">
+            <div class="metric-val"><span data-lang="ru">0 ₽</span><span data-lang="en">Free</span></div>
+            <div class="metric-label">
+              <span data-lang="ru">Сам клиент полностью бесплатен и без рекламы</span>
+              <span data-lang="en">The client app is completely free with no ads</span>
+            </div>
           </div>
-        </div>
-        <div class="metric-card">
-          <div class="metric-val">No-Logs</div>
-          <div class="metric-label">
-            <span data-lang="ru">История посещений не собирается и не передаётся</span>
-            <span data-lang="en">We never log or track your browsing history</span>
+          <div class="metric-card">
+            <div class="metric-val">No-Logs</div>
+            <div class="metric-label">
+              <span data-lang="ru">История посещений не собирается и не передаётся</span>
+              <span data-lang="en">We never log or track your browsing history</span>
+            </div>
           </div>
         </div>
       </div>
+      </div>
     </section>
 
-    <!-- Why Choose NeuroVeil (Simple, Human-Friendly Benefits) -->
-    <section class="band" id="features">
-      <div class="container">
+    <!-- Scene 2: Why Choose NeuroVeil (Simple, Human-Friendly Benefits) -->
+    <section class="band home-scene" id="features" data-scene-index="1">
+      <div class="scene-inner">
+        <div class="container">
         <div class="section-head">
           <div class="section-kicker">
             <span data-lang="ru">Почему NeuroVeil</span>
@@ -383,90 +389,118 @@
           </p>
         </div>
 
-        <div class="cards-3">
-          <article class="card">
-            <div class="card-icon emerald">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-            </div>
-            <h3>
-              <span data-lang="ru">VPN только для нужных программ</span>
-              <span data-lang="en">VPN Only for Chosen Apps</span>
-            </h3>
-            <p>
-              <span data-lang="ru">Отправьте через VPN браузер, YouTube или Discord, а онлайн-игры и банковские сервисы оставьте напрямую. Пинг в играх не растёт, а античиты работают спокойно.</span>
-              <span data-lang="en">Route only your browser, YouTube, or Discord through VPN while games and banking stay direct with zero ping impact.</span>
-            </p>
-          </article>
+        <div class="features-showcase">
+          <div class="features-showcase-cards">
+            <article class="card">
+              <div class="card-icon emerald">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+              </div>
+              <h3>
+                <span data-lang="ru">VPN только для нужных программ</span>
+                <span data-lang="en">VPN Only for Chosen Apps</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Отправьте через VPN браузер, YouTube или Discord, а онлайн-игры и банковские сервисы оставьте напрямую. Пинг в играх не растёт.</span>
+                <span data-lang="en">Route only your browser, YouTube, or Discord through VPN while games and banking stay direct with zero ping impact.</span>
+              </p>
+            </article>
 
-          <article class="card">
-            <div class="card-icon cyan">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>
-            </div>
-            <h3>
-              <span data-lang="ru">Не нужно выключать ради одного сайта</span>
-              <span data-lang="en">No Need to Turn Off for Local Sites</span>
-            </h3>
-            <p>
-              <span data-lang="ru">Российские сайты и выбранные приложения можно легко пустить напрямую. Новые правила применяются сразу — звонки и загрузки не прерываются.</span>
-              <span data-lang="en">Bypass local sites and chosen apps in one click. Rules apply immediately without interrupting active calls or downloads.</span>
-            </p>
-          </article>
+            <article class="card">
+              <div class="card-icon cyan">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>
+              </div>
+              <h3>
+                <span data-lang="ru">Не нужно выключать ради одного сайта</span>
+                <span data-lang="en">No Need to Turn Off for Local Sites</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Российские сайты и выбранные приложения можно пустить напрямую. Правила применяются на лету — звонки и загрузки не прерываются.</span>
+                <span data-lang="en">Bypass local sites and chosen apps in one click. Rules apply immediately without interrupting active calls or downloads.</span>
+              </p>
+            </article>
 
-          <article class="card">
-            <div class="card-icon violet">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
-            </div>
-            <h3>
-              <span data-lang="ru">Стабильное и быстрое соединение</span>
-              <span data-lang="en">Fast, Reliable Connection</span>
-            </h3>
-            <p>
-              <span data-lang="ru">Современное шифрование держит высокую скорость для видео, звонков и работы и не отваливается даже в нестабильных мобильных сетях.</span>
-              <span data-lang="en">Modern encryption delivers smooth speeds for streaming, calls, and work — staying stable even on tricky mobile networks.</span>
-            </p>
-          </article>
+            <article class="card">
+              <div class="card-icon violet">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+              </div>
+              <h3>
+                <span data-lang="ru">Стабильное и быстрое соединение</span>
+                <span data-lang="en">Fast, Reliable Connection</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Современное шифрование держит высокую скорость для видео, звонков и работы и не отваливается даже в мобильных сетях.</span>
+                <span data-lang="en">Modern encryption delivers smooth speeds for streaming, calls, and work — staying stable even on tricky mobile networks.</span>
+              </p>
+            </article>
 
-          <article class="card">
-            <div class="card-icon amber">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
-            </div>
-            <h3>
-              <span data-lang="ru">Удобно на ПК и телефоне</span>
-              <span data-lang="en">Great on PC &amp; Phone</span>
-            </h3>
-            <p>
-              <span data-lang="ru">Лёгкое приложение для Windows (есть портативная версия без установки) и аккуратный клиент для Android со сканером QR-кода и быстрой кнопкой в шторке.</span>
-              <span data-lang="en">Lightweight Windows app (with a no-install portable option) and native Android app with QR import and a Quick Settings toggle.</span>
-            </p>
-          </article>
+            <article class="card">
+              <div class="card-icon amber">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
+              </div>
+              <h3>
+                <span data-lang="ru">Удобно на ПК и телефоне</span>
+                <span data-lang="en">Great on PC &amp; Phone</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Лёгкое приложение для Windows (есть Portable без установки) и аккуратный клиент для Android с QR-сканером и кнопкой в шторке.</span>
+                <span data-lang="en">Lightweight Windows app (with a no-install portable option) and native Android app with QR import and a Quick Settings toggle.</span>
+              </p>
+            </article>
 
-          <article class="card">
-            <div class="card-icon emerald">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
-            </div>
-            <h3>
-              <span data-lang="ru">Честная приватность и открытый код</span>
-              <span data-lang="en">Real Privacy &amp; Open Source</span>
-            </h3>
-            <p>
-              <span data-lang="ru">Приложение не собирает историю сайтов, не показывает рекламу и не требует регистрации. Исходный код клиента открыт на GitHub для проверки.</span>
-              <span data-lang="en">Zero browsing logs, zero ads, and no mandatory accounts. Client source code is open on GitHub for anyone to verify.</span>
-            </p>
-          </article>
+            <article class="card">
+              <div class="card-icon emerald">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              </div>
+              <h3>
+                <span data-lang="ru">Честная приватность и открытый код</span>
+                <span data-lang="en">Real Privacy &amp; Open Source</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Приложение не собирает историю сайтов, не показывает рекламу и не требует регистрации. Исходный код открыт на GitHub.</span>
+                <span data-lang="en">Zero browsing logs, zero ads, and no mandatory accounts. Client source code is open on GitHub for anyone to verify.</span>
+              </p>
+            </article>
 
-          <article class="card">
-            <div class="card-icon cyan">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            <article class="card">
+              <div class="card-icon cyan">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+              </div>
+              <h3>
+                <span data-lang="ru">Проверка скорости и ключей внутри</span>
+                <span data-lang="en">Built-In Speed &amp; Key Check</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Клиент проверяет ключ до сохранения, измеряет пинг и скорость внутри, а при желании открывает доступ к своему VPS.</span>
+                <span data-lang="en">Tests keys before saving, measures real ping and speed inside the app, and unlocks self-hosted VPS tools when needed.</span>
+              </p>
+            </article>
+          </div>
+
+          <figure class="client-preview-frame">
+            <div class="client-preview-stage">
+              <div class="client-preview-shot">
+                <img
+                  src="./assets/client-preview.jpg"
+                  alt="Интерфейс клиента NeuroVeil VPN для Windows"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </div>
+              <div class="client-preview-mobile">
+                <img
+                  src="./assets/client-mobile-preview.jpg"
+                  alt="Интерфейс мобильного клиента NeuroVeil VPN для Android"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </div>
             </div>
-            <h3>
-              <span data-lang="ru">Проверка скорости и ключей внутри</span>
-              <span data-lang="en">Built-In Speed &amp; Key Check</span>
-            </h3>
-            <p>
-              <span data-lang="ru">Клиент сам проверяет, работает ли ключ, показывает реальный пинг и скорость, а при желании открывает доступ к продвинутым настройкам и своему VPS.</span>
-              <span data-lang="en">Tests keys before saving, measures real ping and speed inside the app, and unlocks advanced controls whenever you need them.</span>
-            </p>
-          </article>
+            <figcaption class="client-preview-caption">
+              <span class="badge emerald">Windows + Android</span>
+              <span data-lang="ru">Реальный интерфейс NeuroVeil VPN</span>
+              <span data-lang="en">Actual NeuroVeil VPN interface</span>
+            </figcaption>
+          </figure>
         </div>
 
         <div class="section-more">
@@ -476,11 +510,13 @@
           </a>
         </div>
       </div>
+      </div>
     </section>
 
-    <!-- Two Clear Ways to Use NeuroVeil (Free Client vs Premium Link) -->
-    <section class="band" id="choices" style="padding-top: 20px;">
-      <div class="container">
+    <!-- Scene 3: Two Clear Ways to Use NeuroVeil (Free Client vs Premium) -->
+    <section class="band home-scene" id="choices" data-scene-index="2">
+      <div class="scene-inner">
+        <div class="container">
         <div class="section-head">
           <div class="section-kicker">
             <span data-lang="ru">Формат использования</span>
@@ -509,17 +545,17 @@
               </p>
               <ul class="price-list">
                 <li>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
                   <span data-lang="ru">Все функции клиента без рекламы и ограничений</span>
                   <span data-lang="en">All client features with zero ads or limits</span>
                 </li>
                 <li>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
                   <span data-lang="ru">Выбор нужных приложений и исключений</span>
                   <span data-lang="en">Per-app VPN selection and bypass rules</span>
                 </li>
                 <li>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
                   <span data-lang="ru">Поддержка любых своих ключей и автонастройка VPS</span>
                   <span data-lang="en">Import your own keys or deploy a personal VPS</span>
                 </li>
@@ -574,11 +610,13 @@
           </article>
         </div>
       </div>
+      </div>
     </section>
 
-    <!-- How It Works (3 simple steps) -->
-    <section class="band" id="how-it-works" style="padding-top: 20px;">
-      <div class="container">
+    <!-- Scene 4: How It Works (3 simple steps) -->
+    <section class="band home-scene" id="how-it-works" data-scene-index="3">
+      <div class="scene-inner">
+        <div class="container">
         <div class="section-head">
           <div class="section-kicker">
             <span data-lang="ru">Быстрый старт</span>
@@ -618,12 +656,21 @@
             </p>
           </div>
         </div>
+
+        <div class="section-more">
+          <a class="btn btn-primary" href="#download">
+            <span data-lang="ru">Перейти к скачиванию ↓</span>
+            <span data-lang="en">Go to Downloads ↓</span>
+          </a>
+        </div>
+      </div>
       </div>
     </section>
 
-    <!-- Download Section -->
-    <section class="band" id="download">
-      <div class="container">
+    <!-- Scene 5: Download + Support Callout -->
+    <section class="band home-scene" id="download" data-scene-index="4">
+      <div class="scene-inner">
+        <div class="container">
         <div class="download-box">
           <div class="download-header">
             <div>
@@ -703,21 +750,15 @@
             </div>
           </div>
         </div>
-      </div>
-    </section>
-
-    <!-- Community & Support Callout -->
-    <section class="band" style="padding-top: 12px;">
-      <div class="container">
-        <div class="callout">
+        <div class="callout" style="margin-top: 22px;">
           <div>
             <h3>
               <span data-lang="ru">Остались вопросы или нужна помощь?</span>
               <span data-lang="en">Have questions or need help?</span>
             </h3>
             <p>
-              <span data-lang="ru">Напишите на <a href="mailto:modiesoftware@gmail.com" style="color: #fbbf24;">modiesoftware@gmail.com</a> или загляните в Discord — поможем с установкой, выбором режима и подключением.</span>
-              <span data-lang="en">Email us at <a href="mailto:modiesoftware@gmail.com" style="color: #fbbf24;">modiesoftware@gmail.com</a> or join Discord for quick help with installation and setup.</span>
+              <span data-lang="ru">Напишите на <a href="mailto:modiesoftware@gmail.com" style="color: var(--gold-bright);">modiesoftware@gmail.com</a> или загляните в Discord — поможем с установкой, выбором режима и подключением.</span>
+              <span data-lang="en">Email us at <a href="mailto:modiesoftware@gmail.com" style="color: var(--gold-bright);">modiesoftware@gmail.com</a> or join Discord for quick help with installation and setup.</span>
             </p>
           </div>
 
@@ -735,6 +776,7 @@
             </a>
           </div>
         </div>
+      </div>
       </div>
     </section>
   </main>
