@@ -92,13 +92,13 @@
   const neuralNodesData = {
     gaming: {
       ru: {
-        kicker: "Split Tunneling • WinpkFilter",
+        kicker: "Только нужные приложения",
         title: "Игры без роста пинга",
         metric: "+0 мс",
-        desc: "Направляйте через VPN только браузер или Discord, а онлайн-игры, банки и локальные сервисы оставьте напрямую."
+        desc: "Включите VPN только для браузера или Discord, а онлайн-игры, банки и локальные сервисы оставьте напрямую."
       },
       en: {
-        kicker: "Split Tunneling • WinpkFilter",
+        kicker: "Only Selected Apps",
         title: "Zero Ping Penalty in Games",
         metric: "+0 ms",
         desc: "Send only your browser or Discord through the VPN while keeping online games, banking, and local services direct."
@@ -109,16 +109,16 @@
     },
     protocols: {
       ru: {
-        kicker: "Veil Hybrid • Obscure • Reality",
-        title: "8 современных протоколов",
-        metric: "QUIC / H3",
-        desc: "Поддержка собственных протоколов Veil Hybrid и Obscure вместе с VLESS Reality, Hysteria 2 и AmneziaWG для стабильной связи."
+        kicker: "Надёжная связь",
+        title: "Работает стабильно в любой сети",
+        metric: "Стабильно",
+        desc: "Современное шифрование держит высокую скорость для видео, звонков и работы дома и на мобильном интернете."
       },
       en: {
-        kicker: "Veil Hybrid • Obscure • Reality",
-        title: "8 Modern Protocols",
-        metric: "QUIC / H3",
-        desc: "Native Veil Hybrid and Obscure protocols alongside VLESS Reality, Hysteria 2, and AmneziaWG for fast, resilient connections."
+        kicker: "Reliable Connection",
+        title: "Stays Stable on Any Network",
+        metric: "Stable",
+        desc: "Modern encryption keeps speeds fast for video, calls, and everyday browsing on both Wi-Fi and mobile data."
       },
       accent: "#fde68a",
       border: "rgba(253, 230, 138, 0.38)",
@@ -126,16 +126,16 @@
     },
     hotreload: {
       ru: {
-        kicker: "Динамическая маршрутизация",
-        title: "Правила меняются на лету",
-        metric: "0 разрывов",
-        desc: "Добавляйте программы, папки и домены в список VPN или исключения без переподключения — звонки и загрузки не прерываются."
+        kicker: "Удобные исключения",
+        title: "Настройки применяются сразу",
+        metric: "0 обрывов",
+        desc: "Добавляйте сайты и программы в список VPN или исключения прямо на ходу — звонки и загрузки не прерываются."
       },
       en: {
-        kicker: "Dynamic Routing Engine",
+        kicker: "Effortless Exceptions",
         title: "Instant Rule Updates",
         metric: "Zero Drops",
-        desc: "Add apps, folders, or domains to your VPN or bypass lists on the fly without reconnecting — calls and streams stay alive."
+        desc: "Add apps or websites to your VPN or bypass list on the fly without reconnecting — calls and streams stay alive."
       },
       accent: "#fdba74",
       border: "rgba(251, 146, 60, 0.4)",
@@ -143,16 +143,16 @@
     },
     privacy: {
       ru: {
-        kicker: "Приватность • Windows DPAPI",
-        title: "Строгая политика No-Logs",
+        kicker: "Приватность и открытый код",
+        title: "Без логов и без рекламы",
         metric: "No-Logs",
-        desc: "История посещений не собирается и не передаётся. Локальные ключи защищены системным шифрованием, а код клиента открыт на GitHub."
+        desc: "История посещений не собирается и не передаётся. Все настройки хранятся локально, а код клиента открыт на GitHub."
       },
       en: {
-        kicker: "Privacy • Windows DPAPI",
-        title: "Strict No-Logs Architecture",
+        kicker: "Privacy & Open Source",
+        title: "No Logs and No Ads",
         metric: "No-Logs",
-        desc: "Browsing history is never collected or stored. Local secrets use OS-level encryption and the client source is open on GitHub."
+        desc: "Browsing history is never collected or stored. Settings stay local on your device and the client code is open on GitHub."
       },
       accent: "#f5cba7",
       border: "rgba(232, 168, 124, 0.42)",
@@ -160,16 +160,16 @@
     },
     vps: {
       ru: {
-        kicker: "Встроенный SSH-деплой",
-        title: "Собственный VPS в 1 клик",
-        metric: "60 сек",
-        desc: "Поднимите личный VPN-сервер на любом Linux VPS прямо из клиента: автоустановка протоколов, UFW, мониторинг и управление ключами."
+        kicker: "Полная свобода выбора",
+        title: "Готовый Премиум или свой сервер",
+        metric: "2 варианта",
+        desc: "Пользуйтесь клиентом бесплатно со своим ключом или VPS, либо подключите готовые серверы Премиум за минуту."
       },
       en: {
-        kicker: "Built-In SSH Deployer",
-        title: "1-Click Personal VPS",
-        metric: "60 sec",
-        desc: "Deploy your own Linux VPS directly inside the app with automated protocol setup, UFW firewall, live monitoring, and key management."
+        kicker: "Complete Freedom",
+        title: "Ready Premium or Your Own Server",
+        metric: "2 Options",
+        desc: "Use the client free forever with your own key or VPS, or enable ready high-speed Premium servers in one minute."
       },
       accent: "#fbbf24",
       border: "rgba(245, 158, 11, 0.44)",
@@ -178,15 +178,15 @@
     cross: {
       ru: {
         kicker: "Windows 10/11 • Android",
-        title: "Единый клиент и QR-перенос",
+        title: "Компьютер и смартфон по QR",
         metric: "QR Sync",
-        desc: "Подключайте компьютер и смартфон в один клик. Переносите профили и подписку на Android мгновенным сканированием QR-кода."
+        desc: "Подключайте ПК и телефон в один клик. Переносите доступ на Android мгновенным сканированием QR-кода."
       },
       en: {
         kicker: "Windows 10/11 • Android",
-        title: "Cross-Platform + QR Sync",
+        title: "PC & Phone with Instant QR",
         metric: "QR Sync",
-        desc: "Connect your PC and phone in one click. Transfer profiles and subscriptions to Android instantly with a built-in QR code."
+        desc: "Connect your PC and phone in one click. Transfer access to Android instantly with a built-in QR code."
       },
       accent: "#fde68a",
       border: "rgba(253, 230, 138, 0.4)",
@@ -254,6 +254,14 @@
       home: {
         ru: "NeuroVeil VPN — Быстрый и простой VPN для Windows и Android",
         en: "NeuroVeil VPN — Fast & Simple VPN for Windows and Android"
+      },
+      features: {
+        ru: "Функционал и продвинутые возможности — NeuroVeil VPN",
+        en: "Advanced Features & Capabilities — NeuroVeil VPN"
+      },
+      premium: {
+        ru: "NeuroVeil Premium — Тарифы и преимущества подписки",
+        en: "NeuroVeil Premium — Plans & Subscription Benefits"
       },
       protocols: {
         ru: "Протоколы шифрования и транспорта — NeuroVeil VPN",
@@ -831,7 +839,7 @@
       window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches;
 
     const cardSelector =
-      ".card, .price-card, .metric-card, .hub-card, .step-card, .benefit-item, .dl-card";
+      ".card, .price-card, .metric-card, .hub-card, .step-card, .benefit-item, .dl-card, .choice-card, .faq-card";
     const cards = document.querySelectorAll(cardSelector);
 
     cards.forEach((el) => {
@@ -858,9 +866,9 @@
 
   const scrollRailLabels = {
     top: { ru: "Главная", en: "Top" },
-    features: { ru: "Преимущества", en: "Features" },
+    features: { ru: "Преимущества", en: "Why Us" },
+    choices: { ru: "Бесплатно / Премиум", en: "Free / Premium" },
     "how-it-works": { ru: "Как начать", en: "How It Works" },
-    pricing: { ru: "Тарифы", en: "Pricing" },
     download: { ru: "Скачать", en: "Download" }
   };
 
@@ -925,8 +933,8 @@
       const candidates = [
         { id: "top", el: heroEl },
         { id: "features", el: document.getElementById("features") },
+        { id: "choices", el: document.getElementById("choices") },
         { id: "how-it-works", el: document.getElementById("how-it-works") },
-        { id: "pricing", el: document.getElementById("pricing") },
         { id: "download", el: document.getElementById("download") }
       ].filter((item) => Boolean(item.el));
 
@@ -1041,7 +1049,7 @@
     if (reduced || typeof IntersectionObserver === "undefined") return;
 
     const targets = document.querySelectorAll(
-      ".section-head, .metric-card, .card, .step-card, .hub-card, .benefit-item, .price-card, .dl-card, .callout, .doc-section"
+      ".section-head, .metric-card, .card, .step-card, .hub-card, .benefit-item, .price-card, .choice-card, .faq-card, .dl-card, .callout, .doc-section"
     );
     if (!targets.length) return;
 

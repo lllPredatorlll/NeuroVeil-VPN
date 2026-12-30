@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Функционал и продвинутые возможности — NeuroVeil VPN</title>
+  <meta name="description" content="Полный обзор возможностей NeuroVeil VPN: нативный WinpkFilter, раздельное туннелирование, 8 протоколов, автодеплой собственного VPS, диагностика и архитектура безопасности." />
+  <meta name="theme-color" content="#060608" />
+  <meta property="og:site_name" content="NeuroVeil VPN" />
+  <meta property="og:title" content="Функционал и продвинутые возможности — NeuroVeil VPN" />
+  <meta property="og:description" content="Разбор продвинутых функций NeuroVeil VPN: режимы перехвата трафика, 8 протоколов, управление собственным VPS в 1 клик, шифрование DPAPI и архитектура." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://neuroveil.net/features" />
+  <meta property="og:image" content="https://neuroveil.net/assets/app-icon.png" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <link rel="canonical" href="https://neuroveil.net/features" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-page="features">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <span>NeuroVeil VPN</span>
+        <span class="brand-sub" data-release-version>v2.5.1</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="/"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a class="active" href="/features"><span data-lang="ru">Функционал</span><span data-lang="en">Features</span></a>
+        <a href="/premium"><span data-lang="ru">Премиум</span><span data-lang="en">Premium</span></a>
+        <a href="/privacy"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+        <a href="/terms"><span data-lang="ru">Оферта</span><span data-lang="en">Terms</span></a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
+          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        </div>
+
+        <a class="icon-btn" href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+          </svg>
+        </a>
+
+        <a class="icon-btn" href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer" aria-label="Discord">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028ZM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418Zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z" />
+          </svg>
+        </a>
+
+        <a class="btn btn-primary btn-sm header-cta" href="/#download">
+          <span data-lang="ru">Скачать</span>
+          <span data-lang="en">Download</span>
+        </a>
+
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav">
+      <a href="/"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+      <a href="/features"><span data-lang="ru">Функционал</span><span data-lang="en">Features</span></a>
+      <a href="/premium"><span data-lang="ru">Премиум и тарифы</span><span data-lang="en">Premium &amp; Pricing</span></a>
+      <a href="/privacy"><span data-lang="ru">Политика конфиденциальности</span><span data-lang="en">Privacy Policy</span></a>
+      <a href="/terms"><span data-lang="ru">Оферта и возврат</span><span data-lang="en">Terms &amp; Refunds</span></a>
+      <a href="/#download" class="btn btn-primary btn-sm"><span data-lang="ru">Скачать NeuroVeil</span><span data-lang="en">Download NeuroVeil</span></a>
+    </div>
+  </header>
+
+  <section class="doc-hero">
+    <div class="container">
+      <div class="section-kicker">
+        <span data-lang="ru">Продвинутый функционал</span>
+        <span data-lang="en">Advanced Capabilities</span>
+      </div>
+      <h1>
+        <span data-lang="ru">Все технологии и <span class="gradient-text">сложные возможности</span> NeuroVeil</span>
+        <span data-lang="en">All technologies &amp; <span class="gradient-text">power-user features</span> inside NeuroVeil</span>
+      </h1>
+      <p>
+        <span data-lang="ru">Мы собрали на этой странице всё, что находится под капотом клиента: режимы перехвата трафика, гибкую маршрутизацию, 8 протоколов, автодеплой собственного VPS, диагностику и архитектуру безопасности.</span>
+        <span data-lang="en">Everything under the hood in one place: traffic capture modes, flexible split tunneling, 8 transport protocols, 1-click personal VPS deployment, built-in diagnostics, and security architecture.</span>
+      </p>
+      <div class="doc-meta-row">
+        <span class="badge emerald">WinpkFilter • TUN • Proxy</span>
+        <span class="badge cyan"><span data-lang="ru">8 протоколов</span><span data-lang="en">8 Protocols</span></span>
+        <span class="badge violet">VPS Auto-Deploy</span>
+        <span class="badge">Tauri v2 + Rust</span>
+      </div>
+    </div>
+  </section>
+
+  <main>
+    <!-- Core Advanced Feature Categories -->
+    <section class="band" style="padding-top: 44px;">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">
+            <span data-lang="ru">Что под капотом</span>
+            <span data-lang="en">Under the Hood</span>
+          </div>
+          <h2>
+            <span data-lang="ru">Инструменты для точного контроля над сетью</span>
+            <span data-lang="en">Precision tools for complete network control</span>
+          </h2>
+          <p>
+            <span data-lang="ru">Для обычного запуска всё работает автоматически, но в любой момент вы можете настроить маршрутизацию, протоколы и собственный сервер до мелочей.</span>
+            <span data-lang="en">Everything works out of the box for everyday use, while giving power users full control over routing, protocols, and self-hosted servers.</span>
+          </p>
+        </div>
+
+        <div class="cards-3">
+          <article class="card">
+            <div class="card-icon emerald">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+            </div>
+            <h3>
+              <span data-lang="ru">Нативный движок WinpkFilter</span>
+              <span data-lang="en">Native Rust WinpkFilter Engine</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Прямая работа с драйвером <code>ndisrd.sys</code> без создания виртуальной сетевой карты: перехватывается только трафик выбранных программ с защитой от утечек IPv6.</span>
+              <span data-lang="en">Talks directly to <code>ndisrd.sys</code> with no virtual NIC: only selected apps enter the tunnel, keeping games at +0 ms with IPv6 leak protection.</span>
+            </p>
+            <a class="card-link" href="/modes">
+              <span data-lang="ru">Сравнить режимы перехвата →</span>
+              <span data-lang="en">Compare capture modes →</span>
+            </a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon cyan">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"></circle><circle cx="6" cy="6" r="3"></circle><path d="M13 6h3a2 2 0 0 1 2 2v7"></path><line x1="6" y1="9" x2="6" y2="21"></line></svg>
+            </div>
+            <h3>
+              <span data-lang="ru">Пресеты и горячая маршрутизация</span>
+              <span data-lang="en">Presets &amp; Hot-Reload Routing</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Списки программ, папок, доменов (включая кириллицу <code>.рф</code>) и CIDR/IP, встроенный обход сайтов РФ, импорт/экспорт пресетов и применение правил без обрыва связи.</span>
+              <span data-lang="en">Rules by apps, folders, domains (including IDN), and IP/CIDR ranges, built-in local bypass, preset export/import, and zero-drop hot reload.</span>
+            </p>
+            <a class="card-link" href="/modes#split-tunneling">
+              <span data-lang="ru">Подробнее о маршрутизации →</span>
+              <span data-lang="en">Routing details →</span>
+            </a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon violet">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+            </div>
+            <h3>
+              <span data-lang="ru">8 протоколов шифрования</span>
+              <span data-lang="en">8 Modern Transport Protocols</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Собственные Veil Hybrid (QUIC/H3 + откат на Stealth H2) и Obscure (H2 / Split-HTTP + Cloudflare CDN), а также Enigma v2 Hydra, AmneziaWG 3.1, VLESS Reality, Hysteria 2 и WireGuard.</span>
+              <span data-lang="en">Custom Veil Hybrid (QUIC/H3 + Stealth H2 fallback) and Obscure (H2 / Split-HTTP + CDN), plus Enigma v2 Hydra, AmneziaWG 3.1, VLESS Reality, Hysteria 2, and WireGuard.</span>
+            </p>
+            <a class="card-link" href="/protocols">
+              <span data-lang="ru">Разбор всех 8 протоколов →</span>
+              <span data-lang="en">Explore all 8 protocols →</span>
+            </a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon amber">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
+            </div>
+            <h3>
+              <span data-lang="ru">Автодеплой и управление своим VPS</span>
+              <span data-lang="en">1-Click VPS Deploy &amp; Admin</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Установка протоколов на свой Linux VPS по SSH, настройка UFW, аудит SSH-входов, отключение QEMU-агента, генерация QR-ключей для друзей и сброс VPS до заводского состояния.</span>
+              <span data-lang="en">Automated Linux VPS setup over SSH, UFW firewall, SSH login audit, QEMU agent toggle, multi-user QR key generation, and 1-click factory reset.</span>
+            </p>
+            <a class="card-link" href="/vps">
+              <span data-lang="ru">Как работает свой VPS →</span>
+              <span data-lang="en">Self-hosted VPS guide →</span>
+            </a>
+          </article>
+
+          <article class="card">
+            <div class="card-icon emerald">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+            </div>
+            <h3>
+              <span data-lang="ru">Диагностика, пинг и тест скорости</span>
+              <span data-lang="en">Diagnostics, Ping &amp; Speedtest</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Проверка работоспособности ключа до сохранения, встроенный тест реальной скорости через туннель, автообнаружение сторонних VPN и сбор диагностики для поддержки в 1 клик.</span>
+              <span data-lang="en">Pre-save key verification, in-app tunnel speedtest, conflicting VPN detection, and 1-click anonymized diagnostics export for support.</span>
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon cyan">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+            </div>
+            <h3>
+              <span data-lang="ru">Локальная криптозащита и открытый код</span>
+              <span data-lang="en">Local Security &amp; Open Source</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Стек Tauri v2 + Rust без тяжёлого Electron, шифрование SSH-ключей через Windows DPAPI, проверка отпечатков серверов SSH TOFU и проверка SHA-256 при автообновлении APK.</span>
+              <span data-lang="en">Lightweight Tauri v2 + Rust stack (no Electron), Windows DPAPI secret encryption, SSH TOFU host-key pinning, and SHA-256 verified Android updates.</span>
+            </p>
+            <a class="card-link" href="/architecture">
+              <span data-lang="ru">Архитектура и безопасность →</span>
+              <span data-lang="en">Architecture &amp; security →</span>
+            </a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Proprietary Protocols Explanation -->
+    <section class="band" id="proprietary-protocols" style="padding-top: 16px;">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">
+            <span data-lang="ru">Собственная разработка на Rust</span>
+            <span data-lang="en">Built In-House in Rust</span>
+          </div>
+          <h2>
+            <span data-lang="ru">Фирменные протоколы NeuroVeil</span>
+            <span data-lang="en">NeuroVeil Proprietary Protocols</span>
+          </h2>
+          <p>
+            <span data-lang="ru">Помимо классических VLESS, AmneziaWG, Hysteria 2 и WireGuard, в NeuroVeil встроено собственное семейство протоколов <code>veil-proto</code>. Они созданы для высокой скорости, стабильности в сложных сетях и автоматической адаптации без ручной настройки.</span>
+            <span data-lang="en">Alongside VLESS, AmneziaWG, Hysteria 2, and WireGuard, NeuroVeil ships its own Rust-powered <code>veil-proto</code> family — engineered for speed, resilience on tricky networks, and automatic adaptation without manual tweaking.</span>
+          </p>
+        </div>
+
+        <div class="cards-3">
+          <article class="card proto-card">
+            <div class="proto-top">
+              <h3>Veil Hybrid</h3>
+              <span class="badge emerald"><span data-lang="ru">Основной</span><span data-lang="en">Flagship</span></span>
+            </div>
+            <div class="proto-transport mono">QUIC / H3 BBR → TLS 1.3 H2</div>
+            <p>
+              <span data-lang="ru">Флагманский протокол для ежедневной работы, видео в 4K, звонков и игр. Работает поверх быстрого QUIC/HTTP3 с маскировкой пакетов <strong>Salamander</strong> и авто-подбором MTU.</span>
+              <span data-lang="en">Our flagship daily-driver protocol for 4K video, calls, and gaming. Runs over fast QUIC/HTTP3 with <strong>Salamander</strong> packet obfuscation and automatic MTU tuning.</span>
+            </p>
+            <p style="margin-top: 6px;">
+              <span data-lang="ru"><strong>Главная фишка:</strong> если в сети заблокирован или нестабилен UDP, клиент сам незаметно переключается на резервный канал TLS 1.3 HTTP/2, а при восстановлении UDP возвращает QUIC.</span>
+              <span data-lang="en"><strong>Key highlight:</strong> when UDP is restricted or unstable, it automatically falls back to TLS 1.3 HTTP/2 and recovers QUIC in the background.</span>
+            </p>
+            <a class="card-link" href="/protocols#veil">
+              <span data-lang="ru">Технические детали Veil →</span>
+              <span data-lang="en">Veil technical specs →</span>
+            </a>
+          </article>
+
+          <article class="card proto-card">
+            <div class="proto-top">
+              <h3>Obscure Stealth</h3>
+              <span class="badge cyan"><span data-lang="ru">Сложные сети • CDN</span><span data-lang="en">Strict Networks • CDN</span></span>
+            </div>
+            <div class="proto-transport mono">TLS 1.3 H2 • Split-HTTP • CDN Relay</div>
+            <p>
+              <span data-lang="ru">Специализированный TCP-протокол для мобильного интернета, офисного Wi-Fi и сетей со строгой фильтрацией, где UDP не проходит или обрываются длинные соединения.</span>
+              <span data-lang="en">Purpose-built TCP protocol for mobile data, corporate Wi-Fi, and strict networks where UDP is blocked or long-lived streams get reset.</span>
+            </p>
+            <p style="margin-top: 6px;">
+              <span data-lang="ru"><strong>Главная фишка:</strong> режим <strong>Split-HTTP</strong> разбивает трафик на короткие HTTPS-запросы, а поддержка <strong>Cloudflare CDN Relay</strong> скрывает реальный IP сервера.</span>
+              <span data-lang="en"><strong>Key highlight:</strong> <strong>Split-HTTP</strong> breaks uplink into short HTTPS requests, and <strong>Cloudflare CDN Relay</strong> hides the origin server IP.</span>
+            </p>
+            <a class="card-link" href="/protocols#obscure">
+              <span data-lang="ru">Технические детали Obscure →</span>
+              <span data-lang="en">Obscure technical specs →</span>
+            </a>
+          </article>
+
+          <article class="card proto-card">
+            <div class="proto-top">
+              <h3>Enigma v2 «Hydra»</h3>
+              <span class="badge violet"><span data-lang="ru">Свой VPS • .nvkey</span><span data-lang="en">Own VPS • .nvkey</span></span>
+            </div>
+            <div class="proto-transport mono">Multi-Port TLS 1.3 / H2 Pool</div>
+            <p>
+              <span data-lang="ru">Фирменный протокол для собственного VPS-сервера, который распространяется в компактных защищённых ключах формата <code>.nvkey</code> и разворачивается в 1 клик.</span>
+              <span data-lang="en">Custom self-hosted VPS protocol packaged in compact <code>.nvkey</code> files and deployed automatically in 1 click from the client.</span>
+            </p>
+            <p style="margin-top: 6px;">
+              <span data-lang="ru"><strong>Главная фишка:</strong> вместо одного длинного соединения создаёт пул параллельных TLS 1.3 микро-потоков с автоматической ротацией портов (443, 8443, 2053 и др.).</span>
+              <span data-lang="en"><strong>Key highlight:</strong> replaces a single long tunnel with a pool of parallel TLS 1.3 micro-streams rotating across multiple HTTPS ports.</span>
+            </p>
+            <a class="card-link" href="/protocols#hydra">
+              <span data-lang="ru">Технические детали Hydra →</span>
+              <span data-lang="en">Hydra technical specs →</span>
+            </a>
+          </article>
+        </div>
+
+        <div class="section-more">
+          <a class="btn btn-secondary" href="/protocols">
+            <span data-lang="ru">Подробное сравнение всех 8 протоколов →</span>
+            <span data-lang="en">Compare all 8 protocols in detail →</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Detailed Technical Guides Hub -->
+    <section class="band" style="padding-top: 12px;">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">
+            <span data-lang="ru">Техническая документация</span>
+            <span data-lang="en">Technical Deep Dives</span>
+          </div>
+          <h2>
+            <span data-lang="ru">Подробные разделы для специалистов</span>
+            <span data-lang="en">In-depth guides for power users</span>
+          </h2>
+          <p>
+            <span data-lang="ru">Изучите устройство каждого компонента NeuroVeil VPN в профильных разделах.</span>
+            <span data-lang="en">Inspect every technical component of NeuroVeil VPN in dedicated documentation pages.</span>
+          </p>
+        </div>
+
+        <div class="hub-grid">
+          <a class="hub-card" href="/protocols">
+            <div>
+              <h3>
+                <span><span data-lang="ru">Протоколы шифрования и транспорта</span><span data-lang="en">VPN Transport Protocols</span></span>
+                <span class="hub-arrow">→</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Полное сравнение всех 8 протоколов: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, AWG + Reality, AmneziaWG 3.1, VLESS Reality, Hysteria 2 и WireGuard.</span>
+                <span data-lang="en">Full comparison of all 8 protocols: Veil Hybrid, Obscure Stealth, Enigma v2 Hydra, AWG + Reality, AmneziaWG 3.1, VLESS Reality, Hysteria 2, and WireGuard.</span>
+              </p>
+            </div>
+            <div><span class="badge emerald"><span data-lang="ru">8 протоколов</span><span data-lang="en">8 Protocols</span></span></div>
+          </a>
+
+          <a class="hub-card" href="/modes">
+            <div>
+              <h3>
+                <span><span data-lang="ru">Режимы работы и разделение трафика</span><span data-lang="en">Capture Modes &amp; Split Tunneling</span></span>
+                <span class="hub-arrow">→</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Разбор WinpkFilter, TUN Mixed, System Proxy и Android VpnService. Как работает перехват без нагрузки на игры и горячая перезагрузка правил.</span>
+                <span data-lang="en">Deep dive into WinpkFilter, TUN Mixed, System Proxy, and Android VpnService — zero-latency gaming capture and hot-reloadable routing.</span>
+              </p>
+            </div>
+            <div><span class="badge cyan">WinpkFilter • TUN • Proxy</span></div>
+          </a>
+
+          <a class="hub-card" href="/vps">
+            <div>
+              <h3>
+                <span><span data-lang="ru">Собственный VPS-сервер в 1 клик</span><span data-lang="en">1-Click Self-Hosted VPS</span></span>
+                <span class="hub-arrow">→</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Автодеплой на свой сервер, домен и HTTPS-фасад, фаервол UFW, kernel-фильтрация, мониторинг нагрузки и раздача ключей по QR.</span>
+                <span data-lang="en">Automated deployment to your own Linux VPS, custom domain &amp; HTTPS facade, UFW firewall, kernel filtering, monitoring, and QR key sharing.</span>
+              </p>
+            </div>
+            <div><span class="badge violet">VPS Auto-Deploy</span></div>
+          </a>
+
+          <a class="hub-card" href="/architecture">
+            <div>
+              <h3>
+                <span><span data-lang="ru">Архитектура, код и безопасность</span><span data-lang="en">Architecture &amp; Security Model</span></span>
+                <span class="hub-arrow">→</span>
+              </h3>
+              <p>
+                <span data-lang="ru">Стек Tauri v2 + Rust, ядро sing-box-lx / libbox, криптозащита Windows DPAPI, SSH TOFU pinning и открытая модель безопасности.</span>
+                <span data-lang="en">Tauri v2 + Rust stack, sing-box-lx / libbox core, Windows DPAPI secret encryption, SSH TOFU pinning, and our transparent security model.</span>
+              </p>
+            </div>
+            <div><span class="badge amber">Tauri v2 + Rust</span></div>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom CTA -->
+    <section class="band" style="padding-top: 12px;">
+      <div class="container">
+        <div class="callout">
+          <div>
+            <h3>
+              <span data-lang="ru">Попробуйте NeuroVeil VPN прямо сейчас</span>
+              <span data-lang="en">Try NeuroVeil VPN today</span>
+            </h3>
+            <p>
+              <span data-lang="ru">Клиент бесплатен для личных серверов, а для быстрого старта без настройки есть подписка Премиум с 2-часовым бесплатным тестом.</span>
+              <span data-lang="en">The client is free for your own servers, or pick a ready-to-use Premium plan with a free 2-hour trial.</span>
+            </p>
+          </div>
+          <div class="callout-actions">
+            <a class="btn btn-secondary" href="/premium">
+              <span data-lang="ru">Тарифы Премиум</span>
+              <span data-lang="en">Premium Plans</span>
+            </a>
+            <a class="btn btn-primary" href="/#download">
+              <span data-lang="ru">Скачать бесплатно</span>
+              <span data-lang="en">Download Free</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong style="color: var(--text);">NeuroVeil VPN</strong> • MoDiE Software &copy; 2026 •
+        <a href="mailto:modiesoftware@gmail.com" style="color: var(--text-muted);">modiesoftware@gmail.com</a>
+      </div>
+      <div class="footer-links">
+        <a href="/"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+        <a href="/features"><span data-lang="ru">Функционал</span><span data-lang="en">Features</span></a>
+        <a href="/premium"><span data-lang="ru">Премиум</span><span data-lang="en">Premium</span></a>
+        <a href="/privacy"><span data-lang="ru">Конфиденциальность</span><span data-lang="en">Privacy</span></a>
+        <a href="/terms"><span data-lang="ru">Оферта и возврат</span><span data-lang="en">Terms &amp; Refunds</span></a>
+        <a href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://discord.gg/A2yFtWwXnu" target="_blank" rel="noopener noreferrer">Discord</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>
