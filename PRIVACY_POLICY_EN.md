@@ -44,7 +44,7 @@ If you activate a paid or trial **NeuroVeil Premium** subscription, the client e
 ## 4. System Permissions and Network Components
 
 ### Windows
-- **TUN Mode (`wintun.dll`), WinpkFilter Mode (`ndisrd.sys`), and System Proxy:** used strictly to route user-selected network traffic through the encrypted tunnel. System proxy settings and packet filters are automatically restored upon disconnect.
+- **TUN Mode (`wintun.dll`) and System Proxy:** used strictly to route user-selected network traffic through the encrypted tunnel. System proxy settings and routes are automatically restored upon disconnect.
 - **Third-party VPN conflict detection (optional):** the client may inspect the local list of running VPN/network processes to prevent routing conflicts. This check runs strictly in local memory.
 
 ### Android
@@ -57,7 +57,7 @@ If you activate a paid or trial **NeuroVeil Premium** subscription, the client e
 
 The Application may initiate direct technical requests to the following external services (only when triggered by the user or required for normal operation):
 
-- **GitHub (`github.com` / `api.github.com`):** when checking for app updates, downloading the `sing-box` core (`Leadaxe/sing-box-lx`), or optionally downloading the official signed `WinpkFilter` driver (`wiresock/ndisapi`).
+- **GitHub (`github.com` / `api.github.com`):** when checking for app updates or downloading the `sing-box` core (`Leadaxe/sing-box-lx`).
 - **DNS resolvers and connectivity checks:** DNS servers configured by the user (defaulting to `1.1.1.1` over VPN and `77.88.8.8` for direct bypasses) and lightweight latency check endpoints (`cp.cloudflare.com/generate_204`).
 - **Self-hosted / third-party VPN servers:** when connecting to your own VPS or third-party servers, traffic handling on the server side is governed by that hosting provider's policies.
 

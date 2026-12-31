@@ -4,11 +4,11 @@
   <h1>NeuroVeil VPN</h1>
 
   <p>
-    <strong>Современный кроссплатформенный VPN-клиент с нативным перехватом по процессам, 8 протоколами шифрования, встроенным обходом РФ и автодеплоем VPS в 1 клик</strong>
+    <strong>Современный кроссплатформенный VPN-клиент с раздельным туннелированием по приложениям, 8 протоколами шифрования, встроенным обходом РФ и автодеплоем VPS в 1 клик</strong>
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-2.5.1-f59e0b?style=flat-square" alt="Version 2.5.1" />
+    <img src="https://img.shields.io/badge/version-2.5.2-f59e0b?style=flat-square" alt="Version 2.5.2" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Android%20ARM64-10b981?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%2B%20Rust%20%2B%20React-f97316?style=flat-square" alt="Tech Stack" />
     <img src="https://img.shields.io/badge/core-sing--box%20%2B%20veil--proto-8b5cf6?style=flat-square" alt="Core" />
@@ -30,7 +30,7 @@
 
 **NeuroVeil VPN** (разработчик — **MoDiE Software**) — быстрый и защищённый VPN-клиент для **Windows (x64)** и **Android (ARM64)** на базе **Tauri v2 (Rust + React + TypeScript)**.
 
-Приложение объединяет передовое прокси-ядро `sing-box-lx` (`libbox` на Android), собственный протокольный стек `veil-proto`, встроенный нативный Rust-движок **WinpkFilter** с фоновым сокет-маппером и защитой от утечек IPv6, гибкое раздельное туннелирование «на лету» со встроенным обходом ресурсов РФ, экспорт/импорт пресетов, диагностику в 1 клик и модуль автоматического развёртывания собственных VPS-серверов по SSH.
+Приложение объединяет передовое прокси-ядро `sing-box-lx` (`libbox` на Android), собственный протокольный стек `veil-proto`, гибкое раздельное туннелирование «на лету» по приложениям, доменам и IP со встроенным обходом ресурсов РФ, защиту от утечек IPv6, экспорт/импорт пресетов, диагностику в 1 клик и модуль автоматического развёртывания собственных VPS-серверов по SSH.
 
 ---
 
@@ -48,15 +48,9 @@
 | **Hysteria 2** | UDP QUIC + Salamander | Контроль перегрузок Brutal/BBR и Port Hopping для каналов с потерями |
 | **WireGuard** | UDP (Noise / ChaCha20) | Классический лёгкий и высокоскоростной UDP-туннель для сетей без жёсткой фильтрации |
 
-### 3 режима перехвата трафика (Windows) + Android VpnService
-- **WinpkFilter (встроенный нативный Rust-движок):** прямой Win32 IOCTL-клиент к драйверу `\\.\NDISRD` (без ProxiFyre и сторонних DLL).
-  - Вынесенный фоновый сокет-маппер (`nv-wpf-proc-refresh`) без задержек на пакетном пути.
-  - Работает в режимах **«Только выбранное»** и **«Весь трафик»**, поддерживает динамическое сопоставление по папкам (в том числе для игр с античитами) и наследование дочерних процессов.
-  - Встроенный **IPv6 Shield** блокирует утечки IPv6-трафика мимо туннеля.
-  - Мгновенное переключение пресетов маршрутизации «на лету» без разрыва соединения.
-  - Официальный подписанный MSI-драйвер устанавливается в 1 клик прямо из приложения с проверкой SHA-256.
-- **TUN-режим (`wintun.dll`, стек `mixed`):** системный L3-интерфейс (TCP через ядро Windows, Full Cone UDP через gVisor), обход LAN, корректная обработка IPv6 DNS и опциональный **Kill Switch**.
-- **System Proxy:** лёгкий режим без прав администратора (`127.0.0.1:2080`).
+### Режимы перехвата трафика (Windows + Android)
+- **TUN-режим (`wintun.dll`, стек `mixed`):** системный L3-интерфейс (TCP через ядро Windows, Full Cone UDP через gVisor), поприложенное разделение трафика (`process_name`), обход LAN, корректная обработка IPv6 DNS, мгновенное переключение пресетов «на лету» и опциональный **Kill Switch**.
+- **System Proxy:** лёгкий режим без прав администратора (`127.0.0.1:2080`) с автоматическим восстановлением настроек системы при отключении.
 - **Android:** нативный `Android VpnService` на встроенном ядре `libbox`, надёжное раздельное туннелирование по приложениям, корректная очистка сервиса при обновлении поверх установленной версии, QR-сканер, плитка быстрых настроек (Quick Settings Tile) и **fail-closed проверка SHA-256** при автообновлении APK.
 
 ### Раздельное туннелирование, обход РФ и пресеты
@@ -116,10 +110,7 @@ npm run build
 cargo check --manifest-path src-tauri\Cargo.toml --all-targets
 
 # Запуск тестов протоколов veil-proto
-cargo test --manifest-path src-tauri\veil-proto\Cargo.toml
-
-# Автономный тест структур IOCTL драйвера WinpkFilter
-rustc --edition 2021 --test src-tauri\src\winpkfilter_drv.rs -o $env:TEMP\wpf_test.exe; & $env:TEMP\wpf_test.exe
+cargo test --locked --manifest-path src-tauri\veil-proto\Cargo.toml
 
 # Локальная релизная сборка Windows .exe (без установщика)
 .\node_modules\.bin\tauri.cmd build --no-bundle
@@ -149,7 +140,6 @@ NeuroVeil-VPN/
 │   ├── src/
 │   │   ├── lib.rs              # Регистрация команд Tauri, жизненный цикл приложения и туннелей
 │   │   ├── singbox.rs          # Генератор конфигураций, встроенного обхода РФ и динамических rule_set
-│   │   ├── winpkfilter*.rs     # Встроенный Rust-движок WinpkFilter (\\.\NDISRD, фоновый маппер, IPv6 Shield)
 │   │   ├── ssh_deployer.rs     # Автодеплой и управление VPS по SSH (+ TOFU-пиннинг)
 │   │   ├── vps_commands.rs     # Tauri-команды VPS и аудита сервера
 │   │   ├── profiles.rs         # Импорт, проверка и управление профилями подключений

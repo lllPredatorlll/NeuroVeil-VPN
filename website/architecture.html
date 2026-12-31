@@ -4,17 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Архитектура и технологии — NeuroVeil VPN</title>
-  <meta name="description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, встроенный движок WinpkFilter, режимы маршрутизации и модель безопасности." />
+  <meta name="description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, режимы маршрутизации TUN Mixed и System Proxy, модель безопасности." />
   <meta name="theme-color" content="#060608" />
   <meta property="og:site_name" content="NeuroVeil VPN" />
   <meta property="og:title" content="Архитектура и технологии — NeuroVeil VPN" />
-  <meta property="og:description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, встроенный движок WinpkFilter и модель безопасности." />
+  <meta property="og:description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, режимы маршрутизации и модель безопасности." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://neuroveil.net/architecture" />
   <meta property="og:image" content="https://neuroveil.net/assets/app-icon.png" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="Архитектура и технологии — NeuroVeil VPN" />
-  <meta name="twitter:description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, встроенный движок WinpkFilter и модель безопасности." />
+  <meta name="twitter:description" content="Техническая архитектура NeuroVeil VPN: Tauri v2, Rust, sing-box-lx, veil-proto, режимы маршрутизации и модель безопасности." />
   <meta name="twitter:image" content="https://neuroveil.net/assets/app-icon.png" />
   <link rel="icon" type="image/png" href="/assets/app-icon.png" />
   <link rel="canonical" href="https://neuroveil.net/architecture" />
@@ -83,8 +83,8 @@
         <span data-lang="en">Architecture, Technology &amp; How It Works</span>
       </h1>
       <p>
-        <span data-lang="ru">Внутреннее устройство NeuroVeil VPN: стек Tauri v2 + Rust, транспортные протоколы veil-proto и sing-box, нативный WinpkFilter-движок, горячая маршрутизация и модель безопасности.</span>
-        <span data-lang="en">Inside NeuroVeil VPN: Tauri v2 + Rust stack, veil-proto and sing-box transports, native Rust WinpkFilter engine, hot-reload routing, and security architecture.</span>
+        <span data-lang="ru">Внутреннее устройство NeuroVeil VPN: стек Tauri v2 + Rust, транспортные протоколы veil-proto и sing-box, горячая маршрутизация и модель безопасности.</span>
+        <span data-lang="en">Inside NeuroVeil VPN: Tauri v2 + Rust stack, veil-proto and sing-box transports, hot-reload routing, and security architecture.</span>
       </p>
       <div class="doc-meta-row">
         <span class="badge emerald">Tauri v2 + Rust</span>
@@ -132,7 +132,7 @@
               <tr>
                 <td><strong><span data-lang="ru">Нативное ядро</span><span data-lang="en">Native Core</span></strong></td>
                 <td>Rust (<code>src-tauri</code>), Tokio async runtime</td>
-                <td><span data-lang="ru">Управление туннелями, локальные шлюзы, встроенный WinpkFilter-движок, SSH-деплоер и криптография</span><span data-lang="en">Tunnel orchestration, local protocol gateways, native WinpkFilter engine, SSH deployer, and OS cryptography</span></td>
+                <td><span data-lang="ru">Управление туннелями, локальные шлюзы, SSH-деплоер и криптография</span><span data-lang="en">Tunnel orchestration, local protocol gateways, SSH deployer, and OS cryptography</span></td>
               </tr>
               <tr>
                 <td><strong><span data-lang="ru">Прокси-ядро</span><span data-lang="en">Proxy Core</span></strong></td>
@@ -197,17 +197,12 @@
 
       <section class="doc-section" id="capture-detail">
         <h2><span data-lang="ru">3. Режимы перехвата трафика</span><span data-lang="en">3. Traffic Capture Modes</span></h2>
-        <h3><span data-lang="ru">Windows — 3 нативных режима</span><span data-lang="en">Windows — 3 Native Modes</span></h3>
+        <h3><span data-lang="ru">Windows — режимы перехвата</span><span data-lang="en">Windows — Capture Modes</span></h3>
         <ul>
           <li>
-            <strong>WinpkFilter (Rust):</strong>
-            <span data-lang="ru"> прямой Win32 IOCTL-клиент к драйверу <code>\\.\NDISRD</code> без ProxiFyre и внешних DLL. Использует <code>MSTCP_FLAG_SENT_TUNNEL</code> (только исходящие пакеты выбранных процессов и их дочерних процессов), hairpin TCP-релей → SOCKS5 <code>CONNECT</code>, UDP → SOCKS5 <code>UDP ASSOCIATE</code> с полным пересчётом контрольных сумм RFC 1071. Весь остальной трафик остаётся в ядре Windows.</span>
-            <span data-lang="en"> direct Win32 IOCTL client to <code>\\.\NDISRD</code> with zero external DLLs. Uses <code>MSTCP_FLAG_SENT_TUNNEL</code> (outbound-only for selected apps and child processes), hairpin TCP relay → SOCKS5 <code>CONNECT</code>, UDP → SOCKS5 <code>UDP ASSOCIATE</code>, and full RFC 1071 checksum recalculation. Non-selected traffic stays 100% in the Windows kernel.</span>
-          </li>
-          <li>
             <strong>TUN Mixed (<code>wintun.dll</code>):</strong>
-            <span data-lang="ru"> системный L3-интерфейс (TCP через стек Windows, Full Cone UDP через gVisor), защита от UDP self-loop, обход LAN и опциональный Kill Switch (<code>strict_route</code>).</span>
-            <span data-lang="en"> system-wide L3 interface (Windows kernel TCP + gVisor Full Cone UDP), UDP self-loop protection, LAN bypass, and optional Kill Switch (<code>strict_route</code>).</span>
+            <span data-lang="ru"> системный L3-интерфейс (TCP через стек Windows, Full Cone UDP через gVisor), поприложенное разделение трафика, защита от UDP self-loop, обход LAN и опциональный Kill Switch (<code>strict_route</code>).</span>
+            <span data-lang="en"> system-wide L3 interface (Windows kernel TCP + gVisor Full Cone UDP), per-app split tunneling, UDP self-loop protection, LAN bypass, and optional Kill Switch (<code>strict_route</code>).</span>
           </li>
           <li>
             <strong>System Proxy:</strong>

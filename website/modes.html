@@ -4,17 +4,17 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Режимы работы и раздельное туннелирование — NeuroVeil VPN</title>
-  <meta name="description" content="Сравнение режимов перехвата трафика NeuroVeil VPN: нативный Rust WinpkFilter, TUN Mixed, System Proxy и Android VpnService. Горячее обновление правил без разрыва." />
+  <meta name="description" content="Сравнение режимов перехвата трафика NeuroVeil VPN: TUN Mixed (Wintun), System Proxy и Android VpnService. Горячее обновление правил без разрыва." />
   <meta name="theme-color" content="#060608" />
   <meta property="og:site_name" content="NeuroVeil VPN" />
   <meta property="og:title" content="Режимы работы и раздельное туннелирование — NeuroVeil VPN" />
-  <meta property="og:description" content="Сравнение режимов перехвата трафика NeuroVeil VPN: нативный Rust WinpkFilter, TUN Mixed, System Proxy и Android VpnService." />
+  <meta property="og:description" content="Сравнение режимов перехвата трафика NeuroVeil VPN: TUN Mixed (Wintun), System Proxy и Android VpnService." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://neuroveil.net/modes" />
   <meta property="og:image" content="https://neuroveil.net/assets/app-icon.png" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="Режимы работы и раздельное туннелирование — NeuroVeil VPN" />
-  <meta name="twitter:description" content="Сравнение режимов перехвата трафика NeuroVeil VPN: нативный Rust WinpkFilter, TUN Mixed, System Proxy и Android VpnService." />
+  <meta name="twitter:description" content="Сравнение режимов перехвата трафика NeuroVeil VPN: TUN Mixed (Wintun), System Proxy и Android VpnService." />
   <meta name="twitter:image" content="https://neuroveil.net/assets/app-icon.png" />
   <link rel="icon" type="image/png" href="/assets/app-icon.png" />
   <link rel="canonical" href="https://neuroveil.net/modes" />
@@ -83,12 +83,11 @@
         <span data-lang="en">Capture Modes &amp; Split Tunneling</span>
       </h1>
       <p>
-        <span data-lang="ru">Как NeuroVeil перехватывает трафик на Windows и Android, почему режим WinpkFilter не влияет на пинг в играх, и как правила обновляются без разрыва соединения.</span>
-        <span data-lang="en">How NeuroVeil captures traffic on Windows and Android, why our native Rust WinpkFilter mode adds zero latency to games, and how routing rules reload without dropping connections.</span>
+        <span data-lang="ru">Как NeuroVeil перехватывает трафик на Windows и Android, как настроить разделение по приложениям без нагрузки на игры, и как правила обновляются без разрыва соединения.</span>
+        <span data-lang="en">How NeuroVeil captures traffic on Windows and Android, how per-app split tunneling keeps games direct, and how routing rules reload without dropping connections.</span>
       </p>
       <div class="doc-meta-row">
-        <span class="badge emerald">WinpkFilter (Rust)</span>
-        <span class="badge cyan">TUN Mixed</span>
+        <span class="badge emerald">TUN Mixed (Wintun)</span>
         <span class="badge">System Proxy</span>
         <span class="badge violet">Android VpnService</span>
       </div>
@@ -99,11 +98,10 @@
     <aside class="doc-toc" aria-label="Table of contents">
       <div class="doc-toc-title"><span data-lang="ru">Разделы</span><span data-lang="en">Sections</span></div>
       <a href="#modes-table"><span data-lang="ru">Сравнение режимов</span><span data-lang="en">Mode Comparison</span></a>
-      <a href="#winpkfilter">1. WinpkFilter (Windows)</a>
-      <a href="#tun-mixed">2. TUN Mixed (Windows)</a>
-      <a href="#system-proxy">3. System Proxy (Windows)</a>
-      <a href="#android-mode">4. Android VpnService</a>
-      <a href="#split-tunneling"><span data-lang="ru">5. Раздельное туннелирование</span><span data-lang="en">5. Split Tunneling</span></a>
+      <a href="#tun-mixed">1. TUN Mixed (Windows)</a>
+      <a href="#system-proxy">2. System Proxy (Windows)</a>
+      <a href="#android-mode">3. Android VpnService</a>
+      <a href="#split-tunneling"><span data-lang="ru">4. Раздельное туннелирование</span><span data-lang="en">4. Split Tunneling</span></a>
     </aside>
 
     <div class="doc-content">
@@ -121,16 +119,10 @@
             </thead>
             <tbody>
               <tr>
-                <td><strong>WinpkFilter</strong> <span class="badge emerald">Top</span></td>
-                <td><span data-lang="ru">Да (установка драйвера)</span><span data-lang="en">Yes (driver install)</span></td>
-                <td><span data-lang="ru">0 мс (игры вне VPN)</span><span data-lang="en">0 ms (games untouched)</span></td>
-                <td><span data-lang="ru">Игры + Discord/браузер через VPN одновременно</span><span data-lang="en">Gaming + Discord/browser via VPN at the same time</span></td>
-              </tr>
-              <tr>
-                <td><strong>TUN Mixed</strong></td>
+                <td><strong>TUN Mixed</strong> <span class="badge emerald">Top</span></td>
                 <td><span data-lang="ru">Да</span><span data-lang="en">Yes</span></td>
-                <td><span data-lang="ru">Минимальное</span><span data-lang="en">Minimal</span></td>
-                <td><span data-lang="ru">Весь компьютер через VPN, Kill Switch, любые UDP-игры через VPN</span><span data-lang="en">Full-system VPN, Kill Switch, or routing UDP games through VPN</span></td>
+                <td><span data-lang="ru">Минимальное (обход игр)</span><span data-lang="en">Minimal (game bypass)</span></td>
+                <td><span data-lang="ru">Полный VPN или разделение по приложениям, Kill Switch, UDP-игры</span><span data-lang="en">Full-system VPN or per-app split tunneling, Kill Switch, UDP games</span></td>
               </tr>
               <tr>
                 <td><strong>System Proxy</strong></td>
@@ -149,33 +141,20 @@
         </div>
       </section>
 
-      <section class="doc-section" id="winpkfilter">
-        <h2>1. <span data-lang="ru">WinpkFilter на Rust</span><span data-lang="en">Native Rust WinpkFilter</span> <span class="badge emerald"><span data-lang="ru">Рекомендуется для игр</span><span data-lang="en">Recommended for Gaming</span></span></h2>
-        <p>
-          <span data-lang="ru">В NeuroVeil встроен собственный нативный Rust-движок для работы с официальным подписанным NDIS-драйвером <code>ndisrd.sys</code> (NT Kernel Resources) напрямую через Win32 IOCTL (<code>\\.\NDISRD</code>) — без ProxiFyre и сторонних DLL.</span>
-          <span data-lang="en">NeuroVeil includes a built-in native Rust packet engine talking directly to the signed <code>ndisrd.sys</code> NDIS driver (NT Kernel Resources) via Win32 IOCTLs (<code>\\.\NDISRD</code>) — zero ProxiFyre or external DLLs.</span>
-        </p>
-        <ul>
-          <li><span data-lang="ru"><strong>Только исходящий перехват (<code>MSTCP_FLAG_SENT_TUNNEL</code>):</strong> перехватываются только пакеты выбранных <code>.exe</code> (включая их дочерние процессы). Весь остальной трафик — игры, античиты и система — вообще не покидает ядро Windows.</span><span data-lang="en"><strong>Outbound-Only Capture (<code>MSTCP_FLAG_SENT_TUNNEL</code>):</strong> only selected <code>.exe</code> processes (and their child processes) enter the tunnel; all other apps and online games stay 100% inside the Windows kernel.</span></li>
-          <li><span data-lang="ru"><strong>Полная поддержка TCP и UDP:</strong> hairpin TCP-релей → SOCKS5 <code>CONNECT</code>, UDP → SOCKS5 <code>UDP ASSOCIATE</code> с полным пересчётом контрольных сумм RFC 1071 и защитой DNS.</span><span data-lang="en"><strong>Full TCP &amp; UDP Relay:</strong> hairpin TCP relay → SOCKS5 <code>CONNECT</code>, UDP → SOCKS5 <code>UDP ASSOCIATE</code> with RFC 1071 checksum recalculation and DNS protection.</span></li>
-          <li><span data-lang="ru"><strong>Безопасная установка в 1 клик:</strong> официальный подписанный MSI скачивается напрямую с GitHub-релиза NT Kernel с проверкой SHA-256 и цифровой подписи Authenticode.</span><span data-lang="en"><strong>Safe 1-Click Driver Install:</strong> downloads the official signed MSI directly from NT Kernel's GitHub releases with SHA-256 and Authenticode publisher verification.</span></li>
-        </ul>
-      </section>
-
       <section class="doc-section" id="tun-mixed">
-        <h2>2. TUN Mixed (Windows) <span class="badge cyan">System-Wide L3</span></h2>
+        <h2>1. TUN Mixed (Windows) <span class="badge emerald">System-Wide L3</span></h2>
         <p>
-          <span data-lang="ru">Создаёт системный виртуальный сетевой интерфейс на базе <code>wintun.dll</code> со стеком <code>mixed</code>: TCP-соединения обрабатываются нативным стеком Windows для максимальной пропускной способности, а UDP работает через gVisor Full Cone NAT.</span>
-          <span data-lang="en">Creates a system-wide virtual L3 interface via <code>wintun.dll</code> using the <code>mixed</code> stack: Windows kernel TCP for top throughput combined with gVisor Full Cone UDP NAT.</span>
+          <span data-lang="ru">Создаёт системный виртуальный сетевой интерфейс на базе открытого драйвера <code>wintun.dll</code> со стеком <code>mixed</code>: TCP-соединения обрабатываются нативным стеком Windows для максимальной пропускной способности, а UDP работает через gVisor Full Cone NAT.</span>
+          <span data-lang="en">Creates a system-wide virtual L3 interface via open-source <code>wintun.dll</code> using the <code>mixed</code> stack: Windows kernel TCP for top throughput combined with gVisor Full Cone UDP NAT.</span>
         </p>
         <ul>
-          <li><span data-lang="ru">Поддерживает опциональный <strong>Kill Switch</strong> (<code>strict_route</code>), обход локальной сети (LAN) и IPv6 Shield.</span><span data-lang="en">Supports optional <strong>Kill Switch</strong> (<code>strict_route</code>), LAN bypass, and IPv6 Shield.</span></li>
+          <li><span data-lang="ru">Поддерживает поприложенное разделение трафика (<code>process_name</code>), опциональный <strong>Kill Switch</strong> (<code>strict_route</code>), обход локальной сети (LAN) и IPv6 Shield.</span><span data-lang="en">Supports per-app split tunneling (<code>process_name</code>), optional <strong>Kill Switch</strong> (<code>strict_route</code>), LAN bypass, and IPv6 Shield.</span></li>
           <li><span data-lang="ru">Автоматически предотвращает зацикливание UDP-трафика (self-loop guard) и распознаёт конфликтующие VPN-клиенты.</span><span data-lang="en">Built-in UDP self-loop protection and automatic detection of conflicting VPN adapters.</span></li>
         </ul>
       </section>
 
       <section class="doc-section" id="system-proxy">
-        <h2>3. System Proxy (Windows) <span class="badge"><span data-lang="ru">Без прав админа</span><span data-lang="en">No Admin Rights</span></span></h2>
+        <h2>2. System Proxy (Windows) <span class="badge"><span data-lang="ru">Без прав админа</span><span data-lang="en">No Admin Rights</span></span></h2>
         <p>
           <span data-lang="ru">Запускает локальный HTTP/SOCKS5 прокси на <code>127.0.0.1:2080</code> и аккуратно прописывает его в системных настройках Windows. Не требует прав администратора или драйверов, а при отключении автоматически возвращает исходные настройки системы.</span>
           <span data-lang="en">Exposes a local HTTP/SOCKS5 proxy on <code>127.0.0.1:2080</code> and configures Windows system proxy settings with zero Administrator rights or kernel drivers, cleanly restoring settings upon disconnect.</span>
@@ -183,7 +162,7 @@
       </section>
 
       <section class="doc-section" id="android-mode">
-        <h2>4. Android VpnService (ARM64) <span class="badge violet">Built-in libbox</span></h2>
+        <h2>3. Android VpnService (ARM64) <span class="badge violet">Built-in libbox</span></h2>
         <p>
           <span data-lang="ru">Нативное приложение Android использует системный <code>VpnService</code> со встроенным прокси-ядром <code>libbox</code>. Поддерживает выбор конкретных установленных приложений (Split Tunneling), встроенный сканер QR-кодов, уведомление с трафиком в реальном времени и плитку Quick Settings Tile в шторке Android.</span>
           <span data-lang="en">Our native Android client uses <code>VpnService</code> backed by embedded <code>libbox</code>. Includes per-app Split Tunneling, built-in QR code scanner, live traffic notification, and an Android Quick Settings Tile.</span>
@@ -191,7 +170,7 @@
       </section>
 
       <section class="doc-section" id="split-tunneling">
-        <h2><span data-lang="ru">5. Раздельное туннелирование и горячие правила</span><span data-lang="en">5. Split Tunneling &amp; Zero-Drop Hot Reload</span></h2>
+        <h2><span data-lang="ru">4. Раздельное туннелирование и горячие правила</span><span data-lang="en">4. Split Tunneling &amp; Zero-Drop Hot Reload</span></h2>
         <ul>
           <li>
             <span data-lang="ru"><strong>«Только выбранное через VPN» (Белый список):</strong> напрямую идёт весь трафик, кроме указанных программ, доменов и IP. При этом внутри проксируемых программ (например браузера) по-прежнему работают прямые исключения (банки, госсервисы и т.д.).</span>

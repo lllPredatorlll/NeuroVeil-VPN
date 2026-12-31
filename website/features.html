@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Функционал и продвинутые возможности — NeuroVeil VPN</title>
-  <meta name="description" content="Полный обзор возможностей NeuroVeil VPN: нативный WinpkFilter, раздельное туннелирование, 8 протоколов, автодеплой собственного VPS, диагностика и архитектура безопасности." />
+  <meta name="description" content="Полный обзор возможностей NeuroVeil VPN: TUN Mixed, раздельное туннелирование по приложениям, 8 протоколов, автодеплой собственного VPS, диагностика и архитектура безопасности." />
   <meta name="theme-color" content="#060608" />
   <meta property="og:site_name" content="NeuroVeil VPN" />
   <meta property="og:title" content="Функционал и продвинутые возможности — NeuroVeil VPN" />
@@ -105,7 +105,7 @@
         <span data-lang="en">Everything under the hood in one place: traffic capture modes, flexible split tunneling, 8 transport protocols, 1-click personal VPS deployment, built-in diagnostics, and security architecture.</span>
       </p>
       <div class="doc-meta-row">
-        <span class="badge emerald">WinpkFilter • TUN • Proxy</span>
+        <span class="badge emerald">TUN Mixed • Proxy • Android</span>
         <span class="badge cyan"><span data-lang="ru">8 протоколов</span><span data-lang="en">8 Protocols</span></span>
         <span class="badge violet">VPS Auto-Deploy</span>
         <span class="badge">Tauri v2 + Rust</span>
@@ -138,12 +138,12 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
             </div>
             <h3>
-              <span data-lang="ru">Нативный движок WinpkFilter</span>
-              <span data-lang="en">Native Rust WinpkFilter Engine</span>
+              <span data-lang="ru">Режим TUN Mixed и фильтр процессов</span>
+              <span data-lang="en">TUN Mixed &amp; Process Routing</span>
             </h3>
             <p>
-              <span data-lang="ru">Прямая работа с драйвером <code>ndisrd.sys</code> без создания виртуальной сетевой карты: перехватывается только трафик выбранных программ с защитой от утечек IPv6.</span>
-              <span data-lang="en">Talks directly to <code>ndisrd.sys</code> with no virtual NIC: only selected apps enter the tunnel, keeping games at +0 ms with IPv6 leak protection.</span>
+              <span data-lang="ru">Высокоскоростной L3-интерфейс Wintun: TCP в ядре Windows, Full Cone UDP, разделение по приложениям, Kill Switch и защита от утечек IPv6.</span>
+              <span data-lang="en">High-speed Wintun L3 interface with Windows kernel TCP, Full Cone UDP, per-app split tunneling, Kill Switch, and IPv6 leak protection.</span>
             </p>
             <a class="card-link" href="/modes">
               <span data-lang="ru">Сравнить режимы перехвата →</span>
@@ -369,11 +369,11 @@
                 <span class="hub-arrow">→</span>
               </h3>
               <p>
-                <span data-lang="ru">Разбор WinpkFilter, TUN Mixed, System Proxy и Android VpnService. Как работает перехват без нагрузки на игры и горячая перезагрузка правил.</span>
-                <span data-lang="en">Deep dive into WinpkFilter, TUN Mixed, System Proxy, and Android VpnService — zero-latency gaming capture and hot-reloadable routing.</span>
+                <span data-lang="ru">Разбор TUN Mixed, System Proxy и Android VpnService. Как работает разделение по приложениям и горячая перезагрузка правил.</span>
+                <span data-lang="en">Deep dive into TUN Mixed, System Proxy, and Android VpnService — per-app split tunneling and hot-reloadable routing.</span>
               </p>
             </div>
-            <div><span class="badge cyan">WinpkFilter • TUN • Proxy</span></div>
+            <div><span class="badge cyan">TUN Mixed • Proxy • Android</span></div>
           </a>
 
           <a class="hub-card" href="/vps">
