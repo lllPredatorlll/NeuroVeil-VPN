@@ -1102,16 +1102,17 @@ impl ProcessSocketMapper {
     }
 
     /// Classify an outbound IPv4 TCP socket (called on SYN).
+    /// Returns `Some(verdict)` if the socket was found in the OS TCP table, or `None` on cache miss.
     /// On cache miss for a brand-new ephemeral port, nudges the background scanner
     /// and waits up to 12ms so newly opened TCP connections never bypass VPN.
-    pub fn classify_tcp4(&self, local_ip: Ipv4Addr, local_port: u16) -> ProcVerdict {
+    pub fn classify_tcp4(&self, local_ip: Ipv4Addr, local_port: u16) -> Option<ProcVerdict> {
         let ip_be = u32::from_ne_bytes(local_ip.octets());
         let prev_gen = {
             let Ok(guard) = self.shared.snapshot.read() else {
-                return ProcVerdict::default();
+                return None;
             };
             if let Some(&v) = guard.tcp_v4.get(&(ip_be, local_port)) {
-                return v;
+                return Some(v);
             }
             guard.tcp_gen
         };
@@ -1124,52 +1125,46 @@ impl ProcessSocketMapper {
             .read()
             .ok()
             .and_then(|g| g.tcp_v4.get(&(ip_be, local_port)).copied())
-            .unwrap_or_default()
     }
 
     /// Classify an outbound IPv4 UDP socket.
-    /// - When `wait_on_miss == false` (all gaming/QUIC/WebRTC UDP packets): 100% non-blocking
-    ///   on the packet-forwarding thread (only triggers an async background nudge on miss).
-    /// - When `wait_on_miss == true` (UDP/53 DNS queries): waits up to 10ms on miss so a
-    ///   newly opened DNS socket does not leak to the ISP.
+    /// Returns `Some(verdict)` when the socket exists in the OS UDP table, or `None` if not yet seen.
+    /// - When `wait_on_miss == false`: 100% non-blocking (triggers async background nudge on miss).
+    /// - When `wait_on_miss == true`: waits briefly (up to 6ms) on miss so the first packet of a
+    ///   brand-new socket (DNS, QUIC Initial, WebRTC, or sing-box outbound) is classified accurately.
     pub fn classify_udp4(
         &self,
         local_ip: Ipv4Addr,
         local_port: u16,
         wait_on_miss: bool,
-    ) -> ProcVerdict {
+    ) -> Option<ProcVerdict> {
         let ip_be = u32::from_ne_bytes(local_ip.octets());
         let prev_gen = {
             let Ok(guard) = self.shared.snapshot.read() else {
-                return ProcVerdict::default();
+                return None;
             };
             if let Some(&v) = guard
                 .udp_v4
                 .get(&(ip_be, local_port))
                 .or_else(|| guard.udp_v4.get(&(0, local_port)))
             {
-                return v;
+                return Some(v);
             }
             guard.udp_gen
         };
 
         self.nudge(false, true, false, false);
         if !wait_on_miss {
-            return ProcVerdict::default();
+            return None;
         }
-        self.wait_for_gen_advance(1, prev_gen, Duration::from_millis(10));
+        self.wait_for_gen_advance(1, prev_gen, Duration::from_millis(6));
 
-        self.shared
-            .snapshot
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.udp_v4
-                    .get(&(ip_be, local_port))
-                    .or_else(|| g.udp_v4.get(&(0, local_port)))
-                    .copied()
-            })
-            .unwrap_or_default()
+        self.shared.snapshot.read().ok().and_then(|g| {
+            g.udp_v4
+                .get(&(ip_be, local_port))
+                .or_else(|| g.udp_v4.get(&(0, local_port)))
+                .copied()
+        })
     }
 
     /// Classify an outbound IPv6 TCP socket (brief miss-wait only on SYN so non-SYN packets never stall).
@@ -1178,71 +1173,65 @@ impl ProcessSocketMapper {
         local_ip: Ipv6Addr,
         local_port: u16,
         wait_on_miss: bool,
-    ) -> ProcVerdict {
+    ) -> Option<ProcVerdict> {
         let oct = local_ip.octets();
         let prev_gen = {
             let Ok(guard) = self.shared.snapshot.read() else {
-                return ProcVerdict::default();
+                return None;
             };
             if let Some(&v) = guard.tcp_v6.get(&(oct, local_port)) {
-                return v;
+                return Some(v);
             }
             guard.tcp6_gen
         };
 
         self.nudge(false, false, true, false);
         if !wait_on_miss {
-            return ProcVerdict::default();
+            return None;
         }
-        self.wait_for_gen_advance(2, prev_gen, Duration::from_millis(8));
+        self.wait_for_gen_advance(2, prev_gen, Duration::from_millis(6));
 
         self.shared
             .snapshot
             .read()
             .ok()
             .and_then(|g| g.tcp_v6.get(&(oct, local_port)).copied())
-            .unwrap_or_default()
     }
 
-    /// Classify an outbound IPv6 UDP socket (non-blocking for regular traffic; brief miss-wait on DNS port 53).
+    /// Classify an outbound IPv6 UDP socket.
     pub fn classify_udp6(
         &self,
         local_ip: Ipv6Addr,
         local_port: u16,
         wait_on_miss: bool,
-    ) -> ProcVerdict {
+    ) -> Option<ProcVerdict> {
         let oct = local_ip.octets();
         let prev_gen = {
             let Ok(guard) = self.shared.snapshot.read() else {
-                return ProcVerdict::default();
+                return None;
             };
             if let Some(&v) = guard
                 .udp_v6
                 .get(&(oct, local_port))
                 .or_else(|| guard.udp_v6.get(&([0u8; 16], local_port)))
             {
-                return v;
+                return Some(v);
             }
             guard.udp6_gen
         };
 
         self.nudge(false, false, false, true);
         if !wait_on_miss {
-            return ProcVerdict::default();
+            return None;
         }
-        self.wait_for_gen_advance(3, prev_gen, Duration::from_millis(8));
+        self.wait_for_gen_advance(3, prev_gen, Duration::from_millis(6));
 
-        self.shared
-            .snapshot
-            .read()
-            .ok()
-            .and_then(|g| {
-                g.udp_v6
-                    .get(&(oct, local_port))
-                    .or_else(|| g.udp_v6.get(&([0u8; 16], local_port)))
-                    .copied()
-            })
-            .unwrap_or_default()
+        self.shared.snapshot.read().ok().and_then(|g| {
+            g.udp_v6
+                .get(&(oct, local_port))
+                .or_else(|| g.udp_v6.get(&([0u8; 16], local_port)))
+                .copied()
+        })
     }
 }
 

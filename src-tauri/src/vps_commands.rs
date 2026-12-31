@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// Hydrate an empty `ssh_private_key` from the DPAPI-protected key held in `SharedState`
+/// when the UI indicates `has_saved_ssh_key == true` for the same VPS host.
+fn resolve_vps_creds_with_saved(
+    creds: &VpsCredentials,
+    state: &State<'_, SharedState>,
+) -> VpsCredentials {
+    let mut resolved = creds.clone();
+    if resolved.ssh_private_key.trim().is_empty() && resolved.has_saved_ssh_key {
+        if let Ok(rt) = state.lock() {
+            if let Some(ref saved) = rt.persistent.saved_vps {
+                let saved_key = saved.ssh_private_key.trim();
+                let same_host = saved.host.trim().is_empty()
+                    || resolved.host.trim().is_empty()
+                    || saved.host.trim().eq_ignore_ascii_case(resolved.host.trim());
+                if !saved_key.is_empty() && same_host {
+                    resolved.ssh_private_key = saved_key.to_string();
+                }
+            }
+        }
+    }
+    resolved
+}
+
 #[tauri::command]
 pub(crate) async fn test_vps_ssh(
     app: AppHandle,
@@ -9,11 +32,13 @@ pub(crate) async fn test_vps_ssh(
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
     use tauri::Emitter;
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     {
         if let Ok(mut rt) = state.lock() {
             let mut saved = creds.clone();
             saved.password = String::new(); // Don't persist raw password to disk
             saved.ssh_key_passphrase = String::new();
+            saved.has_saved_ssh_key = !saved.ssh_private_key.trim().is_empty();
             rt.persistent.saved_vps = Some(saved);
             save_persistent_state(&rt.persistent);
         }
@@ -29,6 +54,7 @@ pub(crate) async fn deploy_vps_server(
     state: State<'_, SharedState>,
 ) -> Result<DeployResult, String> {
     use tauri::Emitter;
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     let result = ssh_deployer::deploy_vps(&app, &creds).await?;
     if let Ok(mut rt) = state.lock() {
         // Keep previous container deployments on the same host; only replace exact (server, port, protocol) matches
@@ -44,6 +70,7 @@ pub(crate) async fn deploy_vps_server(
         let mut saved = creds.clone();
         saved.password = String::new();
         saved.ssh_key_passphrase = String::new();
+        saved.has_saved_ssh_key = !saved.ssh_private_key.trim().is_empty();
         if saved.setup_ssh_key_on_deploy
             && saved.disable_ssh_password_auth
             && !saved.ssh_private_key.trim().is_empty()
@@ -61,7 +88,12 @@ pub(crate) async fn deploy_vps_server(
 }
 
 #[tauri::command]
-pub(crate) async fn clean_vps_server(app: AppHandle, creds: VpsCredentials) -> Result<String, String> {
+pub(crate) async fn clean_vps_server(
+    app: AppHandle,
+    creds: VpsCredentials,
+    state: State<'_, SharedState>,
+) -> Result<String, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     ssh_deployer::clean_vps(&app, &creds).await
 }
 
@@ -80,8 +112,9 @@ pub(crate) async fn create_device_keys(
     device_name: String,
     protocols: Vec<String>,
     container_id: Option<String>,
-    _state: State<'_, SharedState>,
+    state: State<'_, SharedState>,
 ) -> Result<ssh_deployer::CreateDeviceKeysResult, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     let clean_name = device_name.trim().to_string();
     if clean_name.is_empty() {
         return Err("Введите название устройства или клиента".to_string());
@@ -203,6 +236,7 @@ pub(crate) async fn get_vps_admin_state(
     creds: VpsCredentials,
     state: State<'_, SharedState>,
 ) -> Result<VpsAdminState, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() {
         return Err("Введите IP-адрес сервера".to_string());
     }
@@ -225,7 +259,9 @@ pub(crate) async fn poll_vps_live_traffic_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     targets: Vec<VpsLiveProfileTarget>,
+    state: State<'_, SharedState>,
 ) -> Result<Vec<VpsLiveProfileStat>, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Недостаточно данных SSH для Live-опроса".to_string());
     }
@@ -246,6 +282,7 @@ pub(crate) async fn manage_vps_container_cmd(
     action: String,
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -291,7 +328,9 @@ pub(crate) async fn exec_vps_console_cmd(
     creds: VpsCredentials,
     command: String,
     cwd: Option<String>,
+    state: State<'_, SharedState>,
 ) -> Result<VpsConsoleExecResult, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -299,7 +338,11 @@ pub(crate) async fn exec_vps_console_cmd(
 }
 
 #[tauri::command]
-pub(crate) async fn open_vps_system_terminal_cmd(creds: VpsCredentials) -> Result<String, String> {
+pub(crate) async fn open_vps_system_terminal_cmd(
+    creds: VpsCredentials,
+    state: State<'_, SharedState>,
+) -> Result<String, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     let host = strip_ip_brackets(creds.host.trim());
     if host.is_empty()
         || host.starts_with('-')
@@ -381,7 +424,9 @@ pub(crate) async fn toggle_vps_antisleep_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     enable: bool,
+    state: State<'_, SharedState>,
 ) -> Result<bool, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -393,7 +438,9 @@ pub(crate) async fn toggle_vps_ufw_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     enable: bool,
+    state: State<'_, SharedState>,
 ) -> Result<bool, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -404,7 +451,9 @@ pub(crate) async fn toggle_vps_ufw_cmd(
 pub(crate) async fn get_vps_traffic_filter_cmd(
     app: AppHandle,
     creds: VpsCredentials,
+    state: State<'_, SharedState>,
 ) -> Result<VpsTrafficFilterStatus, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -417,7 +466,9 @@ pub(crate) async fn apply_vps_traffic_filter_cmd(
     creds: VpsCredentials,
     config: VpsTrafficFilterConfig,
     force_zone_update: Option<bool>,
+    state: State<'_, SharedState>,
 ) -> Result<VpsTrafficFilterStatus, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -435,7 +486,9 @@ pub(crate) async fn check_vps_traffic_filter_target_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     target: String,
+    state: State<'_, SharedState>,
 ) -> Result<VpsTrafficFilterCheckResult, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -447,7 +500,9 @@ pub(crate) async fn toggle_vps_qemu_agent_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     disable: bool,
+    state: State<'_, SharedState>,
 ) -> Result<bool, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -485,6 +540,7 @@ pub(crate) async fn install_vps_ssh_key_cmd(
     disable_password_auth: bool,
     state: State<'_, SharedState>,
 ) -> Result<String, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -504,6 +560,7 @@ pub(crate) async fn install_vps_ssh_key_cmd(
                 let mut saved = creds.clone();
                 saved.password = String::new();
                 saved.ssh_private_key = priv_pem.trim().to_string();
+                saved.has_saved_ssh_key = true;
                 saved.ssh_key_passphrase = String::new();
                 if disable_password_auth {
                     saved.ssh_auth_mode = "key".to_string();
@@ -524,7 +581,9 @@ pub(crate) async fn toggle_vps_ssh_password_auth_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     allow_password: bool,
+    state: State<'_, SharedState>,
 ) -> Result<bool, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -536,7 +595,9 @@ pub(crate) async fn remove_vps_ssh_key_cmd(
     app: AppHandle,
     creds: VpsCredentials,
     public_key: String,
+    state: State<'_, SharedState>,
 ) -> Result<String, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if creds.host.trim().is_empty() || !has_vps_ssh_auth(&creds) {
         return Err("Введите IP-адрес сервера и пароль или SSH-ключ".to_string());
     }
@@ -550,6 +611,7 @@ pub(crate) async fn delete_vps_device_cmd(
     profile: VpnProfile,
     state: State<'_, SharedState>,
 ) -> Result<Vec<VpnProfile>, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if !creds.host.trim().is_empty() && has_vps_ssh_auth(&creds) {
         ssh_deployer::delete_vps_device(&app, &creds, &profile).await?;
     }
@@ -597,6 +659,7 @@ pub(crate) async fn delete_vps_multi_group_cmd(
     group_name: String,
     state: State<'_, SharedState>,
 ) -> Result<Vec<VpnProfile>, String> {
+    let creds = resolve_vps_creds_with_saved(&creds, &state);
     if !creds.host.trim().is_empty() && has_vps_ssh_auth(&creds) {
         ssh_deployer::delete_vps_multi_group(
             &app,

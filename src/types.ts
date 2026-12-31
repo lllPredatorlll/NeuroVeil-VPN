@@ -256,6 +256,7 @@ export interface VpsCredentials {
   block_ru_on_vps?: boolean;
   ssh_auth_mode?: "password" | "key" | string;
   ssh_private_key?: string;
+  has_saved_ssh_key?: boolean;
   ssh_key_passphrase?: string;
   setup_ssh_key_on_deploy?: boolean;
   disable_ssh_password_auth?: boolean;
@@ -306,6 +307,7 @@ export interface VpnStatus {
   singbox_version: string;
   singbox_path: string;
   logs: string[];
+  log_seq?: number;
   active_port?: number | null;
   active_listen_port?: number | null;
   port_hunting_status?: string | null;

@@ -1259,6 +1259,10 @@ fn append_log_file_line(formatted: &str) {
     }
 }
 
+static LOG_SEQ_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_os = "android"))]
+static STARTUP_CLEANUP_LOCK: Mutex<()> = Mutex::new(());
+
 fn push_log_mem(logs: &mut Vec<String>, line: String) -> String {
     let clean = strip_ansi(&line);
     let ts = chrono::Local::now().format("%H:%M:%S").to_string();
@@ -1268,6 +1272,7 @@ fn push_log_mem(logs: &mut Vec<String>, line: String) -> String {
         let excess = logs.len() - MAX_UI_LOG_LINES;
         logs.drain(0..excess);
     }
+    LOG_SEQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     formatted
 }
 
@@ -1638,6 +1643,7 @@ fn apply_mobile_vpn_status_in_memory(
         for line in &mob.logs {
             if !rt.logs.contains(line) {
                 rt.logs.push(line.clone());
+                LOG_SEQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if rt.logs.len() > MAX_UI_LOG_LINES {
@@ -1858,6 +1864,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             singbox_version: rt.singbox_version.clone(),
             singbox_path: "libbox.aar (встроенное ядро Android)".to_string(),
             logs: rt.logs.clone(),
+            log_seq: LOG_SEQ_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
             enigma_rotor_info: None,
             veil_transport_info: rt.android_veil_transport_info.clone(),
             bridge_active: rt.bridge_active,
@@ -1871,7 +1878,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
 
     #[cfg(not(target_os = "android"))]
     {
-        // Check if child exited unexpectedly
+        // Check if child exited unexpectedly (detach under lock; clean up handles off-lock)
         if let Some(ref mut child) = rt.child {
             if let Ok(Some(status)) = child.try_wait() {
                 let code = status.code().unwrap_or(-1);
@@ -1879,42 +1886,12 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
                     &mut rt.logs,
                     format!("Процесс sing-box завершился (код: {}).", code),
                 );
-                let _ = set_windows_system_proxy(false, rt.persistent.routing.local_mixed_port);
-                ssh_deployer::set_active_tunnel_socks_port(0);
-                rt.tunnel_gen = rt.tunnel_gen.wrapping_add(1);
-                mark_active_handshake_failed_if_pending(rt);
-                finalize_active_telemetry(rt, &format!("unexpected_exit_{}", code));
-                let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
-                if let Some(ht) = rt.hydra_tunnel.take() {
-                    ht.stop();
+                let mut detached = detach_desktop_tunnel(rt);
+                if let Some(ref mut rec) = detached.telemetry_rec {
+                    rec.disconnect_reason = format!("unexpected_exit_{}", code);
                 }
-                if let Some(vt) = rt.veil_tunnel.take() {
-                    vt.stop();
-                }
-                if let Some(ot) = rt.obscure_tunnel.take() {
-                    ot.stop();
-                }
-                if let Some(wf) = rt.winpkfilter_tunnel.take() {
-                    wf.stop();
-                }
-                rt.applied_routing = None;
-                rt.child = None;
-                rt.active_profile_id = None;
-                rt.active_profile_name = None;
-                rt.active_protocol = None;
-                rt.active_port = None;
-                rt.active_listen_port = None;
-                rt.port_hunting_status = None;
-                rt.is_handshaking = false;
-                rt.handshake_status = None;
-                rt.up_speed = 0;
-                rt.down_speed = 0;
-                rt.bridge_active = false;
-                rt.bridge_entry_profile_id = None;
-                rt.bridge_entry_name = None;
-                rt.bridge_exit_name = None;
-                rt.bridge_entry_protocol = None;
-                rt.bridge_exit_protocol = None;
+                detached.child = None; // already exited
+                thread::spawn(move || cleanup_detached_desktop_tunnel(detached, true));
             }
         }
 
@@ -1975,6 +1952,7 @@ fn build_vpn_status_snapshot(rt: &mut RuntimeState) -> VpnStatus {
             singbox_version: rt.singbox_version.clone(),
             singbox_path: sb_bin.to_string_lossy().to_string(),
             logs: rt.logs.clone(),
+            log_seq: LOG_SEQ_COUNTER.load(std::sync::atomic::Ordering::Relaxed),
             enigma_rotor_info,
             veil_transport_info,
             bridge_active: rt.bridge_active,
@@ -2068,6 +2046,7 @@ fn get_app_state(state: State<'_, SharedState>) -> Result<AppPersistentState, St
     sync_android_tile_from_state(&rt);
     let mut out = rt.persistent.clone();
     out.premium = build_redacted_premium_with_live_remaining(&rt);
+    out.saved_vps = out.saved_vps.as_ref().map(|v| v.redacted_for_ui());
     Ok(out)
 }
 
@@ -2510,6 +2489,7 @@ fn spawn_and_monitor_singbox(
                 for line in &mob.logs {
                     if !rt.logs.contains(line) {
                         rt.logs.push(line.clone());
+                        LOG_SEQ_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 if rt.logs.len() > MAX_UI_LOG_LINES {
@@ -2619,6 +2599,8 @@ fn spawn_and_monitor_singbox(
 
     #[cfg(not(target_os = "android"))]
     {
+    // Serialize with startup orphan cleanup so it can never kill a freshly spawned sing-box.exe
+    let _startup_cleanup_guard = STARTUP_CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let enigma_logs_buf = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let hydra_target = if let Some(entry) = bridge_entry {
@@ -3603,45 +3585,15 @@ fn spawn_and_monitor_singbox(
                         &mut guard.logs,
                         format!("Процесс sing-box неожиданно завершился (код: {}).", code),
                     );
-                    let _ = set_windows_system_proxy(false, guard.persistent.routing.local_mixed_port);
-                    guard.tunnel_gen = guard.tunnel_gen.wrapping_add(1);
-                    mark_active_handshake_failed_if_pending(&mut guard);
-                    finalize_active_telemetry(&mut guard, &format!("unexpected_exit_{}", code));
-                    let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
-                    if let Some(ht) = guard.hydra_tunnel.take() {
-                        ht.stop();
+                    let mut detached = detach_desktop_tunnel(&mut guard);
+                    if let Some(ref mut rec) = detached.telemetry_rec {
+                        rec.disconnect_reason = format!("unexpected_exit_{}", code);
                     }
-                    if let Some(vt) = guard.veil_tunnel.take() {
-                        vt.stop();
-                    }
-                    if let Some(ot) = guard.obscure_tunnel.take() {
-                        ot.stop();
-                    }
-                    if let Some(wf) = guard.winpkfilter_tunnel.take() {
-                        wf.stop();
-                    }
-                    guard.applied_routing = None;
-                    ssh_deployer::set_active_tunnel_socks_port(0);
-                    guard.child = None;
-                    guard.active_profile_id = None;
-                    guard.active_profile_name = None;
-                    guard.active_protocol = None;
-                    guard.active_port = None;
-                    guard.active_listen_port = None;
-                    guard.port_hunting_status = None;
-                    guard.is_handshaking = false;
-                    guard.handshake_status = None;
-                    guard.up_speed = 0;
-                    guard.down_speed = 0;
-                    guard.bridge_active = false;
-                    guard.bridge_entry_profile_id = None;
-                    guard.bridge_entry_name = None;
-                    guard.bridge_exit_name = None;
-                    guard.bridge_entry_protocol = None;
-                    guard.bridge_exit_protocol = None;
-                    Some(code)
+                    detached.child = None; // already exited
+                    Some((code, detached))
                 });
-                if exited_code.is_some() {
+                if let Some((_code, detached)) = exited_code {
+                    cleanup_detached_desktop_tunnel(detached, true);
                     break;
                 }
             }
@@ -3838,7 +3790,7 @@ fn hot_reload_or_restart_singbox(
         || desktop_routing_needs_sniff(old_routing) != desktop_routing_needs_sniff(routing_snapshot);
 
     if structural_change {
-        let (bridge_entry_opt, active_port) = {
+        let (bridge_entry_opt, active_port, detached) = {
             let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
             let entry = if rt.bridge_active {
                 rt.bridge_entry_profile_id
@@ -3848,9 +3800,10 @@ fn hot_reload_or_restart_singbox(
                 None
             };
             let port = rt.active_port.unwrap_or(profile.port);
-            stop_singbox_internal(&mut rt);
-            (entry, port)
+            let detached = detach_desktop_tunnel(&mut rt);
+            (entry, port, detached)
         };
+        cleanup_detached_desktop_tunnel(detached, false);
         if old_routing.mode == "system_proxy" && routing_snapshot.mode != "system_proxy" {
             let _ = set_windows_system_proxy(false, old_routing.local_mixed_port);
         }
@@ -4052,12 +4005,26 @@ fn hot_reload_or_restart_singbox(
         }
         let exclude_server_ips =
             singbox::collect_server_exclude_ipv4s(&profile, bridge_entry.as_ref());
-        match winpkfilter::start_winpkfilter(
+        let wf_result = match winpkfilter::start_winpkfilter(
             routing_snapshot,
             routing_snapshot.local_mixed_port,
             tcp_only,
             &exclude_server_ips,
         ) {
+            Ok(wf) => Ok(wf),
+            Err(first_err) => {
+                // Retry once after brief delay to ride out transient Wi-Fi/adapter transitions
+                std::thread::sleep(Duration::from_millis(250));
+                winpkfilter::start_winpkfilter(
+                    routing_snapshot,
+                    routing_snapshot.local_mixed_port,
+                    tcp_only,
+                    &exclude_server_ips,
+                )
+                .map_err(|second_err| format!("{} (повтор: {})", first_err, second_err))
+            }
+        };
+        match wf_result {
             Ok(new_wf) => {
                 let app_count = new_wf.app_count;
                 let domain_count = new_wf.domain_count;
@@ -4086,8 +4053,18 @@ fn hot_reload_or_restart_singbox(
                 }
             }
             Err(e) => {
-                let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
-                push_log(&mut rt.logs, format!("[WinpkFilter] Ошибка перезапуска встроенного движка: {}", e));
+                // Fail-closed: never leave sing-box running / UI showing "Connected" with no WinpkFilter interceptor!
+                let err_msg = format!(
+                    "WinpkFilter не смог перезапуститься при обновлении правил — VPN отключён для защиты от утечки трафика: {}",
+                    e
+                );
+                let detached = {
+                    let mut rt = state_clone.lock().map_err(|_| "Lock error".to_string())?;
+                    push_log(&mut rt.logs, format!("[WinpkFilter] {}", err_msg));
+                    detach_desktop_tunnel(&mut rt)
+                };
+                cleanup_detached_desktop_tunnel(detached, true);
+                return Err(err_msg);
             }
         }
     }
@@ -5909,13 +5886,15 @@ pub fn run() {
                             }
                         }
                         "quit" => {
-                            let mut rt = tray_cleanup.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(w) = app.get_webview_window("main") {
-                                capture_main_window_position(&w, &mut rt);
-                            }
-                            save_persistent_state(&rt.persistent);
-                            stop_singbox_internal(&mut rt);
-                            drop(rt);
+                            let detached = {
+                                let mut rt = tray_cleanup.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(w) = app.get_webview_window("main") {
+                                    capture_main_window_position(&w, &mut rt);
+                                }
+                                save_persistent_state(&rt.persistent);
+                                detach_desktop_tunnel(&mut rt)
+                            };
+                            cleanup_detached_desktop_tunnel(detached, false);
                             app.exit(0);
                         }
                         _ => {}
@@ -6043,15 +6022,20 @@ pub fn run() {
                         }
                     }
 
-                    // Guard orphan cleanup so it never kills a tunnel the user just started
-                    let should_cleanup = cleanup_state
-                        .lock()
-                        .map(|rt| !is_vpn_running(&rt))
-                        .unwrap_or(false);
-                    if should_cleanup {
-                        kill_own_singbox_processes_blocking();
-                        let _ = set_windows_system_proxy(false, local_port);
-                        let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
+                    // Guard orphan cleanup with STARTUP_CLEANUP_LOCK so it can never race with
+                    // or kill a fresh sing-box.exe spawned immediately after app launch.
+                    {
+                        let _cleanup_guard =
+                            STARTUP_CLEANUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let should_cleanup = cleanup_state
+                            .lock()
+                            .map(|rt| rt.tunnel_gen == 0 && !is_vpn_running(&rt))
+                            .unwrap_or(false);
+                        if should_cleanup {
+                            kill_own_singbox_processes_blocking();
+                            let _ = set_windows_system_proxy(false, local_port);
+                            let _ = fs::remove_file(get_app_data_dir().join("active_config.json"));
+                        }
                     }
 
                     // Run exact sing-box version check strictly AFTER orphan taskkill completes
@@ -6372,10 +6356,14 @@ pub fn run() {
         .run(|app_handle, event| {
             #[cfg(not(target_os = "android"))]
             if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handle.try_state::<SharedState>() {
-                    if let Ok(mut rt) = state.lock() {
-                        stop_singbox_internal(&mut rt);
-                    }
+                let detached = app_handle.try_state::<SharedState>().and_then(|state| {
+                    state
+                        .lock()
+                        .ok()
+                        .map(|mut rt| detach_desktop_tunnel(&mut rt))
+                });
+                if let Some(d) = detached {
+                    cleanup_detached_desktop_tunnel(d, false);
                 }
             }
             #[cfg(target_os = "android")]

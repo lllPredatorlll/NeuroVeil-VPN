@@ -11,7 +11,9 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -29,6 +31,7 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -166,18 +169,48 @@ class HydraClientTunnel private constructor(
             @Volatile var reqCount: Int = 0,
         )
 
-        private val permissiveTrustManagers: Array<TrustManager> = arrayOf(
-            object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            },
-        )
+        private fun parseCertSha256Hex(raw: String): ByteArray {
+            val cleaned = raw.trim().replace(":", "").replace(" ", "").lowercase(Locale.US)
+            if (cleaned.length != 64 || !cleaned.all { it in '0'..'9' || it in 'a'..'f' }) {
+                throw IllegalArgumentException("Некорректный SHA-256 отпечаток сертификата Hydra")
+            }
+            val out = ByteArray(32)
+            for (i in 0 until 32) {
+                out[i] = cleaned.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            return out
+        }
 
-        private val sharedSslFactory: SSLSocketFactory by lazy {
+        private fun buildPinnedSslFactory(expectedSha256: ByteArray): SSLSocketFactory {
+            val pinnedTm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    throw CertificateException("Client certificates not supported")
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    if (chain.isNullOrEmpty()) {
+                        throw CertificateException("Empty server certificate chain")
+                    }
+                    val actual = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
+                    if (!MessageDigest.isEqual(actual, expectedSha256)) {
+                        throw CertificateException("Hydra server certificate SHA-256 pin mismatch")
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
             val ctx = runCatching { SSLContext.getInstance("TLSv1.3") }
                 .getOrElse { SSLContext.getInstance("TLS") }
-            ctx.init(null, permissiveTrustManagers, SecureRandom())
+            ctx.init(null, arrayOf<TrustManager>(pinnedTm), SecureRandom())
+            return ctx.socketFactory
+        }
+
+        private val systemSslFactory: SSLSocketFactory by lazy {
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as java.security.KeyStore?)
+            val ctx = runCatching { SSLContext.getInstance("TLSv1.3") }
+                .getOrElse { SSLContext.getInstance("TLS") }
+            ctx.init(null, tmf.trustManagers, SecureRandom())
             ctx.socketFactory
         }
 
@@ -206,13 +239,15 @@ class HydraClientTunnel private constructor(
             val trimmedRelay = relayUrl.trim()
             if (trimmedRelay.isNotEmpty()) {
                 val uri = URI(trimmedRelay)
-                val scheme = uri.scheme?.lowercase() ?: "https"
-                val useTls = scheme == "https"
+                val scheme = uri.scheme?.lowercase() ?: ""
+                if (scheme != "https") {
+                    throw IllegalStateException("Ретранслятор Hydra поддерживает только защищённый HTTPS (http:// запрещён)")
+                }
                 val rawHost = uri.host ?: throw IllegalStateException("В URL ретранслятора Hydra не указан хост")
                 val cleanHost = rawHost.trimStart('[').trimEnd(']')
-                val port = if (uri.port > 0) uri.port else if (useTls) 443 else 80
+                val port = if (uri.port > 0) uri.port else 443
                 val addr = resolveAddrDualStack(cleanHost)
-                val httpHost = if ((useTls && port == 443) || (!useTls && port == 80)) {
+                val httpHost = if (port == 443) {
                     rawHost
                 } else {
                     "$rawHost:$port"
@@ -225,8 +260,8 @@ class HydraClientTunnel private constructor(
                     tlsSni = cleanHost,
                     httpHost = httpHost,
                     pathPrefix = prefix,
-                    useTls = useTls,
-                    forceSni = useTls && isDomainRelay,
+                    useTls = true,
+                    forceSni = isDomainRelay,
                 )
             }
 
@@ -386,10 +421,20 @@ class HydraClientTunnel private constructor(
 
         private class AndroidTlsDialer(
             private val target: ResolvedTarget,
+            certSha256: String,
             private val protectSocket: (Socket) -> Boolean,
             private val logFn: (String) -> Unit,
         ) {
-            private val mode = AtomicInteger(if (target.forceSni) TLS_MODE_WITH_SNI else TLS_MODE_AUTO)
+            private val pinnedSha256: ByteArray? =
+                if (!target.forceSni && certSha256.trim().isNotEmpty()) {
+                    parseCertSha256Hex(certSha256)
+                } else {
+                    null
+                }
+            private val useSystemWebPki: Boolean = target.forceSni || pinnedSha256 == null
+            private val sslFactory: SSLSocketFactory =
+                if (useSystemWebPki) systemSslFactory else buildPinnedSslFactory(pinnedSha256!!)
+            private val mode = AtomicInteger(if (useSystemWebPki) TLS_MODE_WITH_SNI else TLS_MODE_AUTO)
             private val consecFails = AtomicInteger(0)
             private val raceExecutor = Executors.newCachedThreadPool { r ->
                 Thread(r, "nv-hydra-tls-race").apply { isDaemon = true }
@@ -407,17 +452,21 @@ class HydraClientTunnel private constructor(
                     protectSocket(rawSock)
                     rawSock.connect(InetSocketAddress(target.address, target.port), 4000)
 
-                    val sniHost = if (useSni) target.tlsSni else null
-                    val sslSock = sharedSslFactory.createSocket(rawSock, sniHost, target.port, true) as SSLSocket
+                    val effectiveUseSni = useSni || useSystemWebPki
+                    val sniHost = if (effectiveUseSni) target.tlsSni else null
+                    val sslSock = sslFactory.createSocket(rawSock, sniHost, target.port, true) as SSLSocket
                     sslSock.tcpNoDelay = true
                     sslSock.soTimeout = 5000
                     val params = sslSock.sslParameters
                     runCatching { params.applicationProtocols = arrayOf("http/1.1") }
-                    if (useSni) {
+                    if (effectiveUseSni) {
                         runCatching { params.serverNames = listOf(SNIHostName(target.tlsSni)) }
                     } else {
-                        // Explicitly strip SNI extension for IP-literal TLS 1.3 (bypasses TSPU SNI filter)
+                        // Explicitly strip SNI extension for pinned IP-literal TLS 1.3 (bypasses TSPU SNI filter)
                         runCatching { params.serverNames = emptyList() }
+                    }
+                    if (useSystemWebPki) {
+                        params.endpointIdentificationAlgorithm = "HTTPS"
                     }
                     sslSock.sslParameters = params
                     sslSock.startHandshake()
@@ -435,26 +484,7 @@ class HydraClientTunnel private constructor(
             }
 
             fun open(): HydraConn {
-                if (!target.useTls) {
-                    val rawSock = Socket()
-                    try {
-                        rawSock.tcpNoDelay = true
-                        rawSock.soTimeout = 5000
-                        protectSocket(rawSock)
-                        rawSock.connect(InetSocketAddress(target.address, target.port), 4000)
-                        return HydraConn(
-                            socket = rawSock,
-                            input = rawSock.getInputStream(),
-                            output = rawSock.getOutputStream(),
-                            createdMs = System.currentTimeMillis(),
-                        )
-                    } catch (e: Throwable) {
-                        runCatching { rawSock.close() }
-                        throw e
-                    }
-                }
-
-                if (target.forceSni) {
+                if (useSystemWebPki) {
                     return dialTlsMode(true)
                 }
 
@@ -676,6 +706,7 @@ class HydraClientTunnel private constructor(
             serverPort: Int,
             sni: String,
             relayUrl: String,
+            certSha256: String = "",
             maxChunkKb: Int,
             poolSizeRaw: Int,
             keybookBase64: String,
@@ -727,7 +758,7 @@ class HydraClientTunnel private constructor(
             var lastClockSyncSuccessMs = 0L
             var lastClockSyncFailMs = 0L
 
-            val dialer = AndroidTlsDialer(target, protectSocket, logFn)
+            val dialer = AndroidTlsDialer(target, certSha256, protectSocket, logFn)
             val dialExecutor = Executors.newFixedThreadPool(5) { r ->
                 Thread(r, "nv-hydra-dial-$localWgPort").apply { isDaemon = true }
             }

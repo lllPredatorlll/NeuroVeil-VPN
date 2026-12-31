@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useRef, lazy, Suspense } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -299,9 +299,12 @@ export default function App() {
   const mobilePopupStackRef = useRef<
     { mode: string; profileId: string | null; submode: string | null; nonce?: number }[]
   >([]);
-  const suppressNextPopStateRef = useRef(false);
+  const suppressNextPopStateRef = useRef<number>(0);
+  const importingUriRef = useRef<boolean>(false);
+  const [importingUri, setImportingUri] = useState<boolean>(false);
+  const deletingProfileIdsRef = useRef<Set<string>>(new Set());
 
-  const openPopupWindow = async (
+  const openPopupWindow = useCallback(async (
     mode: string,
     profileId?: string | null,
     submode?: string | null
@@ -339,7 +342,14 @@ export default function App() {
       profileId: profileId ?? null,
       submode: submode ?? null,
     });
-  };
+  }, []);
+
+  const handleOpenLogsPopup = useCallback(() => {
+    void openPopupWindow("logs");
+  }, [openPopupWindow]);
+
+  const latestCoreLogsRef = useRef<string[]>([]);
+  const latestCoreLogSeqRef = useRef<number>(0);
 
   const restoreRoutingDraftToLiveRef = useRef<() => void>(() => {});
   const closePopupWindow = async (skipDraftRestore = false) => {
@@ -368,11 +378,11 @@ export default function App() {
       setPopupParams(top);
       try {
         if (window.history.state && window.history.state.neuroveilPopup) {
-          suppressNextPopStateRef.current = true;
+          suppressNextPopStateRef.current += 1;
           window.history.back();
         }
       } catch {
-        suppressNextPopStateRef.current = false;
+        suppressNextPopStateRef.current = Math.max(0, suppressNextPopStateRef.current - 1);
       }
       return;
     }
@@ -1550,6 +1560,16 @@ export default function App() {
     }
   }, [activeTab]);
 
+  useEffect(() => {
+    if (popupMode === "logs") {
+      setStatus((prev) => ({
+        ...prev,
+        logs: latestCoreLogsRef.current,
+        log_seq: latestCoreLogSeqRef.current,
+      }));
+    }
+  }, [popupMode]);
+
   const applyStatusUpdate = (st: VpnStatus) => {
     const curDelta = pendingTrafficDeltaRef.current;
     const activePid = st.connected ? st.active_profile_id || null : null;
@@ -1560,12 +1580,20 @@ export default function App() {
       activeDeltaBytes:
         activePid && curDelta.pid === activePid ? curDelta.up + curDelta.down : 0,
     });
+    const curLogs = st.logs || [];
+    const curLogSeq = typeof st.log_seq === "number" ? st.log_seq : curLogs.length;
+    latestCoreLogsRef.current = curLogs;
+    latestCoreLogSeqRef.current = curLogSeq;
+
     setStatus((prev) => {
+      const logsVisible = popupParamsRef.current.mode === "logs";
       const prevLogs = prev.logs || [];
-      const nextLogs = st.logs || [];
+      const prevSeq = typeof prev.log_seq === "number" ? prev.log_seq : prevLogs.length;
       const sameLogs =
-        prevLogs.length === nextLogs.length &&
-        (prevLogs.length === 0 || prevLogs[prevLogs.length - 1] === nextLogs[nextLogs.length - 1]);
+        !logsVisible ||
+        (prevSeq === curLogSeq &&
+          prevLogs.length === curLogs.length &&
+          (prevLogs.length === 0 || prevLogs[prevLogs.length - 1] === curLogs[curLogs.length - 1]));
       if (
         sameLogs &&
         prev.connected === st.connected &&
@@ -1586,18 +1614,18 @@ export default function App() {
       ) {
         return prev;
       }
-      return st;
+      return logsVisible ? st : { ...st, logs: prev.logs };
     });
     const wasConnectingBg = prevConnectingStatusRef.current;
     const isConnectingBg = !st.connected && Boolean(st.is_connecting);
     prevConnectingStatusRef.current = isConnectingBg;
 
-    const prevLogLen = lastStatusLogsLenRef.current;
-    const curLogs = st.logs || [];
-    lastStatusLogsLenRef.current = curLogs.length;
+    const prevLogSeq = lastStatusLogsLenRef.current;
+    lastStatusLogsLenRef.current = curLogSeq;
 
-    if (wasConnectingBg && !st.connected && !isConnectingBg && curLogs.length > prevLogLen) {
-      const fresh = curLogs.slice(prevLogLen);
+    if (wasConnectingBg && !st.connected && !isConnectingBg && curLogSeq > prevLogSeq && curLogs.length > 0) {
+      const freshCount = Math.min(curLogSeq - prevLogSeq, curLogs.length);
+      const fresh = curLogs.slice(curLogs.length - freshCount);
       const errLine = [...fresh]
         .reverse()
         .find((l) => l.includes("[Android VPN]") || l.includes("Ошибка запуска ядра"));
@@ -1769,6 +1797,7 @@ export default function App() {
       showNotice("success", successMsg);
       const reconnectPid = status.active_profile_id || selectedProfile?.id;
       if (status.connected && reconnectPid) {
+        const myGen = ++connectAttemptGenRef.current;
         const isPremPid = (premiumState.safe_profiles || []).some((p) => p.id === reconnectPid);
         const st = isPremPid
           ? await invoke<VpnStatus>("premium_connect", {
@@ -1782,7 +1811,9 @@ export default function App() {
               splitTunneling: nextRouting.split_tunneling,
               preserveListenPort: true,
             });
-        applyStatusUpdate(st);
+        if (connectAttemptGenRef.current === myGen) {
+          applyStatusUpdate(st);
+        }
       }
     } catch (err: any) {
       setRouting(prevRouting);
@@ -1844,6 +1875,7 @@ export default function App() {
       });
       const reconnectPid = status.active_profile_id || selectedProfile?.id;
       if (status.connected && !connecting && reconnectPid && nextRouting.mode === "tun") {
+        const myGen = ++connectAttemptGenRef.current;
         setConnecting(true);
         try {
           const isPremPid = (premiumState.safe_profiles || []).some((p) => p.id === reconnectPid);
@@ -1859,10 +1891,14 @@ export default function App() {
                 splitTunneling: nextRouting.split_tunneling,
                 preserveListenPort: true,
               });
-          applyStatusUpdate(st);
-          showNotice("success", `${noticeMsg} (адаптер переподключён)`);
+          if (connectAttemptGenRef.current === myGen) {
+            applyStatusUpdate(st);
+            showNotice("success", `${noticeMsg} (адаптер переподключён)`);
+          }
         } finally {
-          setConnecting(false);
+          if (connectAttemptGenRef.current === myGen) {
+            setConnecting(false);
+          }
         }
       } else {
         showNotice("success", noticeMsg);
@@ -1968,11 +2004,14 @@ export default function App() {
         const initialPid =
           (curParams.mode === "routing_rules" && curParams.profileId) ||
           appState.selected_profile_id ||
-          (appState.profiles.length > 0 ? appState.profiles[0].id : "");
-        if (initialPid) {
-          setSelectedProfileId(initialPid);
-          setRoutingProfileId(initialPid);
-        }
+          (appState.profiles.length > 0
+            ? appState.profiles[0].id
+            : appState.premium?.status === "active" &&
+              (appState.premium.safe_profiles || []).length > 0
+            ? appState.premium.safe_profiles[0].id
+            : "");
+        setSelectedProfileId(initialPid);
+        setRoutingProfileId(initialPid);
         const initialRouting: RoutingConfig = appState.routing;
         const hasRoutingEditorOpen =
           curParams.mode === "routing_rules" ||
@@ -2078,8 +2117,8 @@ export default function App() {
             block_ru_on_vps: Boolean(appState.saved_vps!.block_ru_on_vps),
             ssh_auth_mode:
               appState.saved_vps!.ssh_auth_mode === "key" ? "key" : "password",
-            ssh_private_key:
-              appState.saved_vps!.ssh_private_key || prev.ssh_private_key || "",
+            ssh_private_key: prev.ssh_private_key || "",
+            has_saved_ssh_key: Boolean(appState.saved_vps!.has_saved_ssh_key),
             ssh_key_passphrase: prev.ssh_key_passphrase || "",
             setup_ssh_key_on_deploy: Boolean(appState.saved_vps!.setup_ssh_key_on_deploy),
             disable_ssh_password_auth: Boolean(appState.saved_vps!.disable_ssh_password_auth),
@@ -2122,7 +2161,16 @@ export default function App() {
 
         const st = await invoke<VpnStatus>("get_vpn_status");
         if (!cancelled) {
-          pendingTrafficDeltaRef.current = { pid: null, up: 0, down: 0 };
+          // Preserve in-memory session traffic delta for Premium profiles (which don't persist
+          // total_up_bytes/total_down_bytes in state.json) across background "state-updated" refreshes
+          const activeIsPrem = Boolean(
+            st.connected &&
+              st.active_profile_id &&
+              (appState.premium?.safe_profiles || []).some((sp) => sp.id === st.active_profile_id)
+          );
+          if (!activeIsPrem || pendingTrafficDeltaRef.current.pid !== st.active_profile_id) {
+            pendingTrafficDeltaRef.current = { pid: null, up: 0, down: 0 };
+          }
           applyStatusUpdate(st);
         }
       } catch (err) {
@@ -2229,8 +2277,8 @@ export default function App() {
 
     const handlePopState = () => {
       if (!isMobilePlatformRef.current) return;
-      if (suppressNextPopStateRef.current) {
-        suppressNextPopStateRef.current = false;
+      if (suppressNextPopStateRef.current > 0) {
+        suppressNextPopStateRef.current -= 1;
         return;
       }
       if (deferredMobileRoutingReloadRef.current) {
@@ -2267,9 +2315,17 @@ export default function App() {
       if (!cancelled) syncPrefsFromStorage();
     });
 
-    const unlistenPromise = listen<string>("vps-log", (event) => {
-      if (!cancelled) setVpsLogs((prev) => [...prev, event.payload]);
-    });
+    const needsVpsLogs = !deskPopup || deskPopup === "vps" || deskPopup === "vps_admin";
+    const unlistenPromise = needsVpsLogs
+      ? listen<string>("vps-log", (event) => {
+          if (!cancelled) {
+            setVpsLogs((prev) => {
+              const next = [...prev, event.payload];
+              return next.length > 600 ? next.slice(next.length - 600) : next;
+            });
+          }
+        })
+      : Promise.resolve(() => {});
 
     const unlistenUpdateProgressPromise = listen<AppUpdateProgressEvent>(
       "app-update-progress",
@@ -2690,6 +2746,7 @@ export default function App() {
       active = false;
       speedTestGenRef.current += 1;
       speedTestRunningRef.current = false;
+      setSpeedTestRunning(false);
       void invoke("cancel_connection_speed_test").catch(() => {});
       unlistenPromise.then((u) => u()).catch(() => {});
     };
@@ -2876,21 +2933,34 @@ export default function App() {
   }, [premiumState.status, premiumState.safe_profiles, premiumState.servers]);
 
   // PC dashboard and routing tabs show activated Premium protocols + profiles designated for this PC
-  const dashboardProfiles = profiles.filter((p) => p.pinned_on_pc !== false);
-  const effectiveDashboardProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
-  const visibleDashboardProfiles = [...premiumDisplayProfiles, ...effectiveDashboardProfiles];
-
-  const effectiveClientProfiles = dashboardProfiles.length > 0 ? dashboardProfiles : profiles;
-  const visibleClientProfiles = [...premiumDisplayProfiles, ...effectiveClientProfiles];
-  const allSelectableProfiles = [...premiumDisplayProfiles, ...profiles];
+  const dashboardProfiles = useMemo(
+    () => profiles.filter((p) => p.pinned_on_pc !== false),
+    [profiles]
+  );
+  const effectiveDashboardProfiles = useMemo(
+    () => (dashboardProfiles.length > 0 ? dashboardProfiles : profiles),
+    [dashboardProfiles, profiles]
+  );
+  const visibleDashboardProfiles = useMemo(
+    () => [...premiumDisplayProfiles, ...effectiveDashboardProfiles],
+    [premiumDisplayProfiles, effectiveDashboardProfiles]
+  );
+  const visibleClientProfiles = visibleDashboardProfiles;
+  const allSelectableProfiles = useMemo(
+    () => [...premiumDisplayProfiles, ...profiles],
+    [premiumDisplayProfiles, profiles]
+  );
   const totalVisibleTunnelCount = visibleDashboardProfiles.length;
 
-  const selectedProfile =
-    visibleDashboardProfiles.find((p) => p.id === selectedProfileId) ||
-    allSelectableProfiles.find((p) => p.id === selectedProfileId) ||
-    visibleDashboardProfiles[0] ||
-    allSelectableProfiles[0] ||
-    null;
+  const selectedProfile = useMemo(
+    () =>
+      visibleDashboardProfiles.find((p) => p.id === selectedProfileId) ||
+      allSelectableProfiles.find((p) => p.id === selectedProfileId) ||
+      visibleDashboardProfiles[0] ||
+      allSelectableProfiles[0] ||
+      null,
+    [visibleDashboardProfiles, allSelectableProfiles, selectedProfileId]
+  );
 
   const activePremiumSubForMenu = useMemo(() => {
     const subs = premiumState.subscriptions || [];
@@ -3225,6 +3295,7 @@ export default function App() {
     try {
       const reconnectPid = status.active_profile_id || selectedProfile?.id;
       if (status.connected && !connecting && reconnectPid) {
+        const myGen = ++connectAttemptGenRef.current;
         setConnecting(true);
         try {
           const isPremRec = (premiumState.safe_profiles || []).some((p) => p.id === reconnectPid);
@@ -3240,12 +3311,18 @@ export default function App() {
                 splitTunneling: routing.split_tunneling,
                 preserveListenPort: true,
               });
-          applyStatusUpdate(st);
-          showNotice("info", `Режим переключен: ${modeLabel}`);
+          if (connectAttemptGenRef.current === myGen) {
+            applyStatusUpdate(st);
+            showNotice("info", `Режим переключен: ${modeLabel}`);
+          }
         } catch (err: any) {
-          showNotice("error", String(err));
+          if (connectAttemptGenRef.current === myGen) {
+            showNotice("error", String(err));
+          }
         } finally {
-          setConnecting(false);
+          if (connectAttemptGenRef.current === myGen) {
+            setConnecting(false);
+          }
         }
       } else {
         showNotice("info", `Режим сети установлен: ${modeLabel}`);
@@ -3279,6 +3356,7 @@ export default function App() {
       });
       setProfiles((prev) => prev.map((p) => (p.routing ? { ...p, routing: undefined } : p)));
       if (status.connected && selectedProfile) {
+        const myGen = ++connectAttemptGenRef.current;
         const activePid = status.active_profile_id || selectedProfile.id;
         const isPremActive = (premiumState.safe_profiles || []).some(
           (p) => p.id === activePid
@@ -3295,13 +3373,15 @@ export default function App() {
               splitTunneling: saved.split_tunneling,
               preserveListenPort: true,
             });
-        applyStatusUpdate(st);
-        showNotice(
-          "info",
-          nextSplit
-            ? "Раздельное туннелирование включено"
-            : "Раздельное туннелирование выключено (весь трафик через VPN)"
-        );
+        if (connectAttemptGenRef.current === myGen) {
+          applyStatusUpdate(st);
+          showNotice(
+            "info",
+            nextSplit
+              ? "Раздельное туннелирование включено"
+              : "Раздельное туннелирование выключено (весь трафик через VPN)"
+          );
+        }
       } else {
         showNotice(
           "info",
@@ -3336,6 +3416,8 @@ export default function App() {
     const shouldCancelOrDisconnect =
       connecting || status.connected || Boolean(status.is_connecting);
 
+    if (!shouldCancelOrDisconnect && toggleBusyRef.current) return;
+
     if (shouldCancelOrDisconnect) {
       const wasConnected = status.connected;
       connectAttemptGenRef.current += 1;
@@ -3360,6 +3442,7 @@ export default function App() {
       return;
     }
 
+    toggleBusyRef.current = true;
     const myGen = ++connectAttemptGenRef.current;
     setConnecting(true);
     try {
@@ -3428,6 +3511,7 @@ export default function App() {
         showNotice("error", String(err));
       }
     } finally {
+      toggleBusyRef.current = false;
       if (connectAttemptGenRef.current === myGen) {
         setConnecting(false);
       }
@@ -3451,13 +3535,14 @@ export default function App() {
   };
 
   const hasVpsSshAuth = (creds: VpsCredentials): boolean => {
-    if (creds.ssh_auth_mode === "key") {
-      return Boolean(creds.ssh_private_key && creds.ssh_private_key.trim().length > 0);
-    }
-    return Boolean(
-      (creds.password && creds.password.trim().length > 0) ||
-        (creds.ssh_private_key && creds.ssh_private_key.trim().length > 0)
+    const hasKey = Boolean(
+      (creds.ssh_private_key && creds.ssh_private_key.trim().length > 0) ||
+        creds.has_saved_ssh_key
     );
+    if (creds.ssh_auth_mode === "key") {
+      return hasKey;
+    }
+    return Boolean((creds.password && creds.password.trim().length > 0) || hasKey);
   };
 
   const handleTestMainServer = async () => {
@@ -3499,7 +3584,11 @@ export default function App() {
       showNotice("error", "Укажите IP-адрес сервера и пароль или SSH-ключ");
       return;
     }
-    if (vpsCreds.setup_ssh_key_on_deploy && !(vpsCreds.ssh_private_key || "").trim()) {
+    if (
+      vpsCreds.setup_ssh_key_on_deploy &&
+      !(vpsCreds.ssh_private_key || "").trim() &&
+      !vpsCreds.has_saved_ssh_key
+    ) {
       showNotice("error", "Создайте или загрузите SSH-ключ перед установкой его на сервер");
       return;
     }
@@ -3805,11 +3894,14 @@ export default function App() {
   };
 
   const handleImportUri = async () => {
+    if (importingUriRef.current) return;
     const raw = uriInput.trim();
     if (!raw) {
       showNotice("error", "Вставьте ссылку-ключ или текст конфигурации");
       return;
     }
+    importingUriRef.current = true;
+    setImportingUri(true);
     try {
       // Always verify syntax & required parameters before importing
       const check = await handleVerifyKeyInput(raw);
@@ -3850,6 +3942,9 @@ export default function App() {
       }
     } catch (err: any) {
       showNotice("error", String(err));
+    } finally {
+      importingUriRef.current = false;
+      setImportingUri(false);
     }
   };
 
@@ -4111,6 +4206,8 @@ export default function App() {
   };
 
   const handleDeleteProfile = async (id: string, fromServerBlock?: boolean) => {
+    if (deletingProfileIdsRef.current.has(id)) return;
+    deletingProfileIdsRef.current.add(id);
     try {
       const prof =
         syncedServerProfiles.find((p) => p.id === id) ||
@@ -4157,6 +4254,8 @@ export default function App() {
       );
     } catch (err: any) {
       showNotice("error", String(err));
+    } finally {
+      deletingProfileIdsRef.current.delete(id);
     }
   };
 
@@ -4187,7 +4286,7 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(profile.uri);
       setCopiedId(profile.id);
-      setTimeout(() => setCopiedId(null), 2000);
+      setTimeout(() => setCopiedId((prev) => (prev === profile.id ? null : prev)), 2000);
       showNotice("info", "Ссылка профиля скопирована в буфер обмена");
     } catch {
       showNotice("error", "Не удалось скопировать ссылку в буфер обмена");
@@ -4820,6 +4919,7 @@ export default function App() {
       ...prev,
       password: "",
       ssh_private_key: "",
+      has_saved_ssh_key: false,
       ssh_key_passphrase: "",
     }));
     setGeneratedSshKey(null);
@@ -5655,7 +5755,9 @@ export default function App() {
       const matched = installed
         .map((p) => p.path.trim())
         .filter((pkg) => knownSet.has(pkg));
-      const toAdd = matched.filter((pkg) => !directProcessesList.includes(pkg));
+      const curDirect = directProcessesListRef.current;
+      const curProxy = proxyProcessesListRef.current;
+      const toAdd = matched.filter((pkg) => !curDirect.includes(pkg));
       if (toAdd.length === 0) {
         showNotice(
           "info",
@@ -5665,8 +5767,10 @@ export default function App() {
         );
         return;
       }
-      const nextDirect = [...directProcessesList, ...toAdd];
-      const nextProxy = proxyProcessesList.filter((x) => !toAdd.includes(x));
+      const nextDirect = [...curDirect, ...toAdd];
+      const nextProxy = curProxy.filter((x) => !toAdd.includes(x));
+      directProcessesListRef.current = nextDirect;
+      proxyProcessesListRef.current = nextProxy;
       setDirectProcessesList(nextDirect);
       setProxyProcessesList(nextProxy);
       if (popupParamsRef.current.mode !== "routing_rules") {
@@ -5809,6 +5913,7 @@ export default function App() {
     targetList: "proxy" | "direct",
     editPresetId: string | null
   ) => {
+    if (savingPresetDraftRef.current) return;
     const trimmed = presetDraftName.trim();
     if (!trimmed) {
       setPresetNameError(true);
@@ -6346,10 +6451,14 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleImportUri()}
-                    disabled={keyVerifyBusy}
+                    disabled={keyVerifyBusy || importingUri}
                     className="flex-1 py-2 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 disabled:opacity-60 text-xs font-bold text-white shadow-lg shadow-cyan-500/20 transition cursor-pointer keep-white"
                   >
-                    {keyVerifyBusy ? "Проверка ключа..." : "Импортировать ключ"}
+                    {keyVerifyBusy
+                      ? "Проверка ключа..."
+                      : importingUri
+                      ? "Импорт ключа..."
+                      : "Импортировать ключ"}
                   </button>
                 </div>
 
@@ -6864,11 +6973,13 @@ export default function App() {
                             </>
                           )}
                         </div>
-                        {(vpsCreds.ssh_private_key || "").trim() ? (
+                        {(vpsCreds.ssh_private_key || "").trim() || vpsCreds.has_saved_ssh_key ? (
                           <div className="text-[10.5px] text-emerald-300 flex items-center gap-1.5">
                             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                             <span className="truncate">
-                              Ключ готов к установке{generatedSshKey?.fingerprint ? ` (${generatedSshKey.fingerprint})` : ""} — обязательно сохраните приватный файл!
+                              {(vpsCreds.ssh_private_key || "").trim()
+                                ? `Ключ готов к установке${generatedSshKey?.fingerprint ? ` (${generatedSshKey.fingerprint})` : ""} — обязательно сохраните приватный файл!`
+                                : "Сохранённый SSH-ключ защищён Windows DPAPI и будет использован автоматически."}
                             </span>
                           </div>
                         ) : (
@@ -7028,7 +7139,11 @@ export default function App() {
                         </div>
                         <textarea
                           rows={3}
-                          placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                          placeholder={
+                            vpsCreds.has_saved_ssh_key
+                              ? "🔒 Сохранённый SSH-ключ защищён Windows DPAPI (вставьте новый ключ только если хотите заменить)"
+                              : "-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"
+                          }
                           value={vpsCreds.ssh_private_key || ""}
                           onChange={(e) =>
                             setVpsCreds({ ...vpsCreds, ssh_private_key: e.target.value })
@@ -9474,7 +9589,7 @@ export default function App() {
                 (selectedProfile?.total_down_bytes || 0) + (selectedProfile?.total_up_bytes || 0)
               }
               formatBytes={formatBytes}
-              onOpenLogs={() => void openPopupWindow("logs")}
+              onOpenLogs={handleOpenLogsPopup}
             />
           </div>
 
@@ -9826,16 +9941,7 @@ export default function App() {
             onStatusUpdated={(next) => applyStatusUpdate(next)}
             onDisconnect={async () => {
               if (!status.connected && !status.is_connecting && !connecting) return;
-              try {
-                setConnecting(true);
-                const st = await invoke<VpnStatus>("disconnect_vpn");
-                applyStatusUpdate(st);
-                showNotice("info", "VPN отключён");
-              } catch (err: any) {
-                showNotice("error", String(err));
-              } finally {
-                setConnecting(false);
-              }
+              await handleToggleConnect();
             }}
             onOpenBuyModal={() => void openPopupWindow("premium_buy")}
             showNotice={showNotice}
@@ -10273,10 +10379,10 @@ export default function App() {
                       <div className="flex items-center justify-between gap-1.5 pt-1 flex-nowrap">
                         <button
                           onClick={async () => {
-                            if (!isPrem) {
+                            if (!isPrem && prof.pinned_on_pc === false) {
                               await handlePinProfileOnPc(prof.id);
                             }
-                            handleQuickSwitchProfile(prof.id);
+                            await handleQuickSwitchProfile(prof.id);
                             if (
                               !isPrem &&
                               (prof.protocol === "amneziawg" ||

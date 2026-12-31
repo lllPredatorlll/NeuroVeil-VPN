@@ -777,6 +777,7 @@ class NeuroVeilVpnService : VpnService() {
             val port = hydraMeta.optInt("port", 0)
             val sni = hydraMeta.optString("sni", "www.microsoft.com")
             val relayUrl = hydraMeta.optString("relay_url", "")
+            val certSha256 = hydraMeta.optString("cert_sha256", "").trim()
             val maxChunkKb = hydraMeta.optInt("max_chunk_kb", 10)
             val poolSize = hydraMeta.optInt("pool_size", 6)
             val keybook = hydraMeta.optString("keybook", "").trim()
@@ -796,6 +797,7 @@ class NeuroVeilVpnService : VpnService() {
                 serverPort = port,
                 sni = sni,
                 relayUrl = relayUrl,
+                certSha256 = certSha256,
                 maxChunkKb = maxChunkKb,
                 poolSizeRaw = poolSize,
                 keybookBase64 = keybook,

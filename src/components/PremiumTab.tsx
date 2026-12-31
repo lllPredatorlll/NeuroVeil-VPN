@@ -307,7 +307,9 @@ function readLegacyLocalStoragePendingPayment(): SavedPendingPayment | null {
   }
 }
 
-async function persistPendingPayment(data: SavedPendingPayment | null): Promise<boolean> {
+let pendingPaymentPersistQueue: Promise<boolean> = Promise.resolve(true);
+
+function persistPendingPayment(data: SavedPendingPayment | null): Promise<boolean> {
   const payload: RustSavedPendingPayment | null = data
     ? {
         order: data.order,
@@ -317,16 +319,21 @@ async function persistPendingPayment(data: SavedPendingPayment | null): Promise<
         email: data.email || null,
       }
     : null;
-  try {
-    await invoke("premium_set_pending_order", { pending: payload });
-    // Only wipe legacy plaintext localStorage AFTER Rust DPAPI persistence succeeds
+  const run = async (): Promise<boolean> => {
     try {
-      window.localStorage.removeItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
-    } catch {}
-    return true;
-  } catch {
-    return false;
-  }
+      await invoke("premium_set_pending_order", { pending: payload });
+      // Only wipe legacy plaintext localStorage AFTER Rust DPAPI persistence succeeds
+      try {
+        window.localStorage.removeItem(LEGACY_PENDING_PAYMENT_STORAGE_KEY);
+      } catch {}
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const next = pendingPaymentPersistQueue.then(run, run);
+  pendingPaymentPersistQueue = next;
+  return next;
 }
 
 export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
@@ -413,7 +420,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
     email?: string;
     emailSent?: boolean;
   } | null>(null);
-  const checkingPaymentRef = useRef(false);
+  const checkingOrderIdRef = useRef<string | null>(null);
+  const checkingPaymentGenRef = useRef<number>(0);
 
   useEffect(() => {
     if (!paidKey) {
@@ -617,9 +625,10 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
   }, [pendingOrder]);
 
   const checkPendingPayment = async (order: PremiumPaymentOrder, manual = false) => {
-    if (checkingPaymentRef.current) return;
+    if (checkingOrderIdRef.current === order.order_id) return;
     if (activeOrderIdRef.current !== order.order_id) return;
-    checkingPaymentRef.current = true;
+    const reqGen = ++checkingPaymentGenRef.current;
+    checkingOrderIdRef.current = order.order_id;
     if (manual && buyPopupMountedRef.current) {
       setCheckingPayment(true);
       setPaymentError(null);
@@ -633,7 +642,8 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
       if (!buyPopupMountedRef.current || activeOrderIdRef.current !== order.order_id) return;
       if (res.status === "paid") {
         activeOrderIdRef.current = null;
-        persistPendingPayment(null);
+        await persistPendingPayment(null);
+        if (!buyPopupMountedRef.current) return;
         if (res.premium) {
           onPremiumUpdated(res.premium);
         }
@@ -659,11 +669,13 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         setPendingMeta(null);
         setPaymentError(null);
       } else if (res.status === "expired") {
-        persistPendingPayment(null);
+        await persistPendingPayment(null);
+        if (!buyPopupMountedRef.current || activeOrderIdRef.current !== order.order_id) return;
         setOrderStatus("expired");
         setPaymentError("Срок действия счёта истёк. Создайте новый счёт для оплаты.");
       } else if (res.status === "failed") {
-        persistPendingPayment(null);
+        await persistPendingPayment(null);
+        if (!buyPopupMountedRef.current || activeOrderIdRef.current !== order.order_id) return;
         setOrderStatus("failed");
         setPaymentError("Платёж отменён или отклонён. Вы можете создать новый счёт.");
       } else if (manual) {
@@ -672,12 +684,14 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         );
       }
     } catch (err: any) {
-      if (manual && buyPopupMountedRef.current) {
+      if (manual && buyPopupMountedRef.current && activeOrderIdRef.current === order.order_id) {
         setPaymentError(String(err));
       }
     } finally {
-      checkingPaymentRef.current = false;
-      if (buyPopupMountedRef.current) {
+      if (checkingOrderIdRef.current === order.order_id) {
+        checkingOrderIdRef.current = null;
+      }
+      if (buyPopupMountedRef.current && checkingPaymentGenRef.current === reqGen) {
         setCheckingPayment(false);
       }
     }
@@ -685,13 +699,21 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
 
   useEffect(() => {
     if (!pendingOrder || orderStatus !== "pending") return;
-    // Check immediately when restored/mounted, then poll every 4 seconds
+    // Check immediately when restored/mounted, then poll every 4 seconds while visible
     void checkPendingPayment(pendingOrder, false);
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void checkPendingPayment(pendingOrder, false);
     }, 4000);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        void checkPendingPayment(pendingOrder, false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingOrder, orderStatus]);
@@ -722,7 +744,11 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
         protocolsLabel: effectiveSelectedProtocols.map((p) => getCompactProtocolName(p)).join(", "),
         email: trimmedEmail || undefined,
       };
-      persistPendingPayment({ order, ...meta });
+      await persistPendingPayment({ order, ...meta });
+      if (!buyPopupMountedRef.current) return;
+      activeOrderIdRef.current = order.order_id;
+      checkingOrderIdRef.current = null;
+      setCheckingPayment(false);
       setPendingMeta(meta);
       setPendingOrder(order);
       setOrderStatus("pending");
@@ -1039,12 +1065,15 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  persistPendingPayment(null);
+                onClick={async () => {
+                  activeOrderIdRef.current = null;
+                  checkingOrderIdRef.current = null;
+                  await persistPendingPayment(null);
                   setPendingOrder(null);
                   setPendingMeta(null);
                   setOrderStatus("pending");
                   setPaymentError(null);
+                  setCheckingPayment(false);
                 }}
                 className="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 hover:brightness-110 text-xs font-extrabold text-slate-950 flex items-center justify-center gap-1.5 cursor-pointer"
               >
@@ -1059,11 +1088,13 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
                   type="button"
                   onClick={async () => {
                     activeOrderIdRef.current = null;
+                    checkingOrderIdRef.current = null;
                     await persistPendingPayment(null);
                     setPendingOrder(null);
                     setPendingMeta(null);
                     setOrderStatus("pending");
                     setPaymentError(null);
+                    setCheckingPayment(false);
                     onClose();
                   }}
                   className="px-3.5 py-2.5 rounded-xl nv-tonal-btn text-xs font-semibold text-slate-300 cursor-pointer"
@@ -1082,13 +1113,15 @@ export const PremiumBuyPopup: React.FC<PremiumBuyPopupProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   activeOrderIdRef.current = null;
-                  persistPendingPayment(null);
+                  checkingOrderIdRef.current = null;
+                  await persistPendingPayment(null);
                   setPendingOrder(null);
                   setPendingMeta(null);
                   setOrderStatus("pending");
                   setPaymentError(null);
+                  setCheckingPayment(false);
                 }}
                 className="w-full py-1 text-[11px] font-medium text-slate-400 hover:text-slate-200 flex items-center justify-center gap-1 cursor-pointer transition"
               >
@@ -1649,10 +1682,12 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let latestState: PremiumSubscriptionState = premium;
       try {
         const freshPlans = await invoke<PremiumSubscriptionState>("premium_fetch_plans", {
           apiUrl: DEFAULT_PREMIUM_API_URL,
         });
+        latestState = freshPlans;
         if (!cancelled) onPremiumUpdated(freshPlans);
       } catch {
         // ignore offline fetch error
@@ -1660,15 +1695,16 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
       if (cancelled) return;
       try {
         const freshTrial = await invoke<PremiumSubscriptionState>("premium_check_trial_status");
+        latestState = freshTrial;
         if (!cancelled) onPremiumUpdated(freshTrial);
       } catch {
         // ignore offline trial status check
       }
       if (cancelled) return;
       const hasSubs =
-        isActive ||
-        Boolean(premium.key_masked) ||
-        (premium.subscriptions && premium.subscriptions.length > 0);
+        latestState.status === "active" ||
+        Boolean(latestState.key_masked) ||
+        (latestState.subscriptions && latestState.subscriptions.length > 0);
       if (hasSubs) {
         try {
           const freshSynced = await invoke<PremiumSubscriptionState>("premium_sync", {
@@ -1737,20 +1773,30 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
   const trialBaseSec = activeTrialSub?.remaining_sec ?? (premium.is_trial && isActive ? premium.remaining_sec ?? 0 : 0);
   const [trialRemainingSec, setTrialRemainingSec] = useState<number>(trialBaseSec);
 
-  // Monotonic performance.now() countdown strictly while a Free Trial is active
+  // Wall-clock deadline countdown so OS sleep/suspend never drifts, pausing ticks while hidden
   useEffect(() => {
     if (!activeTrialSub || trialBaseSec <= 0) {
       setTrialRemainingSec(0);
       return;
     }
     let cancelled = false;
-    const anchorMs = performance.now();
-    setTrialRemainingSec(trialBaseSec);
-    const timer = window.setInterval(() => {
-      const elapsedSec = Math.floor((performance.now() - anchorMs) / 1000);
-      const next = Math.max(0, trialBaseSec - elapsedSec);
+    const deadlineEpochMs =
+      activeTrialSub.expires_ts && activeTrialSub.expires_ts > 0
+        ? activeTrialSub.expires_ts * 1000
+        : Date.now() + trialBaseSec * 1000;
+
+    const computeRemaining = () =>
+      Math.max(0, Math.floor((deadlineEpochMs - Date.now()) / 1000));
+
+    setTrialRemainingSec(computeRemaining());
+    let syncedExpired = false;
+
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      const next = computeRemaining();
       setTrialRemainingSec(next);
-      if (next === 0) {
+      if (next === 0 && !syncedExpired) {
+        syncedExpired = true;
         window.clearInterval(timer);
         invoke<PremiumSubscriptionState>("premium_sync", {
           subscriptionId: isLegacySyntheticSub ? null : activeTrialSub.id,
@@ -1760,13 +1806,20 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
           })
           .catch(() => {});
       }
-    }, 1000);
+    };
+
+    const timer = window.setInterval(tick, 1000);
+    const onVis = () => {
+      if (typeof document !== "undefined" && !document.hidden) tick();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTrialSub?.id, trialBaseSec, isLegacySyntheticSub]);
+  }, [activeTrialSub?.id, activeTrialSub?.expires_ts, trialBaseSec, isLegacySyntheticSub]);
 
   const trialDurationMin = Math.max(10, Number(premium.trial_duration_minutes) || 120);
   const trialDurationLabel =
@@ -1951,9 +2004,20 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
     }
   };
 
-  const handleConnectPremiumProfile = async (profileId: string, label: string) => {
-    if (status.connected && status.active_profile_id === profileId) {
+  const handleDisconnectFromPremium = async () => {
+    if (busyAction !== "idle") return;
+    setBusyAction("connecting");
+    try {
       await onDisconnect();
+    } finally {
+      setBusyAction("idle");
+    }
+  };
+
+  const handleConnectPremiumProfile = async (profileId: string, label: string) => {
+    if (busyAction !== "idle") return;
+    if (status.connected && status.active_profile_id === profileId) {
+      await handleDisconnectFromPremium();
       return;
     }
     setBusyAction("connecting");
@@ -2510,7 +2574,7 @@ export const PremiumTab: React.FC<PremiumTabProps> = ({
                         disabled={(!isChosenProfileConnected && (!chosenProf || !srv.online)) || busyAction !== "idle"}
                         onClick={() => {
                           if (isChosenProfileConnected) {
-                            void onDisconnect();
+                            void handleDisconnectFromPremium();
                             return;
                           }
                           if (chosenProf) {

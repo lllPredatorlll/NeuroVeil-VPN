@@ -111,6 +111,7 @@ mod dpapi {
             std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
         };
         unsafe {
+            ptr::write_bytes(out_blob.pb_data, 0, out_blob.cb_data as usize);
             let _ = LocalFree(out_blob.pb_data as *mut c_void);
         }
         Some(out)
@@ -132,6 +133,7 @@ pub(crate) fn protect_secret_for_disk(raw: &str) -> String {
                 base64::engine::general_purpose::STANDARD.encode(enc)
             );
         }
+        eprintln!("[DPAPI] Warning: CryptProtectData failed while protecting secret for disk");
     }
     raw.to_string()
 }
@@ -307,6 +309,9 @@ pub(crate) fn try_parse_state_content(raw: &str) -> Option<AppPersistentState> {
             }
         }
         unprotect_premium_state_from_disk(&mut state.premium);
+        for p in &mut state.profiles {
+            unprotect_premium_profile_from_disk(p);
+        }
         // Российские сайты и IP мимо VPN — встроенная внутренняя функция клиента
         state.routing.bypass_ru = true;
         for p in &mut state.profiles {
@@ -431,6 +436,9 @@ pub(crate) fn save_persistent_state(state: &AppPersistentState) {
         }
     }
     protect_premium_state_for_disk(&mut disk_state.premium);
+    for p in &mut disk_state.profiles {
+        protect_premium_profile_for_disk(p);
+    }
 
     let json = match serde_json::to_string_pretty(&disk_state) {
         Ok(s) => s,

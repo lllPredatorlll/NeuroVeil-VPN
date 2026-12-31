@@ -16,6 +16,14 @@ pub(crate) fn normalize_premium_api_url(raw: &str) -> Result<String, String> {
     if parsed.scheme() != "https" {
         return Err("Для Premium API допускается только защищённый протокол https://".to_string());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL Premium API не должен содержать логин/пароль.".to_string());
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err(format!("Недопустимый порт Premium API ({}): допускается только 443.", port));
+        }
+    }
     let host_str = parsed
         .host_str()
         .ok_or_else(|| "Отсутствует хост Premium API".to_string())?
@@ -36,7 +44,7 @@ pub(crate) fn normalize_premium_api_url(raw: &str) -> Result<String, String> {
             host_str
         ));
     }
-    Ok(with_scheme)
+    Ok(format!("https://{}", host_str))
 }
 
 pub(crate) fn resolve_premium_api_candidates(preferred: Option<&str>) -> Vec<String> {

@@ -298,8 +298,8 @@ fn unescape_json_str(raw: &str) -> String {
 
 /// Extracts per-client `"psk"` / `"token"` secrets from a JSON file (e.g. `veil.json` or
 /// `obscure.json`) without requiring `serde_json`, or from a plain one-secret-per-line file.
-/// When the root is a JSON object containing `"clients": [...]`, only entries inside `"clients"`
-/// are scanned so unrelated metadata fields are ignored.
+/// When the root is a JSON object containing a top-level `"clients": [...]`, only entries inside
+/// that top-level `"clients"` array are scanned so unrelated metadata fields are ignored.
 pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -308,7 +308,7 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
     let mut out: Vec<[u8; 32]> = Vec::new();
     let mut push_val = |val: &str| {
         let v = val.trim();
-        if v.is_empty() {
+        if v.len() < 16 {
             return;
         }
         if let Ok(sec) = decode_veil_secret(v) {
@@ -319,47 +319,104 @@ pub fn extract_client_psks_from_text(raw: &str) -> Vec<[u8; 32]> {
     };
 
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        // If root is an object with a `"clients": [...]` array, restrict parsing strictly to that array slice.
+        // If root is an object with a top-level `"clients": [...]` array, locate it structurally
+        // (ignoring any `"clients"` substring inside string values or nested objects).
         let scan_slice = if trimmed.starts_with('{') {
-            if let Some(cpos) = trimmed.find("\"clients\"") {
-                let after = &trimmed[cpos + "\"clients\"".len()..];
-                if let Some(arr_open) = after.find('[') {
-                    let abytes = after.as_bytes();
-                    let mut depth = 0usize;
-                    let mut in_str = false;
-                    let mut esc = false;
-                    let mut arr_end = after.len();
-                    for (idx, &b) in abytes.iter().enumerate().skip(arr_open) {
-                        if in_str {
+            let tbytes = trimmed.as_bytes();
+            let tlen = tbytes.len();
+            let mut idx = 0usize;
+            let mut obj_depth = 0usize;
+            let mut arr_depth = 0usize;
+            let mut found_slice = "";
+
+            while idx < tlen {
+                match tbytes[idx] {
+                    b'{' => {
+                        obj_depth += 1;
+                        idx += 1;
+                    }
+                    b'}' => {
+                        obj_depth = obj_depth.saturating_sub(1);
+                        idx += 1;
+                    }
+                    b'[' => {
+                        arr_depth += 1;
+                        idx += 1;
+                    }
+                    b']' => {
+                        arr_depth = arr_depth.saturating_sub(1);
+                        idx += 1;
+                    }
+                    b'"' => {
+                        let str_start = idx + 1;
+                        idx += 1;
+                        let mut esc = false;
+                        while idx < tlen {
+                            let b = tbytes[idx];
                             if esc {
                                 esc = false;
                             } else if b == b'\\' {
                                 esc = true;
                             } else if b == b'"' {
-                                in_str = false;
-                            }
-                            continue;
-                        }
-                        if b == b'"' {
-                            in_str = true;
-                        } else if b == b'[' {
-                            depth += 1;
-                        } else if b == b']' {
-                            depth = depth.saturating_sub(1);
-                            if depth == 0 {
-                                arr_end = idx + 1;
                                 break;
+                            }
+                            idx += 1;
+                        }
+                        if idx >= tlen {
+                            break;
+                        }
+                        let raw_token = &trimmed[str_start..idx];
+                        idx += 1; // skip closing quote
+
+                        if obj_depth == 1 && arr_depth == 0 && unescape_json_str(raw_token) == "clients" {
+                            let mut j = idx;
+                            while j < tlen && tbytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if j < tlen && tbytes[j] == b':' {
+                                j += 1;
+                                while j < tlen && tbytes[j].is_ascii_whitespace() {
+                                    j += 1;
+                                }
+                                if j < tlen && tbytes[j] == b'[' {
+                                    let arr_open = j;
+                                    let mut depth = 0usize;
+                                    let mut in_str = false;
+                                    let mut a_esc = false;
+                                    let mut arr_end = tlen;
+                                    for (k, &b) in tbytes.iter().enumerate().skip(arr_open) {
+                                        if in_str {
+                                            if a_esc {
+                                                a_esc = false;
+                                            } else if b == b'\\' {
+                                                a_esc = true;
+                                            } else if b == b'"' {
+                                                in_str = false;
+                                            }
+                                            continue;
+                                        }
+                                        if b == b'"' {
+                                            in_str = true;
+                                        } else if b == b'[' {
+                                            depth += 1;
+                                        } else if b == b']' {
+                                            depth = depth.saturating_sub(1);
+                                            if depth == 0 {
+                                                arr_end = k + 1;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    found_slice = &trimmed[arr_open..arr_end];
+                                    break;
+                                }
                             }
                         }
                     }
-                    &after[arr_open..arr_end]
-                } else {
-                    ""
+                    _ => idx += 1,
                 }
-            } else {
-                // Object without `"clients"` — do not blindly accept arbitrary `"token"`/`"psk"` keys
-                ""
             }
+            found_slice
         } else {
             trimmed
         };
@@ -637,6 +694,20 @@ impl ClientSecretStore {
         }
         false
     }
+
+    /// Non-blocking validity check for hot-path packet I/O (`SalamanderUdpSocket::try_send`):
+    /// avoids synchronous filesystem `stat`/`read` on the QUIC event loop by reusing the cached
+    /// `Arc` snapshot and offloading stale reloads to `spawn_blocking`.
+    pub fn is_valid_secret_nonblocking(self: &Arc<Self>, candidate: &[u8; 32]) -> bool {
+        if constant_time_eq(&self.primary, candidate) {
+            return true;
+        }
+        if self.clients_files.is_empty() {
+            return false;
+        }
+        let all = self.all_secrets_arc_nonblocking();
+        all.iter().skip(1).any(|s| constant_time_eq(s, candidate))
+    }
 }
 
 pub struct ReplayCache {
@@ -648,7 +719,7 @@ pub struct ReplayCache {
 
 impl ReplayCache {
     const MAX_TOTAL_ENTRIES: u64 = 250_000;
-    const MAX_ENTRIES_PER_SECRET_SLOT: usize = 20_000;
+    const MAX_ENTRIES_PER_SECRET_SLOT: usize = 4_000;
 
     pub fn new() -> Self {
         Self {
@@ -708,9 +779,6 @@ impl ReplayCache {
                     matched = Some((m, *secret));
                 }
             }
-            if matched.is_some() {
-                break;
-            }
         }
         let (mode, matched_secret) = matched.ok_or("bad hmac")?;
         let mut sec_fp = [0u8; 8];
@@ -766,10 +834,20 @@ impl ReplayCache {
         allowed_modes: &[u8],
         header_val: &str,
     ) -> Result<u8, &'static str> {
+        self.verify_header_value_multi_with_secret(secrets, allowed_modes, header_val)
+            .map(|(mode, _)| mode)
+    }
+
+    pub fn verify_header_value_multi_with_secret(
+        &self,
+        secrets: &[[u8; 32]],
+        allowed_modes: &[u8],
+        header_val: &str,
+    ) -> Result<(u8, [u8; 32]), &'static str> {
         let decoded = URL_SAFE_NO_PAD
             .decode(header_val.trim())
             .map_err(|_| "invalid base64")?;
-        self.verify_token_multi(secrets, allowed_modes, &decoded)
+        self.verify_token_multi_with_secret(secrets, allowed_modes, &decoded)
     }
 }
 
@@ -972,15 +1050,19 @@ impl TargetAddr {
             TargetAddr::Ipv4(ip, port) => Ok(SocketAddr::new(IpAddr::V4(*ip), *port)),
             TargetAddr::Ipv6(ip, port) => Ok(SocketAddr::new(IpAddr::V6(*ip), *port)),
             TargetAddr::Domain(host, port) => {
-                let mut addrs = tokio::time::timeout(
+                let addrs: Vec<SocketAddr> = tokio::time::timeout(
                     Duration::from_secs(3),
                     tokio::net::lookup_host((host.as_str(), *port)),
                 )
                 .await
                 .map_err(|_| format!("DNS resolve timeout for {}:{}", host, port))?
-                .map_err(|e| format!("DNS resolve failed for {}:{}: {}", host, port, e))?;
+                .map_err(|e| format!("DNS resolve failed for {}:{}: {}", host, port, e))?
+                .collect();
                 addrs
-                    .next()
+                    .iter()
+                    .copied()
+                    .find(|a| a.is_ipv4())
+                    .or_else(|| addrs.into_iter().next())
                     .ok_or_else(|| format!("DNS returned no addresses for {}:{}", host, port))
             }
         }
@@ -1002,6 +1084,7 @@ pub fn is_blocked_private_ip(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || o[0] == 0 // 0.0.0.0/8 ("this network")
                 || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking 198.18.0.0/15
                 || o[0] >= 240 // Reserved 240.0.0.0/4
         }
@@ -1061,6 +1144,18 @@ pub fn is_blocked_private_ip(ip: IpAddr) -> bool {
                 if is_blocked_private_ip(IpAddr::V4(embedded)) {
                     return true;
                 }
+            }
+            // Teredo 2001:0000::/32
+            if s[0] == 0x2001 && s[1] == 0x0000 {
+                return true;
+            }
+            // Discard-Only 100::/64 (RFC 6666)
+            if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+                return true;
+            }
+            // Benchmarking 2001:2::/48 (RFC 5180)
+            if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0 {
+                return true;
             }
             // Documentation 2001:db8::/32
             if s[0] == 0x2001 && s[1] == 0x0db8 {
@@ -1435,7 +1530,7 @@ pub fn build_client_tls_config_with_sni(
             );
         }
         ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| format!("TLS protocol version error: {}", e))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(VeilCertVerifier {
@@ -1449,7 +1544,7 @@ pub fn build_client_tls_config_with_sni(
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| format!("TLS protocol version error: {}", e))?
             .with_root_certificates(root_store)
             .with_no_client_auth()
@@ -1467,7 +1562,19 @@ pub fn build_client_tls_config_with_sni(
 }
 
 pub fn build_webpki_client_tls_config(alpn: &[&[u8]]) -> Result<ClientConfig, String> {
-    build_client_tls_config_with_sni(alpn, None, true)
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol version error: {}", e))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    cfg.enable_sni = true;
+    cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    cfg.enable_early_data = false;
+    Ok(cfg)
 }
 
 #[derive(Debug)]
@@ -1599,16 +1706,40 @@ pub fn build_reloadable_server_tls_config(
     alpn: &[&[u8]],
 ) -> Result<(ServerConfig, String), String> {
     let (resolver, fp) = ReloadableCertResolver::new(cert_path, key_path)?;
+    let resolver = Arc::new(resolver);
+    let cfg = build_server_tls_with_resolver(resolver, alpn)?;
+    Ok((cfg, fp))
+}
+
+/// Builds two `ServerConfig`s (e.g. TCP H2/HTTP1.1 + UDP QUIC/H3) backed by a SINGLE shared
+/// `ReloadableCertResolver` so hot-reloads never race or read PEM files twice.
+pub fn build_reloadable_server_tls_config_pair(
+    cert_path: &str,
+    key_path: &str,
+    alpn_a: &[&[u8]],
+    alpn_b: &[&[u8]],
+) -> Result<(ServerConfig, ServerConfig, String), String> {
+    let (resolver, fp) = ReloadableCertResolver::new(cert_path, key_path)?;
+    let resolver = Arc::new(resolver);
+    let cfg_a = build_server_tls_with_resolver(Arc::clone(&resolver), alpn_a)?;
+    let cfg_b = build_server_tls_with_resolver(resolver, alpn_b)?;
+    Ok((cfg_a, cfg_b, fp))
+}
+
+fn build_server_tls_with_resolver(
+    resolver: Arc<ReloadableCertResolver>,
+    alpn: &[&[u8]],
+) -> Result<ServerConfig, String> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS server protocol versions error: {}", e))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
+        .with_cert_resolver(resolver);
     cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     cfg.max_early_data_size = 0;
-    Ok((cfg, fp))
+    Ok(cfg)
 }
 
 pub fn generate_self_signed_tls_material(
@@ -1621,6 +1752,9 @@ pub fn generate_self_signed_tls_material(
     };
     let mut params = rcgen::CertificateParams::new(vec![host.to_string()])
         .map_err(|e| format!("rcgen params error: {}", e))?;
+    let now = SystemTime::now();
+    params.not_before = (now - Duration::from_secs(86_400)).into();
+    params.not_after = (now + Duration::from_secs(365 * 86_400)).into();
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
         .distinguished_name
@@ -1646,7 +1780,7 @@ pub fn build_server_tls_config(
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("TLS server protocol versions error: {}", e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -2162,7 +2296,9 @@ impl SalamanderUdpSocket {
                     .read()
                     .ok()
                     .and_then(|g| g.0.get(addr).copied())?;
-                if ts.elapsed() < Duration::from_secs(180) && self.secrets.is_valid_secret(&sec) {
+                if ts.elapsed() < Duration::from_secs(180)
+                    && self.secrets.is_valid_secret_nonblocking(&sec)
+                {
                     Some(sec)
                 } else {
                     None
@@ -2223,14 +2359,37 @@ impl SalamanderUdpSocket {
                 g.1 = now;
             }
             if !g.0.contains_key(&addr) {
-                if g.0.len() >= Self::MAX_OBFS_PEERS {
-                    return;
-                }
-                // Per-IP cap prevents a single peer from saturating `obfs_peers` via ephemeral UDP ports
+                // Per-IP cap with LRU eviction prevents both single-IP flood and NAT port-rotation lockout
                 let ip = addr.ip();
                 let same_ip_count = g.0.keys().filter(|k| k.ip() == ip).count();
                 if same_ip_count >= Self::MAX_OBFS_PEERS_PER_IP {
-                    return;
+                    g.0.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(180));
+                    g.1 = now;
+                    if g.0.keys().filter(|k| k.ip() == ip).count() >= Self::MAX_OBFS_PEERS_PER_IP {
+                        if let Some(oldest_same_ip) = g
+                            .0
+                            .iter()
+                            .filter(|(k, _)| k.ip() == ip)
+                            .min_by_key(|(_, (ts, _))| *ts)
+                            .map(|(k, _)| *k)
+                        {
+                            g.0.remove(&oldest_same_ip);
+                        }
+                    }
+                }
+                if g.0.len() >= Self::MAX_OBFS_PEERS {
+                    g.0.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(180));
+                    g.1 = now;
+                    if g.0.len() >= Self::MAX_OBFS_PEERS {
+                        if let Some(oldest_key) = g
+                            .0
+                            .iter()
+                            .min_by_key(|(_, (ts, _))| *ts)
+                            .map(|(k, _)| *k)
+                        {
+                            g.0.remove(&oldest_key);
+                        }
+                    }
                 }
             }
             g.0.insert(addr, (now, secret));
@@ -2384,10 +2543,8 @@ impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
 
     fn max_transmit_segments(&self) -> usize {
         match self.mode {
-            QuicObfsSocketMode::ClientObfs => 1,
-            QuicObfsSocketMode::Plain | QuicObfsSocketMode::ServerAuto => {
-                self.inner.max_transmit_segments()
-            }
+            QuicObfsSocketMode::ClientObfs | QuicObfsSocketMode::ServerAuto => 1,
+            QuicObfsSocketMode::Plain => self.inner.max_transmit_segments(),
         }
     }
 

@@ -1172,7 +1172,15 @@ impl H2StealthClient {
                     }
                 }
             }
-            while let Some(chunk_res) = recv_body.data().await {
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = tx_out.closed() => break,
+                    c = recv_body.data() => c,
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
                 let data = match chunk_res {
                     Ok(d) => d,
                     Err(_) => break,
@@ -1268,7 +1276,15 @@ impl H2StealthClient {
                     }
                 }
             }
-            while let Some(chunk_res) = recv_body.data().await {
+            loop {
+                let chunk_opt = tokio::select! {
+                    biased;
+                    _ = tx_out.closed() => break,
+                    c = recv_body.data() => c,
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break;
+                };
                 let data = match chunk_res {
                     Ok(d) => d,
                     Err(_) => break,

@@ -21,7 +21,7 @@ export const LogsPopup: React.FC<LogsPopupProps> = ({
 
   useEffect(() => {
     coreLogEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [coreLogEndRef, status.logs.length]);
+  }, [coreLogEndRef, status.log_seq ?? status.logs.length]);
 
   useEffect(() => {
     return () => {

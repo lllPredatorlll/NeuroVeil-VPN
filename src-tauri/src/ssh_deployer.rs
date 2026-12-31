@@ -13,7 +13,7 @@ use russh::keys::{self as russh_keys, HashAlg, PrivateKey, PrivateKeyWithHashAlg
 use russh::{ChannelMsg, Preferred};
 use serde_json::json;
 use std::collections::HashSet;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,35 +125,118 @@ const VEIL_PROTO_VEIL_RS: &str = include_str!("../veil-proto/src/veil.rs");
 const VEIL_PROTO_SERVER_RS: &str = include_str!("../veil-proto/src/veil_server.rs");
 const VEIL_PROTO_BIN_RS: &str = include_str!("../veil-proto/src/bin/neuroveil_veil_srv.rs");
 
-fn build_veil_server_quick_install_cmd() -> &'static str {
-    r#"set -e
+/// Fetch the exact download URL and 64-hex SHA-256 digest of a matching release asset
+/// from GitHub Releases API so remote VPS install scripts verify integrity before executing.
+fn fetch_github_release_asset_with_sha256<F>(repo: &str, mut matcher: F) -> Option<(String, String)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let resp = ureq::get(&api_url)
+        .set("User-Agent", "NeuroVeil-VPN-Deployer")
+        .set("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(12))
+        .call()
+        .ok()?;
+    let json: serde_json::Value = resp.into_json().ok()?;
+    let assets = json.get("assets")?.as_array()?;
+    for asset in assets {
+        let name = asset.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if !matcher(name) {
+            continue;
+        }
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let digest_raw = asset
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let sha = digest_raw
+            .strip_prefix("sha256:")
+            .unwrap_or(digest_raw)
+            .trim()
+            .to_ascii_lowercase();
+        let valid_url = url.starts_with("https://github.com/")
+            && !url.contains('\'')
+            && !url.contains('"')
+            && !url.contains('\n')
+            && !url.contains('\r');
+        let valid_sha = sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit());
+        if valid_url && valid_sha {
+            return Some((url.to_string(), sha));
+        }
+    }
+    None
+}
+
+async fn build_veil_server_quick_install_cmd_verified(arch_raw: &str) -> String {
+    let bin_name = if arch_raw.trim().contains("aarch64") || arch_raw.trim().contains("arm64") {
+        "neuroveil-veil-srv-linux-arm64"
+    } else if arch_raw.trim().contains("x86_64") || arch_raw.trim().contains("amd64") {
+        "neuroveil-veil-srv-linux-amd64"
+    } else {
+        ""
+    };
+
+    let verified_asset = if !bin_name.is_empty() {
+        let target_name = bin_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            fetch_github_release_asset_with_sha256("lllPredatorlll/NeuroVeil-VPN", |name| {
+                name.eq_ignore_ascii_case(&target_name)
+            })
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    if let Some((dl_url, expected_sha256)) = verified_asset {
+        format!(
+            r#"set -e
 if [ -x /usr/local/bin/neuroveil-veil-srv ] && /usr/local/bin/neuroveil-veil-srv --help 2>&1 | grep -q -- '--facade'; then
     echo "VEIL_SRV_READY"
     exit 0
 fi
 
-ARCH="$(uname -m)"
-case "$ARCH" in
-    x86_64|amd64) BIN_NAME="neuroveil-veil-srv-linux-amd64" ;;
-    aarch64|arm64) BIN_NAME="neuroveil-veil-srv-linux-arm64" ;;
-    *) BIN_NAME="" ;;
-esac
-
-if [ -n "$BIN_NAME" ]; then
-    DL_URL="https://github.com/lllPredatorlll/NeuroVeil-VPN/releases/latest/download/$BIN_NAME"
-    if curl -fsSL --connect-timeout 10 --max-time 60 "$DL_URL" -o /usr/local/bin/neuroveil-veil-srv.tmp 2>/dev/null; then
+DL_URL='{dl_url}'
+EXPECTED_SHA='{sha}'
+if curl -fsSL --connect-timeout 10 --max-time 60 "$DL_URL" -o /usr/local/bin/neuroveil-veil-srv.tmp 2>/dev/null; then
+    if echo "$EXPECTED_SHA  /usr/local/bin/neuroveil-veil-srv.tmp" | sha256sum -c - >/dev/null 2>&1; then
         chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
         if /usr/local/bin/neuroveil-veil-srv.tmp --help 2>&1 | grep -q -- '--facade'; then
             mv -f /usr/local/bin/neuroveil-veil-srv.tmp /usr/local/bin/neuroveil-veil-srv
             echo "VEIL_SRV_READY"
             exit 0
         fi
-        rm -f /usr/local/bin/neuroveil-veil-srv.tmp
+    else
+        echo "VEIL_SRV_SHA256_MISMATCH" >&2
     fi
+    rm -f /usr/local/bin/neuroveil-veil-srv.tmp
 fi
 
 echo "VEIL_SRV_NEED_BUILD"
+"#,
+            dl_url = dl_url,
+            sha = expected_sha256
+        )
+    } else {
+        // Without a verified GitHub SHA-256 digest, skip unverified remote binary execution
+        // and fall back to compiling from our trusted embedded Rust source.
+        r#"set -e
+if [ -x /usr/local/bin/neuroveil-veil-srv ] && /usr/local/bin/neuroveil-veil-srv --help 2>&1 | grep -q -- '--facade'; then
+    echo "VEIL_SRV_READY"
+    exit 0
+fi
+echo "VEIL_SRV_NEED_BUILD"
 "#
+        .to_string()
+    }
 }
 
 fn build_veil_server_source_build_cmd() -> String {
@@ -209,17 +292,15 @@ fi
 if [ "$BUILT" -ne 1 ]; then
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config cargo rustc >/dev/null 2>&1 || true
     fi
-    if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
-    fi
-    export PATH="$HOME/.cargo/bin:$PATH"
-    (cd "$SRC_DIR" && CARGO_BUILD_JOBS=2 cargo build --release --bin neuroveil-veil-srv)
-    cp -f "$SRC_DIR/target/release/neuroveil-veil-srv" /usr/local/bin/neuroveil-veil-srv.tmp
-    chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
-    if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
-        BUILT=1
+    if command -v cargo >/dev/null 2>&1; then
+        (cd "$SRC_DIR" && CARGO_BUILD_JOBS=2 cargo build --release --bin neuroveil-veil-srv)
+        cp -f "$SRC_DIR/target/release/neuroveil-veil-srv" /usr/local/bin/neuroveil-veil-srv.tmp
+        chmod +x /usr/local/bin/neuroveil-veil-srv.tmp
+        if /usr/local/bin/neuroveil-veil-srv.tmp --help >/dev/null 2>&1; then
+            BUILT=1
+        fi
     fi
 fi
 
@@ -756,19 +837,22 @@ fn load_known_hosts() -> std::collections::BTreeMap<String, String> {
     load_known_hosts_checked().unwrap_or_default()
 }
 
-fn save_known_hosts(map: &std::collections::BTreeMap<String, String>) {
+fn save_known_hosts(map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
     let path = known_hosts_path();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку для ssh_known_hosts.json: {}", e))?;
     }
-    if let Ok(json) = serde_json::to_string_pretty(map) {
-        let tmp_path = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
-        if std::fs::write(&tmp_path, json).is_ok()
-            && crate::singbox::replace_file_atomic(&tmp_path, &path).is_err()
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+    let json = serde_json::to_string_pretty(map)
+        .map_err(|e| format!("Ошибка сериализации ssh_known_hosts.json: {}", e))?;
+    let tmp_path = path.with_extension(format!("json.{}.tmp", Uuid::new_v4().simple()));
+    std::fs::write(&tmp_path, json)
+        .map_err(|e| format!("Ошибка записи ssh_known_hosts.json: {}", e))?;
+    if let Err(e) = crate::singbox::replace_file_atomic(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Ошибка сохранения ssh_known_hosts.json: {}", e));
     }
+    Ok(())
 }
 
 pub fn reset_vps_host_key(host: &str, port: u16) -> Result<bool, String> {
@@ -782,14 +866,14 @@ pub fn reset_vps_host_key(host: &str, port: u16) -> Result<bool, String> {
             && serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw).is_err()
         {
             // Corrupted ssh_known_hosts.json: rewrite clean empty map so TOFU can recover
-            save_known_hosts(&std::collections::BTreeMap::new());
+            save_known_hosts(&std::collections::BTreeMap::new())?;
             return Ok(true);
         }
     }
     let mut map = load_known_hosts();
     let removed = map.remove(&key_id).is_some();
     if removed {
-        save_known_hosts(&map);
+        save_known_hosts(&map)?;
     }
     Ok(removed)
 }
@@ -843,7 +927,17 @@ impl client::Handler for SshClientHandler {
             return Ok(false);
         }
         map.insert(self.host_key_id.clone(), fp.clone());
-        save_known_hosts(&map);
+        if let Err(err) = save_known_hosts(&map) {
+            let msg = format!(
+                "SSH_HOST_KEY_SAVE_FAILED: Не удалось сохранить отпечаток TOFU для {} ({}). Подключение прервано из соображений безопасности.",
+                self.host_key_id, err
+            );
+            emit_log(&self.app, &msg);
+            if let Ok(mut slot) = self.mismatch_err.lock() {
+                *slot = Some(msg);
+            }
+            return Ok(false);
+        }
         emit_log(
             &self.app,
             &format!("[SSH TOFU] Отпечаток сервера {} запомнен: {}", self.host_key_id, fp),
@@ -1135,13 +1229,19 @@ async fn connect_ssh_endpoint_single_with_auth(
         }
     } else {
         let addr_display = format_host_port(&clean_host, port);
-        let addrs: Vec<SocketAddr> = (clean_host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| format!("Не удалось разрешить адрес {}: {}", addr_display, e))?
-            .collect();
+        let addrs: Vec<SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(7),
+            tokio::net::lookup_host((clean_host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| format!("Таймаут DNS-разрешения для {}", addr_display))?
+        .map_err(|e| format!("Не удалось разрешить адрес {}: {}", addr_display, e))?
+        .collect();
 
         let addr = *addrs
-            .first()
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.first())
             .ok_or_else(|| format!("Не найден IP-адрес для {}", addr_display))?;
 
         let s = tokio::time::timeout(Duration::from_secs(7), TcpStream::connect(addr))
@@ -3587,8 +3687,9 @@ if [ -n "{port}" ]; then iptables -C INPUT -p tcp --dport {port} -j ACCEPT 2>/de
             app,
             "Установка серверного ядра NeuroVeil Veil / Obscure (neuroveil-veil-srv)...",
         );
-        let (v_quick_code, v_quick_out) =
-            run_remote_cmd(&sess, build_veil_server_quick_install_cmd()).await?;
+        let (_, v_arch_raw) = run_remote_cmd(&sess, "uname -m").await?;
+        let v_quick_cmd = build_veil_server_quick_install_cmd_verified(&v_arch_raw).await;
+        let (v_quick_code, v_quick_out) = run_remote_cmd(&sess, &v_quick_cmd).await?;
         let mut ready = v_quick_code == 0 && v_quick_out.contains("VEIL_SRV_READY");
         let mut last_out = v_quick_out;
         if !ready {
@@ -5924,7 +6025,7 @@ async fn ensure_standard_inbound_ready(
                     "password": Uuid::new_v4().simple().to_string()
                 });
             }
-            cfg["inbounds"].as_array_mut().unwrap().push(hy2_in);
+            push_cfg_inbound(cfg, hy2_in)?;
             append_udp_fw_rule(fw_rules, port, None);
             *cfg_dirty = true;
             emit_log(app, &format!("В контейнере {} автоматически создан инбаунд Hysteria 2 (порт UDP {}).", target.id, port));
@@ -5947,7 +6048,7 @@ async fn ensure_standard_inbound_ready(
                     "key_path": key_path
                 }
             });
-            cfg["inbounds"].as_array_mut().unwrap().push(tuic_in);
+            push_cfg_inbound(cfg, tuic_in)?;
             append_udp_fw_rule(fw_rules, port, None);
             *cfg_dirty = true;
             emit_log(app, &format!("В контейнере {} автоматически создан инбаунд TUIC v5 (порт UDP {}).", target.id, port));
@@ -5980,7 +6081,7 @@ async fn ensure_standard_inbound_ready(
                 "password": ss_password,
                 "multiplex": { "enabled": true }
             });
-            cfg["inbounds"].as_array_mut().unwrap().push(ss_in);
+            push_cfg_inbound(cfg, ss_in)?;
             append_tcp_fw_rule(fw_rules, port);
             append_udp_fw_rule(fw_rules, port, None);
             *cfg_dirty = true;
@@ -6013,7 +6114,7 @@ async fn ensure_standard_inbound_ready(
                 } else {
                     Uuid::new_v4().simple().to_string()
                 };
-                cfg["inbounds"].as_array_mut().unwrap().push(json!({
+                push_cfg_inbound(cfg, json!({
                     "type": "shadowsocks",
                     "tag": "ss-in",
                     "listen": "127.0.0.1",
@@ -6021,7 +6122,7 @@ async fn ensure_standard_inbound_ready(
                     "method": method,
                     "password": ss_password,
                     "multiplex": { "enabled": true }
-                }));
+                }))?;
                 "ss-in".to_string()
             };
             let st_port = allocate_free_port(if creds.shadowtls_port == 0 { 8443 } else { creds.shadowtls_port }, used_ports, false);
@@ -6030,7 +6131,7 @@ async fn ensure_standard_inbound_ready(
             } else {
                 creds.shadowtls_sni.trim().to_string()
             };
-            cfg["inbounds"].as_array_mut().unwrap().push(json!({
+            push_cfg_inbound(cfg, json!({
                 "type": "shadowtls",
                 "tag": "shadowtls-in",
                 "listen": "::",
@@ -6042,7 +6143,7 @@ async fn ensure_standard_inbound_ready(
                     "server_port": 443
                 },
                 "detour": detour_tag
-            }));
+            }))?;
             append_tcp_fw_rule(fw_rules, st_port);
             *cfg_dirty = true;
             emit_log(app, &format!("В контейнере {} автоматически создан инбаунд ShadowTLS v3 (порт TCP {}).", target.id, st_port));
@@ -6050,7 +6151,7 @@ async fn ensure_standard_inbound_ready(
         "vless_ws" => {
             let port = allocate_free_port(if creds.vless_ws_port == 0 { 8080 } else { creds.vless_ws_port }, used_ports, false);
             let (cert_path, key_path) = ensure_container_tls_certs_remote(sess, target, &sni, certs_ready).await?;
-            cfg["inbounds"].as_array_mut().unwrap().push(json!({
+            push_cfg_inbound(cfg, json!({
                 "type": "vless",
                 "tag": "vless-ws-in",
                 "listen": "::",
@@ -6067,7 +6168,7 @@ async fn ensure_standard_inbound_ready(
                     "certificate_path": cert_path,
                     "key_path": key_path
                 }
-            }));
+            }))?;
             append_tcp_fw_rule(fw_rules, port);
             *cfg_dirty = true;
             emit_log(app, &format!("В контейнере {} автоматически создан инбаунд VLESS WS (порт TCP {}).", target.id, port));
@@ -6075,7 +6176,7 @@ async fn ensure_standard_inbound_ready(
         "webrtc" => {
             let port = allocate_free_port(if creds.webrtc_port == 0 { 2053 } else { creds.webrtc_port }, used_ports, false);
             let (cert_path, key_path) = ensure_container_tls_certs_remote(sess, target, &sni, certs_ready).await?;
-            cfg["inbounds"].as_array_mut().unwrap().push(json!({
+            push_cfg_inbound(cfg, json!({
                 "type": "vless",
                 "tag": "webrtc-in",
                 "listen": "::",
@@ -6092,7 +6193,7 @@ async fn ensure_standard_inbound_ready(
                     "certificate_path": cert_path,
                     "key_path": key_path
                 }
-            }));
+            }))?;
             append_tcp_fw_rule(fw_rules, port);
             *cfg_dirty = true;
             emit_log(app, &format!("В контейнере {} автоматически создан инбаунд WebRTC (порт TCP {}).", target.id, port));
@@ -6379,27 +6480,44 @@ pub async fn create_vps_device_keys(
             } else {
                 "amd64"
             };
+            let arch_suffix = format!("-linux-{}.tar.gz", sb_arch);
+            let verified_sb = tokio::task::spawn_blocking(move || {
+                fetch_github_release_asset_with_sha256("Leadaxe/sing-box-lx", |name| {
+                    name.starts_with("sing-box-") && name.ends_with(&arch_suffix)
+                })
+                .or_else(|| {
+                    fetch_github_release_asset_with_sha256("SagerNet/sing-box", |name| {
+                        name.starts_with("sing-box-") && name.ends_with(&arch_suffix)
+                    })
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((sb_url, sb_sha256)) = verified_sb else {
+                let _ = sess
+                    .disconnect(russh::Disconnect::ByApplication, "err", "en")
+                    .await;
+                return Err(
+                    "Не удалось получить проверенную SHA-256 контрольную сумму sing-box с GitHub API — установка отменена из соображений безопасности."
+                        .to_string(),
+                );
+            };
             let install_sb_cmd = format!(
                 r#"
 set -e
+rm -rf /tmp/sb-install
 mkdir -p /tmp/sb-install
-SB_TAG=$(curl -fsSL https://api.github.com/repos/Leadaxe/sing-box-lx/releases/latest | grep '"tag_name":' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
-if [ -z "$SB_TAG" ]; then SB_TAG="v1.14.4-lx.32"; fi
-SB_VER="${{SB_TAG#v}}"
-URL="https://github.com/Leadaxe/sing-box-lx/releases/download/${{SB_TAG}}/sing-box-${{SB_VER}}-linux-{arch}.tar.gz"
-if ! curl -fsSL "$URL" -o /tmp/sb-install/sb.tar.gz; then
-    SB_VER_UP=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
-    if [ -z "$SB_VER_UP" ]; then SB_VER_UP="1.14.4"; fi
-    URL="https://github.com/SagerNet/sing-box/releases/download/v${{SB_VER_UP}}/sing-box-${{SB_VER_UP}}-linux-{arch}.tar.gz"
-    curl -fsSL "$URL" -o /tmp/sb-install/sb.tar.gz
-fi
+curl -fsSL '{url}' -o /tmp/sb-install/sb.tar.gz
+echo '{sha}  /tmp/sb-install/sb.tar.gz' | sha256sum -c -
 tar -xzf /tmp/sb-install/sb.tar.gz -C /tmp/sb-install
 mv -f /tmp/sb-install/sing-box-*/sing-box /usr/local/bin/sing-box.tmp
 chmod +x /usr/local/bin/sing-box.tmp
 mv -f /usr/local/bin/sing-box.tmp /usr/local/bin/sing-box
 rm -rf /tmp/sb-install
 "#,
-                arch = sb_arch
+                url = sb_url,
+                sha = sb_sha256
             );
             let (inst_code, inst_out) = run_remote_cmd(&sess, &install_sb_cmd).await?;
             if inst_code != 0 {
@@ -6484,8 +6602,9 @@ rm -rf /tmp/sb-install
                         app,
                         "Установка серверного ядра NeuroVeil Veil / Obscure (neuroveil-veil-srv)...",
                     );
-                    let (q_code, q_out) =
-                        run_remote_cmd(&sess, build_veil_server_quick_install_cmd()).await?;
+                    let (_, q_arch_raw) = run_remote_cmd(&sess, "uname -m").await?;
+                    let q_cmd = build_veil_server_quick_install_cmd_verified(&q_arch_raw).await;
+                    let (q_code, q_out) = run_remote_cmd(&sess, &q_cmd).await?;
                     let mut ready = q_code == 0 && q_out.contains("VEIL_SRV_READY");
                     let mut last_out = q_out;
                     if !ready {
@@ -12548,7 +12667,21 @@ fn live_ssh_pool() -> &'static tokio::sync::Mutex<Option<LiveSshSessionState>> {
     POOL.get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
+static LIVE_SSH_STOP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn push_cfg_inbound(cfg: &mut serde_json::Value, inbound: serde_json::Value) -> Result<(), String> {
+    if !cfg["inbounds"].is_array() {
+        cfg["inbounds"] = json!([]);
+    }
+    cfg["inbounds"]
+        .as_array_mut()
+        .ok_or_else(|| "Некорректная структура config.json (ожидался массив inbounds)".to_string())?
+        .push(inbound);
+    Ok(())
+}
+
 pub async fn stop_vps_live_traffic() {
+    LIVE_SSH_STOP_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let prev = {
         let mut guard = live_ssh_pool().lock().await;
         guard.take()
@@ -12602,14 +12735,19 @@ pub async fn poll_vps_live_traffic(
     });
 
     let key = live_creds_key(creds);
-    let mut guard = live_ssh_pool().lock().await;
+    let stop_gen_before = LIVE_SSH_STOP_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    // Detach session under a brief lock so stop_vps_live_traffic() never blocks behind a 25s SSH dial/poll
+    let mut live_session = {
+        let mut guard = live_ssh_pool().lock().await;
+        guard.take()
+    };
 
-    let creds_changed = guard
+    let creds_changed = live_session
         .as_ref()
         .map(|s| s.creds_key != key)
         .unwrap_or(false);
     if creds_changed {
-        if let Some(old) = guard.take() {
+        if let Some(old) = live_session.take() {
             let _ = old
                 .session
                 .disconnect(russh::Disconnect::ByApplication, "creds changed", "en")
@@ -12617,9 +12755,9 @@ pub async fn poll_vps_live_traffic(
         }
     }
 
-    if guard.is_none() {
+    if live_session.is_none() {
         let sess = connect_ssh(app, creds).await?;
-        *guard = Some(LiveSshSessionState {
+        live_session = Some(LiveSshSessionState {
             creds_key: key.clone(),
             session: sess,
             prev_snapshot: None,
@@ -12678,7 +12816,9 @@ pub async fn poll_vps_live_traffic(
     let (raw, prev_snapshot_opt) = {
         let mut attempt = 0u8;
         loop {
-            let state = guard.as_mut().unwrap();
+            let state = live_session
+                .as_mut()
+                .ok_or_else(|| "SSH-сессия Live-мониторинга не инициализирована".to_string())?;
             let rescan_docker = state.docker_wg_containers.is_none() || state.docker_scan_ticks >= 10;
             let probe_cmd = build_probe_cmd(&state.docker_wg_containers, rescan_docker);
             match run_remote_cmd(&state.session, &probe_cmd).await {
@@ -12695,14 +12835,14 @@ pub async fn poll_vps_live_traffic(
                 }
                 Err(e) if attempt == 0 => {
                     attempt += 1;
-                    if let Some(old) = guard.take() {
+                    if let Some(old) = live_session.take() {
                         let _ = old
                             .session
                             .disconnect(russh::Disconnect::ByApplication, "reconnect", "en")
                             .await;
                     }
                     let sess = connect_ssh(app, creds).await.map_err(|_| e)?;
-                    *guard = Some(LiveSshSessionState {
+                    live_session = Some(LiveSshSessionState {
                         creds_key: key.clone(),
                         session: sess,
                         prev_snapshot: None,
@@ -12711,7 +12851,12 @@ pub async fn poll_vps_live_traffic(
                     });
                 }
                 Err(e) => {
-                    let _ = guard.take();
+                    if let Some(old) = live_session.take() {
+                        let _ = old
+                            .session
+                            .disconnect(russh::Disconnect::ByApplication, "error", "en")
+                            .await;
+                    }
                     return Err(e);
                 }
             }
@@ -12760,7 +12905,7 @@ pub async fn poll_vps_live_traffic(
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect();
-            if let Some(state) = guard.as_mut() {
+            if let Some(state) = live_session.as_mut() {
                 state.docker_wg_containers = Some(parsed_cnames);
             }
         }
@@ -13096,7 +13241,7 @@ pub async fn poll_vps_live_traffic(
         });
     }
 
-    if let Some(state) = guard.as_mut() {
+    if let Some(mut state) = live_session {
         state.prev_snapshot = Some(LiveTrafficSnapshot {
             ts_ms,
             ipt_in,
@@ -13105,6 +13250,23 @@ pub async fn poll_vps_live_traffic(
             wg_port_ip: wg_port_ip_2,
             wg_ip: wg_ip_2,
         });
+        if LIVE_SSH_STOP_GEN.load(std::sync::atomic::Ordering::SeqCst) == stop_gen_before {
+            let mut guard = live_ssh_pool().lock().await;
+            if guard.is_none() {
+                *guard = Some(state);
+            } else {
+                drop(guard);
+                let _ = state
+                    .session
+                    .disconnect(russh::Disconnect::ByApplication, "replaced", "en")
+                    .await;
+            }
+        } else {
+            let _ = state
+                .session
+                .disconnect(russh::Disconnect::ByApplication, "stopped", "en")
+                .await;
+        }
     }
 
     Ok(stats)

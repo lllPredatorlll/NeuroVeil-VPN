@@ -266,6 +266,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
     let mut ui_safe_state = restored_state;
     ui_safe_state.premium = ui_safe_state.premium.redacted_for_ui();
+    ui_safe_state.saved_vps = ui_safe_state.saved_vps.as_ref().map(|v| v.redacted_for_ui());
     Ok(Some(serde_json::json!({
         "path": path_str,
         "state": ui_safe_state,

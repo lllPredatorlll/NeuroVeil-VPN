@@ -491,7 +491,11 @@ export const VpsAdminPopup: React.FC<VpsAdminPopupProps> = React.memo(({
                           </div>
                           <textarea
                             rows={3}
-                            placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"}
+                            placeholder={
+                              vpsCreds.has_saved_ssh_key
+                                ? "🔒 Сохранённый SSH-ключ защищён Windows DPAPI (вставьте новый ключ только если хотите заменить)"
+                                : "-----BEGIN OPENSSH PRIVATE KEY-----\n...\n-----END OPENSSH PRIVATE KEY-----"
+                            }
                             value={vpsCreds.ssh_private_key || ""}
                             onChange={(e) =>
                               setVpsCreds({ ...vpsCreds, ssh_private_key: e.target.value })

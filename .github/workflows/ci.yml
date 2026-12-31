@@ -36,9 +36,10 @@ jobs:
           PKG_VER=$(node -p "require('./package.json').version")
           TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
           CARGO_VER=$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.toml','utf8'); const m=s.match(/^version\s*=\s*\"([^\"]+)\"/m); if(!m) process.exit(1); console.log(m[1]);")
-          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER"
-          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
-            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), and Cargo.toml ($CARGO_VER)"
+          LOCK_VER=$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.lock','utf8'); const m=s.match(/name = \"neuroveil-vpn-v2\"\r?\nversion = \"([^\"]+)\"/); if(!m) process.exit(1); console.log(m[1]);")
+          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER Cargo.lock=$LOCK_VER"
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ] || [ "$PKG_VER" != "$LOCK_VER" ]; then
+            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), Cargo.toml ($CARGO_VER), and Cargo.lock ($LOCK_VER)"
             exit 1
           fi
 
@@ -59,7 +60,7 @@ jobs:
           done
 
       - name: Run veil-proto unit & end-to-end tests
-        run: cargo test --manifest-path src-tauri/veil-proto/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/veil-proto/Cargo.toml
 
   windows-rust-check:
     name: Windows Rust Check & WinpkFilter Layout Tests
@@ -88,7 +89,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+          cargo check --locked --manifest-path src-tauri/Cargo.toml --all-targets
 
       - name: WinpkFilter x64 IOCTL & struct layout tests
         shell: pwsh

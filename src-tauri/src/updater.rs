@@ -489,11 +489,11 @@ pub(crate) fn parse_release_json(rel: &serde_json::Value, current_version: &str)
         }
     }
 
-    // If no release asset attached on Windows, fallback to raw NeuroVeil.exe in main branch
-    if download_url.is_none() && !cfg!(target_os = "android") {
+    // If no release asset attached on Windows, point to official release download path (matches validator & SHA-256 check)
+    if download_url.is_none() && !cfg!(target_os = "android") && !latest_version.is_empty() {
         download_url = Some(format!(
-            "https://github.com/{}/raw/main/NeuroVeil.exe",
-            GITHUB_REPO_OWNER_NAME
+            "{}/releases/download/v{}/NeuroVeil.exe",
+            GITHUB_REPO_URL, latest_version
         ));
         asset_name = Some("NeuroVeil.exe".to_string());
     }
@@ -602,8 +602,8 @@ pub(crate) async fn check_app_update() -> Result<AppUpdateInfo, String> {
                                 ))
                             } else {
                                 Some(format!(
-                                    "https://github.com/{}/raw/{}/NeuroVeil.exe",
-                                    GITHUB_REPO_OWNER_NAME, branch
+                                    "{}/releases/download/v{}/NeuroVeil.exe",
+                                    GITHUB_REPO_URL, latest_version
                                 ))
                             },
                             asset_name: Some(if cfg!(target_os = "android") {
@@ -780,6 +780,14 @@ pub(crate) fn validate_official_update_url(raw: &str) -> Result<String, String> 
     if parsed.scheme() != "https" {
         return Err("Загрузка обновлений разрешена только по HTTPS.".to_string());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL загрузки обновления не должен содержать учётные данные.".to_string());
+    }
+    if let Some(port) = parsed.port() {
+        if port != 443 {
+            return Err("Загрузка обновлений допускается только по стандартному порту 443.".to_string());
+        }
+    }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     let path_lower = parsed.path().to_ascii_lowercase();
     // Strictly scope downloads to the official NeuroVeil-VPN GitHub repository releases
@@ -792,7 +800,7 @@ pub(crate) fn validate_official_update_url(raw: &str) -> Result<String, String> 
             parsed.path()
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(parsed.as_str().to_string())
 }
 
 pub(crate) fn fetch_official_asset_sha256(download_url: &str, asset_name: &str) -> Option<String> {
@@ -1026,9 +1034,29 @@ pub(crate) async fn download_and_install_update(
             .unwrap_or_else(|| "NeuroVeil_Update.exe".to_string())
             .to_lowercase();
 
-        // Stage updates inside protected app data directory instead of shared user-writable %TEMP%
-        let temp_dir = get_app_data_dir().join("updates");
-        let _ = fs::create_dir_all(&temp_dir);
+        // Stage updates inside protected app data directory, falling back to user-private
+        // %LOCALAPPDATA%\NeuroVeil\updates when installed in read-only Program Files without elevation.
+        let temp_dir = {
+            let primary = get_app_data_dir().join("updates");
+            let primary_ok = fs::create_dir_all(&primary).is_ok()
+                && {
+                    let probe = primary.join(format!(".write_probe_{}", Uuid::new_v4()));
+                    let ok = fs::write(&probe, b"").is_ok();
+                    let _ = fs::remove_file(&probe);
+                    ok
+                };
+            if primary_ok {
+                primary
+            } else if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+                let fallback = std::path::PathBuf::from(local_app_data)
+                    .join("NeuroVeil")
+                    .join("updates");
+                let _ = fs::create_dir_all(&fallback);
+                fallback
+            } else {
+                primary
+            }
+        };
         let temp_download_path = temp_dir.join(format!("neuroveil_update_{}.tmp", Uuid::new_v4()));
         let url_clone = validated_url.clone();
         let dl_path_clone = temp_download_path.clone();
@@ -1080,7 +1108,7 @@ pub(crate) async fn download_and_install_update(
             return Err("Скачанный файл обновления поврежден или не является исполняемым файлом Windows.".to_string());
         }
 
-        if let Some(expected_hex) = expected_sha256 {
+        let verified_sha256 = if let Some(expected_hex) = expected_sha256 {
             let actual_hex = compute_file_sha256_hex(&temp_download_path).map_err(|e| {
                 let _ = fs::remove_file(&temp_download_path);
                 e
@@ -1092,13 +1120,14 @@ pub(crate) async fn download_and_install_update(
                     expected_hex, actual_hex
                 ));
             }
+            expected_hex
         } else {
             let _ = fs::remove_file(&temp_download_path);
             return Err(
                 "Не удалось получить контрольную сумму SHA-256 релиза с GitHub API — установка отменена из соображений безопасности."
                     .to_string(),
             );
-        }
+        };
 
         emit_update_progress(&app, "installing", final_total, final_total, 0);
 
@@ -1162,7 +1191,9 @@ pub(crate) async fn download_and_install_update(
         if let Err(ref e) = rename_res {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 // Installed in a protected directory (e.g., C:\Program Files) without elevation:
-                // stop VPN, launch an elevated one-shot helper script to replace the exe and restart.
+                // stop VPN, then pass an inline Base64 -EncodedCommand (no .ps1 file on disk) that
+                // re-verifies the exact expected SHA-256 inside the elevated process right before copying
+                // to current_exe, closing both .ps1 and .tmp TOCTOU windows.
                 if let Ok(mut rt) = state.lock() {
                     stop_singbox_internal(&mut rt);
                     save_persistent_state(&rt.persistent);
@@ -1174,25 +1205,27 @@ pub(crate) async fn download_and_install_update(
                 let pid = std::process::id();
                 let src_escaped = temp_download_path.to_string_lossy().replace('\'', "''");
                 let dst_escaped = current_exe.to_string_lossy().replace('\'', "''");
-                let ps1_path = temp_dir.join(format!("neuroveil_uac_update_{}.ps1", Uuid::new_v4()));
-                let ps1_body = format!(
-                    "$ErrorActionPreference='Stop'\r\n\
-                     try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}\r\n\
-                     Start-Sleep -Milliseconds 400\r\n\
-                     Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force\r\n\
-                     Remove-Item -LiteralPath '{src}' -Force -ErrorAction SilentlyContinue\r\n\
-                     Start-Process -FilePath '{dst}'\r\n\
-                     Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n",
+                let elevated_script = format!(
+                    "$ErrorActionPreference='Stop'; \
+                     try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                     Start-Sleep -Milliseconds 400; \
+                     $actual = (Get-FileHash -LiteralPath '{src}' -Algorithm SHA256).Hash.ToLowerInvariant(); \
+                     if ($actual -ne '{sha}') {{ Remove-Item -LiteralPath '{src}' -Force -ErrorAction SilentlyContinue; throw 'SHA-256 verification failed in elevated updater' }}; \
+                     Copy-Item -LiteralPath '{src}' -Destination '{dst}' -Force; \
+                     Remove-Item -LiteralPath '{src}' -Force -ErrorAction SilentlyContinue; \
+                     Start-Process -FilePath '{dst}'",
                     pid = pid,
                     src = src_escaped,
-                    dst = dst_escaped
+                    dst = dst_escaped,
+                    sha = verified_sha256
                 );
-                fs::write(&ps1_path, ps1_body).map_err(|we| {
-                    let _ = fs::remove_file(&temp_download_path);
-                    format!("Не удалось создать скрипт обновления с правами администратора: {}", we)
-                })?;
+                let utf16le: Vec<u8> = elevated_script
+                    .encode_utf16()
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                use base64::Engine;
+                let encoded_cmd = base64::engine::general_purpose::STANDARD.encode(&utf16le);
 
-                let ps1_escaped = ps1_path.to_string_lossy().replace('\'', "''");
                 let mut elev = Command::new("powershell.exe");
                 elev.args([
                     "-NoProfile",
@@ -1200,19 +1233,17 @@ pub(crate) async fn download_and_install_update(
                     "Hidden",
                     "-Command",
                     &format!(
-                        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', '{}')",
-                        ps1_escaped
+                        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', '{}')",
+                        encoded_cmd
                     ),
                 ]);
                 #[cfg(target_os = "windows")]
                 elev.creation_flags(CREATE_NO_WINDOW);
                 let status = elev.status().map_err(|se| {
-                    let _ = fs::remove_file(&ps1_path);
                     let _ = fs::remove_file(&temp_download_path);
                     format!("Не удалось запросить права администратора для обновления: {}", se)
                 })?;
                 if !status.success() {
-                    let _ = fs::remove_file(&ps1_path);
                     let _ = fs::remove_file(&temp_download_path);
                     return Err("Обновление отменено: требуются права администратора для записи в Program Files.".to_string());
                 }

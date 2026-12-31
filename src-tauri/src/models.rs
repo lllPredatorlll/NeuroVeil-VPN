@@ -1129,6 +1129,8 @@ pub struct VpsCredentials {
     #[serde(default)]
     pub ssh_private_key: String,
     #[serde(default)]
+    pub has_saved_ssh_key: bool,
+    #[serde(default)]
     pub ssh_key_passphrase: String,
     #[serde(default)]
     pub setup_ssh_key_on_deploy: bool,
@@ -1138,6 +1140,19 @@ pub struct VpsCredentials {
     pub disable_qemu_agent: bool,
     #[serde(default)]
     pub ssh_proxy: String, // Optional local SOCKS5/HTTP proxy e.g. "127.0.0.1:10808"
+}
+
+impl VpsCredentials {
+    /// Return a UI-safe copy with SSH private keys and passwords stripped so they are
+    /// never hydrated into WebView/React memory across windows.
+    pub fn redacted_for_ui(&self) -> Self {
+        let mut out = self.clone();
+        out.has_saved_ssh_key = !self.ssh_private_key.trim().is_empty() || self.has_saved_ssh_key;
+        out.ssh_private_key = String::new();
+        out.password = String::new();
+        out.ssh_key_passphrase = String::new();
+        out
+    }
 }
 
 fn default_ssh_auth_mode() -> String {
@@ -1196,6 +1211,8 @@ pub struct VpnStatus {
     pub singbox_version: String,
     pub singbox_path: String,
     pub logs: Vec<String>,
+    #[serde(default)]
+    pub log_seq: u64,
     #[serde(default)]
     pub active_port: Option<u16>,
     #[serde(default)]

@@ -190,6 +190,18 @@ impl VeilHybridTransport {
         .map_err(|e| format!("QUIC client endpoint init error: {}", e))?;
         endpoint.set_default_client_config(self.build_quinn_client_config(enable_sni)?);
 
+        // Close endpoint immediately if dial fails or is dropped by Happy-Eyeballs race.
+        struct EndpointCloseGuard(Option<Endpoint>);
+        impl Drop for EndpointCloseGuard {
+            fn drop(&mut self) {
+                if let Some(ep) = self.0.take() {
+                    ep.close(0u32.into(), b"aborted");
+                }
+            }
+        }
+        let mut ep_guard = EndpointCloseGuard(Some(endpoint));
+        let ep_ref = ep_guard.0.as_ref().unwrap();
+
         let sni_host = if !enable_sni {
             "localhost"
         } else if !self.sni.trim().is_empty() {
@@ -200,7 +212,7 @@ impl VeilHybridTransport {
             "localhost"
         };
 
-        let connecting = endpoint
+        let connecting = ep_ref
             .connect(remote, sni_host)
             .map_err(|e| format!("QUIC connect init error: {}", e))?;
 
@@ -326,6 +338,7 @@ impl VeilHybridTransport {
             ),
         );
 
+        let endpoint = ep_guard.0.take().unwrap();
         Ok(Arc::new(ActiveQuicSession {
             conn,
             endpoint,
@@ -847,35 +860,43 @@ impl VeilTransport for VeilHybridTransport {
                 return self.h2_fallback.open_tcp_stream(target).await;
             }
 
-            // Happy Eyeballs staggered race (RFC 8305): give QUIC a 300ms head start,
-            // then race Stealth TLS/H2 in parallel so blocked UDP switches over instantly!
+            // Happy Eyeballs staggered race (RFC 8305): give QUIC session establishment a 300ms head start,
+            // then race Stealth TLS/H2 in parallel. Only `get_quic_session()` is raced (not target dial)
+            // so we never issue duplicate TCP connects to non-idempotent remote endpoints.
             if self.auto_fallback {
-                let quic_target = target.clone();
-                let quic_fut = async {
-                    let sess = self
-                        .get_quic_session()
-                        .await
-                        .map_err(QuicStreamOpenError::Transport)?;
-                    self.open_quic_tcp_stream(&sess, &quic_target).await
-                };
-                tokio::pin!(quic_fut);
+                let quic_sess_fut = self.get_quic_session();
+                tokio::pin!(quic_sess_fut);
 
                 let head_start = Duration::from_millis(300).min(self.quic_timeout / 2);
-                match tokio::time::timeout(head_start, &mut quic_fut).await {
-                    Ok(Ok(stream)) => return Ok(stream),
-                    Ok(Err(QuicStreamOpenError::TargetRejected(e))) => return Err(e),
-                    Ok(Err(QuicStreamOpenError::Transport(_))) => {
+                match tokio::time::timeout(head_start, &mut quic_sess_fut).await {
+                    Ok(Ok(sess)) => match self.open_quic_tcp_stream(&sess, &target).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(QuicStreamOpenError::TargetRejected(e)) => return Err(e),
+                        Err(QuicStreamOpenError::Transport(e)) => {
+                            self.invalidate_quic_session(&sess).await;
+                            self.record_fallback_switch(&e);
+                            return self.h2_fallback.open_tcp_stream(target).await;
+                        }
+                    },
+                    Ok(Err(_)) => {
                         return self.h2_fallback.open_tcp_stream(target).await;
                     }
                     Err(_) => {
-                        // QUIC hasn't connected within 300ms -> launch Stealth H2 in parallel!
-                        let h2_fut = self.h2_fallback.open_tcp_stream(target);
+                        // QUIC session hasn't connected within 300ms -> launch Stealth H2 in parallel!
+                        let h2_fut = self.h2_fallback.open_tcp_stream(target.clone());
                         tokio::pin!(h2_fut);
                         return tokio::select! {
-                            q_res = &mut quic_fut => match q_res {
-                                Ok(s) => Ok(s),
-                                Err(QuicStreamOpenError::TargetRejected(e)) => Err(e),
-                                Err(QuicStreamOpenError::Transport(_)) => h2_fut.await,
+                            q_res = &mut quic_sess_fut => match q_res {
+                                Ok(sess) => match self.open_quic_tcp_stream(&sess, &target).await {
+                                    Ok(s) => Ok(s),
+                                    Err(QuicStreamOpenError::TargetRejected(e)) => Err(e),
+                                    Err(QuicStreamOpenError::Transport(e)) => {
+                                        self.invalidate_quic_session(&sess).await;
+                                        self.record_fallback_switch(&e);
+                                        h2_fut.await
+                                    }
+                                },
+                                Err(_) => h2_fut.await,
                             },
                             h_res = &mut h2_fut => match h_res {
                                 Ok(s) => {
@@ -884,10 +905,13 @@ impl VeilTransport for VeilHybridTransport {
                                     }
                                     Ok(s)
                                 }
-                                Err(h_err) => match quic_fut.await {
-                                    Ok(s) => Ok(s),
-                                    Err(QuicStreamOpenError::TargetRejected(e)) => Err(e),
-                                    Err(QuicStreamOpenError::Transport(_)) => Err(h_err),
+                                Err(h_err) => match quic_sess_fut.await {
+                                    Ok(sess) => match self.open_quic_tcp_stream(&sess, &target).await {
+                                        Ok(s) => Ok(s),
+                                        Err(QuicStreamOpenError::TargetRejected(e)) => Err(e),
+                                        Err(QuicStreamOpenError::Transport(_)) => Err(h_err),
+                                    },
+                                    Err(_) => Err(h_err),
                                 },
                             },
                         };

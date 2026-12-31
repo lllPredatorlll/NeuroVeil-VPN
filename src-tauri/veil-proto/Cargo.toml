@@ -25,3 +25,9 @@ h2 = "0.4"
 http = "1"
 bytes = "1"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

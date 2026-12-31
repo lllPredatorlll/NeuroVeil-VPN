@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,6 +26,99 @@ const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 const NAT_PORT_START: u16 = 49152;
 const NAT_PORT_END: u16 = 65000;
+const MAX_IPV4_FRAG_ENTRIES: usize = 64;
+const MAX_IPV4_REASSEMBLED_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragDecision {
+    Pending,
+    Proxy,
+    Direct,
+}
+
+struct Ipv4FragEntry {
+    created_at: Instant,
+    decision: FragDecision,
+    ad_handle: usize,
+    gw_mac: [u8; 6],
+    app_mac: [u8; 6],
+    total_len: Option<usize>,
+    chunks: Vec<(usize, Vec<u8>)>,
+    total_buffered: usize,
+}
+
+/// Bounded outbound IPv4 fragment reassembler (64 entries, 16 KiB max per datagram, 5s TTL)
+/// preventing fragmented UDP from proxied apps from leaking directly to the adapter or
+/// corrupting L4 header parsing on non-first fragments.
+struct Ipv4FragReassembler {
+    entries: HashMap<(Ipv4Addr, Ipv4Addr, u8, u16), Ipv4FragEntry>,
+    last_gc: Instant,
+}
+
+impl Ipv4FragReassembler {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            last_gc: Instant::now(),
+        }
+    }
+
+    fn gc(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_gc) < Duration::from_secs(2)
+            && self.entries.len() < MAX_IPV4_FRAG_ENTRIES
+        {
+            return;
+        }
+        self.last_gc = now;
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.created_at) < Duration::from_secs(5));
+        while self.entries.len() >= MAX_IPV4_FRAG_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.created_at)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_assemble(entry: &Ipv4FragEntry) -> Option<Vec<u8>> {
+        let total = entry.total_len?;
+        if total < 8 || total > MAX_IPV4_REASSEMBLED_BYTES {
+            return None;
+        }
+        let mut ranges: Vec<(usize, usize)> = entry
+            .chunks
+            .iter()
+            .map(|(off, data)| (*off, off.saturating_add(data.len())))
+            .collect();
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let mut covered = 0usize;
+        for (start, end) in ranges {
+            if start > covered {
+                return None;
+            }
+            if end > covered {
+                covered = end;
+            }
+        }
+        if covered < total {
+            return None;
+        }
+        let mut out = vec![0u8; total];
+        for (off, data) in &entry.chunks {
+            if *off < total {
+                let copy_len = data.len().min(total - *off);
+                out[*off..*off + copy_len].copy_from_slice(&data[..copy_len]);
+            }
+        }
+        Some(out)
+    }
+}
 
 /// RFC 1071 Internet checksum over a byte slice.
 pub fn internet_checksum(data: &[u8]) -> u16 {
@@ -1140,8 +1233,10 @@ pub fn start_native_engine(
             let udp_task = rt.spawn(async move {
                 struct UdpSession {
                     tx: mpsc::Sender<(Ipv4Addr, u16, Vec<u8>)>,
-                    last_seen: Instant,
+                    last_activity_ms: Arc<AtomicU64>,
                 }
+                let udp_epoch = Instant::now();
+                let now_ms = || udp_epoch.elapsed().as_millis() as u64;
                 let mut sessions: HashMap<(Ipv4Addr, u16), UdpSession> = HashMap::new();
                 let mut last_gc = Instant::now();
 
@@ -1149,13 +1244,16 @@ pub fn start_native_engine(
                     tokio::select! {
                         maybe_msg = udp_rx.recv() => {
                             let Some(msg) = maybe_msg else { break; };
+                            let cur_ms = now_ms();
                             if last_gc.elapsed() > Duration::from_secs(30) {
                                 last_gc = Instant::now();
-                                sessions.retain(|_, s| s.last_seen.elapsed() < Duration::from_secs(120));
+                                sessions.retain(|_, s| {
+                                    cur_ms.saturating_sub(s.last_activity_ms.load(Ordering::Relaxed)) < 120_000
+                                });
                             }
                             let key = (msg.app_ip, msg.app_port);
                             let pending = if let Some(sess) = sessions.get_mut(&key) {
-                                sess.last_seen = Instant::now();
+                                sess.last_activity_ms.store(cur_ms, Ordering::Relaxed);
                                 match sess.tx.try_send((msg.dst_ip, msg.dst_port, msg.payload)) {
                                     Ok(()) => continue,
                                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -1174,11 +1272,13 @@ pub fn start_native_engine(
 
                             const MAX_UDP_SESSIONS: usize = 512;
                             if sessions.len() >= MAX_UDP_SESSIONS {
-                                sessions.retain(|_, s| s.last_seen.elapsed() < Duration::from_secs(60));
+                                sessions.retain(|_, s| {
+                                    cur_ms.saturating_sub(s.last_activity_ms.load(Ordering::Relaxed)) < 60_000
+                                });
                                 if sessions.len() >= MAX_UDP_SESSIONS {
                                     if let Some(oldest_key) = sessions
                                         .iter()
-                                        .min_by_key(|(_, s)| s.last_seen)
+                                        .min_by_key(|(_, s)| s.last_activity_ms.load(Ordering::Relaxed))
                                         .map(|(k, _)| *k)
                                     {
                                         sessions.remove(&oldest_key);
@@ -1188,6 +1288,8 @@ pub fn start_native_engine(
 
                             let (s_tx, mut s_rx) = mpsc::channel::<(Ipv4Addr, u16, Vec<u8>)>(512);
                             let _ = s_tx.try_send(pending);
+                            let last_activity_shared = Arc::new(AtomicU64::new(cur_ms));
+                            let last_activity_task = last_activity_shared.clone();
                             let ad_handle = msg.adapter_handle;
                             let app_mac = msg.app_mac;
                             let gw_mac = msg.gw_mac;
@@ -1272,6 +1374,7 @@ pub fn start_native_engine(
                                         out = s_rx.recv() => {
                                             let Some((dst_ip, dst_port, payload)) = out else { break; };
                                             last_activity = Instant::now();
+                                            last_activity_task.store(udp_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                                             send_buf.clear();
                                             send_buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
                                             send_buf.extend_from_slice(&dst_ip.octets());
@@ -1282,6 +1385,7 @@ pub fn start_native_engine(
                                         inc = udp_sock.recv(&mut recv_buf) => {
                                             let Ok(n) = inc else { break; };
                                             last_activity = Instant::now();
+                                            last_activity_task.store(udp_epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                                             if n < 10 || recv_buf[2] != 0x00 || recv_buf[3] != 0x01 {
                                                 continue;
                                             }
@@ -1337,7 +1441,7 @@ pub fn start_native_engine(
                                 key,
                                 UdpSession {
                                     tx: s_tx,
-                                    last_seen: Instant::now(),
+                                    last_activity_ms: last_activity_shared,
                                 },
                             );
                         }
@@ -1362,6 +1466,11 @@ pub fn start_native_engine(
                 .iter()
                 .map(|&(_, ev)| ev)
                 .collect();
+            // Per-port one-shot miss cooldown so brand-new UDP sockets wait once (<=6ms) to avoid
+            // initial-packet VPN bypass and sing-box routing loops, while repeated misses never stall.
+            let mut udp4_miss_cooldown: HashMap<(Ipv4Addr, u16), Instant> = HashMap::new();
+            let mut udp6_miss_cooldown: HashMap<(Ipv6Addr, u16), Instant> = HashMap::new();
+            let mut frag_reassembler = Ipv4FragReassembler::new();
 
             while !stop_for_thread.load(Ordering::Relaxed) {
                 let _signaled = NdisDriver::wait_events(&raw_events, 25);
@@ -1405,26 +1514,46 @@ pub fn start_native_engine(
                                             buf.ibuffer[l4_off + 2],
                                             buf.ibuffer[l4_off + 3],
                                         ]);
-                                        let verdict = if l4_proto == IP_PROTO_TCP {
+                                        let verdict_opt = if l4_proto == IP_PROTO_TCP {
                                             let is_v6_syn = pkt_len >= l4_off + 14
                                                 && (buf.ibuffer[l4_off + 13] & 0x02) != 0
                                                 && (buf.ibuffer[l4_off + 13] & 0x10) == 0;
                                             proc_mapper.classify_tcp6(src_v6, src_port, is_v6_syn)
                                         } else {
-                                            proc_mapper.classify_udp6(
+                                            let now = Instant::now();
+                                            let recently_missed = udp6_miss_cooldown
+                                                .get(&(src_v6, src_port))
+                                                .map(|t| now.saturating_duration_since(*t) < Duration::from_millis(500))
+                                                .unwrap_or(false);
+                                            let res = proc_mapper.classify_udp6(
                                                 src_v6,
                                                 src_port,
-                                                dst_port == 53,
-                                            )
-                                        };
-                                        if !verdict.is_direct {
-                                            let match_proc = verdict.is_proxy;
-                                            let match_all_v6 =
-                                                proxy_all && !match_proc && !verdict.is_vpn_core;
-                                            if match_proc || match_all_v6 {
-                                                // Drop IPv6 leak packet silently
-                                                continue;
+                                                dst_port == 53 || !recently_missed,
+                                            );
+                                            if res.is_none() {
+                                                if udp6_miss_cooldown.len() >= 256 {
+                                                    udp6_miss_cooldown.retain(|_, t| {
+                                                        now.saturating_duration_since(*t) < Duration::from_millis(500)
+                                                    });
+                                                }
+                                                udp6_miss_cooldown.insert((src_v6, src_port), now);
                                             }
+                                            res
+                                        };
+                                        if let Some(verdict) = verdict_opt {
+                                            if !verdict.is_direct {
+                                                let match_proc = verdict.is_proxy;
+                                                let match_all_v6 =
+                                                    proxy_all && !match_proc && !verdict.is_vpn_core;
+                                                if match_proc || match_all_v6 {
+                                                    // Drop IPv6 leak packet silently
+                                                    continue;
+                                                }
+                                            }
+                                        } else if proxy_all {
+                                            // Unclassified IPv6 packet in proxy_all mode: drop rather than leaking
+                                            // (sing-box.exe is already matched above via the one-shot miss wait).
+                                            continue;
                                         }
                                     }
                                 }
@@ -1440,10 +1569,23 @@ pub fn start_native_engine(
                         let ip_start = ETH_HEADER_LEN;
                         let version = buf.ibuffer[ip_start] >> 4;
                         let ihl = ((buf.ibuffer[ip_start] & 0x0F) as usize) * 4;
-                        if version != 4 || ihl < 20 || pkt_len < ip_start + ihl + 8 {
+                        if version != 4 || ihl < 20 || pkt_len < ip_start + ihl {
                             driver.send_to_adapter(ad_handle, &mut buf);
                             continue;
                         }
+
+                        let ip_total_len = u16::from_be_bytes([
+                            buf.ibuffer[ip_start + 2],
+                            buf.ibuffer[ip_start + 3],
+                        ]) as usize;
+                        let effective_ip_end = (ip_start + ip_total_len).min(pkt_len);
+                        let frag_field = u16::from_be_bytes([
+                            buf.ibuffer[ip_start + 6],
+                            buf.ibuffer[ip_start + 7],
+                        ]);
+                        let more_fragments = (frag_field & 0x2000) != 0;
+                        let frag_offset_bytes = ((frag_field & 0x1FFF) as usize) * 8;
+                        let is_fragmented = more_fragments || frag_offset_bytes != 0;
 
                         let proto = buf.ibuffer[ip_start + 9];
                         let src_ip = Ipv4Addr::new(
@@ -1460,8 +1602,14 @@ pub fn start_native_engine(
                         );
 
                         let l4 = ip_start + ihl;
+                        if !is_fragmented && pkt_len < l4 + 8 {
+                            driver.send_to_adapter(ad_handle, &mut buf);
+                            continue;
+                        }
+
                         let is_udp_dns = proto == IP_PROTO_UDP
-                            && pkt_len >= l4 + 8
+                            && frag_offset_bytes == 0
+                            && effective_ip_end >= l4 + 8
                             && u16::from_be_bytes([buf.ibuffer[l4 + 2], buf.ibuffer[l4 + 3]]) == 53;
 
                         // Exempt LAN router DNS (UDP/53 to RFC1918) from `bypass_lan` so proxied apps
@@ -1470,6 +1618,191 @@ pub fn start_native_engine(
                             || exclude_server_ip_set.contains(&dst_ip)
                         {
                             driver.send_to_adapter(ad_handle, &mut buf);
+                            continue;
+                        }
+
+                        // Handle fragmented IPv4 packets safely without corrupting L4 header parsing
+                        // or leaking fragmented UDP datagrams from proxied apps directly to the ISP.
+                        if is_fragmented {
+                            if proto != IP_PROTO_UDP || effective_ip_end <= l4 {
+                                // Never parse non-first TCP/other fragments as L4 headers.
+                                if proxy_all && frag_offset_bytes > 0 {
+                                    continue;
+                                }
+                                driver.send_to_adapter(ad_handle, &mut buf);
+                                continue;
+                            }
+                            let ip_id = u16::from_be_bytes([
+                                buf.ibuffer[ip_start + 4],
+                                buf.ibuffer[ip_start + 5],
+                            ]);
+                            let frag_payload = &buf.ibuffer[l4..effective_ip_end];
+                            let now = Instant::now();
+                            frag_reassembler.gc(now);
+                            let frag_key = (src_ip, dst_ip, proto, ip_id);
+
+                            let mut computed_decision = None;
+                            if frag_offset_bytes == 0 && frag_payload.len() >= 8 {
+                                let src_port = u16::from_be_bytes([frag_payload[0], frag_payload[1]]);
+                                let dst_port = u16::from_be_bytes([frag_payload[2], frag_payload[3]]);
+                                if (tcp_only && dst_port != 53)
+                                    || matches!(src_port, 67 | 68)
+                                    || matches!(dst_port, 67 | 68)
+                                {
+                                    computed_decision = Some(FragDecision::Direct);
+                                } else {
+                                    let recently_missed = udp4_miss_cooldown
+                                        .get(&(src_ip, src_port))
+                                        .map(|t| now.saturating_duration_since(*t) < Duration::from_millis(500))
+                                        .unwrap_or(false);
+                                    let verdict_opt = proc_mapper.classify_udp4(
+                                        src_ip,
+                                        src_port,
+                                        dst_port == 53 || !recently_missed,
+                                    );
+                                    if verdict_opt.is_none() {
+                                        udp4_miss_cooldown.insert((src_ip, src_port), now);
+                                    }
+                                    if let Some(verdict) = verdict_opt {
+                                        let udp_body = &frag_payload[8..];
+                                        let match_direct_proc = verdict.is_direct;
+                                        let match_direct_dns = !match_direct_proc
+                                            && dst_port == 53
+                                            && direct_targets_for_thread.has_domains()
+                                            && parse_dns_qname(udp_body)
+                                                .map(|q| {
+                                                    domain_matches_list(
+                                                        &q,
+                                                        &direct_targets_for_thread.domain_suffixes,
+                                                    )
+                                                })
+                                                .unwrap_or(false);
+                                        let match_direct_target = !match_direct_proc
+                                            && !match_direct_dns
+                                            && direct_targets_for_thread.has_ip_or_domain_rules()
+                                            && direct_targets_for_thread.matches_ip(dst_ip);
+                                        if match_direct_proc || match_direct_dns || match_direct_target {
+                                            computed_decision = Some(FragDecision::Direct);
+                                        } else {
+                                            let match_by_proc = verdict.is_proxy;
+                                            let match_by_dns = !match_by_proc
+                                                && dst_port == 53
+                                                && targets_for_thread.has_domains()
+                                                && parse_dns_qname(udp_body)
+                                                    .map(|q| {
+                                                        domain_matches_list(
+                                                            &q,
+                                                            &targets_for_thread.domain_suffixes,
+                                                        )
+                                                    })
+                                                    .unwrap_or(false)
+                                                && !verdict.is_vpn_core;
+                                            let match_by_target = !match_by_proc
+                                                && !match_by_dns
+                                                && targets_for_thread.has_ip_or_domain_rules()
+                                                && targets_for_thread.matches_ip(dst_ip)
+                                                && !verdict.is_vpn_core;
+                                            let match_all = proxy_all
+                                                && !match_by_proc
+                                                && !match_by_dns
+                                                && !match_by_target
+                                                && !verdict.is_vpn_core;
+                                            computed_decision = Some(
+                                                if match_by_proc
+                                                    || match_by_dns
+                                                    || match_by_target
+                                                    || match_all
+                                                {
+                                                    FragDecision::Proxy
+                                                } else {
+                                                    FragDecision::Direct
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        // Unknown socket on fragment 0: never leak in proxy_all,
+                                        // drop safely instead of forwarding unclassified fragments.
+                                        if proxy_all {
+                                            continue;
+                                        }
+                                        computed_decision = Some(FragDecision::Direct);
+                                    }
+                                }
+                            }
+
+                            let mut gw_mac = [0u8; 6];
+                            let mut app_mac = [0u8; 6];
+                            gw_mac.copy_from_slice(&buf.ibuffer[0..6]);
+                            app_mac.copy_from_slice(&buf.ibuffer[6..12]);
+
+                            let entry = frag_reassembler.entries.entry(frag_key).or_insert_with(|| {
+                                Ipv4FragEntry {
+                                    created_at: now,
+                                    decision: FragDecision::Pending,
+                                    ad_handle,
+                                    gw_mac,
+                                    app_mac,
+                                    total_len: None,
+                                    chunks: Vec::with_capacity(4),
+                                    total_buffered: 0,
+                                }
+                            });
+                            if let Some(dec) = computed_decision {
+                                entry.decision = dec;
+                            }
+                            if entry.decision == FragDecision::Direct {
+                                driver.send_to_adapter(ad_handle, &mut buf);
+                                if !more_fragments {
+                                    frag_reassembler.entries.remove(&frag_key);
+                                }
+                                continue;
+                            }
+                            // If a non-first fragment arrived for an unknown flow outside proxy_all
+                            // with no buffered fragment 0, pass it through only if not proxied.
+                            if entry.decision == FragDecision::Pending && !proxy_all && frag_offset_bytes > 0 {
+                                frag_reassembler.entries.remove(&frag_key);
+                                driver.send_to_adapter(ad_handle, &mut buf);
+                                continue;
+                            }
+
+                            let frag_end = frag_offset_bytes.saturating_add(frag_payload.len());
+                            if frag_end <= MAX_IPV4_REASSEMBLED_BYTES
+                                && entry.total_buffered.saturating_add(frag_payload.len())
+                                    <= MAX_IPV4_REASSEMBLED_BYTES
+                            {
+                                entry.chunks.push((frag_offset_bytes, frag_payload.to_vec()));
+                                entry.total_buffered += frag_payload.len();
+                                if !more_fragments {
+                                    entry.total_len = Some(frag_end);
+                                }
+                                if entry.decision == FragDecision::Proxy {
+                                    if let Some(full_udp) = Ipv4FragReassembler::try_assemble(entry) {
+                                        let ad_h = entry.ad_handle;
+                                        let a_mac = entry.app_mac;
+                                        let g_mac = entry.gw_mac;
+                                        frag_reassembler.entries.remove(&frag_key);
+                                        if full_udp.len() >= 8 {
+                                            let src_port = u16::from_be_bytes([full_udp[0], full_udp[1]]);
+                                            let dst_port = u16::from_be_bytes([full_udp[2], full_udp[3]]);
+                                            let udp_len = u16::from_be_bytes([full_udp[4], full_udp[5]]) as usize;
+                                            if udp_len >= 8 && udp_len <= full_udp.len() {
+                                                let _ = udp_tx.try_send(UdpOutMsg {
+                                                    adapter_handle: ad_h,
+                                                    app_mac: a_mac,
+                                                    gw_mac: g_mac,
+                                                    app_ip: src_ip,
+                                                    app_port: src_port,
+                                                    dst_ip,
+                                                    dst_port,
+                                                    payload: full_udp[8..udp_len].to_vec(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                frag_reassembler.entries.remove(&frag_key);
+                            }
                             continue;
                         }
 
@@ -1537,7 +1870,16 @@ pub fn start_native_engine(
                             // Direction 3: New SYN — single unified process lookup evaluates
                             // Direct exceptions, Proxy app rules, Proxy domain/IP rules, and Proxy-All.
                             if is_syn {
-                                let verdict = proc_mapper.classify_tcp4(src_ip, src_port);
+                                let verdict_opt = proc_mapper.classify_tcp4(src_ip, src_port);
+                                let Some(verdict) = verdict_opt else {
+                                    // Unclassified TCP SYN: drop in proxy_all mode rather than creating
+                                    // a sing-box routing loop or leaking (TCP retransmits SYN in ~1s).
+                                    if proxy_all {
+                                        continue;
+                                    }
+                                    driver.send_to_adapter(ad_handle, &mut buf);
+                                    continue;
+                                };
                                 let match_direct_target = !verdict.is_direct
                                     && direct_targets_for_thread.has_ip_or_domain_rules()
                                     && direct_targets_for_thread.matches_ip(dst_ip);
@@ -1597,8 +1939,33 @@ pub fn start_native_engine(
                             if udp_len >= 8 && l4 + udp_len <= pkt_len {
                                 let payload_slice = &buf.ibuffer[l4 + 8..l4 + udp_len];
 
-                                // Single unified non-blocking lookup (DNS port 53 allows brief miss wait to prevent ISP leak)
-                                let verdict = proc_mapper.classify_udp4(src_ip, src_port, dst_port == 53);
+                                // One-shot brief miss wait (<=6ms) for brand-new UDP sockets prevents both
+                                // initial-packet VPN bypass (QUIC/WebRTC/DNS) and sing-box routing loops in proxy_all.
+                                let now = Instant::now();
+                                let recently_missed = udp4_miss_cooldown
+                                    .get(&(src_ip, src_port))
+                                    .map(|t| now.saturating_duration_since(*t) < Duration::from_millis(500))
+                                    .unwrap_or(false);
+                                let verdict_opt = proc_mapper.classify_udp4(
+                                    src_ip,
+                                    src_port,
+                                    dst_port == 53 || !recently_missed,
+                                );
+                                let Some(verdict) = verdict_opt else {
+                                    if udp4_miss_cooldown.len() >= 512 {
+                                        udp4_miss_cooldown.retain(|_, t| {
+                                            now.saturating_duration_since(*t) < Duration::from_millis(500)
+                                        });
+                                    }
+                                    udp4_miss_cooldown.insert((src_ip, src_port), now);
+                                    // Never feed unclassified UDP into sing-box SOCKS5 (prevents routing loop)
+                                    // and never leak unclassified UDP directly to ISP in proxy_all mode.
+                                    if proxy_all {
+                                        continue;
+                                    }
+                                    driver.send_to_adapter(ad_handle, &mut buf);
+                                    continue;
+                                };
 
                                 // Explicit Direct exceptions (process, direct DNS, or direct IP/domain) bypass VPN
                                 let match_direct_proc = verdict.is_direct;

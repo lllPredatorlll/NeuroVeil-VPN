@@ -550,6 +550,7 @@ pub fn set_windows_system_proxy(enable: bool, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn sanitize_dns_host(raw: &str, fallback: &str) -> String {
     let mut s = raw.trim();
     for prefix in ["https://", "http://", "tls://", "udp://", "tcp://"] {
@@ -584,6 +585,107 @@ fn sanitize_dns_host(raw: &str, fallback: &str) -> String {
     } else {
         host.to_string()
     }
+}
+
+fn build_singbox_dns_server(
+    raw: &str,
+    fallback_host: &str,
+    tag: &str,
+    default_type: &str,
+    detour: Option<&str>,
+    domain_resolver_for_host: Option<&str>,
+) -> (Value, bool) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (dns_type, rest) = if lower.starts_with("https://") {
+        ("https", &trimmed[8..])
+    } else if lower.starts_with("tls://") {
+        ("tls", &trimmed[6..])
+    } else if lower.starts_with("tcp://") {
+        ("tcp", &trimmed[6..])
+    } else if lower.starts_with("udp://") {
+        ("udp", &trimmed[6..])
+    } else if lower.starts_with("http://") {
+        (default_type, &trimmed[7..])
+    } else {
+        (default_type, trimmed)
+    };
+
+    let (authority, path_opt) = match rest.split_once('/') {
+        Some((a, p)) => (a.trim(), Some(format!("/{}", p.trim()))),
+        None => (rest.trim(), None),
+    };
+
+    let (host, port_opt): (String, Option<u16>) = if authority.is_empty() {
+        (fallback_host.to_string(), None)
+    } else if let Some(after_lbr) = authority.strip_prefix('[') {
+        if let Some((v6, after_rbr)) = after_lbr.split_once(']') {
+            let clean_v6 = v6.trim();
+            let port = after_rbr
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .filter(|&p| p > 0);
+            if clean_v6.is_empty() {
+                (fallback_host.to_string(), None)
+            } else {
+                (clean_v6.to_string(), port)
+            }
+        } else {
+            (fallback_host.to_string(), None)
+        }
+    } else if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+        (authority.to_string(), None)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let clean_h = h.trim();
+        let parsed_p = p.trim().parse::<u16>().ok().filter(|&v| v > 0);
+        if clean_h.is_empty() {
+            (fallback_host.to_string(), None)
+        } else {
+            (clean_h.to_string(), parsed_p)
+        }
+    } else {
+        (authority.to_string(), None)
+    };
+
+    let host_is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".to_string(), json!(dns_type));
+    obj.insert("tag".to_string(), json!(tag));
+    obj.insert("server".to_string(), json!(host));
+
+    if let Some(p) = port_opt {
+        let default_port = match dns_type {
+            "https" => 443,
+            "tls" => 853,
+            _ => 53,
+        };
+        if p != default_port {
+            obj.insert("server_port".to_string(), json!(p));
+        }
+    }
+
+    if dns_type == "https" {
+        let path = path_opt
+            .filter(|p| p.len() > 1)
+            .unwrap_or_else(|| "/dns-query".to_string());
+        obj.insert("path".to_string(), json!(path));
+    }
+
+    if let Some(d) = detour {
+        obj.insert("detour".to_string(), json!(d));
+    }
+
+    let mut needs_bootstrap = false;
+    if !host_is_ip {
+        if let Some(resolver_tag) = domain_resolver_for_host {
+            obj.insert("domain_resolver".to_string(), json!(resolver_tag));
+            if resolver_tag == "dns-bootstrap" {
+                needs_bootstrap = true;
+            }
+        }
+    }
+
+    (Value::Object(obj), needs_bootstrap)
 }
 
 fn escape_regex(s: &str) -> String {
@@ -2627,15 +2729,38 @@ pub fn generate_singbox_config_with_bridge(
         "dns-remote"
     };
 
-    let remote_dns_host = sanitize_dns_host(&routing.remote_dns, "1.1.1.1");
-    let direct_dns_host = sanitize_dns_host(&routing.direct_dns, "77.88.8.8");
-
     let is_tcp_only = profile.protocol == "ssh"
         || profile.protocol == "shadowtls"
         || entry_profile
             .map(|e| e.protocol == "ssh" || e.protocol == "shadowtls")
             .unwrap_or(false);
-    let remote_dns_type = if is_tcp_only { "tcp" } else { "udp" };
+    let remote_dns_default_type = if is_tcp_only { "tcp" } else { "udp" };
+
+    let (remote_dns_server, _) = build_singbox_dns_server(
+        &routing.remote_dns,
+        "1.1.1.1",
+        "dns-remote",
+        remote_dns_default_type,
+        Some("proxy"),
+        Some("dns-direct"),
+    );
+    let (direct_dns_server, needs_bootstrap) = build_singbox_dns_server(
+        &routing.direct_dns,
+        "77.88.8.8",
+        "dns-direct",
+        "udp",
+        None,
+        Some("dns-bootstrap"),
+    );
+
+    let mut dns_servers = vec![remote_dns_server, direct_dns_server];
+    if needs_bootstrap {
+        dns_servers.push(json!({
+            "type": "udp",
+            "tag": "dns-bootstrap",
+            "server": "77.88.8.8"
+        }));
+    }
 
     let mut cfg = json!({
         "log": {
@@ -2643,19 +2768,7 @@ pub fn generate_singbox_config_with_bridge(
             "timestamp": true
         },
         "dns": {
-            "servers": [
-                {
-                    "type": remote_dns_type,
-                    "tag": "dns-remote",
-                    "server": remote_dns_host,
-                    "detour": "proxy"
-                },
-                {
-                    "type": "udp",
-                    "tag": "dns-direct",
-                    "server": direct_dns_host
-                }
-            ],
+            "servers": dns_servers,
             "rules": dns_rules,
             "final": final_dns,
             "strategy": if !tun_has_ipv6 && !outer_is_ipv6 { "ipv4_only" } else { "prefer_ipv4" },
@@ -3046,6 +3159,7 @@ pub fn generate_android_runtime_singbox_config_with_bridge(
                             "port": e_prof.port,
                             "sni": if !e_prof.sni.trim().is_empty() { e_prof.sni.trim() } else { "www.microsoft.com" },
                             "relay_url": e_prof.hydra_relay_url.as_deref().unwrap_or(""),
+                            "cert_sha256": e_prof.veil_cert_sha256.as_deref().unwrap_or(""),
                             "max_chunk_kb": e_prof.hydra_max_chunk_kb.unwrap_or(10),
                             "pool_size": e_prof.hydra_pool_size.unwrap_or(6),
                             "keybook": kb_b64
@@ -3699,15 +3813,37 @@ pub fn generate_multi_singbox_config(
         "dns-remote"
     };
 
-    let remote_dns_host = sanitize_dns_host(&routing.remote_dns, "1.1.1.1");
-    let direct_dns_host = sanitize_dns_host(&routing.direct_dns, "77.88.8.8");
-
     let all_tcp_only = !profiles.is_empty()
         && profiles
             .iter()
             .all(|p| p.protocol == "ssh" || p.protocol == "shadowtls");
-    let remote_dns_type = if all_tcp_only { "tcp" } else { "udp" };
+    let remote_dns_default_type = if all_tcp_only { "tcp" } else { "udp" };
     let any_v6_server = profiles.iter().any(|p| is_ipv6_host(&p.server));
+
+    let (remote_dns_server, _) = build_singbox_dns_server(
+        &routing.remote_dns,
+        "1.1.1.1",
+        "dns-remote",
+        remote_dns_default_type,
+        Some("proxy"),
+        Some("dns-direct"),
+    );
+    let (direct_dns_server, needs_bootstrap) = build_singbox_dns_server(
+        &routing.direct_dns,
+        "77.88.8.8",
+        "dns-direct",
+        "udp",
+        None,
+        Some("dns-bootstrap"),
+    );
+    let mut dns_servers = vec![remote_dns_server, direct_dns_server];
+    if needs_bootstrap {
+        dns_servers.push(json!({
+            "type": "udp",
+            "tag": "dns-bootstrap",
+            "server": "77.88.8.8"
+        }));
+    }
 
     let mut cfg = json!({
         "log": {
@@ -3715,19 +3851,7 @@ pub fn generate_multi_singbox_config(
             "timestamp": true
         },
         "dns": {
-            "servers": [
-                {
-                    "type": remote_dns_type,
-                    "tag": "dns-remote",
-                    "server": remote_dns_host,
-                    "detour": "proxy"
-                },
-                {
-                    "type": "udp",
-                    "tag": "dns-direct",
-                    "server": direct_dns_host
-                }
-            ],
+            "servers": dns_servers,
             "rules": dns_rules,
             "final": final_dns,
             "strategy": if routing.block_ipv6 && !any_v6_server { "ipv4_only" } else { "prefer_ipv4" },

@@ -38,9 +38,10 @@ jobs:
           PKG_VER=$(node -p "require('./package.json').version")
           TAURI_VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
           CARGO_VER=$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.toml','utf8'); const m=s.match(/^version\s*=\s*\"([^\"]+)\"/m); if(!m) process.exit(1); console.log(m[1]);")
-          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER"
-          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ]; then
-            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), and Cargo.toml ($CARGO_VER)"
+          LOCK_VER=$(node -e "const s=require('fs').readFileSync('src-tauri/Cargo.lock','utf8'); const m=s.match(/name = \"neuroveil-vpn-v2\"\r?\nversion = \"([^\"]+)\"/); if(!m) process.exit(1); console.log(m[1]);")
+          echo "package.json=$PKG_VER tauri.conf.json=$TAURI_VER Cargo.toml=$CARGO_VER Cargo.lock=$LOCK_VER"
+          if [ "$PKG_VER" != "$TAURI_VER" ] || [ "$PKG_VER" != "$CARGO_VER" ] || [ "$PKG_VER" != "$LOCK_VER" ]; then
+            echo "::error::Version mismatch across package.json ($PKG_VER), tauri.conf.json ($TAURI_VER), Cargo.toml ($CARGO_VER), and Cargo.lock ($LOCK_VER)"
             exit 1
           fi
 
@@ -51,7 +52,7 @@ jobs:
           npm run build
 
       - name: Run veil-proto unit & end-to-end tests
-        run: cargo test --manifest-path src-tauri/veil-proto/Cargo.toml
+        run: cargo test --locked --manifest-path src-tauri/veil-proto/Cargo.toml
 
   build-veil-srv:
     name: Build Veil & Obscure Linux Server
@@ -63,6 +64,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Setup Rust stable & musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
 
       - name: Extract version from package.json
         id: pkg
@@ -76,8 +82,7 @@ jobs:
       - name: Build Veil & Obscure Linux Server Binary (static musl amd64)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --release --target x86_64-unknown-linux-musl --manifest-path src-tauri/veil-proto/Cargo.toml --bin neuroveil-veil-srv
+          cargo build --release --locked --target x86_64-unknown-linux-musl --manifest-path src-tauri/veil-proto/Cargo.toml --bin neuroveil-veil-srv
           cp src-tauri/veil-proto/target/x86_64-unknown-linux-musl/release/neuroveil-veil-srv ./neuroveil-veil-srv-linux-amd64
           strip ./neuroveil-veil-srv-linux-amd64 || true
 
@@ -153,7 +158,7 @@ jobs:
         if: steps.check.outputs.ready == 'true'
         run: |
           chmod +x src-tauri/gen/android/gradlew
-          npx tauri android build --apk --target aarch64
+          npx tauri android build --apk --target aarch64 -- --locked
 
       - name: Align & sign Android ARM64 APK
         if: steps.check.outputs.ready == 'true'
@@ -165,6 +170,7 @@ jobs:
           VERSION: ${{ needs.build-veil-srv.outputs.version }}
         run: |
           set -euo pipefail
+          umask 077
           UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*arm64*release-unsigned.apk" -print -quit)
           if [ -z "$UNSIGNED_APK" ]; then
             UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" -print -quit)
@@ -236,7 +242,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          npx tauri build --bundles nsis
+          npx tauri build --bundles nsis -- --locked
           Copy-Item -Force "src-tauri/target/release/neuroveil-vpn-v2.exe" "NeuroVeil.exe"
           $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
           if (-not $setup) {
@@ -269,6 +275,18 @@ jobs:
         with:
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(NeuroVeil.exe NeuroVeil-VPN-*.apk NeuroVeil-VPN-*-setup.exe neuroveil-veil-srv-linux-amd64)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No release artifacts found to checksum!"
+            exit 1
+          fi
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Publish Release to GitHub Releases
         uses: softprops/action-gh-release@v3
         with:
@@ -297,6 +315,7 @@ jobs:
             NeuroVeil-VPN-*.apk
             NeuroVeil-VPN-*-setup.exe
             neuroveil-veil-srv-linux-amd64
+            SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -385,9 +404,9 @@ jobs:
           };
           fs.writeFileSync("discord_payload.json", JSON.stringify(payload), "utf8");
           EOF
-          curl -fsS -X POST -H "Content-Type: application/json" -d @discord_payload.json "$DISCORD_WEBHOOK" || echo "Discord webhook delivery warning (non-fatal)"
+          printf 'url = "%s"\n' "$DISCORD_WEBHOOK" | curl -fsS -K - -X POST -H "Content-Type: application/json" -d @discord_payload.json || echo "Discord webhook delivery warning (non-fatal)"
 
-      - name: Cleanup old GitHub releases
+      - name: Cleanup old GitHub releases (keep latest 2)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_TAG: ${{ needs.build-veil-srv.outputs.tag }}
@@ -398,8 +417,16 @@ jobs:
             echo "CURRENT_TAG is empty, aborting cleanup"
             exit 1
           fi
+          # Only prune older releases once the current release has verified core assets published
+          HAS_CORE=$(gh api "repos/${REPO}/releases/tags/${CURRENT_TAG}" \
+            --jq '([.assets[].name] | (index("NeuroVeil.exe") != null) and (index("neuroveil-veil-srv-linux-amd64") != null))')
+          if [ "$HAS_CORE" != "true" ]; then
+            echo "::warning::Current release ${CURRENT_TAG} missing core assets; skipping old release cleanup"
+            exit 0
+          fi
+          # Keep the current release plus 1 previous release for safe rollback; never touch libbox-assets
           gh api --paginate "repos/${REPO}/releases?per_page=100" \
-            --jq ".[] | select(.tag_name != \"${CURRENT_TAG}\" and .tag_name != \"libbox-assets\") | \"\(.id)\t\(.tag_name // \"\")\"" \
+            --jq "[.[] | select(.tag_name != \"${CURRENT_TAG}\" and .tag_name != \"libbox-assets\" and (.draft | not))] | sort_by(.created_at) | reverse | .[1:] | .[] | \"\(.id)\t\(.tag_name // \"\")\"" \
           | while IFS=$'\t' read -r rel_id rel_tag; do
               [ -z "$rel_id" ] && continue
               echo "Deleting old release id=${rel_id} tag=${rel_tag}"
