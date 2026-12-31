@@ -12,9 +12,13 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://neuroveil.net/" />
   <meta property="og:image" content="https://neuroveil.net/assets/app-icon.png" />
-  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="NeuroVeil VPN — Быстрый и простой VPN для Windows и Android" />
+  <meta name="twitter:description" content="Подключение в один клик, VPN только для нужных программ без потери пинга в играх, бесплатный клиент и готовый Премиум." />
+  <meta name="twitter:image" content="https://neuroveil.net/assets/app-icon.png" />
+  <link rel="icon" type="image/png" href="/assets/app-icon.png" />
   <link rel="canonical" href="https://neuroveil.net/" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="/styles.css" />
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -70,7 +74,7 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="/">
-        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <img src="/assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
         <span>NeuroVeil VPN</span>
         <span class="brand-sub" data-release-version>v2.5.1</span>
       </a>
@@ -84,9 +88,19 @@
       </nav>
 
       <div class="header-actions">
-        <div class="lang-switch" role="group" aria-label="Language">
-          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
-          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        <div class="lang-dropdown" data-lang-dropdown>
+          <button class="lang-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language">
+            <svg class="lang-globe" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="2" y1="12" x2="22" y2="12"></line>
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+            </svg>
+            <span class="lang-current-code">RU</span>
+            <svg class="lang-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div class="lang-menu" role="listbox" aria-label="Select language"></div>
         </div>
 
         <a class="icon-btn" href="https://github.com/lllPredatorlll/NeuroVeil-VPN" target="_blank" rel="noopener noreferrer" aria-label="GitHub">
@@ -106,7 +120,7 @@
           <span data-lang="en">Download</span>
         </a>
 
-        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-controls="mobileNav" aria-expanded="false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <line x1="4" y1="7" x2="20" y2="7"></line>
             <line x1="4" y1="12" x2="20" y2="12"></line>
@@ -189,7 +203,7 @@
         </div>
 
         <!-- Ambient Interactive Neural Network -->
-        <div class="neural-showcase" aria-label="Преимущества NeuroVeil VPN">
+        <div class="neural-showcase" data-neural-showcase aria-label="NeuroVeil VPN highlights">
           <div class="neural-stage" id="neuralStage">
             <canvas class="neural-canvas" id="neuralCanvas" aria-hidden="true"></canvas>
 
@@ -198,7 +212,7 @@
               <div class="neural-core-ring"></div>
               <div class="neural-core-ring neural-core-ring-2"></div>
               <div class="neural-core-inner">
-                <img src="./assets/app-icon.png" alt="" width="34" height="34" />
+                <img src="/assets/app-icon.png" alt="" width="34" height="34" />
               </div>
             </div>
 
@@ -208,7 +222,6 @@
               class="neural-node is-active"
               data-neural-node="gaming"
               style="--nx: 18%; --ny: 19%; --float-delay: 0s;"
-              aria-label="Игры без роста пинга"
             >
               <span class="neural-orb">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -226,7 +239,6 @@
               class="neural-node"
               data-neural-node="protocols"
               style="--nx: 82%; --ny: 19%; --float-delay: -1.1s;"
-              aria-label="Стабильная связь"
             >
               <span class="neural-orb">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -244,7 +256,6 @@
               class="neural-node"
               data-neural-node="hotreload"
               style="--nx: 12%; --ny: 52%; --float-delay: -2.2s;"
-              aria-label="Без обрывов"
             >
               <span class="neural-orb">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -263,7 +274,6 @@
               class="neural-node"
               data-neural-node="privacy"
               style="--nx: 88%; --ny: 52%; --float-delay: -3.3s;"
-              aria-label="Без логов"
             >
               <span class="neural-orb">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -282,7 +292,6 @@
               class="neural-node"
               data-neural-node="vps"
               style="--nx: 22%; --ny: 84%; --float-delay: -1.7s;"
-              aria-label="Готовые серверы или свой"
             >
               <span class="neural-orb">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -303,7 +312,6 @@
               class="neural-node"
               data-neural-node="cross"
               style="--nx: 78%; --ny: 84%; --float-delay: -2.8s;"
-              aria-label="ПК и Android"
             >
               <span class="neural-orb">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -338,17 +346,17 @@
       <div class="container hero-metrics-wrap">
         <div class="metrics-grid">
           <div class="metric-card">
-            <div class="metric-val gradient-text">0 мс</div>
+            <div class="metric-val gradient-text"><span data-lang="ru">0 мс</span><span data-lang="en">0 ms</span></div>
             <div class="metric-label">
               <span data-lang="ru">Дополнительной задержки в играх и локальных сервисах</span>
               <span data-lang="en">Extra latency for games and local services</span>
             </div>
           </div>
           <div class="metric-card">
-            <div class="metric-val"><span data-lang="ru">1 клик</span><span data-lang="en">1 Click</span></div>
+            <div class="metric-val"><span data-lang="ru">2 часа</span><span data-lang="en">2 Hours</span></div>
             <div class="metric-label">
-              <span data-lang="ru">Понятное подключение на компьютере и телефоне</span>
-              <span data-lang="en">Simple connection on desktop and mobile</span>
+              <span data-lang="ru">Бесплатный тест Премиума в приложении без карты</span>
+              <span data-lang="en">Free Premium trial inside the app with no card</span>
             </div>
           </div>
           <div class="metric-card">
@@ -363,6 +371,34 @@
             <div class="metric-label">
               <span data-lang="ru">История посещений не собирается и не передаётся</span>
               <span data-lang="en">We never log or track your browsing history</span>
+            </div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val"><span data-lang="ru">Без карт</span><span data-lang="en">No Cards</span></div>
+            <div class="metric-label">
+              <span data-lang="ru">Не собираем данные карт и не делаем автосписаний</span>
+              <span data-lang="en">No card data stored and zero automatic charges</span>
+            </div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val"><span data-lang="ru">До 7</span><span data-lang="en">Up to 7</span></div>
+            <div class="metric-label">
+              <span data-lang="ru">Устройств (Windows и Android) на одной подписке</span>
+              <span data-lang="en">Windows &amp; Android devices on a single plan</span>
+            </div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val"><span data-lang="ru">14 дней</span><span data-lang="en">14 Days</span></div>
+            <div class="metric-label">
+              <span data-lang="ru">Гарантия возврата средств, если сервис не подойдёт</span>
+              <span data-lang="en">Money-back guarantee if the service isn't for you</span>
+            </div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-val">Open Source</div>
+            <div class="metric-label">
+              <span data-lang="ru">Открытый исходный код клиента на GitHub</span>
+              <span data-lang="en">Public client source code verifiable on GitHub</span>
             </div>
           </div>
         </div>
@@ -480,16 +516,20 @@
             <div class="client-preview-stage">
               <div class="client-preview-shot">
                 <img
-                  src="./assets/client-preview.jpg"
-                  alt="Интерфейс клиента NeuroVeil VPN для Windows"
+                  src="/assets/client-preview.jpg"
+                  alt="NeuroVeil VPN — Windows client interface"
+                  width="675"
+                  height="870"
                   loading="lazy"
                   decoding="async"
                 />
               </div>
               <div class="client-preview-mobile">
                 <img
-                  src="./assets/client-mobile-preview.jpg"
-                  alt="Интерфейс мобильного клиента NeuroVeil VPN для Android"
+                  src="/assets/client-mobile-preview.jpg"
+                  alt="NeuroVeil VPN — Android mobile client interface"
+                  width="923"
+                  height="1936"
                   loading="lazy"
                   decoding="async"
                 />
@@ -798,6 +838,7 @@
     </div>
   </footer>
 
-  <script src="./app.js"></script>
+  <script src="/i18n.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

@@ -8,72 +8,14 @@
   <meta name="robots" content="noindex, nofollow" />
   <meta name="theme-color" content="#060608" />
   <meta property="og:site_name" content="NeuroVeil VPN" />
-  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
-  <link rel="stylesheet" href="./styles.css" />
-  <style>
-    .payment-status-wrap {
-      min-height: calc(100vh - 180px);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 48px 20px;
-    }
-    .payment-status-card {
-      max-width: 540px;
-      width: 100%;
-      padding: 36px 32px;
-      border-radius: 24px;
-      background: rgba(11, 20, 18, 0.86);
-      border: 1px solid rgba(16, 185, 129, 0.45);
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62), 0 0 42px rgba(16, 185, 129, 0.14);
-      text-align: center;
-    }
-    .payment-status-icon {
-      width: 68px;
-      height: 68px;
-      margin: 0 auto 20px;
-      border-radius: 20px;
-      background: rgba(16, 185, 129, 0.16);
-      border: 1px solid rgba(52, 211, 153, 0.48);
-      color: #34d399;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .payment-status-card h1 {
-      font-size: 1.75rem;
-      margin: 0 0 12px;
-      color: var(--text, #faf8f5);
-    }
-    .payment-status-card p {
-      color: var(--text-muted, #a69f96);
-      line-height: 1.65;
-      margin: 0 0 18px;
-      font-size: 0.98rem;
-    }
-    .payment-status-hint {
-      padding: 14px 16px;
-      border-radius: 14px;
-      background: rgba(16, 185, 129, 0.11);
-      border: 1px solid rgba(52, 211, 153, 0.3);
-      color: #a7f3d0;
-      font-size: 0.9rem;
-      line-height: 1.55;
-      margin-bottom: 24px;
-    }
-    .payment-status-actions {
-      display: flex;
-      gap: 12px;
-      justify-content: center;
-      flex-wrap: wrap;
-    }
-  </style>
+  <link rel="icon" type="image/png" href="/assets/app-icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body data-page="payment-success">
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="/">
-        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <img src="/assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
         <span>NeuroVeil VPN</span>
       </a>
 
@@ -86,16 +28,41 @@
       </nav>
 
       <div class="header-actions">
-        <div class="lang-switch" role="group" aria-label="Language">
-          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
-          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        <div class="lang-dropdown" data-lang-dropdown>
+          <button class="lang-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language">
+            <svg class="lang-globe" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="2" y1="12" x2="22" y2="12"></line>
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+            </svg>
+            <span class="lang-current-code">RU</span>
+            <svg class="lang-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div class="lang-menu" role="listbox" aria-label="Select language"></div>
         </div>
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-controls="mobileNav" aria-expanded="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
       </div>
+    </div>
+
+    <div class="mobile-nav" id="mobileNav">
+      <a href="/"><span data-lang="ru">Главная</span><span data-lang="en">Home</span></a>
+      <a href="/features"><span data-lang="ru">Функционал</span><span data-lang="en">Features</span></a>
+      <a href="/premium"><span data-lang="ru">Премиум</span><span data-lang="en">Premium</span></a>
+      <a href="/privacy"><span data-lang="ru">Приватность</span><span data-lang="en">Privacy</span></a>
+      <a href="/terms"><span data-lang="ru">Оферта</span><span data-lang="en">Terms</span></a>
     </div>
   </header>
 
   <main class="payment-status-wrap">
-    <div class="payment-status-card">
+    <div class="payment-status-card is-success">
       <div class="payment-status-icon" aria-hidden="true">
         <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
@@ -145,6 +112,7 @@
     </div>
   </footer>
 
-  <script src="./app.js"></script>
+  <script src="/i18n.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

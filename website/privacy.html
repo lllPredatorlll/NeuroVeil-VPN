@@ -12,6 +12,10 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://neuroveil.net/privacy" />
   <meta property="og:image" content="https://neuroveil.net/assets/app-icon.png" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="Политика конфиденциальности — NeuroVeil VPN" />
+  <meta name="twitter:description" content="Политика конфиденциальности NeuroVeil VPN (MoDiE Software). Строгий принцип No-Logs, локальное хранение данных и защита Windows DPAPI." />
+  <meta name="twitter:image" content="https://neuroveil.net/assets/app-icon.png" />
   <link rel="icon" type="image/png" href="/assets/app-icon.png" />
   <link rel="canonical" href="https://neuroveil.net/privacy" />
   <link rel="stylesheet" href="/styles.css" />
@@ -20,7 +24,7 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="/">
-        <img src="./assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
+        <img src="/assets/app-icon.png" alt="NeuroVeil VPN" width="34" height="34" />
         <span>NeuroVeil VPN</span>
       </a>
 
@@ -33,15 +37,25 @@
       </nav>
 
       <div class="header-actions">
-        <div class="lang-switch" role="group" aria-label="Language">
-          <button class="lang-btn active" type="button" data-set-lang="ru">RU</button>
-          <button class="lang-btn" type="button" data-set-lang="en">EN</button>
+        <div class="lang-dropdown" data-lang-dropdown>
+          <button class="lang-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language">
+            <svg class="lang-globe" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="2" y1="12" x2="22" y2="12"></line>
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+            </svg>
+            <span class="lang-current-code">RU</span>
+            <svg class="lang-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </button>
+          <div class="lang-menu" role="listbox" aria-label="Select language"></div>
         </div>
         <a class="btn btn-primary btn-sm header-cta" href="/#download">
           <span data-lang="ru">Скачать</span>
           <span data-lang="en">Download</span>
         </a>
-        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-expanded="false">
+        <button class="icon-btn menu-toggle" type="button" id="menuToggle" aria-label="Menu" aria-controls="mobileNav" aria-expanded="false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
             <line x1="4" y1="7" x2="20" y2="7"></line>
             <line x1="4" y1="12" x2="20" y2="12"></line>
@@ -271,6 +285,7 @@
     </div>
   </footer>
 
-  <script src="./app.js"></script>
+  <script src="/i18n.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

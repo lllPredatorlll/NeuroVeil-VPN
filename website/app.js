@@ -1,11 +1,22 @@
 (() => {
   const STORAGE_KEY = "neuroveil_site_lang";
   const GITHUB_LATEST_API = "https://api.github.com/repos/lllPredatorlll/NeuroVeil-VPN/releases/latest";
+  const I18N = window.NEUROVEIL_I18N || {
+    languages: [
+      { code: "ru", short: "RU", native: "Русский" },
+      { code: "en", short: "EN", native: "English" }
+    ],
+    billingPeriods: {},
+    scrollRail: {},
+    pageTitles: {},
+    neuralNodes: {},
+    dict: {}
+  };
+  const SUPPORTED_LANGS = I18N.languages.map((l) => l.code);
 
   let currentLang = "ru";
   let activeNeuralKey = "gaming";
   let activeBillingMonths = 1;
-  let pricingInitialized = false;
 
   const billingPresets = {
     1: {
@@ -67,7 +78,9 @@
         }
       }
       if (perEl) {
-        perEl.textContent = currentLang === "en" ? preset.enPeriod : preset.ruPeriod;
+        const bpMap = I18N.billingPeriods?.[months];
+        perEl.textContent =
+          (bpMap && bpMap[currentLang]) || (currentLang === "ru" ? preset.ruPeriod : preset.enPeriod);
       }
     });
   }
@@ -84,9 +97,6 @@
         }
       });
     });
-
-    renderPricing(activeBillingMonths, false);
-    pricingInitialized = true;
   }
 
   const neuralNodesData = {
@@ -197,10 +207,46 @@
   function detectInitialLang() {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved === "ru" || saved === "en") return saved;
+      if (saved && SUPPORTED_LANGS.includes(saved)) return saved;
     } catch (_) {}
     const browser = (navigator.language || "ru").toLowerCase();
-    return browser.startsWith("ru") || browser.startsWith("uk") || browser.startsWith("be") ? "ru" : "en";
+    const prefix = browser.split("-")[0];
+    if (prefix === "ru" || prefix === "be") return "ru";
+    if (SUPPORTED_LANGS.includes(prefix)) return prefix;
+    return "en";
+  }
+
+  function normalizeLookupKey(raw) {
+    return String(raw || "")
+      .replace(/&amp;/g, "&")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function applyDomTranslations(lang) {
+    const dict = lang !== "ru" && lang !== "en" ? (I18N.dict?.[lang] || {}) : null;
+    document.querySelectorAll('[data-lang="en"]').forEach((el) => {
+      if (el.dataset.origEnHtml === undefined) {
+        el.dataset.origEnHtml = el.innerHTML;
+        el.dataset.origEnKeyHtml = normalizeLookupKey(el.innerHTML);
+        el.dataset.origEnKeyText = normalizeLookupKey(el.textContent);
+      }
+      if (!dict) {
+        if (el.innerHTML !== el.dataset.origEnHtml) {
+          el.innerHTML = el.dataset.origEnHtml;
+        }
+        return;
+      }
+      const isPlainText = el.dataset.origEnKeyHtml === el.dataset.origEnKeyText;
+      const tr =
+        dict[el.dataset.origEnKeyHtml] ??
+        (isPlainText ? dict[el.dataset.origEnKeyText] : undefined);
+      if (typeof tr === "string" && tr.length > 0) {
+        el.innerHTML = tr;
+      } else if (el.innerHTML !== el.dataset.origEnHtml) {
+        el.innerHTML = el.dataset.origEnHtml;
+      }
+    });
   }
 
   function renderNeuralReadout(key, animate = false) {
@@ -208,7 +254,7 @@
     if (!info) return;
     activeNeuralKey = key;
 
-    const copy = info[currentLang] || info.ru;
+    const copy = I18N.neuralNodes?.[key]?.[currentLang] || info[currentLang] || info.en || info.ru;
     const readout = document.getElementById("neuralReadout");
     const elKicker = document.getElementById("neuralKicker");
     const elTitle = document.getElementById("neuralTitle");
@@ -239,79 +285,190 @@
   }
 
   function applyLang(lang) {
-    currentLang = lang;
-    document.documentElement.lang = lang;
+    const safeLang = SUPPORTED_LANGS.includes(lang) ? lang : "ru";
+    currentLang = safeLang;
+    document.documentElement.lang = safeLang;
     try {
-      localStorage.setItem(STORAGE_KEY, lang);
+      localStorage.setItem(STORAGE_KEY, safeLang);
     } catch (_) {}
 
+    const langObj = I18N.languages.find((l) => l.code === safeLang) || I18N.languages[0];
+    document.querySelectorAll(".lang-current-code").forEach((el) => {
+      el.textContent = langObj ? langObj.short : safeLang.toUpperCase();
+    });
     document.querySelectorAll("[data-set-lang]").forEach((btn) => {
-      btn.classList.toggle("active", btn.getAttribute("data-set-lang") === lang);
+      const active = btn.getAttribute("data-set-lang") === safeLang;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
     });
 
+    applyDomTranslations(safeLang);
+
     const page = document.body.getAttribute("data-page") || "home";
-    const titles = {
-      home: {
-        ru: "NeuroVeil VPN — Быстрый и простой VPN для Windows и Android",
-        en: "NeuroVeil VPN — Fast & Simple VPN for Windows and Android"
-      },
-      features: {
-        ru: "Функционал и продвинутые возможности — NeuroVeil VPN",
-        en: "Advanced Features & Capabilities — NeuroVeil VPN"
-      },
-      premium: {
-        ru: "NeuroVeil Premium — Тарифы и преимущества подписки",
-        en: "NeuroVeil Premium — Plans & Subscription Benefits"
-      },
-      protocols: {
-        ru: "Протоколы шифрования и транспорта — NeuroVeil VPN",
-        en: "VPN Transport Protocols — NeuroVeil VPN"
-      },
-      modes: {
-        ru: "Режимы работы и раздельное туннелирование — NeuroVeil VPN",
-        en: "Capture Modes & Split Tunneling — NeuroVeil VPN"
-      },
-      vps: {
-        ru: "Собственный VPS-сервер в 1 клик — NeuroVeil VPN",
-        en: "1-Click Self-Hosted VPS — NeuroVeil VPN"
-      },
-      architecture: {
-        ru: "Архитектура и технологии — NeuroVeil VPN",
-        en: "Architecture & Technology — NeuroVeil VPN"
-      },
-      privacy: {
-        ru: "Политика конфиденциальности — NeuroVeil VPN",
-        en: "Privacy Policy — NeuroVeil VPN"
-      },
-      terms: {
-        ru: "Условия использования, оферта и возврат — NeuroVeil VPN",
-        en: "Terms of Service, Public Offer & Refund Policy — NeuroVeil VPN"
-      },
-      "payment-success": {
-        ru: "Оплата прошла успешно — NeuroVeil VPN",
-        en: "Payment Successful — NeuroVeil VPN"
-      },
-      "payment-fail": {
-        ru: "Оплата не завершена — NeuroVeil VPN",
-        en: "Payment Not Completed — NeuroVeil VPN"
-      }
-    };
-    const titlePair = titles[page] || titles.home;
-    document.title = titlePair[lang] || titlePair.ru;
+    const i18nTitles = I18N.pageTitles?.[page];
+    if (i18nTitles && i18nTitles[safeLang]) {
+      document.title = i18nTitles[safeLang];
+    } else if (i18nTitles && i18nTitles.en) {
+      document.title = i18nTitles.en;
+    }
+
+    const showcase = document.querySelector("[data-neural-showcase]");
+    if (showcase) {
+      const showcaseLabels = {
+        ru: "Преимущества NeuroVeil VPN",
+        en: "NeuroVeil VPN highlights",
+        uk: "Переваги NeuroVeil VPN",
+        kk: "NeuroVeil VPN артықшылықтары",
+        de: "NeuroVeil VPN Vorteile",
+        fr: "Avantages de NeuroVeil VPN",
+        es: "Ventajas de NeuroVeil VPN",
+        zh: "NeuroVeil VPN 核心优势"
+      };
+      showcase.setAttribute("aria-label", showcaseLabels[safeLang] || showcaseLabels.en);
+    }
 
     renderNeuralReadout(activeNeuralKey, false);
-    renderPricing(activeBillingMonths, pricingInitialized);
+    renderPricing(activeBillingMonths, false);
     updateScrollRailLabels();
   }
 
+  function buildDropdownHtml() {
+    const checkSvg =
+      '<svg class="lang-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+    return I18N.languages
+      .map(
+        (l) =>
+          `<button class="lang-option" type="button" role="option" aria-selected="false" data-set-lang="${l.code}"><span class="lang-option-left"><span class="lang-code-pill">${l.short}</span><span>${l.native}</span></span>${checkSvg}</button>`
+      )
+      .join("");
+  }
+
   function initLangSwitch() {
-    applyLang(detectInitialLang());
-    document.querySelectorAll("[data-set-lang]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const next = btn.getAttribute("data-set-lang");
-        if (next === "ru" || next === "en") applyLang(next);
+    // Upgrade any legacy .lang-switch pill into the dropdown automatically
+    document.querySelectorAll(".lang-switch").forEach((legacy) => {
+      const wrap = document.createElement("div");
+      wrap.className = "lang-dropdown";
+      wrap.setAttribute("data-lang-dropdown", "");
+      wrap.innerHTML = `
+        <button class="lang-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Language">
+          <svg class="lang-globe" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="2" y1="12" x2="22" y2="12"></line>
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+          </svg>
+          <span class="lang-current-code">RU</span>
+          <svg class="lang-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
+        </button>
+        <div class="lang-menu" role="listbox" aria-label="Select language"></div>
+      `;
+      legacy.replaceWith(wrap);
+    });
+
+    const dropdowns = Array.from(document.querySelectorAll("[data-lang-dropdown]"));
+    const menuHtml = buildDropdownHtml();
+
+    function closeAllDropdowns(restoreTrigger) {
+      dropdowns.forEach((dd) => {
+        const wasOpen = dd.classList.contains("open");
+        dd.classList.remove("open");
+        const trig = dd.querySelector(".lang-trigger");
+        if (trig) {
+          trig.setAttribute("aria-expanded", "false");
+          if (restoreTrigger && wasOpen) trig.focus();
+        }
+      });
+    }
+
+    dropdowns.forEach((dd, ddIdx) => {
+      const menu = dd.querySelector(".lang-menu");
+      const trigger = dd.querySelector(".lang-trigger");
+      if (menu) {
+        if (!menu.id) menu.id = `langMenu-${ddIdx + 1}`;
+        menu.innerHTML = menuHtml;
+        if (trigger) trigger.setAttribute("aria-controls", menu.id);
+      }
+
+      const options = () => Array.from(dd.querySelectorAll("[data-set-lang]"));
+
+      function openDropdown(focusSelected) {
+        closeAllDropdowns(false);
+        dd.classList.add("open");
+        if (trigger) trigger.setAttribute("aria-expanded", "true");
+        if (focusSelected) {
+          const opts = options();
+          const activeOpt = opts.find((o) => o.classList.contains("active")) || opts[0];
+          if (activeOpt) activeOpt.focus();
+        }
+      }
+
+      if (trigger) {
+        trigger.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (dd.classList.contains("open")) {
+            closeAllDropdowns(false);
+          } else {
+            openDropdown(false);
+          }
+        });
+
+        trigger.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            openDropdown(true);
+          }
+        });
+      }
+
+      if (menu) {
+        menu.addEventListener("keydown", (e) => {
+          const opts = options();
+          if (!opts.length) return;
+          const idx = opts.indexOf(document.activeElement);
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            opts[(idx + 1 + opts.length) % opts.length].focus();
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            opts[(idx - 1 + opts.length) % opts.length].focus();
+          } else if (e.key === "Home") {
+            e.preventDefault();
+            opts[0].focus();
+          } else if (e.key === "End") {
+            e.preventDefault();
+            opts[opts.length - 1].focus();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            closeAllDropdowns(true);
+          }
+        });
+      }
+
+      dd.addEventListener("focusout", (e) => {
+        if (dd.classList.contains("open") && e.relatedTarget && !dd.contains(e.relatedTarget)) {
+          closeAllDropdowns(false);
+        }
+      });
+
+      options().forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const next = btn.getAttribute("data-set-lang");
+          if (next && SUPPORTED_LANGS.includes(next)) {
+            applyLang(next);
+          }
+          closeAllDropdowns(true);
+        });
       });
     });
+
+    document.addEventListener("click", () => closeAllDropdowns(false));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeAllDropdowns(true);
+    });
+
+    applyLang(detectInitialLang());
   }
 
   function initMobileMenu() {
@@ -319,16 +476,31 @@
     const nav = document.getElementById("mobileNav");
     if (!toggle || !nav) return;
 
-    toggle.addEventListener("click", () => {
+    function closeMobileMenu(restoreFocus) {
+      if (!nav.classList.contains("open")) return;
+      nav.classList.remove("open");
+      toggle.setAttribute("aria-expanded", "false");
+      if (restoreFocus) toggle.focus();
+    }
+
+    toggle.addEventListener("click", (e) => {
+      e.stopPropagation();
       const open = nav.classList.toggle("open");
       toggle.setAttribute("aria-expanded", String(open));
     });
 
     nav.querySelectorAll("a").forEach((link) => {
-      link.addEventListener("click", () => {
-        nav.classList.remove("open");
-        toggle.setAttribute("aria-expanded", "false");
-      });
+      link.addEventListener("click", () => closeMobileMenu(false));
+    });
+
+    document.addEventListener("click", (e) => {
+      if (nav.classList.contains("open") && !nav.contains(e.target) && !toggle.contains(e.target)) {
+        closeMobileMenu(false);
+      }
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeMobileMenu(true);
     });
   }
 
@@ -401,8 +573,28 @@
     let dpr = 1;
     let visible = true;
     let userInteracting = false;
+    let interactionResumeTimer = 0;
     let rafId = 0;
     let autoTimer = 0;
+    let nodeHalfWidths = nodeEls.map(() => 56);
+
+    function measureNodeHalfWidths() {
+      nodeHalfWidths = nodeEls.map((el) => Math.max(46, Math.ceil((el.offsetWidth || 104) * 0.5) + 6));
+    }
+
+    function pauseInteraction(autoResumeMs) {
+      userInteracting = true;
+      if (interactionResumeTimer) {
+        window.clearTimeout(interactionResumeTimer);
+        interactionResumeTimer = 0;
+      }
+      if (autoResumeMs > 0) {
+        interactionResumeTimer = window.setTimeout(() => {
+          userInteracting = false;
+          interactionResumeTimer = 0;
+        }, autoResumeMs);
+      }
+    }
 
     let rotY = 0.25;
     let rotX = 0.22;
@@ -439,17 +631,19 @@
       };
     }
 
-    function getFeatureOrbitPos(spec, w, h, angOffset) {
+    function getFeatureOrbitPos(spec, idx, w, h, angOffset) {
       const ang = spec.baseAngle + angOffset;
-      const rx = Math.max(104, Math.min(w * 0.39, 178));
-      const ry = Math.max(92, Math.min(h * 0.37, 126));
+      const halfW = Math.min(nodeHalfWidths[idx] || 56, w * 0.34);
+      const maxRx = Math.max(64, w * 0.5 - halfW);
+      const rx = Math.min(maxRx, Math.max(82, Math.min(w * 0.35, 178)));
+      const ry = Math.max(84, Math.min(h * 0.36, 126));
       const cx = w / 2;
       const cy = h / 2;
       const rawX = cx + Math.cos(ang) * rx;
       const rawY = cy + Math.sin(ang) * ry;
       const depth = Math.sin(ang); // -1 (top/back) .. +1 (bottom/front)
       return {
-        x: Math.max(54, Math.min(w - 54, rawX)),
+        x: Math.max(halfW, Math.min(w - halfW, rawX)),
         y: Math.max(36, Math.min(h - 40, rawY)),
         depth
       };
@@ -490,15 +684,18 @@
       const key = btn.getAttribute("data-neural-node");
       if (!key) return;
       btn.addEventListener("mouseenter", () => {
-        userInteracting = true;
+        pauseInteraction(0);
         activateNode(key, true);
       });
       btn.addEventListener("focus", () => {
-        userInteracting = true;
+        pauseInteraction(8000);
         activateNode(key, true);
       });
+      btn.addEventListener("blur", () => {
+        pauseInteraction(2500);
+      });
       btn.addEventListener("click", () => {
-        userInteracting = true;
+        pauseInteraction(8000);
         activateNode(key, true);
       });
     });
@@ -512,11 +709,16 @@
     });
 
     stage.addEventListener("mouseleave", () => {
+      if (interactionResumeTimer) {
+        window.clearTimeout(interactionResumeTimer);
+        interactionResumeTimer = 0;
+      }
       userInteracting = false;
       targetTiltX = 0;
       targetTiltY = 0;
     });
 
+    stage.classList.add("is-orbit-active");
     renderNeuralReadout(activeNeuralKey, false);
 
     if (!reduced) {
@@ -538,6 +740,7 @@
       canvas.width = Math.floor(width * dpr);
       canvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      measureNodeHalfWidths();
     }
 
     let frameTick = 0;
@@ -571,17 +774,17 @@
         return { ...project3D(r, radius, cx, cy), meta: m };
       });
 
-      // 2. Position 6 interactive feature nodes cleanly on non-overlapping 3D outer orbit
+      // 2. Position 6 interactive feature nodes cleanly on non-overlapping 3D outer orbit (GPU-only transform)
       const projFeatures = featureSpecs.map((spec, idx) => {
-        const pos = getFeatureOrbitPos(spec, width, height, orbitAngle);
+        const pos = getFeatureOrbitPos(spec, idx, width, height, orbitAngle);
         const el = nodeEls[idx];
         if (el) {
           const depthNorm = (pos.depth + 1) * 0.5; // 0..1
           const nodeScale = 0.92 + depthNorm * 0.12;
           const nodeOpacity = spec.key === activeNeuralKey ? 1 : 0.78 + depthNorm * 0.22;
           const nodeZ = pos.depth >= 0 ? 8 : 6;
-          el.style.left = `${pos.x.toFixed(1)}px`;
-          el.style.top = `${pos.y.toFixed(1)}px`;
+          el.style.setProperty("--nx-px", `${pos.x.toFixed(1)}px`);
+          el.style.setProperty("--ny-px", `${pos.y.toFixed(1)}px`);
           el.style.setProperty("--nscale", nodeScale.toFixed(3));
           el.style.setProperty("--nopacity", nodeOpacity.toFixed(3));
           el.style.setProperty("--nz", String(nodeZ));
@@ -798,23 +1001,29 @@
     function resize() {
       width = Math.max(320, window.innerWidth);
       height = Math.max(320, window.innerHeight);
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      dpr = width < 720 ? 1 : Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.floor(width * dpr);
       canvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const targetCount = width < 720 ? 48 : 88;
+      const targetCount = width < 720 ? 36 : 88;
       if (nodes.length !== targetCount) {
         nodes = Array.from({ length: targetCount }, () => spawnNode(true));
       }
     }
 
     let tick = 0;
-    function step() {
+    let lastFrameAt = 0;
+    function step(now) {
       if (document.hidden) {
         rafId = 0;
         return;
       }
+      if (width < 720 && now - lastFrameAt < 32) {
+        rafId = window.requestAnimationFrame(step);
+        return;
+      }
+      lastFrameAt = now;
       tick += 1;
       ctx.clearRect(0, 0, width, height);
 
@@ -1185,27 +1394,20 @@
     download: { ru: "Скачать", en: "Download" }
   };
 
+  function getScrollRailLabel(id) {
+    const dict = I18N.scrollRail?.[id] || scrollRailLabels[id];
+    if (!dict) return id;
+    return dict[currentLang] || dict.en || dict.ru || id;
+  }
+
   function updateScrollRailLabels() {
     document.querySelectorAll("[data-rail-target]").forEach((btn) => {
       const id = btn.getAttribute("data-rail-target") || "top";
       const labelEl = btn.querySelector(".scroll-rail-label");
-      const dict = scrollRailLabels[id];
-      if (dict) {
-        const text = dict[currentLang] || dict.ru;
-        if (labelEl) labelEl.textContent = text;
-        btn.setAttribute("aria-label", text);
-      }
+      const text = getScrollRailLabel(id);
+      if (labelEl) labelEl.textContent = text;
+      btn.setAttribute("aria-label", text);
     });
-    const cueText = document.querySelector("[data-scroll-cue-text]");
-    if (cueText) {
-      cueText.textContent = currentLang === "en" ? "Scroll to explore" : "Листайте вниз";
-    }
-    const hudTitle = document.querySelector("[data-scene-hud-title]");
-    const activeSceneId = hudTitle?.getAttribute("data-active-scene-id");
-    if (hudTitle && activeSceneId && scrollRailLabels[activeSceneId]) {
-      hudTitle.textContent =
-        scrollRailLabels[activeSceneId][currentLang] || scrollRailLabels[activeSceneId].ru;
-    }
   }
 
   function initScrollExperience() {
@@ -1223,22 +1425,18 @@
     progressWrap.appendChild(progressBar);
     document.body.appendChild(progressWrap);
 
-    // 2. Right-side interactive section navigation rail + Bottom Scene HUD on homepage
+    // 2. Right-side interactive section navigation rail on homepage
     const railSections = [];
-    let hudCountEl = null;
-    let hudTitleEl = null;
-    let hudPrevBtn = null;
-    let hudNextBtn = null;
-    let currentSceneIdx = 0;
 
     function scrollToScene(idx) {
       const clamped = Math.max(0, Math.min(scenes.length - 1, idx));
       const target = scenes[clamped];
       if (!target) return;
+      const scrollBehavior = reduced ? "auto" : "smooth";
       if (clamped === 0) {
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        window.scrollTo({ top: 0, behavior: scrollBehavior });
       } else {
-        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        target.scrollIntoView({ behavior: scrollBehavior, block: "start" });
       }
     }
 
@@ -1261,31 +1459,6 @@
         railSections.push({ id, el, btn });
       });
       document.body.appendChild(rail);
-
-      if (!reduced) {
-        const hud = document.createElement("div");
-        hud.className = "scene-hud";
-        hud.innerHTML = `
-          <span class="scene-hud-count mono" data-scene-hud-count>01 / 0${scenes.length}</span>
-          <span class="scene-hud-sep" aria-hidden="true"></span>
-          <span class="scene-hud-title" data-scene-hud-title data-active-scene-id="top"></span>
-          <span class="scene-hud-nav">
-            <button type="button" class="scene-hud-btn" data-scene-prev aria-label="Previous section">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"></polyline></svg>
-            </button>
-            <button type="button" class="scene-hud-btn" data-scene-next aria-label="Next section">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </button>
-          </span>
-        `;
-        document.body.appendChild(hud);
-        hudCountEl = hud.querySelector("[data-scene-hud-count]");
-        hudTitleEl = hud.querySelector("[data-scene-hud-title]");
-        hudPrevBtn = hud.querySelector("[data-scene-prev]");
-        hudNextBtn = hud.querySelector("[data-scene-next]");
-        if (hudPrevBtn) hudPrevBtn.addEventListener("click", () => scrollToScene(currentSceneIdx - 1));
-        if (hudNextBtn) hudNextBtn.addEventListener("click", () => scrollToScene(currentSceneIdx + 1));
-      }
     }
 
     updateScrollRailLabels();
@@ -1321,7 +1494,6 @@
 
       const desktopPortioned =
         isHome && scenes.length >= 2 && !reduced && window.innerWidth >= 960 && vh >= 640;
-      document.documentElement.classList.toggle("home-snapped", desktopPortioned);
 
       if (!reduced) {
         const auraShift = Math.min(180, y * 0.14);
@@ -1329,71 +1501,65 @@
       }
 
       if (scenes.length) {
-        const vpCenter = vh * 0.5;
+        const headerH = 72;
+        const usableH = Math.max(200, vh - headerH);
+        const vpCenter = headerH + usableH * 0.5;
         let bestIdx = 0;
-        let bestDist = Infinity;
+        let bestVisible = -1;
 
         for (let i = 0; i < scenes.length; i++) {
           const sec = scenes[i];
           const inner = sec.querySelector(".scene-inner");
           const rect = sec.getBoundingClientRect();
-          const secCenter = rect.top + rect.height * 0.5;
-          let normDist = (secCenter - vpCenter) / (vh * 0.66);
+          const visTop = Math.max(rect.top, headerH);
+          const visBottom = Math.min(rect.bottom, vh);
+          const visH = Math.max(0, visBottom - visTop);
+          const visRatio = Math.min(1, visH / Math.min(usableH, Math.max(1, rect.height)));
 
-          // Keep first scene crisp at page top and last scene crisp at page bottom
-          if (i === 0 && y < 48) normDist = 0;
-          if (i === scenes.length - 1 && y >= docHeight - 36) normDist = 0;
-
-          const absDist = Math.abs(normDist);
-          if (absDist < bestDist) {
-            bestDist = absDist;
+          if (visH > bestVisible) {
+            bestVisible = visH;
             bestIdx = i;
           }
 
           if (inner) {
             if (desktopPortioned) {
-              const t = Math.max(0, Math.min(1, (absDist - 0.16) / 0.72));
-              const ease = t * t * (3 - 2 * t);
-              const opacity = Math.max(0.03, 1 - ease * 0.97);
-              const scale = 1 - ease * 0.055;
-              const shiftY = -Math.sign(normDist) * ease * 34;
-              const blurPx = ease * 6.5;
+              // Smooth zoom & fade as sections enter/leave viewport (no blur, compact spacing)
+              let fadeProgress = 0;
+              if (i === 0 && y < 48) {
+                fadeProgress = 0;
+              } else if (i === scenes.length - 1 && y >= docHeight - 36) {
+                fadeProgress = 0;
+              } else {
+                const t = Math.max(0, Math.min(1, (0.78 - visRatio) / 0.72));
+                fadeProgress = t * t * (3 - 2 * t);
+              }
+
+              const secCenter = rect.top + rect.height * 0.5;
+              const dir = secCenter < vpCenter ? -1 : 1;
+              const opacity = Math.max(0.08, 1 - fadeProgress * 0.92);
+              const scale = 1 - fadeProgress * 0.1;
+              const shiftY = dir * fadeProgress * 28;
 
               inner.style.opacity = opacity.toFixed(3);
               inner.style.transform =
-                ease > 0.002
+                fadeProgress > 0.002
                   ? `translate3d(0, ${shiftY.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`
                   : "";
-              inner.style.filter = blurPx > 0.15 ? `blur(${blurPx.toFixed(2)}px)` : "";
               inner.style.pointerEvents = opacity < 0.25 ? "none" : "";
             } else {
               inner.style.opacity = "";
               inner.style.transform = "";
-              inner.style.filter = "";
               inner.style.pointerEvents = "";
             }
           }
         }
 
-        currentSceneIdx = bestIdx;
         scenes.forEach((sec, idx) => {
           sec.classList.toggle("is-scene-active", idx === bestIdx);
         });
         railSections.forEach((s, idx) => {
           s.btn.classList.toggle("is-active", idx === bestIdx);
         });
-
-        const activeId = scenes[bestIdx]?.id || "top";
-        if (hudCountEl) {
-          hudCountEl.textContent = `0${bestIdx + 1} / 0${scenes.length}`;
-        }
-        if (hudTitleEl) {
-          hudTitleEl.setAttribute("data-active-scene-id", activeId);
-          const dict = scrollRailLabels[activeId] || { ru: activeId, en: activeId };
-          hudTitleEl.textContent = dict[currentLang] || dict.ru;
-        }
-        if (hudPrevBtn) hudPrevBtn.disabled = bestIdx === 0;
-        if (hudNextBtn) hudNextBtn.disabled = bestIdx === scenes.length - 1;
       }
     }
 
@@ -1450,56 +1616,23 @@
     targets.forEach((el) => observer.observe(el));
   }
 
-  function initMetricCounters() {
-    const reduced =
-      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced || typeof IntersectionObserver === "undefined") return;
-
-    const counterEls = document.querySelectorAll(".metric-val");
-    if (!counterEls.length) return;
-
-    const animateNumeric = (el) => {
-      const text = (el.textContent || "").trim();
-      const match = /^(\d+)$/.exec(text);
-      if (!match) return;
-      const target = Number(match[1]);
-      if (!Number.isFinite(target) || target <= 1 || target > 10000) return;
-
-      const start = performance.now();
-      const duration = 850;
-      const tick = (now) => {
-        const progress = Math.min(1, (now - start) / duration);
-        const eased = 1 - Math.pow(1 - progress, 3);
-        el.textContent = String(Math.round(target * eased));
-        if (progress < 1) {
-          window.requestAnimationFrame(tick);
-        } else {
-          el.textContent = String(target);
-        }
-      };
-      el.textContent = "0";
-      window.requestAnimationFrame(tick);
-    };
-
-    const obs = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            animateNumeric(entry.target);
-            obs.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.3 }
-    );
-
-    counterEls.forEach((el) => obs.observe(el));
-  }
-
   function formatBytes(bytes) {
     if (!bytes || typeof bytes !== "number") return "";
     const mb = bytes / (1024 * 1024);
     return `${mb.toFixed(1)} MB`;
+  }
+
+  function isSafeGithubDownloadUrl(u) {
+    if (typeof u !== "string") return false;
+    try {
+      const parsed = new URL(u);
+      return (
+        parsed.origin === "https://github.com" &&
+        parsed.pathname.startsWith("/lllPredatorlll/NeuroVeil-VPN/releases/download/")
+      );
+    } catch (_) {
+      return false;
+    }
   }
 
   async function initLatestRelease() {
@@ -1509,12 +1642,11 @@
     const dlAndroid = document.getElementById("dlAndroid");
     if (!versionEls.length && !dlWinSetup) return;
 
-    try {
-      const resp = await fetch(GITHUB_LATEST_API, {
-        headers: { Accept: "application/vnd.github+json" }
-      });
-      if (!resp.ok) return;
-      const release = await resp.json();
+    const CACHE_KEY = "nv_latest_release_v1";
+    const CACHE_TTL_MS = 15 * 60 * 1000;
+
+    function applyRelease(release) {
+      if (!release || typeof release !== "object") return;
       const tag = typeof release.tag_name === "string" ? release.tag_name : "";
       if (tag) {
         versionEls.forEach((el) => {
@@ -1530,10 +1662,6 @@
           dateEl.textContent = `GitHub Releases • ${dateStr} • Windows & Android`;
         }
       }
-
-      const isSafeGithubDownloadUrl = (u) =>
-        typeof u === "string" &&
-        u.startsWith("https://github.com/lllPredatorlll/NeuroVeil-VPN/releases/download/");
 
       const assets = Array.isArray(release.assets) ? release.assets : [];
       const winSetup = assets.find((a) => /setup\.exe$/i.test(a.name || ""));
@@ -1555,6 +1683,29 @@
         const meta = document.getElementById("dlAndroidMeta");
         if (meta) meta.textContent = `${androidApk.name} (${formatBytes(androidApk.size)})`;
       }
+    }
+
+    try {
+      try {
+        const cachedRaw = sessionStorage.getItem(CACHE_KEY);
+        if (cachedRaw) {
+          const cached = JSON.parse(cachedRaw);
+          if (cached && cached.ts && Date.now() - cached.ts < CACHE_TTL_MS && cached.data) {
+            applyRelease(cached.data);
+            return;
+          }
+        }
+      } catch (_) {}
+
+      const resp = await fetch(GITHUB_LATEST_API, {
+        headers: { Accept: "application/vnd.github+json" }
+      });
+      if (!resp.ok) return;
+      const release = await resp.json();
+      applyRelease(release);
+      try {
+        sessionStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: release }));
+      } catch (_) {}
     } catch (_) {
       // Fallback links to /releases/latest stay active automatically.
     }
@@ -1571,7 +1722,6 @@
     initInteractiveCards();
     initScrollExperience();
     initScrollReveal();
-    initMetricCounters();
     initLatestRelease();
   });
 })();
